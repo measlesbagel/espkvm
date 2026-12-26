@@ -112,6 +112,27 @@ are revoked whenever the OIDC settings change. Local owner sign-in stays
 available for emergency recovery, and the physical reset button clears the OIDC
 configuration alongside the local password.
 
+### OAuth for MCP (`/mcp`)
+
+To let MCP clients (such as Claude Code, Codex, or automation using
+`client_credentials`) authenticate to `/mcp` with short-lived Pocket ID tokens
+instead of a static agent token:
+
+1. Turn on **Agent REST API** in **Settings -> Security**.
+2. In your identity provider (for example Pocket ID under **Administration ->
+   APIs**), register a protected resource with the exact resource URI
+   `https://<console-address>/mcp` and scopes `kvm:read`, `kvm:input`, and
+   `kvm:power`. For dynamic MCP clients that use Client ID Metadata Documents
+   (CIMD), enable CIMD in your provider and allowlist your MCP clients.
+3. Tick **Allow OAuth on MCP (/mcp)** under **Settings -> Security -> Single
+   sign-on**, enter the local owner password, and click **Save**.
+
+Unauthenticated requests to `POST /mcp` then return `401` with a
+`WWW-Authenticate` header pointing to
+`/.well-known/oauth-protected-resource/mcp` (RFC 9728). Incoming RFC 9068
+`at+jwt` Bearer tokens are verified locally against the provider's cached JWKS
+with no per-request round-trip to the identity provider.
+
 ## No cable: the setup hotspot
 
 If there is no cable at hand and the board carries a WiFi co-processor, a new
