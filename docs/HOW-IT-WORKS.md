@@ -27,6 +27,7 @@
 | Bring your own TLS certificate | works; Settings, or `PUT /api/v1/tls/cert` |
 | Let's Encrypt certificate for the Tailscale name | works; Settings &rarr; VPN, renews on its own, nothing to import |
 | Login, two-factor sign-in, and a physical password reset | works; the second factor is a TOTP app, with eight recovery codes |
+| Single sign-on over OpenID Connect (OIDC) | new; public client with PKCE (S256) and RS256, owner/viewer group mapping, test flow before enabling; needs HTTPS and NTP; local sign-in stays available for recovery |
 | Thermal protection | works |
 | Virtual media: boot the target from a disk image | works; from a microSD card (FAT32 or exFAT, MBR or GPT), or a small image in the device's own flash |
 | Recording the screen to the microSD card, and screenshots | works; the stream the viewers already get, so nothing is encoded twice. A panel lists them, plays them and downloads them |
