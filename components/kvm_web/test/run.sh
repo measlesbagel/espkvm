@@ -41,7 +41,8 @@ if [ -f "$cjson/cJSON.c" ] && [ -f "$cjson/cJSON.h" ]; then
        "$cjson/cJSON.c" -o "$out/test_mcp_rpc"
     "$out/test_mcp_rpc"
     cc -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -O2 -I "$here/.." -I "$cjson" \
-       "$here/test_oidc.c" "$here/../oidc.c" "$cjson/cJSON.c" -lcrypto -o "$out/test_oidc"
+       "$here/test_oidc.c" "$here/../oidc.c" "$here/../oidc_client.c" "$cjson/cJSON.c" \
+       -lcrypto -o "$out/test_oidc"
     "$out/test_oidc"
 else
     echo "net_snap: skipped, no cJSON at $cjson (build the firmware once, or set CJSON_DIR)"

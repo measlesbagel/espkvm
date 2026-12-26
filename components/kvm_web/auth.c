@@ -35,10 +35,11 @@
 #include "totp.h"
 #include "kvm_ts.h"
 #include "kvm_net_guard.h"
+#include "oidc_api.h"
 
 #define TAG "auth"
 
-#define NVS_NAMESPACE "kvm_auth"
+#define NVS_NAMESPACE AUTH_NVS_NAMESPACE
 #define NVS_KEY_SALT "salt"
 #define NVS_KEY_HASH "hash"
 #define NVS_KEY_ITER "iter"
@@ -88,11 +89,11 @@
 /*
  * Eight, because four was too few in practice: a laptop, a phone, a second
  * browser and one script are four, and the fifth sign-in threw one of them out.
- * A session is fifty bytes.
  */
 #define MAX_SESSIONS 8
 /** A console left open should not have to log in again mid-shift. */
-#define SESSION_TTL_US ((int64_t)12 * 60 * 60 * 1000000)
+#define SESSION_TTL_S (12 * 60 * 60)
+#define SESSION_TTL_US (SESSION_TTL_S * 1000000LL)
 
 typedef struct {
     /** SHA-256 of the token. The token itself is only ever in the cookie. */
@@ -107,6 +108,9 @@ typedef struct {
     bool must_change;
     /** Signed in as the viewer: may watch, never act. See view_allowed(). */
     bool view_only;
+    /* Only SSO sessions have an external deadline. Keep their identity in RAM
+     * so a reboot cannot renew a provider's grant for another twelve hours. */
+    oidc_identity_t *oidc;
 } session_t;
 
 static session_t s_sessions[MAX_SESSIONS];
@@ -307,13 +311,32 @@ static void close_dead_sockets(httpd_handle_t h)
     for (int i = 0; i < MAX_WS_SOCKETS; i++) {
         if (s_ws_authed[i] >= 0 && !session_alive_locked(s_ws_session[i])) {
             dead[n++] = s_ws_authed[i];
-            s_ws_authed[i] = -1;
         }
     }
     unlock();
     for (int i = 0; i < n; i++) {
         ESP_LOGI(TAG, "closing socket %d: its sign-in has ended", dead[i]);
-        (void)httpd_sess_trigger_close(h, dead[i]);
+        if (httpd_sess_trigger_close(h, dead[i]) == ESP_OK) {
+            kvm_auth_forget_socket(dead[i]);
+        }
+    }
+}
+
+/* A video-only browser can stay quiet for hours. Check it from the existing
+ * guard task and let httpd re-check the actual descriptors before closing. */
+void web_auth_sweep(httpd_handle_t h)
+{
+    bool expired = false;
+    lock();
+    for (int i = 0; i < MAX_WS_SOCKETS; i++) {
+        if (s_ws_authed[i] >= 0 && !session_alive_locked(s_ws_session[i])) {
+            expired = true;
+            break;
+        }
+    }
+    unlock();
+    if (expired) {
+        (void)httpd_queue_work(h, close_dead_sockets, h);
     }
 }
 
@@ -693,10 +716,23 @@ static bool viewer_matches(const char *password)
 
 static void sessions_save_locked(void);
 
+static void session_drop(session_t *s)
+{
+    free(s->oidc);
+    memset(s, 0, sizeof(*s));
+}
+
+static bool session_live(const session_t *s, int64_t now)
+{
+    return s->expires_us > now && (!s->oidc || s->oidc->expires_at > time(NULL));
+}
+
 static void session_clear_all(void)
 {
     lock();
-    memset(s_sessions, 0, sizeof(s_sessions));
+    for (int i = 0; i < MAX_SESSIONS; i++) {
+        session_drop(&s_sessions[i]);
+    }
     memset(s_vnc_tickets, 0, sizeof(s_vnc_tickets));
     sessions_save_locked();
     unlock();
@@ -718,7 +754,7 @@ static void sessions_save_locked(void)
     size_t n = 0;
     const int64_t now = esp_timer_get_time();
     for (int i = 0; i < MAX_SESSIONS; i++) {
-        if (s_sessions[i].expires_us > now) {
+        if (!s_sessions[i].oidc && s_sessions[i].expires_us > now) {
             memcpy(out[n].hash, s_sessions[i].hash, sizeof(out[n].hash));
             out[n].flags = (uint8_t)((s_sessions[i].must_change ? 1 : 0) |
                                      (s_sessions[i].view_only ? 2 : 0));
@@ -759,7 +795,7 @@ static void sessions_load(nvs_handle_t nvs)
 }
 
 /* A new session; its token goes into @p token, which must hold TOKEN_CHARS+1. */
-static void session_create(bool must_change, bool view_only, char *token)
+static bool session_create(bool must_change, bool view_only, const oidc_identity_t *id, char *token)
 {
     uint8_t raw[TOKEN_BYTES];
     esp_fill_random(raw, sizeof(raw));
@@ -767,13 +803,25 @@ static void session_create(bool must_change, bool view_only, char *token)
         snprintf(&token[i * 2], 3, "%02x", raw[i]);
     }
     uint8_t hash[32];
-    (void)sha256((const uint8_t *)token, TOKEN_CHARS, NULL, 0, hash);
+    if (sha256((const uint8_t *)token, TOKEN_CHARS, NULL, 0, hash) != ESP_OK) {
+        return false;
+    }
+    int64_t ttl = SESSION_TTL_US;
+    oidc_identity_t *copy = NULL;
+    if (id) {
+        int64_t left = id->expires_at - time(NULL);
+        if (left <= 0 || left > OIDC_LIFETIME_S || !(copy = malloc(sizeof(*copy)))) {
+            return false;
+        }
+        ttl = left * 1000000LL;
+        *copy = *id;
+    }
 
     lock();
     int slot = -1;
     const int64_t now = esp_timer_get_time();
     for (int i = 0; i < MAX_SESSIONS; i++) {
-        if (s_sessions[i].expires_us < now) {
+        if (!session_live(&s_sessions[i], now)) {
             slot = i;
             break;
         }
@@ -791,13 +839,19 @@ static void session_create(bool must_change, bool view_only, char *token)
             }
         }
     }
+    bool persist = !id || (!s_sessions[slot].oidc && s_sessions[slot].expires_us);
+    session_drop(&s_sessions[slot]);
+    s_sessions[slot].oidc = copy;
     memcpy(s_sessions[slot].hash, hash, sizeof(hash));
-    s_sessions[slot].expires_us = now + SESSION_TTL_US;
+    s_sessions[slot].expires_us = now + ttl;
     s_sessions[slot].used_us = now;
     s_sessions[slot].must_change = must_change;
     s_sessions[slot].view_only = view_only;
-    sessions_save_locked();
+    if (persist) {
+        sessions_save_locked();
+    }
     unlock();
+    return true;
 }
 
 static session_t *session_find(const char *token)
@@ -814,8 +868,8 @@ static session_t *session_find(const char *token)
         if (s_sessions[i].expires_us == 0) {
             continue;
         }
-        if (s_sessions[i].expires_us < now) {
-            memset(&s_sessions[i], 0, sizeof(s_sessions[i]));
+        if (!session_live(&s_sessions[i], now)) {
+            session_drop(&s_sessions[i]);
             continue;
         }
         if (equal_ct(s_sessions[i].hash, hash, sizeof(hash))) {
@@ -823,7 +877,9 @@ static session_t *session_find(const char *token)
                signed out twelve hours after the sign-in, mid-shift, which is
                the one moment it must not happen. */
             s_sessions[i].used_us = now;
-            s_sessions[i].expires_us = now + SESSION_TTL_US;
+            if (!s_sessions[i].oidc) {
+                s_sessions[i].expires_us = now + SESSION_TTL_US;
+            }
             return &s_sessions[i];
         }
     }
@@ -831,8 +887,9 @@ static session_t *session_find(const char *token)
 }
 
 /** Pull our cookie out of the request's Cookie header. */
-static bool cookie_token(httpd_req_t *req, char *out, size_t out_len)
+bool auth_cookie(httpd_req_t *req, const char *name, char *out, size_t out_len)
 {
+    const size_t key_len = strlen(name);
     size_t len = httpd_req_get_hdr_value_len(req, "Cookie");
     if (len == 0 || len > 512) {
         return false;
@@ -847,8 +904,8 @@ static bool cookie_token(httpd_req_t *req, char *out, size_t out_len)
             while (*p == ' ' || *p == ';') {
                 p++;
             }
-            if (strncmp(p, COOKIE_NAME "=", sizeof(COOKIE_NAME)) == 0) {
-                p += sizeof(COOKIE_NAME);
+            if (strncmp(p, name, key_len) == 0 && p[key_len] == '=') {
+                p += key_len + 1;
                 size_t n = strcspn(p, ";");
                 if (n < out_len) {
                     memcpy(out, p, n);
@@ -862,6 +919,11 @@ static bool cookie_token(httpd_req_t *req, char *out, size_t out_len)
     }
     free(header);
     return found;
+}
+
+static bool cookie_token(httpd_req_t *req, char *out, size_t out_len)
+{
+    return auth_cookie(req, COOKIE_NAME, out, out_len);
 }
 
 bool kvm_auth_password_set(void)
@@ -1210,7 +1272,7 @@ static bool session_alive_locked(const uint8_t hash[32])
     }
     const int64_t now = esp_timer_get_time();
     for (int i = 0; i < MAX_SESSIONS; i++) {
-        if (s_sessions[i].expires_us > now && equal_ct(s_sessions[i].hash, hash, 32)) {
+        if (session_live(&s_sessions[i], now) && equal_ct(s_sessions[i].hash, hash, 32)) {
             return true;
         }
     }
@@ -1285,10 +1347,12 @@ static bool request_view_only(httpd_req_t *req)
 bool kvm_auth_session_view_only(const uint8_t hash[32])
 {
     const int64_t now = esp_timer_get_time();
-    bool v = false;
+    /* Expiry between the socket check and this lookup must never promote a
+     * viewer to owner for the last frame. */
+    bool v = kvm_auth_required();
     lock();
     for (int i = 0; i < MAX_SESSIONS; i++) {
-        if (s_sessions[i].expires_us > now && equal_ct(s_sessions[i].hash, hash, 32)) {
+        if (session_live(&s_sessions[i], now) && equal_ct(s_sessions[i].hash, hash, 32)) {
             v = s_sessions[i].view_only;
             break;
         }
@@ -1620,7 +1684,7 @@ static bool json_str_field(const cJSON *root, const char *name, char *out, size_
  * written down here.
  */
 static void set_session_cookie(httpd_req_t *req, char *buf, size_t len, const char *token,
-                               bool clear)
+                               int max_age, bool force_secure)
 {
     /* Secure only under TLS: a cookie marked Secure is simply not sent back
      * over plain HTTP, which would lock out a device deliberately run without
@@ -1630,11 +1694,51 @@ static void set_session_cookie(httpd_req_t *req, char *buf, size_t len, const ch
     const bool ap_mode = (kvm_setting_int("net_mode") == KVM_NET_WIFI_AP) ||
                          kvm_wifi_setup_ap_active();
     const bool tls = kvm_setting_bool("sec_https") && !ap_mode;
-    snprintf(buf, len, COOKIE_NAME "=%s; Path=/; HttpOnly; SameSite=Strict%s; %s",
-             clear ? "" : token, tls ? "; Secure" : "",
-             clear ? "Max-Age=0" : "Max-Age=43200");
+    snprintf(buf, len, COOKIE_NAME "=%s; Path=/; HttpOnly; SameSite=Strict%s; Max-Age=%d",
+             token, (force_secure || tls) ? "; Secure" : "", max_age);
     httpd_resp_set_hdr(req, "Set-Cookie", buf);
 }
+
+#if CONFIG_KVM_ENABLE_OIDC
+bool auth_oidc_password(const char *current)
+{
+    if (!current || !*current || strlen(current) >= 80 || !kvm_auth_password_set() ||
+        kvm_auth_attempt_locked()) {
+        return false;
+    }
+    if (!password_matches(current)) {
+        kvm_auth_attempt_failed();
+        return false;
+    }
+    kvm_auth_attempt_succeeded();
+    return true;
+}
+
+bool auth_oidc_login(httpd_req_t *req, const oidc_identity_t *id, char *cookie, size_t len)
+{
+    char token[TOKEN_CHARS + 1];
+    int64_t left = id->expires_at - time(NULL);
+    if ((id->role != OIDC_OWNER && id->role != OIDC_VIEWER) || left <= 0 ||
+        !session_create(false, id->role == OIDC_VIEWER, id, token)) {
+        return false;
+    }
+    set_session_cookie(req, cookie, len, token, (int)left, true);
+    close_dead_sockets(req->handle);
+    return true;
+}
+
+void auth_oidc_revoke(httpd_handle_t server)
+{
+    lock();
+    for (int i = 0; i < MAX_SESSIONS; ++i) {
+        if (s_sessions[i].oidc) {
+            session_drop(&s_sessions[i]);
+        }
+    }
+    unlock();
+    close_dead_sockets(server);
+}
+#endif
 
 static esp_err_t send_json(httpd_req_t *req, const char *status, const char *body)
 {
@@ -1679,7 +1783,7 @@ static bool login_listed(const char *list, const char *login)
  * still has to be changed first; two-factor is skipped for these, which
  * is the point. Returns true when a session was made.
  */
-static bool tailnet_sign_in(httpd_req_t *req, bool *view_only)
+static bool tailnet_sign_in(httpd_req_t *req, bool *view_only, char *cookie, size_t len)
 {
     if (!s_have_password || !kvm_setting_bool("ts_enable")) {
         return false;
@@ -1708,9 +1812,10 @@ static bool tailnet_sign_in(httpd_req_t *req, bool *view_only)
         return false;
     }
     char token[TOKEN_CHARS + 1];
-    session_create(false, viewer, token);
-    char cookie[192];
-    set_session_cookie(req, cookie, sizeof(cookie), token, false);
+    if (!session_create(false, viewer, NULL, token)) {
+        return false;
+    }
+    set_session_cookie(req, cookie, len, token, SESSION_TTL_S, false);
     *view_only = viewer;
     ESP_LOGI(TAG, "signed in %s from %s (%s) over Tailscale%s", peer.user, peer.name, ip,
              viewer ? ", view only" : "");
@@ -1724,6 +1829,10 @@ static esp_err_t auth_session_get(httpd_req_t *req)
     bool must_change = false;
     bool view_only = false;
     bool by_cookie = false;
+    bool sso = false;
+    char display[sizeof(((oidc_identity_t *)0)->subject)] = {0};
+    /* httpd retains the address of a header until the body is sent. */
+    char cookie[192];
 
     const bool had_cookie = cookie_token(req, token, sizeof(token));
     if (had_cookie) {
@@ -1733,6 +1842,11 @@ static esp_err_t auth_session_get(httpd_req_t *req)
             authenticated = by_cookie = true;
             must_change = s->must_change;
             view_only = s->view_only;
+            if (s->oidc) {
+                sso = true;
+                strlcpy(display, s->oidc->username[0] ? s->oidc->username : s->oidc->subject,
+                        sizeof(display));
+            }
         }
         unlock();
     }
@@ -1743,7 +1857,7 @@ static esp_err_t auth_session_get(httpd_req_t *req)
      * cookie from a session the device no longer has (#31). The console asks
      * this at start-up and after a 401, not on a timer, so it cannot flood.
      */
-    if (!authenticated && kvm_auth_required() && tailnet_sign_in(req, &view_only)) {
+    if (!authenticated && kvm_auth_required() && tailnet_sign_in(req, &view_only, cookie, sizeof(cookie))) {
         authenticated = true;
     }
     if (!authenticated && kvm_auth_required()) {
@@ -1755,33 +1869,47 @@ static esp_err_t auth_session_get(httpd_req_t *req)
     /* The session lives 12 hours from its last use, the cookie 12 hours from
        when it was set. Setting it again here, at every console start, keeps
        the browser from dropping a cookie the device still knows. */
-    char cookie[192];
-    if (by_cookie) {
-        set_session_cookie(req, cookie, sizeof(cookie), token, false);
+    if (by_cookie && !sso) {
+        set_session_cookie(req, cookie, sizeof(cookie), token, SESSION_TTL_S, false);
     }
 
     /* The username is half of the credential: send it only to a sign-in that
        holds it, "" before that. The viewer name is fixed, not a secret. */
     const char *who = view_only ? VIEWER_USER : (authenticated ? kvm_setting_str("sec_user") : "");
 
-    char body[384];
-    snprintf(body, sizeof(body),
-             "{\"required\":%s,\"authenticated\":%s,\"mustChange\":%s,\"user\":\"%s\","
-             /* Signed in as the viewer, and whether a viewer password is set. */
-             "\"viewOnly\":%s,\"viewer\":%s,"
-             /* Whether a viewing token exists, never what it is. */
-             "\"viewToken\":%s,\"twoFactor\":%s,\"setupNetwork\":%s}",
-             kvm_auth_required() ? "true" : "false", authenticated ? "true" : "false",
-             must_change ? "true" : "false", who,
-             view_only ? "true" : "false", s_have_viewer ? "true" : "false",
-             kvm_auth_token_exists() ? "true" : "false", s_totp_on ? "true" : "false",
-             !setup_net_needed() ? "null"
+    const char *provider = oidc_provider(req);
+    const char *networks[] = {
 #if CONFIG_KVM_ETH_ENABLE
-                                 : "[\"ethernet\",\"wifi\",\"ap\"]");
-#else
-                                 : "[\"wifi\",\"ap\"]");
+        "ethernet",
 #endif
-    return send_json(req, "200 OK", body);
+        "wifi", "ap",
+    };
+    cJSON *body = cJSON_CreateObject();
+    if (!body || !cJSON_AddBoolToObject(body, "required", kvm_auth_required()) ||
+        !cJSON_AddBoolToObject(body, "authenticated", authenticated) ||
+        !cJSON_AddBoolToObject(body, "mustChange", must_change) ||
+        !cJSON_AddStringToObject(body, "user", sso ? display : who) ||
+        !cJSON_AddBoolToObject(body, "viewOnly", view_only) ||
+        !cJSON_AddBoolToObject(body, "viewer", s_have_viewer) ||
+        !cJSON_AddBoolToObject(body, "viewToken", kvm_auth_token_exists()) ||
+        !cJSON_AddBoolToObject(body, "twoFactor", s_totp_on) ||
+        !cJSON_AddBoolToObject(body, "oidcSession", sso) ||
+        !(provider ? cJSON_AddStringToObject(body, "oidc", provider) : cJSON_AddNullToObject(body, "oidc"))) {
+        cJSON_Delete(body);
+        return send_json(req, "500 Internal Server Error", "{}");
+    }
+    cJSON *net = setup_net_needed() ? cJSON_CreateStringArray(networks, sizeof(networks) / sizeof(*networks))
+                                    : cJSON_CreateNull();
+    char *json = NULL;
+    if (net && cJSON_AddItemToObject(body, "setupNetwork", net)) {
+        json = cJSON_PrintUnformatted(body);
+    } else {
+        cJSON_Delete(net);
+    }
+    cJSON_Delete(body);
+    esp_err_t rc = json ? send_json(req, "200 OK", json) : send_json(req, "500 Internal Server Error", "{}");
+    free(json);
+    return rc;
 }
 
 /* Count a wrong password or code; from the fourth in a row each one locks
@@ -1877,9 +2005,11 @@ static esp_err_t auth_login_post(httpd_req_t *req)
 
     const bool must_change = owner && !s_have_password;
     char token[TOKEN_CHARS + 1];
-    session_create(must_change, viewer, token);
+    if (!session_create(must_change, viewer, NULL, token)) {
+        return send_json(req, "500 Internal Server Error", "{\"error\":\"session unavailable\"}");
+    }
     char cookie[192];
-    set_session_cookie(req, cookie, sizeof(cookie), token, false);
+    set_session_cookie(req, cookie, sizeof(cookie), token, SESSION_TTL_S, false);
     char out[64];
     snprintf(out, sizeof(out), "{\"mustChange\":%s}", must_change ? "true" : "false");
     char ip[48];
@@ -1896,14 +2026,17 @@ static esp_err_t auth_logout_post(httpd_req_t *req)
         lock();
         session_t *s = session_find(token);
         if (s) {
-            memset(s, 0, sizeof(*s));
-            sessions_save_locked();
+            bool persisted = !s->oidc;
+            session_drop(s);
+            if (persisted) {
+                sessions_save_locked();
+            }
         }
         unlock();
     }
     close_dead_sockets(req->handle);
     char cookie[192];
-    set_session_cookie(req, cookie, sizeof(cookie), "", true);
+    set_session_cookie(req, cookie, sizeof(cookie), "", 0, false);
     return send_json(req, "200 OK", "{\"status\":\"logged out\"}");
 }
 
@@ -2031,10 +2164,11 @@ static esp_err_t auth_password_post(httpd_req_t *req)
 
     /* Every session was established under the old password. Ending them is
      * the point of changing it. */
+    oidc_cancel_pending();
     session_clear_all();
     close_dead_sockets(req->handle); /* sockets opened under the old password go too */
     char cookie[192];
-    set_session_cookie(req, cookie, sizeof(cookie), "", true);
+    set_session_cookie(req, cookie, sizeof(cookie), "", 0, false);
     ESP_LOGI(TAG, "password changed; all sessions ended");
     if (need_net) {
         /* The restart is what closes the open hotspot. */
@@ -2108,7 +2242,7 @@ static esp_err_t auth_viewer_post(httpd_req_t *req)
     lock();
     for (int i = 0; i < MAX_SESSIONS; i++) {
         if (s_sessions[i].view_only) {
-            memset(&s_sessions[i], 0, sizeof(s_sessions[i]));
+            session_drop(&s_sessions[i]);
         }
     }
     sessions_save_locked();
@@ -2400,7 +2534,9 @@ static esp_err_t auth_clear(void)
     memset(s_vsalt, 0, sizeof(s_vsalt));
     s_have_viewer = false;
     s_failures = 0;
-    memset(s_sessions, 0, sizeof(s_sessions));
+    for (int i = 0; i < MAX_SESSIONS; ++i) {
+        session_drop(&s_sessions[i]);
+    }
     s_totp_on = false;
     memset(s_totp_secret, 0, sizeof(s_totp_secret));
     memset(s_rcodes, 0, sizeof(s_rcodes));

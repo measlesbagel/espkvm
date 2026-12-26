@@ -66,6 +66,7 @@
 #include "kvm_ts.h"
 #include "kvm_wg.h"
 #include "kvm_auth.h"
+#include "oidc_api.h"
 #include "fw_install.h"
 #include "kvm_notify.h"
 #include "kvm_sched.h"
@@ -615,7 +616,7 @@ httpd_handle_t http_server_start(void)
      * The check below now logs a failed registration rather than swallowing it, so
      * the next person gets a line instead of a mystery - but keep headroom anyway.
      */
-    cfg.max_uri_handlers = 148;
+    cfg.max_uri_handlers = 160;
 
     if (kvm_auth_init() != ESP_OK) {
         /* Without a working password store the only safe answer is not to
@@ -715,6 +716,10 @@ httpd_handle_t http_server_start(void)
         kvm_cap_report(KVM_CAP_HTTPS, true, NULL);
     }
 
+#if CONFIG_KVM_ENABLE_OIDC
+    /* The setting alone cannot tell a working TLS listener from HTTP fallback. */
+    const bool tls = h != NULL;
+#endif
     if (!h && httpd_start(&h, &cfg) != ESP_OK) {
         ESP_LOGE(TAG, "httpd_start");
         return NULL;
@@ -915,6 +920,13 @@ httpd_handle_t http_server_start(void)
     /* Before anything else is registered: a request that arrives while the
      * password store is still loading must not be served. */
     kvm_auth_register(h);
+#if CONFIG_KVM_ENABLE_OIDC
+    size_t n_oidc = 0;
+    const httpd_uri_t *oidc = oidc_routes(&n_oidc, tls);
+    for (size_t i = 0; i < n_oidc; ++i) {
+        register_route(h, &oidc[i]);
+    }
+#endif
 
     httpd_uri_t u_video = {
         .uri = "/video",

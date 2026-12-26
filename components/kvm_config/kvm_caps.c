@@ -117,6 +117,13 @@ static const cap_desc_t s_desc[KVM_CAP_COUNT] = {
 #endif
                            NULL},
     [KVM_CAP_LOCAL_FRAMES] = {"local_frames", true, NULL},
+    [KVM_CAP_OIDC] = {"oidc",
+#if CONFIG_KVM_ENABLE_OIDC
+                      true,
+#else
+                      false,
+#endif
+                      NULL},
 };
 
 typedef struct {
@@ -125,6 +132,12 @@ typedef struct {
 } cap_state_t;
 
 static cap_state_t s_state[KVM_CAP_COUNT];
+static bool s_oidc_enabled;
+
+void kvm_caps_oidc_enabled(bool enabled)
+{
+    s_oidc_enabled = enabled;
+}
 
 static bool cap_valid(kvm_cap_t cap)
 {
@@ -133,6 +146,7 @@ static bool cap_valid(kvm_cap_t cap)
 
 void kvm_caps_init(void)
 {
+    s_oidc_enabled = false;
     for (int i = 0; i < KVM_CAP_COUNT; i++) {
         s_state[i].available = false;
         if (s_desc[i].compiled) {
@@ -185,6 +199,9 @@ static bool cap_enabled(kvm_cap_t cap)
        spk_knock exists only where the speaker is compiled in. */
     if (!s_desc[cap].compiled) {
         return false;
+    }
+    if (cap == KVM_CAP_OIDC) {
+        return s_oidc_enabled && kvm_setting_bool("sec_auth") && kvm_setting_bool("sec_https");
     }
     const char *key = s_desc[cap].enable_key;
     const char *alt = s_desc[cap].enable_alt;

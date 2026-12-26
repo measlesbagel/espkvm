@@ -8,12 +8,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <openssl/core_names.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 
-#include "oidc.h"
+#include "oidc_client.h"
 
 static EVP_PKEY *signer;
 static oidc_config_t cfg;
@@ -225,6 +226,77 @@ static void verify_tokens(void)
     }
 }
 
+/* A provider that rotates its signing key between sign-ins. Only the HTTPS
+ * transport is replaced. Exercise the real token POST and key cache. */
+static int discoveries, posts, fetches;
+static const char *kid = "key1";
+static bool failed_exchange;
+
+cJSON *oidc_https(const char *url, const char *form)
+{
+    if (!strcmp(url, "https://id.example/realm/.well-known/openid-configuration")) {
+        ++discoveries;
+        assert(!form);
+        return oidc_parse(metadata, strlen(metadata));
+    }
+    if (!strcmp(url, "https://id.example/keys")) {
+        ++fetches;
+        assert(!form);
+        return cJSON_Duplicate(keys, true);
+    }
+    assert(!strcmp(url, "https://id.example/token"));
+    assert(form && strstr(form, "grant_type=authorization_code&") &&
+           strstr(form, "code=abc%2B123&code_verifier=") && strstr(form, flow.verifier) &&
+           !strstr(form, "client_secret"));
+    ++posts;
+    if (failed_exchange) {
+        return cJSON_Parse("{\"error\":\"invalid_grant\"}");
+    }
+    char header[128], claims[1024], jwt[4096];
+    long long now = time(NULL);
+    snprintf(header, sizeof(header), "{\"alg\":\"RS256\",\"kid\":\"%s\"}", kid);
+    snprintf(claims, sizeof(claims),
+             "{\"iss\":\"%s\",\"sub\":\"person\",\"nonce\":\"%s\",\"aud\":\"%s\","
+             "\"groups\":[\"viewers\"],\"iat\":%lld,\"exp\":%lld}",
+             cfg.issuer, flow.nonce, cfg.client, now, now + 90);
+    sign_token(jwt, header, claims);
+    cJSON *obj = cJSON_CreateObject();
+    cJSON_AddStringToObject(obj, "id_token", jwt);
+    return obj;
+}
+
+static void provider(void)
+{
+    oidc_endpoints_t ep;
+    oidc_identity_t id;
+    assert(oidc_discover(&cfg, &ep, 1, false));
+    assert(oidc_discover(&cfg, &ep, 2, false) && discoveries == 1);
+    assert(oidc_discover(&cfg, &ep, 3, true) && discoveries == 2);
+    assert(oidc_begin(&flow, 4));
+    assert(oidc_exchange(&cfg, &ep, &flow, "abc+123", 5, &id, NULL));
+    assert(id.role == OIDC_VIEWER && id.expires_at <= time(NULL) + 90);
+    assert(oidc_exchange(&cfg, &ep, &flow, "abc+123", 6, &id, NULL) && fetches == 1);
+
+    cJSON_Delete(keys);
+    EVP_PKEY_free(signer);
+    make_keys();
+    kid = "key2";
+    cJSON_SetValuestring(cJSON_GetObjectItem(cJSON_GetObjectItem(keys, "keys")->child, "kid"), kid);
+    assert(oidc_exchange(&cfg, &ep, &flow, "abc+123", 7, &id, NULL) && fetches == 2);
+    kid = "unknown";
+    assert(!oidc_exchange(&cfg, &ep, &flow, "abc+123", 8, &id, NULL) && fetches == 3);
+    failed_exchange = true;
+    assert(!oidc_exchange(&cfg, &ep, &flow, "abc+123", 9, &id, NULL));
+    assert(fetches == 3 && posts == 5);
+    failed_exchange = false;
+    kid = "key2";
+    assert(oidc_exchange(&cfg, &ep, &flow, "abc+123", 301000000, &id, NULL) && fetches == 4);
+    cJSON *groups = NULL;
+    assert(oidc_exchange(&cfg, &ep, &flow, "abc+123", 301000001, &id, &groups) && fetches == 5);
+    assert(cJSON_GetArraySize(groups) == 1);
+    cJSON_Delete(groups);
+}
+
 int main(void)
 {
 #ifdef TEST_PSA
@@ -233,8 +305,9 @@ int main(void)
     protocol();
     make_keys();
     verify_tokens();
+    provider();
     cJSON_Delete(keys);
     EVP_PKEY_free(signer);
-    puts("OIDC: discovery, browser binding, PKCE, signed ID tokens and roles passed");
+    puts("OIDC: discovery, PKCE, browser binding, signed roles, code exchange and key rotation passed");
     return 0;
 }

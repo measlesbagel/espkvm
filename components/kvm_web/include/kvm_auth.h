@@ -6,9 +6,9 @@
  *
  * A KVM hands whoever reaches it a keyboard and a screen on someone else's
  * computer, so the question is not decoration. The password is stored as a
- * PBKDF2-HMAC-SHA256 hash with a per-device salt; sessions are random tokens
- * held in RAM and handed out in an HttpOnly cookie, so a page cannot read
- * them and a reboot ends every session.
+ * PBKDF2-HMAC-SHA256 hash with a per-device salt. Sessions use random tokens
+ * handed out in an HttpOnly cookie. Only local and Tailscale session hashes
+ * survive a reboot. OpenID Connect grants have a fixed expiry and live in RAM.
  */
 #pragma once
 
