@@ -48,6 +48,8 @@ CONFIG_KVM_JPEG_QUALITY=70
 CONFIG_HTTPD_WS_SUPPORT=y
 # Default 1024 is too small for Chromium + Vite proxy (sec-ch-ua-*, cookies) -> 431 on device.
 CONFIG_HTTPD_MAX_REQ_HDR_LEN=8192
+# Leave room for an OIDC authorization code, state and optional issuer.
+CONFIG_HTTPD_MAX_URI_LEN=1024
 
 # Composite HID keyboard + mouse (TinyUSB)
 # Two HID interfaces: a boot-protocol keyboard for firmware screens, and a

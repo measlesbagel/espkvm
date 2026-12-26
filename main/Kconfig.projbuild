@@ -229,6 +229,15 @@ menu "ESP-KVM"
                 Serve the web interface over TLS with a self-signed certificate
                 generated on first boot, and require a login. Disable only for a
                 trusted network or when the device sits behind a VPN.
+
+        config KVM_ENABLE_OIDC
+            bool "OpenID Connect sign-in"
+            depends on KVM_ENABLE_HTTPS && MBEDTLS_RSA_C && MBEDTLS_PKCS1_V15 && MBEDTLS_CERTIFICATE_BUNDLE
+            default y
+            help
+                Include the browser code flow for one public client with PKCE
+                and RS256. An owner must configure and enable it over HTTPS.
+                Local sign-in stays available for recovery.
     endmenu
 
     menu "Video capture"

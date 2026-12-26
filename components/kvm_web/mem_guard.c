@@ -174,6 +174,7 @@ static uint32_t shed(void)
 
 static void guard_task(void *arg)
 {
+    extern httpd_handle_t s_httpd;
     (void)arg;
     unsigned seen_small = 0;
     unsigned seen_any = 0;
@@ -182,6 +183,7 @@ static void guard_task(void *arg)
     uint32_t unlogged = 0;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(s_low_since ? 250 : 500));
+        web_auth_sweep(s_httpd);
         const int64_t now = esp_timer_get_time();
         const size_t free_now = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
         const unsigned small = atomic_load(&s_failed_small);

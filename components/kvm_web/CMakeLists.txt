@@ -105,3 +105,7 @@ idf_component_register(
         "assets/icon-192.png"
         "assets/icon-512.png"
 )
+
+if(CONFIG_KVM_ENABLE_OIDC)
+    target_sources(${COMPONENT_LIB} PRIVATE oidc.c oidc_crypto.c oidc_http.c oidc_client.c oidc_api.c)
+endif()

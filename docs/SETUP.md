@@ -83,6 +83,35 @@ Sign in as **admin / admin**. The console will not go any further until that
 password is changed: a KVM left on the password it shipped with is a keyboard
 on someone else's machine, offered to whoever finds it.
 
+## Single sign-on (OpenID Connect)
+
+Once a local owner password is set, you can add an OpenID Connect provider such
+as Pocket ID under **Settings -> Security -> Single sign-on (OpenID Connect)**.
+
+1. Turn on network time (**Settings -> System -> Clock**). The device requires an
+   NTP-synchronized clock before it validates HTTPS certificates and ID tokens.
+2. In your identity provider, register a **public** OIDC client with **PKCE
+   (S256)** and **RS256** signing, using the exact HTTPS callback URL shown in
+   the panel (`https://<console-address>/api/v1/auth/oidc/callback`). If your
+   provider restricts clients by group (for example Pocket ID, where new clients
+   start with no allowed groups), grant the groups you intend to map access to
+   the client.
+3. Fill in the console address, provider name, issuer URL (`https://...`),
+   client ID, and at least one exact group name for **Owner group** or **Viewer
+   group**. Users in neither group are denied.
+4. Click **Test sign-in** to complete a login in a separate tab and verify the
+   returned username, subject, groups and mapped role without saving or touching
+   your current session.
+5. Tick **Offer single sign-on**, enter the local owner password, and click
+   **Save**.
+
+The single sign-on button appears only when the console is opened at the
+registered HTTPS origin. SSO sessions stay in RAM only, end at the earlier of
+the ID token expiry or one hour (closing active console and video streams), and
+are revoked whenever the OIDC settings change. Local owner sign-in stays
+available for emergency recovery, and the physical reset button clears the OIDC
+configuration alongside the local password.
+
 ## No cable: the setup hotspot
 
 If there is no cable at hand and the board carries a WiFi co-processor, a new

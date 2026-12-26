@@ -80,10 +80,12 @@ be given a URL.
 
 | | |
 |---|---|
-| `GET /api/v1/auth/session` | whether a login is required, who is signed in, whether two-factor is on and a viewing token exists, `viewOnly` (signed in as the viewer) and `viewer` (a viewer password is set) |
+| `GET /api/v1/auth/session` | whether a login is required, who is signed in, whether two-factor is on and a viewing token exists, `viewOnly` (signed in as the viewer), `viewer` (a viewer password is set), `oidc` (the configured single sign-on provider name when offered on this HTTPS origin, or null), and `oidcSession` (true when signed in through OIDC) |
 | `POST /api/v1/auth/login`, `/logout`, `/password` | the session, and changing the password. On the setup hotspot the first password also takes `network` (`ethernet`, `wifi` with `ssid` and `wifiPass`, or `ap` with `apPass`) - the choices are in the session's `setupNetwork` - and the device restarts |
 | `POST /api/v1/auth/viewer` | the view-only sign-in: `current` (your password) and `next` (the viewer's password, or empty to turn it off). The viewer signs in as user `viewer`, with no two-factor code. Every view-only session ends on a change |
 | `POST /api/v1/auth/2fa/begin`, `/enable`, `/disable`, `/recovery` | set up two-factor sign-in (a secret and its QR code), confirm it with a code, turn it off, or make new recovery codes; the last three take `password` and `code` |
+| `GET`/`PUT /api/v1/auth/oidc` | read or change the OpenID Connect provider (`config` and `clockReady` on GET; `PUT` takes `current` local owner password and `config`, or `config: null` to remove it, and ends all active SSO sessions) |
+| `POST /api/v1/auth/oidc/start`, `GET /callback`, `GET /test` | start a PKCE (S256) browser sign-in (or pass `{"test": config}` as a signed-in owner to preview the verified identity, groups and mapped role without saving), receive the provider callback, and read the one-shot test preview |
 | `POST /api/v1/auth/token`, `DELETE` | the viewing token, above |
 | `GET /api/v1/tls`, `PUT`/`DELETE /api/v1/tls/cert` | install your own certificate and key, or go back to the device's own |
 | `POST /api/v1/tls/acme` | get or renew the Let's Encrypt certificate now; `{"staging":true}` uses the test CA. Progress is in `acme` of `GET /api/v1/tls` |

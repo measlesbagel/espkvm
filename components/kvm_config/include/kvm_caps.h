@@ -60,6 +60,7 @@ typedef enum {
     KVM_CAP_SPEAKER,    /**< the board's own speaker: its ES8311 codec answered on the bus */
     KVM_CAP_USB_VIDEO,  /**< the target can send USB screen video */
     KVM_CAP_LOCAL_FRAMES, /**< the active source can provide raw frames to local consumers */
+    KVM_CAP_OIDC,   /**< OpenID Connect browser sign-in over HTTPS */
     KVM_CAP_COUNT,
 } kvm_cap_t;
 
@@ -76,6 +77,9 @@ void kvm_cap_report(kvm_cap_t cap, bool available, const char *reason_fmt, ...)
 
 bool kvm_cap_compiled(kvm_cap_t cap);
 bool kvm_cap_available(kvm_cap_t cap);
+
+/** This setting belongs to the password store, outside generic settings imports. */
+void kvm_caps_oidc_enabled(bool enabled);
 
 /** compiled && available && enabled - the only check feature code should make. */
 bool kvm_cap_active(kvm_cap_t cap);

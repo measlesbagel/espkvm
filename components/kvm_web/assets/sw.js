@@ -33,7 +33,7 @@ self.addEventListener("activate", (e) => {
 self.addEventListener("fetch", (e) => {
   /* Only the top-level navigation falls back to the cached shell. Everything
      else (stream, websocket, api, assets) must reach the device live. */
-  if (e.request.mode === "navigate") {
+  if (e.request.mode === "navigate" && new URL(e.request.url).pathname === "/") {
     e.respondWith(
       fetch(e.request)
         .then((resp) => {

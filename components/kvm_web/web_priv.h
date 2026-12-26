@@ -32,6 +32,7 @@ const httpd_uri_t *push_api_routes(size_t *count);
 esp_err_t web_async_begin(httpd_req_t *req, httpd_req_t **out);
 esp_err_t web_async_complete(httpd_req_t *req);
 void web_mem_guard_start(void);
+void web_auth_sweep(httpd_handle_t h);
 
 /* tls_guard.c: the HTTPS server's certificate and session callbacks, which
  * also meter time spent in full handshakes. */

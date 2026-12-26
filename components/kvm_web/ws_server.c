@@ -866,7 +866,7 @@ void kvm_web_webrtc_input(const uint8_t owner[32], const uint8_t *msg, size_t le
                       memcmp(holder, owner, 32) == 0;
     const uint8_t buttons = s_ws_buttons;
     xSemaphoreGive(s_ws_mu);
-    if (!ours) {
+    if (!ours || !kvm_auth_session_alive(owner)) {
         return;
     }
     if (msg[0] == WS_C2D_MOUSE_ABS) {

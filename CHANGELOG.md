@@ -4,6 +4,10 @@ All notable changes to ESP-KVM are recorded here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+### Added
+
+- Native OpenID Connect (OIDC) single sign-on for the web console (Settings -> Security -> Single sign-on): public client authorization code flow with PKCE (S256), RS256 ID token verification, provider discovery and JWKS rotation, owner and viewer group mapping, and a Test sign-in flow in a separate tab before turning it on. SSO sessions stay in RAM only, expire at the earlier of the ID token expiry or one hour (closing active browser and streaming connections when they end), and leave local owner sign-in available for recovery.
+
 ### Security
 
 - `GET /api/v1/auth/session` no longer returns the account username to a caller that is not signed in: `user` is `""` until the session is authenticated. It is half of the credential, so there was no reason to hand it to anyone who can reach the page, and the login form now asks for it rather than prefilling it.

@@ -138,6 +138,11 @@ static void stream_worker_task(void *arg)
 {
     httpd_req_t *req = (httpd_req_t *)arg;
     char hdr[96];
+    /* Headers disappear after the first chunk. Remember which session to
+     * check, while preserving dashboard streams using the viewing token. */
+    uint8_t session[32];
+    bool by_session = kvm_auth_session_of(req, session);
+    bool by_token = !by_session && kvm_auth_token_ok(req);
 
     t_stream_sender = true;
     video_frame_viewer_enter();
@@ -152,7 +157,7 @@ static void stream_worker_task(void *arg)
      * that is opened by the boundary the part before it already sent. */
     bool opened = false;
 
-    while (1) {
+    while (by_token || (by_session && kvm_auth_session_alive(session))) {
         if (!video_frame_wait_new(last_seq, 500)) {
             if (stream_peer_disconnected(req)) {
                 break;
@@ -1079,8 +1084,8 @@ esp_err_t ws_pre_handshake(httpd_req_t *req)
     /* Frames carry no headers, so the socket itself is the credential from
      * here on. */
     uint8_t session[32];
-    (void)kvm_auth_session_of(req, session);
-    if (!kvm_auth_mark_socket(httpd_req_to_sockfd(req), session)) {
+    if (!kvm_auth_session_of(req, session) ||
+        !kvm_auth_mark_socket(httpd_req_to_sockfd(req), session)) {
         log_refusal(req, "too many sockets");
         return ESP_FAIL;
     }
