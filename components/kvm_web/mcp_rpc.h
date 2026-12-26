@@ -38,6 +38,7 @@ typedef enum {
 typedef struct {
     mcp_kind_t kind;
     char *reply;          /* MCP_REPLY: malloc'd JSON */
+    uint8_t missing_scope; /* non-zero when tools/call lacked a required scope bit */
     const mcp_tool_t *tool; /* MCP_CALL */
     cJSON *msg;           /* MCP_CALL: the request, owning id and arguments */
     const cJSON *id;      /* MCP_CALL: inside msg */

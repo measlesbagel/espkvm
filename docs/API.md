@@ -84,8 +84,9 @@ be given a URL.
 | `POST /api/v1/auth/login`, `/logout`, `/password` | the session, and changing the password. On the setup hotspot the first password also takes `network` (`ethernet`, `wifi` with `ssid` and `wifiPass`, or `ap` with `apPass`) - the choices are in the session's `setupNetwork` - and the device restarts |
 | `POST /api/v1/auth/viewer` | the view-only sign-in: `current` (your password) and `next` (the viewer's password, or empty to turn it off). The viewer signs in as user `viewer`, with no two-factor code. Every view-only session ends on a change |
 | `POST /api/v1/auth/2fa/begin`, `/enable`, `/disable`, `/recovery` | set up two-factor sign-in (a secret and its QR code), confirm it with a code, turn it off, or make new recovery codes; the last three take `password` and `code` |
-| `GET`/`PUT /api/v1/auth/oidc` | read or change the OpenID Connect provider (`config` and `clockReady` on GET; `PUT` takes `current` local owner password and `config`, or `config: null` to remove it, and ends all active SSO sessions) |
+| `GET`/`PUT /api/v1/auth/oidc` | read or change the OpenID Connect provider (`config` and `clockReady` on GET; `PUT` takes `current` local owner password and `config`, or `config: null` to remove it, and ends all active SSO sessions). `config.mcp` enables OAuth 2.1 Bearer access tokens on `/mcp` |
 | `POST /api/v1/auth/oidc/start`, `GET /callback`, `GET /test` | start a PKCE (S256) browser sign-in (or pass `{"test": config}` as a signed-in owner to preview the verified identity, groups and mapped role without saving), receive the provider callback, and read the one-shot test preview |
+| `GET /.well-known/oauth-protected-resource`, `GET /.well-known/oauth-protected-resource/mcp` | RFC 9728 Protected Resource Metadata for `/mcp` when OAuth on MCP and the agent API are both enabled on the registered HTTPS origin |
 | `POST /api/v1/auth/token`, `DELETE` | the viewing token, above |
 | `GET /api/v1/tls`, `PUT`/`DELETE /api/v1/tls/cert` | install your own certificate and key, or go back to the device's own |
 | `POST /api/v1/tls/acme` | get or renew the Let's Encrypt certificate now; `{"staging":true}` uses the test CA. Progress is in `acme` of `GET /api/v1/tls` |
@@ -297,6 +298,14 @@ It needs the agent API on (Settings &rarr; Security), and then one of:
   {"input":true,"power":false}`, which answers `{"token":"..."}` once.
   `GET` says whether one exists and what it may do, `DELETE` revokes it.
   It reaches `/mcp` and nothing else.
+- an **OAuth 2.1 JWT access token** (`typ: at+jwt`, RS256), as
+  `Authorization: Bearer <jwt>`, when **Allow OAuth on MCP (/mcp)** is enabled
+  under Settings &rarr; Security &rarr; Single sign-on. The device advertises
+  its authorization server via `/.well-known/oauth-protected-resource/mcp`
+  (RFC 9728) and `WWW-Authenticate` on 401/403, verifies `iss`, `aud`
+  (`https://<console-address>/mcp`), `exp`/`nbf` and the RS256 signature
+  against the provider's cached JWKS, and maps scopes `kvm:read` (required),
+  `kvm:input` and `kvm:power` to the tool permissions below.
 - a console session cookie, which may do everything.
 
 The tools:

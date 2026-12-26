@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 
 #include "esp_heap_caps.h"
@@ -118,6 +119,48 @@ const char *oidc_provider(httpd_req_t *req)
     return s_cfg.enabled && ready() && same_console(req, &s_cfg, false) ? s_cfg.label : NULL;
 }
 
+bool oidc_mcp_active(httpd_req_t *req)
+{
+    return s_cfg.mcp && ready() && kvm_setting_bool("agent_api") &&
+           same_console(req, &s_cfg, false);
+}
+
+bool oidc_mcp_challenge(httpd_req_t *req, const char *err, const char *scope, char *out, size_t cap)
+{
+    return oidc_mcp_active(req) && oidc_mcp_www_authenticate(&s_cfg, err, scope, out, cap);
+}
+
+static bool extract_jwt_bearer(httpd_req_t *req, char **out)
+{
+    const size_t len = httpd_req_get_hdr_value_len(req, "Authorization");
+    if (len < 12 || len > OIDC_TOKEN_MAX + 7) {
+        return false;
+    }
+    char *hdr = heap_caps_malloc(len + 1, MALLOC_CAP_SPIRAM);
+    if (!hdr) {
+        return false;
+    }
+    bool ok = httpd_req_get_hdr_value_str(req, "Authorization", hdr, len + 1) == ESP_OK &&
+              strncasecmp(hdr, "Bearer ", 7) == 0;
+    const char *tok = hdr + 7;
+    const char *first = ok ? strchr(tok, '.') : NULL;
+    const char *second = first ? strchr(first + 1, '.') : NULL;
+    ok = ok && first && second && !strchr(second + 1, '.');
+    if (ok && out) {
+        memmove(hdr, tok, strlen(tok) + 1);
+        *out = hdr;
+        return true;
+    }
+    mbedtls_platform_zeroize(hdr, len + 1);
+    free(hdr);
+    return ok;
+}
+
+bool oidc_mcp_has_jwt_bearer(httpd_req_t *req)
+{
+    return extract_jwt_bearer(req, NULL);
+}
+
 static esp_err_t error(httpd_req_t *req, const char *status, const char *reason)
 {
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
@@ -163,7 +206,7 @@ static void load_config(void)
         free(raw);
     }
     nvs_close(nvs);
-    kvm_caps_oidc_enabled(s_cfg.enabled);
+    kvm_caps_oidc_enabled(s_cfg.enabled || s_cfg.mcp);
 }
 
 static bool save_config(const oidc_config_t *cfg)
@@ -230,7 +273,7 @@ static esp_err_t config_put(httpd_req_t *req)
     }
     oidc_cancel_pending();
     s_cfg = next;
-    kvm_caps_oidc_enabled(s_cfg.enabled);
+    kvm_caps_oidc_enabled(s_cfg.enabled || s_cfg.mcp);
     auth_oidc_revoke(req->handle);
     return send_ok(req);
 }
@@ -501,6 +544,129 @@ static esp_err_t callback(httpd_req_t *req)
     return submit(req, job);
 }
 
+typedef struct {
+    oidc_config_t cfg;
+    uint32_t generation;
+    httpd_req_t *req;
+    char *token;
+    char *body;
+    oidc_mcp_dispatch_t dispatch;
+    oidc_result_t result;
+    uint8_t scopes;
+} mcp_auth_t;
+
+static void mcp_release(mcp_auth_t *job)
+{
+    if (job) {
+        if (job->token) {
+            mbedtls_platform_zeroize(job->token, strlen(job->token));
+            free(job->token);
+        }
+        free(job->body);
+        mbedtls_platform_zeroize(job, sizeof(*job));
+        free(job);
+    }
+}
+
+static void mcp_finish(void *arg)
+{
+    mcp_auth_t *job = arg;
+    httpd_req_t *req = job->req;
+    bool adopted = false;
+    bool valid = job->generation == s_generation && ready() && s_cfg.mcp && clock_ready() &&
+                 kvm_setting_bool("agent_api");
+    if (valid && job->result == OIDC_VERIFIED) {
+        char *body = job->body;
+        job->body = NULL;
+        adopted = job->dispatch(req, body, job->scopes, true, true);
+    } else if (valid && job->result == OIDC_INSUFFICIENT_SCOPE) {
+        char hdr[320];
+        if (oidc_mcp_www_authenticate(&job->cfg, "insufficient_scope", OIDC_MCP_SCOPE_READ,
+                                      hdr, sizeof(hdr))) {
+            httpd_resp_set_hdr(req, "WWW-Authenticate", hdr);
+        }
+        error(req, "403 Forbidden", "token requires " OIDC_MCP_SCOPE_READ " scope");
+    } else {
+        char hdr[320];
+        if (oidc_mcp_www_authenticate(&job->cfg, "invalid_token", OIDC_MCP_SCOPE_READ,
+                                      hdr, sizeof(hdr))) {
+            httpd_resp_set_hdr(req, "WWW-Authenticate", hdr);
+        }
+        error(req, "401 Unauthorized", "invalid or expired OAuth access token");
+    }
+    if (!adopted) {
+        web_async_complete(req);
+    }
+    mcp_release(job);
+    atomic_store(&s_busy, false);
+}
+
+static void mcp_worker(void *arg)
+{
+    mcp_auth_t *job = arg;
+    job->result = oidc_verify_bearer(&job->cfg, job->token, esp_timer_get_time(), &job->scopes);
+    if (httpd_queue_work(job->req->handle, mcp_finish, job) != ESP_OK) {
+        error(job->req, "503 Service Unavailable", "OIDC worker unavailable");
+        web_async_complete(job->req);
+        mcp_release(job);
+        atomic_store(&s_busy, false);
+    }
+    vTaskDeleteWithCaps(NULL);
+}
+
+esp_err_t oidc_mcp_verify_async(httpd_req_t *req, char *body, oidc_mcp_dispatch_t dispatch)
+{
+    if (!clock_ready()) {
+        free(body);
+        return error(req, "503 Service Unavailable", "waiting for NTP synchronization");
+    }
+    char *token = NULL;
+    if (!extract_jwt_bearer(req, &token)) {
+        free(body);
+        return error(req, "401 Unauthorized", "invalid bearer token");
+    }
+    if (atomic_exchange(&s_busy, true)) {
+        mbedtls_platform_zeroize(token, strlen(token));
+        free(token);
+        free(body);
+        httpd_resp_set_hdr(req, "Retry-After", "1");
+        return error(req, "503 Service Unavailable", "OIDC busy");
+    }
+    mcp_auth_t *job = calloc(1, sizeof(*job));
+    if (!job || web_async_begin(req, &job->req) != ESP_OK) {
+        if (job) {
+            free(job);
+        }
+        mbedtls_platform_zeroize(token, strlen(token));
+        free(token);
+        free(body);
+        atomic_store(&s_busy, false);
+        return error(req, "503 Service Unavailable", "OIDC worker unavailable");
+    }
+    job->cfg = s_cfg;
+    job->generation = s_generation;
+    job->token = token;
+    job->body = body;
+    job->dispatch = dispatch;
+    if (xTaskCreateWithCaps(mcp_worker, "oidc_mcp", 20 * 1024, job, 5, NULL, MALLOC_CAP_SPIRAM) !=
+        pdPASS) {
+        error(job->req, "503 Service Unavailable", "OIDC worker unavailable");
+        web_async_complete(job->req);
+        mcp_release(job);
+        atomic_store(&s_busy, false);
+    }
+    return ESP_OK;
+}
+
+static esp_err_t resource_metadata_get(httpd_req_t *req)
+{
+    if (!oidc_mcp_active(req)) {
+        return error(req, "404 Not Found", "MCP OAuth is not enabled");
+    }
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return send_json_owned(req, oidc_resource_metadata(&s_cfg));
+}
+
 const httpd_uri_t *oidc_routes(size_t *count, bool tls)
 {
     static const httpd_uri_t routes[] = {
@@ -509,6 +675,8 @@ const httpd_uri_t *oidc_routes(size_t *count, bool tls)
         {.uri = OIDC_PATH "/start", .method = HTTP_POST, .handler = start},
         {.uri = OIDC_CALLBACK, .method = HTTP_GET, .handler = callback},
         {.uri = OIDC_PATH "/test", .method = HTTP_GET, .handler = test_get},
+        {.uri = OIDC_RESOURCE_METADATA, .method = HTTP_GET, .handler = resource_metadata_get},
+        {.uri = OIDC_MCP_METADATA, .method = HTTP_GET, .handler = resource_metadata_get},
     };
     kvm_cap_report(KVM_CAP_OIDC, tls, "OpenID Connect requires HTTPS");
     if (tls) {

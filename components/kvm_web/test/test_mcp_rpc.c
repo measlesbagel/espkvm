@@ -88,7 +88,14 @@ int main(void)
     mcp_step_free(&s);
 
     r = take("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"power\",\"arguments\":{\"action\":\"hold\"}}}", 1, &s);
-    CHECK(s.kind == MCP_REPLY && r && cJSON_GetObjectItem(r, "error"), "power refused without its scope");
+    CHECK(s.kind == MCP_REPLY && s.missing_scope == 2 && r && cJSON_GetObjectItem(r, "error"),
+          "power refused without its scope");
+    cJSON_Delete(r);
+    mcp_step_free(&s);
+
+    r = take("{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"tools/call\",\"params\":{\"name\":\"press_key\",\"arguments\":{\"key\":\"enter\"}}}", 0, &s);
+    CHECK(s.kind == MCP_REPLY && s.missing_scope == 1 && r && cJSON_GetObjectItem(r, "error"),
+          "press_key refused without input scope");
     cJSON_Delete(r);
     mcp_step_free(&s);
 

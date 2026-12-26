@@ -7,6 +7,7 @@ All notable changes to ESP-KVM are recorded here. The format follows [Keep a Cha
 ### Added
 
 - Native OpenID Connect (OIDC) single sign-on for the web console (Settings -> Security -> Single sign-on): public client authorization code flow with PKCE (S256), RS256 ID token verification, provider discovery and JWKS rotation, owner and viewer group mapping, and a Test sign-in flow in a separate tab before turning it on. SSO sessions stay in RAM only, expire at the earlier of the ID token expiry or one hour (closing active browser and streaming connections when they end), and leave local owner sign-in available for recovery.
+- OAuth 2.1 Resource Server support for `/mcp` (RFC 9728 Protected Resource Metadata at `/.well-known/oauth-protected-resource` and `/.well-known/oauth-protected-resource/mcp`, RFC 9068 RS256 `at+jwt` Bearer token verification against cached JWKS, and `kvm:read` / `kvm:input` / `kvm:power` scope enforcement with `insufficient_scope` step-up challenges). Compatible with CIMD/PKCE MCP clients and `client_credentials` automation backed by Pocket ID or any OIDC provider.
 
 ### Security
 
