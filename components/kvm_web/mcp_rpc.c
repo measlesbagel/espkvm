@@ -263,6 +263,7 @@ void mcp_take(const char *body, uint8_t scopes, const char *version, mcp_step_t 
             out->reply = error_reply(id, -32602, "unknown tool");
         } else if ((tool->scope & scopes) != tool->scope) {
             /* The same answer as a tool that does not exist: it is not listed for this caller. */
+            out->missing_scope = tool->scope & (uint8_t)~scopes;
             out->reply = error_reply(id, -32602, "unknown tool");
         } else if (args && !cJSON_IsObject(args)) {
             out->reply = error_reply(id, -32602, "arguments must be an object");

@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 /* cJSON stores C strings and returns the first duplicate member. Neither a
  * truncated subject nor two different answers for "groups" is an identity. */
@@ -149,10 +150,13 @@ bool oidc_origin_matches(const oidc_config_t *cfg, const char *host, const char 
 bool oidc_config_read(const cJSON *obj, oidc_config_t *cfg)
 {
     const cJSON *enabled = cJSON_GetObjectItemCaseSensitive(obj, "enabled");
-    if (!cJSON_IsObject(obj) || !unique_names(obj) || !cJSON_IsBool(enabled)) {
+    const cJSON *mcp = cJSON_GetObjectItemCaseSensitive(obj, "mcp");
+    if (!cJSON_IsObject(obj) || !unique_names(obj) || !cJSON_IsBool(enabled) ||
+        (mcp && !cJSON_IsBool(mcp))) {
         return false;
     }
     cfg->enabled = cJSON_IsTrue(enabled);
+    cfg->mcp = mcp ? cJSON_IsTrue(mcp) : false;
 #define READ(field, name, optional) copy_text(cfg->field, sizeof(cfg->field), string(obj, name), optional)
     if (!READ(issuer, "issuer", false) || !READ(client, "clientId", false) ||
         !READ(origin, "origin", false) || !READ(label, "label", false) ||
@@ -160,8 +164,11 @@ bool oidc_config_read(const cJSON *obj, oidc_config_t *cfg)
         return false;
     }
 #undef READ
+    char resource[sizeof(cfg->origin) + sizeof(OIDC_MCP_PATH)];
+    snprintf(resource, sizeof(resource), "%s%s", cfg->origin, OIDC_MCP_PATH);
     return https_origin(cfg->issuer) && https_origin(cfg->origin) == strlen(cfg->origin) &&
-           (cfg->owner[0] || cfg->viewer[0]) && strcmp(cfg->owner, cfg->viewer) != 0;
+           (cfg->owner[0] || cfg->viewer[0]) && strcmp(cfg->owner, cfg->viewer) != 0 &&
+           (!cfg->mcp || strcmp(cfg->client, resource) != 0);
 }
 
 char *oidc_config_json(const oidc_config_t *cfg)
@@ -170,6 +177,7 @@ char *oidc_config_json(const oidc_config_t *cfg)
     cJSON *o = cJSON_CreateObject();
     char *json = NULL;
     if (o && cJSON_AddBoolToObject(o, "enabled", cfg->enabled) &&
+        cJSON_AddBoolToObject(o, "mcp", cfg->mcp) &&
         cJSON_AddStringToObject(o, "label", cfg->label) &&
         cJSON_AddStringToObject(o, "issuer", cfg->issuer) &&
         cJSON_AddStringToObject(o, "clientId", cfg->client) &&
@@ -180,6 +188,48 @@ char *oidc_config_json(const oidc_config_t *cfg)
     }
     cJSON_Delete(o);
     return json;
+}
+
+char *oidc_resource_metadata(const oidc_config_t *cfg)
+{
+    /* RFC 9728 Protected Resource Metadata for Streamable HTTP MCP at /mcp. */
+    if (!cfg || !cfg->origin[0] || !cfg->issuer[0]) {
+        return NULL;
+    }
+    char resource[sizeof(cfg->origin) + sizeof(OIDC_MCP_PATH)];
+    snprintf(resource, sizeof(resource), "%s%s", cfg->origin, OIDC_MCP_PATH);
+    cJSON *o = cJSON_CreateObject();
+    cJSON *servers = o ? cJSON_AddArrayToObject(o, "authorization_servers") : NULL;
+    cJSON *methods = o ? cJSON_AddArrayToObject(o, "bearer_methods_supported") : NULL;
+    cJSON *scopes = o ? cJSON_AddArrayToObject(o, "scopes_supported") : NULL;
+    char *json = NULL;
+    if (o && servers && methods && scopes &&
+        cJSON_AddStringToObject(o, "resource", resource) &&
+        cJSON_AddItemToArray(servers, cJSON_CreateString(cfg->issuer)) &&
+        cJSON_AddItemToArray(methods, cJSON_CreateString("header")) &&
+        cJSON_AddItemToArray(scopes, cJSON_CreateString(OIDC_MCP_SCOPE_READ)) &&
+        cJSON_AddItemToArray(scopes, cJSON_CreateString(OIDC_MCP_SCOPE_INPUT)) &&
+        cJSON_AddItemToArray(scopes, cJSON_CreateString(OIDC_MCP_SCOPE_POWER))) {
+        json = cJSON_PrintUnformatted(o);
+    }
+    cJSON_Delete(o);
+    return json;
+}
+
+bool oidc_mcp_www_authenticate(const oidc_config_t *cfg, const char *err, const char *scope,
+                               char *out, size_t cap)
+{
+    if (!cfg || !cfg->origin[0] || !out || !cap) {
+        return false;
+    }
+    const char *use_scope = scope && *scope ? scope : OIDC_MCP_SCOPE_READ;
+    int n = err && *err
+                ? snprintf(out, cap,
+                           "Bearer error=\"%s\", resource_metadata=\"%s%s\", scope=\"%s\"",
+                           err, cfg->origin, OIDC_MCP_METADATA, use_scope)
+                : snprintf(out, cap, "Bearer resource_metadata=\"%s%s\", scope=\"%s\"",
+                           cfg->origin, OIDC_MCP_METADATA, use_scope);
+    return n > 0 && (size_t)n < cap;
 }
 
 static bool contains(const cJSON *array, const char *value)
@@ -554,6 +604,137 @@ oidc_result_t oidc_verify(const oidc_config_t *cfg, const oidc_flow_t *flow, con
         if (!claims || !identity(cfg, flow, claims, now, out, groups)) {
             result = OIDC_INVALID;
         }
+        cJSON_Delete(claims);
+    }
+    return result;
+}
+
+static bool access_token_typ(const cJSON *header)
+{
+    /* RFC 9068 s2.1 + RFC 7515 s4.1.9: explicit typing prevents ID tokens
+     * (typ: JWT) and logout tokens (typ: logout+jwt) from entering /mcp. */
+    const char *typ = string(header, "typ");
+    return typ && (!strcasecmp(typ, "at+jwt") || !strcasecmp(typ, "application/at+jwt"));
+}
+
+static bool audience_has(const cJSON *claims, const char *resource)
+{
+    const cJSON *aud = cJSON_GetObjectItemCaseSensitive(claims, "aud");
+    if (cJSON_IsString(aud)) {
+        return strcmp(aud->valuestring, resource) == 0;
+    }
+    if (!cJSON_IsArray(aud) || cJSON_GetArraySize(aud) == 0) {
+        return false;
+    }
+    bool found = false;
+    const cJSON *item;
+    cJSON_ArrayForEach(item, aud) {
+        if (!cJSON_IsString(item)) {
+            return false;
+        }
+        if (strcmp(item->valuestring, resource) == 0) {
+            found = true;
+        }
+    }
+    return found;
+}
+
+static bool parse_scopes(const char *scope, uint8_t *bits, bool *has_read)
+{
+    *bits = 0;
+    *has_read = false;
+    if (!scope) {
+        return true;
+    }
+    const char *p = scope;
+    while (*p) {
+        while (*p == ' ') {
+            ++p;
+        }
+        if (!*p) {
+            break;
+        }
+        const char *start = p;
+        while (*p && *p != ' ') {
+            if ((unsigned char)*p < 0x21 || (unsigned char)*p > 0x7e) {
+                return false;
+            }
+            ++p;
+        }
+        const size_t n = (size_t)(p - start);
+        if (n == sizeof(OIDC_MCP_SCOPE_READ) - 1 && !memcmp(start, OIDC_MCP_SCOPE_READ, n)) {
+            *has_read = true;
+        } else if (n == sizeof(OIDC_MCP_SCOPE_INPUT) - 1 &&
+                   !memcmp(start, OIDC_MCP_SCOPE_INPUT, n)) {
+            *bits |= OIDC_MCP_SCOPE_BIT_INPUT;
+        } else if (n == sizeof(OIDC_MCP_SCOPE_POWER) - 1 &&
+                   !memcmp(start, OIDC_MCP_SCOPE_POWER, n)) {
+            *bits |= OIDC_MCP_SCOPE_BIT_POWER;
+        }
+    }
+    return true;
+}
+
+static oidc_result_t access_claims(const oidc_config_t *cfg, const cJSON *claims, int64_t now,
+                                   uint8_t *scopes_out)
+{
+    char resource[sizeof(cfg->origin) + sizeof(OIDC_MCP_PATH)];
+    snprintf(resource, sizeof(resource), "%s%s", cfg->origin, OIDC_MCP_PATH);
+    const int64_t exp = timestamp(claims, "exp");
+    const cJSON *iat_item = cJSON_GetObjectItemCaseSensitive(claims, "iat");
+    const int64_t iat = iat_item ? timestamp(claims, "iat") : 0;
+    const cJSON *nbf_item = cJSON_GetObjectItemCaseSensitive(claims, "nbf");
+    const int64_t nbf = nbf_item ? timestamp(claims, "nbf") : 0;
+    char subject[256];
+    if (!matches(claims, "iss", cfg->issuer) || !audience_has(claims, resource) ||
+        now < 1735689600LL || exp <= now ||
+        (iat_item && (iat < 0 || exp <= iat || iat > now + 60)) ||
+        (nbf_item && (nbf < 0 || nbf > now)) ||
+        !copy_text(subject, sizeof(subject), string(claims, "sub"), false)) {
+        return OIDC_INVALID;
+    }
+    const cJSON *scope_item = cJSON_GetObjectItemCaseSensitive(claims, "scope");
+    if (scope_item && !cJSON_IsString(scope_item)) {
+        return OIDC_INVALID;
+    }
+    uint8_t bits = 0;
+    bool has_read = false;
+    if (!parse_scopes(scope_item ? scope_item->valuestring : NULL, &bits, &has_read)) {
+        return OIDC_INVALID;
+    }
+    if (!has_read) {
+        return OIDC_INSUFFICIENT_SCOPE;
+    }
+    if (scopes_out) {
+        *scopes_out = bits;
+    }
+    return OIDC_VERIFIED;
+}
+
+oidc_result_t oidc_verify_access_token(const oidc_config_t *cfg, const char *jwt,
+                                       const cJSON *keys, int64_t now, uint8_t *scopes_out)
+{
+    if (scopes_out) {
+        *scopes_out = 0;
+    }
+    const char *first = jwt ? strchr(jwt, '.') : NULL;
+    const char *last = first ? strchr(first + 1, '.') : NULL;
+    if (!cfg || !last || last == first + 1 || first - jwt > 1024 ||
+        strlen(jwt) > OIDC_TOKEN_MAX) {
+        return OIDC_INVALID;
+    }
+    cJSON *header = decode_object(jwt, first - jwt);
+    const char *kid = string(header, "kid");
+    oidc_result_t result = OIDC_INVALID;
+    if (kid && *kid && strlen(kid) <= 256 && matches(header, "alg", "RS256") &&
+        access_token_typ(header) && !cJSON_GetObjectItemCaseSensitive(header, "crit") &&
+        !cJSON_GetObjectItemCaseSensitive(header, "b64")) {
+        result = signature(keys, kid, jwt, last);
+    }
+    cJSON_Delete(header);
+    if (result == OIDC_VERIFIED) {
+        cJSON *claims = decode_object(first + 1, last - first - 1);
+        result = claims ? access_claims(cfg, claims, now, scopes_out) : OIDC_INVALID;
         cJSON_Delete(claims);
     }
     return result;

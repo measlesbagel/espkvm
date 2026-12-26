@@ -43,6 +43,7 @@
 #include "kvm_thermal.h"
 #include "kvm_url_media.h"
 #include "mcp_rpc.h"
+#include "oidc_api.h"
 #include "runbook_script.h"
 #include "screentext.h"
 #include "screentext_store.h"
@@ -603,7 +604,8 @@ static void slow_task(void *arg)
     vTaskDelete(NULL);
 }
 
-static esp_err_t go_slow(httpd_req_t *req, const cJSON *id, const char *text, int timeout_s, bool typing)
+static esp_err_t go_slow(httpd_req_t *req, const cJSON *id, const char *text, int timeout_s,
+                         bool typing, bool already_async, bool *adopted)
 {
     if (atomic_exchange(&s_slow_busy, true)) {
         return send_text(req, id, "Another wait or long typing is still running; try again when it ends.",
@@ -620,12 +622,17 @@ static esp_err_t go_slow(httpd_req_t *req, const cJSON *id, const char *text, in
     }
     s->timeout_s = timeout_s;
     s->typing = typing;
-    if (web_async_begin(req, &s->req) != ESP_OK) {
+    if (already_async) {
+        s->req = req;
+    } else if (web_async_begin(req, &s->req) != ESP_OK) {
         cJSON_Delete(s->id);
         free(s->text);
         free(s);
         atomic_store(&s_slow_busy, false);
         return send_text(req, id, "The device is busy. Try again.", true);
+    }
+    if (adopted) {
+        *adopted = true;
     }
     if (xTaskCreate(slow_task, "mcp_slow", WORKER_STACK, s, 4, NULL) != pdPASS) {
         (void)send_json_error(s->req, "503 Service Unavailable", "no task for it");
@@ -638,7 +645,8 @@ static esp_err_t go_slow(httpd_req_t *req, const cJSON *id, const char *text, in
     return ESP_OK;
 }
 
-static esp_err_t tool_wait(httpd_req_t *req, const cJSON *id, const cJSON *args)
+static esp_err_t tool_wait(httpd_req_t *req, const cJSON *id, const cJSON *args,
+                           bool already_async, bool *adopted)
 {
     const cJSON *want = cJSON_GetObjectItemCaseSensitive(args, "contains");
     if (!cJSON_IsString(want) || !want->valuestring[0] || strlen(want->valuestring) > 200) {
@@ -647,10 +655,11 @@ static esp_err_t tool_wait(httpd_req_t *req, const cJSON *id, const cJSON *args)
     const cJSON *t = cJSON_GetObjectItemCaseSensitive(args, "timeout_seconds");
     int timeout = cJSON_IsNumber(t) ? t->valueint : 30;
     timeout = timeout < 1 ? 1 : timeout > WAIT_MAX_S ? WAIT_MAX_S : timeout;
-    return go_slow(req, id, want->valuestring, timeout, false);
+    return go_slow(req, id, want->valuestring, timeout, false, already_async, adopted);
 }
 
-static esp_err_t tool_type(httpd_req_t *req, const cJSON *id, const cJSON *args)
+static esp_err_t tool_type(httpd_req_t *req, const cJSON *id, const cJSON *args,
+                           bool already_async, bool *adopted)
 {
     const cJSON *t = cJSON_GetObjectItemCaseSensitive(args, "text");
     if (!cJSON_IsString(t)) {
@@ -665,14 +674,14 @@ static esp_err_t tool_type(httpd_req_t *req, const cJSON *id, const cJSON *args)
         return gate;
     }
     if (len > TYPE_NOW) {
-        return go_slow(req, id, t->valuestring, 0, true);
+        return go_slow(req, id, t->valuestring, 0, true, already_async, adopted);
     }
     char msg[64];
     snprintf(msg, sizeof(msg), "Typed %u characters.", (unsigned)type_chars(t->valuestring, len));
     return send_text(req, id, msg, false);
 }
 
-static esp_err_t run(httpd_req_t *req, const mcp_step_t *s)
+static esp_err_t run(httpd_req_t *req, const mcp_step_t *s, bool already_async, bool *adopted)
 {
     const char *name = s->tool->name;
     if (strcmp(name, "read_screen") == 0) {
@@ -682,7 +691,7 @@ static esp_err_t run(httpd_req_t *req, const mcp_step_t *s)
         return tool_screenshot(req, s->id, s->args);
     }
     if (strcmp(name, "wait_for_screen_text") == 0) {
-        return tool_wait(req, s->id, s->args);
+        return tool_wait(req, s->id, s->args, already_async, adopted);
     }
     if (strcmp(name, "device_status") == 0) {
         return tool_device_status(req, s->id);
@@ -691,7 +700,7 @@ static esp_err_t run(httpd_req_t *req, const mcp_step_t *s)
         return tool_press_key(req, s->id, s->args);
     }
     if (strcmp(name, "type_text") == 0) {
-        return tool_type(req, s->id, s->args);
+        return tool_type(req, s->id, s->args, already_async, adopted);
     }
     if (strcmp(name, "click") == 0 || strcmp(name, "move_pointer") == 0) {
         return tool_pointer(req, s->id, s->args, name[0] == 'c');
@@ -713,51 +722,98 @@ static esp_err_t run(httpd_req_t *req, const mcp_step_t *s)
 
 /* ---- /mcp ----------------------------------------------------------------- */
 
+static bool mcp_dispatch(httpd_req_t *req, char *body, uint8_t scopes, bool oauth, bool already_async)
+{
+    mcp_step_t s;
+    mcp_take(body, scopes, esp_app_get_description()->version, &s);
+    free(body);
+    bool adopted = false;
+    if (oauth && s.missing_scope) {
+        /* RFC 6750 s3.1 / MCP Auth step-up: preserve granted scopes and add the missing one. */
+        const uint8_t want = scopes | s.missing_scope;
+        const char *need = (want == (KVM_AGENT_SCOPE_INPUT | KVM_AGENT_SCOPE_POWER))
+                               ? OIDC_MCP_SCOPE_READ " " OIDC_MCP_SCOPE_INPUT " " OIDC_MCP_SCOPE_POWER
+                               : (want & KVM_AGENT_SCOPE_POWER)
+                                     ? OIDC_MCP_SCOPE_READ " " OIDC_MCP_SCOPE_POWER
+                                     : OIDC_MCP_SCOPE_READ " " OIDC_MCP_SCOPE_INPUT;
+        char hdr[320];
+        if (oidc_mcp_challenge(req, "insufficient_scope", need, hdr, sizeof(hdr))) {
+            httpd_resp_set_hdr(req, "WWW-Authenticate", hdr);
+        }
+        (void)send_json_error(req, "403 Forbidden", "additional OAuth scope required for this tool");
+    } else if (s.kind == MCP_NONE) {
+        httpd_resp_set_status(req, "202 Accepted");
+        (void)httpd_resp_send(req, NULL, 0);
+    } else if (s.kind == MCP_REPLY) {
+        (void)send_reply(req, s.reply);
+        s.reply = NULL;
+    } else {
+        (void)run(req, &s, already_async, &adopted);
+    }
+    mcp_step_free(&s);
+    return adopted;
+}
+
+static char *read_mcp_body(httpd_req_t *req, esp_err_t *err_out)
+{
+    if (req->content_len == 0 || req->content_len > BODY_MAX) {
+        *err_out = send_json_error(req, "413 Content Too Large", "one JSON-RPC message, up to 16 KB");
+        return NULL;
+    }
+    char *body = heap_caps_malloc(req->content_len + 1, MALLOC_CAP_SPIRAM);
+    if (!body) {
+        *err_out = send_json_error(req, "500 Internal Server Error", "out of memory");
+        return NULL;
+    }
+    if (kvm_recv_all(req, body, (int)req->content_len) != (int)req->content_len) {
+        free(body);
+        *err_out = ESP_FAIL;
+        return NULL;
+    }
+    body[req->content_len] = '\0';
+    return body;
+}
+
 esp_err_t api_mcp_post(httpd_req_t *req)
 {
     if (!kvm_auth_origin_ok(req)) {
         return send_json_error(req, "403 Forbidden", "not from this device");
     }
     uint8_t scopes = 0;
-    if (!kvm_auth_agent_token_ok(req, &scopes)) {
-        if (!kvm_auth_check(req)) {
-            httpd_resp_set_hdr(req, "WWW-Authenticate", "Bearer");
-            return send_json_error(req, "401 Unauthorized",
-                                   "send the agent token as Authorization: Bearer (Settings > Security)");
-        }
+    bool authed = kvm_auth_agent_token_ok(req, &scopes);
+    if (!authed && kvm_auth_check(req)) {
         scopes = KVM_AGENT_SCOPES; /* a signed-in console can do all of it anyway */
+        authed = true;
+    }
+    if (!authed) {
+        if (oidc_mcp_active(req) && oidc_mcp_has_jwt_bearer(req)) {
+            esp_err_t err = ESP_OK;
+            char *body = read_mcp_body(req, &err);
+            if (!body) {
+                return err;
+            }
+            return oidc_mcp_verify_async(req, body, mcp_dispatch);
+        }
+        char hdr[320];
+        if (oidc_mcp_challenge(req, NULL, OIDC_MCP_SCOPE_READ, hdr, sizeof(hdr))) {
+            httpd_resp_set_hdr(req, "WWW-Authenticate", hdr);
+        } else {
+            httpd_resp_set_hdr(req, "WWW-Authenticate", "Bearer");
+        }
+        return send_json_error(req, "401 Unauthorized",
+                               "send the agent token as Authorization: Bearer (Settings > Security)");
     }
     if (!kvm_setting_bool("agent_api")) {
         return send_json_error(req, "403 Forbidden",
                                "the agent API is off (enable it in Settings > Security)");
     }
-    if (req->content_len == 0 || req->content_len > BODY_MAX) {
-        return send_json_error(req, "413 Content Too Large", "one JSON-RPC message, up to 16 KB");
-    }
-    char *body = heap_caps_malloc(req->content_len + 1, MALLOC_CAP_SPIRAM);
+    esp_err_t err = ESP_OK;
+    char *body = read_mcp_body(req, &err);
     if (!body) {
-        return send_json_error(req, "500 Internal Server Error", "out of memory");
+        return err;
     }
-    if (kvm_recv_all(req, body, (int)req->content_len) != (int)req->content_len) {
-        free(body);
-        return ESP_FAIL;
-    }
-    body[req->content_len] = '\0';
-    mcp_step_t s;
-    mcp_take(body, scopes, esp_app_get_description()->version, &s);
-    free(body);
-    esp_err_t r;
-    if (s.kind == MCP_NONE) {
-        httpd_resp_set_status(req, "202 Accepted");
-        r = httpd_resp_send(req, NULL, 0);
-    } else if (s.kind == MCP_REPLY) {
-        r = send_reply(req, s.reply);
-        s.reply = NULL;
-    } else {
-        r = run(req, &s);
-    }
-    mcp_step_free(&s);
-    return r;
+    (void)mcp_dispatch(req, body, scopes, false, false);
+    return ESP_OK;
 }
 
 /* No server-sent stream: the spec lets a server answer GET with 405. */

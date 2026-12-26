@@ -10,6 +10,12 @@
 #include <time.h>
 
 #define CACHE_US (5 * 60 * 1000000LL)
+#define ROTATE_COOLDOWN_US (30 * 1000000LL)
+
+static char s_jwks_uri[321];
+static cJSON *s_keys;
+static int64_t s_keys_until;
+static int64_t s_rotate_after;
 
 bool oidc_discover(const oidc_config_t *cfg, oidc_endpoints_t *ep, int64_t now_us, bool fresh)
 {
@@ -40,13 +46,10 @@ bool oidc_discover(const oidc_config_t *cfg, oidc_endpoints_t *ep, int64_t now_u
 static bool verify(const oidc_config_t *cfg, const oidc_endpoints_t *ep, const oidc_flow_t *flow,
                    const char *jwt, int64_t now_us, oidc_identity_t *id, cJSON **groups)
 {
-    static char uri[sizeof(ep->jwks)];
-    static cJSON *keys;
-    static int64_t until;
     /* A test always exercises the live endpoints, even on a warm console.
      * Refresh early just once on a new kid. Never retry a code exchange. */
-    if (!groups && keys && now_us < until && !strcmp(uri, ep->jwks)) {
-        oidc_result_t result = oidc_verify(cfg, flow, jwt, keys, time(NULL), id, groups);
+    if (!groups && s_keys && now_us < s_keys_until && !strcmp(s_jwks_uri, ep->jwks)) {
+        oidc_result_t result = oidc_verify(cfg, flow, jwt, s_keys, time(NULL), id, groups);
         if (result != OIDC_UNKNOWN_KEY) {
             return result == OIDC_VERIFIED;
         }
@@ -54,10 +57,11 @@ static bool verify(const oidc_config_t *cfg, const oidc_endpoints_t *ep, const o
     cJSON *fresh = oidc_https(ep->jwks, NULL);
     bool ok = fresh && oidc_verify(cfg, flow, jwt, fresh, time(NULL), id, groups) == OIDC_VERIFIED;
     if (ok && !groups) {
-        cJSON_Delete(keys);
-        keys = fresh;
-        strcpy(uri, ep->jwks);
-        until = now_us + CACHE_US;
+        cJSON_Delete(s_keys);
+        s_keys = fresh;
+        strcpy(s_jwks_uri, ep->jwks);
+        s_keys_until = now_us + CACHE_US;
+        s_rotate_after = now_us + ROTATE_COOLDOWN_US;
     } else {
         cJSON_Delete(fresh);
     }
@@ -78,4 +82,39 @@ bool oidc_exchange(const oidc_config_t *cfg, const oidc_endpoints_t *ep, const o
               verify(cfg, ep, flow, jwt, now_us, id, groups);
     cJSON_Delete(reply);
     return ok;
+}
+
+oidc_result_t oidc_verify_bearer(const oidc_config_t *cfg, const char *jwt, int64_t now_us,
+                                 uint8_t *scopes)
+{
+    if (scopes) {
+        *scopes = 0;
+    }
+    oidc_endpoints_t ep;
+    if (!oidc_discover(cfg, &ep, now_us, false)) {
+        return OIDC_INVALID;
+    }
+    bool have_cache = s_keys && now_us < s_keys_until && !strcmp(s_jwks_uri, ep.jwks);
+    if (have_cache) {
+        oidc_result_t r = oidc_verify_access_token(cfg, jwt, s_keys, time(NULL), scopes);
+        if (r != OIDC_UNKNOWN_KEY || now_us < s_rotate_after) {
+            return r;
+        }
+    }
+    /* Bound early refreshes so unknown kids cannot trigger a JWKS flood. */
+    s_rotate_after = now_us + ROTATE_COOLDOWN_US;
+    cJSON *fresh = oidc_https(ep.jwks, NULL);
+    if (!fresh) {
+        return OIDC_INVALID;
+    }
+    oidc_result_t r = oidc_verify_access_token(cfg, jwt, fresh, time(NULL), scopes);
+    if (r == OIDC_VERIFIED || r == OIDC_INSUFFICIENT_SCOPE) {
+        cJSON_Delete(s_keys);
+        s_keys = fresh;
+        strcpy(s_jwks_uri, ep.jwks);
+        s_keys_until = now_us + CACHE_US;
+    } else {
+        cJSON_Delete(fresh);
+    }
+    return r;
 }

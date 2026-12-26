@@ -300,6 +300,135 @@ static void provider(void)
     cJSON_Delete(groups);
 }
 
+static void verify_mcp_tokens(void)
+{
+    /* Config backward compat (missing mcp defaults false) and collision guard. */
+    oidc_config_t c;
+    cJSON *obj = cJSON_Parse("{\"enabled\":true,\"mcp\":true,\"label\":\"SSO\","
+                             "\"issuer\":\"https://id.example/realm\",\"clientId\":\"my-client\","
+                             "\"origin\":\"https://desk.example:444\",\"ownerGroup\":\"owners\","
+                             "\"viewerGroup\":\"viewers\"}");
+    assert(oidc_config_read(obj, &c) && c.mcp);
+    cJSON_Delete(obj);
+    char *saved = oidc_config_json(&c);
+    assert(saved && strstr(saved, "\"mcp\":true"));
+    free(saved);
+
+    obj = cJSON_Parse("{\"enabled\":true,\"mcp\":\"yes\",\"label\":\"SSO\","
+                      "\"issuer\":\"https://id.example/realm\",\"clientId\":\"my-client\","
+                      "\"origin\":\"https://desk.example:444\",\"ownerGroup\":\"owners\","
+                      "\"viewerGroup\":\"viewers\"}");
+    assert(!oidc_config_read(obj, &c));
+    cJSON_Delete(obj);
+
+    /* Reject a browser client ID that collides with the MCP resource URI. */
+    obj = cJSON_Parse("{\"enabled\":true,\"mcp\":true,\"label\":\"SSO\","
+                      "\"issuer\":\"https://id.example/realm\","
+                      "\"clientId\":\"https://desk.example:444/mcp\","
+                      "\"origin\":\"https://desk.example:444\",\"ownerGroup\":\"owners\","
+                      "\"viewerGroup\":\"viewers\"}");
+    assert(!oidc_config_read(obj, &c));
+    cJSON_Delete(obj);
+
+    /* RFC 9728 Protected Resource Metadata and WWW-Authenticate formatting. */
+    char *meta = oidc_resource_metadata(&cfg);
+    cJSON *m = meta ? cJSON_Parse(meta) : NULL;
+    assert(m && !strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(m, "resource")),
+                        "https://desk.example:444/mcp"));
+    assert(!strcmp(cJSON_GetStringValue(cJSON_GetArrayItem(cJSON_GetObjectItem(m, "authorization_servers"), 0)),
+                   "https://id.example/realm"));
+    assert(cJSON_GetArraySize(cJSON_GetObjectItem(m, "scopes_supported")) == 3);
+    cJSON_Delete(m);
+    free(meta);
+
+    char www[320];
+    assert(oidc_mcp_www_authenticate(&cfg, NULL, OIDC_MCP_SCOPE_READ, www, sizeof(www)));
+    assert(!strcmp(www, "Bearer resource_metadata=\"https://desk.example:444/.well-known/oauth-protected-resource/mcp\", scope=\"kvm:read\""));
+    assert(oidc_mcp_www_authenticate(&cfg, "insufficient_scope", "kvm:read kvm:power", www, sizeof(www)));
+    assert(strstr(www, "error=\"insufficient_scope\"") && strstr(www, "scope=\"kvm:read kvm:power\""));
+
+    /* RFC 9068 access token verification (typ, aud, scopes, expiry, confusion). */
+    char hdr[128], claims[1024], jwt[4096];
+    uint8_t scopes = 0xff;
+    long long now = time(NULL);
+    snprintf(hdr, sizeof(hdr), "{\"alg\":\"RS256\",\"typ\":\"at+jwt\",\"kid\":\"%s\"}", kid);
+
+    snprintf(claims, sizeof(claims),
+             "{\"iss\":\"%s\",\"sub\":\"client-agent\",\"aud\":\"https://desk.example:444/mcp\","
+             "\"scope\":\"kvm:read\",\"iat\":%lld,\"exp\":%lld}",
+             cfg.issuer, now - 600, now + 300);
+    sign_token(jwt, hdr, claims);
+    assert(oidc_verify_access_token(&cfg, jwt, keys, now, &scopes) == OIDC_VERIFIED && scopes == 0);
+
+    snprintf(claims, sizeof(claims),
+             "{\"iss\":\"%s\",\"sub\":\"user-1\",\"aud\":[\"other\",\"https://desk.example:444/mcp\"],"
+             "\"scope\":\"openid kvm:read kvm:input kvm:power\",\"iat\":%lld,\"exp\":%lld}",
+             cfg.issuer, now, now + 300);
+    sign_token(jwt, "{\"alg\":\"RS256\",\"typ\":\"application/at+jwt\",\"kid\":\"key2\"}", claims);
+    assert(oidc_verify_access_token(&cfg, jwt, keys, now, &scopes) == OIDC_VERIFIED &&
+           scopes == (OIDC_MCP_SCOPE_BIT_INPUT | OIDC_MCP_SCOPE_BIT_POWER));
+
+    /* Missing kvm:read returns OIDC_INSUFFICIENT_SCOPE, not OIDC_INVALID. */
+    snprintf(claims, sizeof(claims),
+             "{\"iss\":\"%s\",\"sub\":\"client-agent\",\"aud\":\"https://desk.example:444/mcp\","
+             "\"scope\":\"kvm:input\",\"iat\":%lld,\"exp\":%lld}",
+             cfg.issuer, now, now + 300);
+    sign_token(jwt, hdr, claims);
+    assert(oidc_verify_access_token(&cfg, jwt, keys, now, &scopes) == OIDC_INSUFFICIENT_SCOPE);
+
+    /* Reject ID token (typ: JWT) and logout token even with matching aud. */
+    snprintf(claims, sizeof(claims),
+             "{\"iss\":\"%s\",\"sub\":\"person\",\"aud\":\"https://desk.example:444/mcp\","
+             "\"scope\":\"kvm:read\",\"iat\":%lld,\"exp\":%lld}",
+             cfg.issuer, now, now + 300);
+    sign_token(jwt, "{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"key2\"}", claims);
+    assert(oidc_verify_access_token(&cfg, jwt, keys, now, &scopes) == OIDC_INVALID);
+    sign_token(jwt, "{\"alg\":\"RS256\",\"typ\":\"logout+jwt\",\"kid\":\"key2\"}", claims);
+    assert(oidc_verify_access_token(&cfg, jwt, keys, now, &scopes) == OIDC_INVALID);
+    sign_token(jwt, "{\"alg\":\"RS256\",\"kid\":\"key2\"}", claims);
+    assert(oidc_verify_access_token(&cfg, jwt, keys, now, &scopes) == OIDC_INVALID);
+
+    /* Reject wrong aud (another KVM or browser client ID), expired, tampered. */
+    snprintf(claims, sizeof(claims),
+             "{\"iss\":\"%s\",\"sub\":\"person\",\"aud\":\"https://other.example/mcp\","
+             "\"scope\":\"kvm:read\",\"iat\":%lld,\"exp\":%lld}",
+             cfg.issuer, now, now + 300);
+    sign_token(jwt, hdr, claims);
+    assert(oidc_verify_access_token(&cfg, jwt, keys, now, &scopes) == OIDC_INVALID);
+    snprintf(claims, sizeof(claims),
+             "{\"iss\":\"%s\",\"sub\":\"person\",\"aud\":\"https://desk.example:444/mcp\","
+             "\"scope\":\"kvm:read\",\"iat\":%lld,\"exp\":%lld}",
+             cfg.issuer, now - 600, now - 1);
+    sign_token(jwt, hdr, claims);
+    assert(oidc_verify_access_token(&cfg, jwt, keys, now, &scopes) == OIDC_INVALID);
+
+    /* Bearer cache + unknown-kid cooldown + key rotation via oidc_verify_bearer. */
+    int before = fetches;
+    snprintf(claims, sizeof(claims),
+             "{\"iss\":\"%s\",\"sub\":\"client-agent\",\"aud\":\"https://desk.example:444/mcp\","
+             "\"scope\":\"kvm:read kvm:input\",\"iat\":%lld,\"exp\":%lld}",
+             cfg.issuer, now, now + 300);
+    sign_token(jwt, hdr, claims);
+    assert(oidc_verify_bearer(&cfg, jwt, 301000010, &scopes) == OIDC_VERIFIED &&
+           scopes == OIDC_MCP_SCOPE_BIT_INPUT && fetches == before);
+
+    /* Unknown kid within cooldown must not refetch JWKS. */
+    sign_token(jwt, "{\"alg\":\"RS256\",\"typ\":\"at+jwt\",\"kid\":\"bogus\"}", claims);
+    assert(oidc_verify_bearer(&cfg, jwt, 301000020, &scopes) == OIDC_UNKNOWN_KEY &&
+           fetches == before);
+
+    /* Real rotation after 30s cooldown refreshes JWKS once and verifies. */
+    cJSON_Delete(keys);
+    EVP_PKEY_free(signer);
+    make_keys();
+    kid = "key3";
+    cJSON_SetValuestring(cJSON_GetObjectItem(cJSON_GetObjectItem(keys, "keys")->child, "kid"), kid);
+    snprintf(hdr, sizeof(hdr), "{\"alg\":\"RS256\",\"typ\":\"at+jwt\",\"kid\":\"%s\"}", kid);
+    sign_token(jwt, hdr, claims);
+    assert(oidc_verify_bearer(&cfg, jwt, 332000000, &scopes) == OIDC_VERIFIED &&
+           scopes == OIDC_MCP_SCOPE_BIT_INPUT && fetches == before + 1);
+}
+
 int main(void)
 {
 #ifdef TEST_PSA
@@ -309,8 +438,9 @@ int main(void)
     make_keys();
     verify_tokens();
     provider();
+    verify_mcp_tokens();
     cJSON_Delete(keys);
     EVP_PKEY_free(signer);
-    puts("OIDC: discovery, PKCE, browser binding, signed roles, code exchange and key rotation passed");
+    puts("OIDC: discovery, PKCE, browser binding, signed roles, code exchange, key rotation and MCP OAuth passed");
     return 0;
 }
