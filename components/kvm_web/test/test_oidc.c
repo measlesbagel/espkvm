@@ -125,7 +125,10 @@ static void protocol(void)
     char *form = oidc_token_form(&cfg, &flow, code);
     assert(form && strstr(form, "code=x%2By%3D%26%25&") && strstr(form, flow.verifier));
     free(form);
+    char refused[] = "state=a&error=access_denied";
+    assert(oidc_callback_query(refused, &code, &state, &issuer) && !code && !strcmp(state, "a"));
     char broken[][96] = {"code=x", "state=a&code=b&code=c", "state=a&code=x&%73tate=e",
+                          "state=a", "state=a&error=denied&error=denied",
                           "state=a&code=x&error=denied", "state=a&code=%00", "state=a&code=%"};
     for (size_t i = 0; i < sizeof(broken) / sizeof(broken[0]); ++i) {
         assert(!oidc_callback_query(broken[i], &code, &state, &issuer));

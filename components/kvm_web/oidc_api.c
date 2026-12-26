@@ -28,6 +28,7 @@
 #include "web_priv.h"
 
 #define BINDING "__Host-kvm_oidc"
+#define CLEAR_BINDING BINDING "=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0"
 #define CONFIG_KEY "oidc"
 #define MAX_DOCUMENT 2048
 #define LOGIN_SLOTS 4
@@ -345,7 +346,7 @@ static void finish(void *arg)
             error(req, "502 Bad Gateway", "OIDC discovery failed");
         }
     } else {
-        httpd_resp_set_hdr(req, "Set-Cookie", BINDING "=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0");
+        httpd_resp_set_hdr(req, "Set-Cookie", CLEAR_BINDING);
         char cookie[192];
         const char *target = job->test ? "/#oidc-test-error" : "/#oidc-error";
         if (valid && job->verified && job->id.expires_at > time(NULL)) {
@@ -483,15 +484,19 @@ static esp_err_t callback(httpd_req_t *req)
                 /* Consume before leaving httpd, even if the exchange fails. */
                 job = p;
                 s_pending[i] = NULL;
-                job->code = strdup(code);
+                job->code = code ? strdup(code) : NULL;
                 break;
             }
         }
     }
     free(query);
     if (!job || !job->code || (job->test && !kvm_auth_session_alive(job->owner))) {
+        bool test = job && job->test;
+        if (job) {
+            httpd_resp_set_hdr(req, "Set-Cookie", CLEAR_BINDING);
+        }
         release(job);
-        return redirect(req, "/#oidc-error");
+        return redirect(req, test ? "/#oidc-test-error" : "/#oidc-error");
     }
     return submit(req, job);
 }

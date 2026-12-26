@@ -63,7 +63,8 @@ bool oidc_begin(oidc_flow_t *flow, int64_t now_us);
 char *oidc_authorize_url(const oidc_config_t *cfg, const oidc_endpoints_t *ep, const oidc_flow_t *flow);
 char *oidc_token_form(const oidc_config_t *cfg, const oidc_flow_t *flow, const char *code);
 bool oidc_bound(const oidc_flow_t *flow, const char *state, const char *binding, int64_t now_us);
-/* Decode a query once, rejecting duplicates and malformed escapes. */
+/* A provider refusal also carries state. It returns true with *code == NULL
+ * so the caller can consume the bound transaction without a token POST. */
 bool oidc_callback_query(char *query, char **code, char **state, char **issuer);
 oidc_result_t oidc_verify(const oidc_config_t *cfg, const oidc_flow_t *flow, const char *jwt,
                           const cJSON *keys, int64_t now, oidc_identity_t *out, cJSON **groups);

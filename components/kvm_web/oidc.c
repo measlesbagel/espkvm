@@ -381,6 +381,7 @@ static bool unescape(char *s)
 bool oidc_callback_query(char *query, char **code, char **state, char **issuer)
 {
     *code = *state = *issuer = NULL;
+    char *refusal = NULL;
     while (query && *query) {
         char *key = query;
         query = strchr(key, '&');
@@ -392,11 +393,11 @@ bool oidc_callback_query(char *query, char **code, char **state, char **issuer)
             return false;
         }
         *value++ = 0;
-        if (!unescape(key) || !unescape(value) || !strcmp(key, "error")) {
+        if (!unescape(key) || !unescape(value)) {
             return false;
         }
         char **dest = !strcmp(key, "code") ? code : !strcmp(key, "state") ? state :
-                      !strcmp(key, "iss") ? issuer : NULL;
+                      !strcmp(key, "iss") ? issuer : !strcmp(key, "error") ? &refusal : NULL;
         if (dest) {
             if (*dest || !*value) {
                 return false;
@@ -404,7 +405,7 @@ bool oidc_callback_query(char *query, char **code, char **state, char **issuer)
             *dest = value;
         }
     }
-    return *state && *code;
+    return *state && ((*code != NULL) != (refusal != NULL));
 }
 
 static cJSON *decode_object(const char *text, size_t len)

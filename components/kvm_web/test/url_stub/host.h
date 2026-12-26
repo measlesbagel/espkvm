@@ -104,6 +104,7 @@ bool esp_http_client_is_persistent_connection(esp_http_client_handle_t h);
 
 /* web_priv.h names these server types; url_media.c uses none of them. */
 typedef struct stub_httpd_req httpd_req_t;
+typedef void *httpd_handle_t;
 typedef struct stub_httpd_uri httpd_uri_t;
 typedef struct stub_ssl mbedtls_ssl_context;
 typedef struct stub_https_arg esp_https_server_user_cb_arg_t;
