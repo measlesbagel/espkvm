@@ -18,6 +18,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "kvm_blood.h"
 #include "kvm_caps.h"
 #include "kvm_settings.h"
 #include "screentext.h"
@@ -266,34 +267,13 @@ static char *load_script(const char *name)
 
 bool runbook_keys(const char *chords)
 {
-    uint8_t mods[HOTKEY_MAX], codes[HOTKEY_MAX];
-    int n = 0;
-    /* All parsed first: half a hotkey would leave the switch waiting for the rest. */
-    for (const char *p = chords; *p;) {
-        while (*p == ' ' || *p == '\t') {
-            p++;
-        }
-        size_t len = strcspn(p, " \t");
-        if (!len) {
-            break;
-        }
-        char tok[32];
-        if (len >= sizeof(tok)) {
-            return false;
-        }
-        memcpy(tok, p, len);
-        tok[len] = '\0';
-        p += len;
-        const bool digits = strspn(tok, "0123456789") == len;
-        for (size_t i = 0; i < (digits ? len : 1); i++) {
-            char one[2] = {tok[i], '\0'};
-            if (n == HOTKEY_MAX || !rb_chord(digits ? one : tok, &mods[n], &codes[n])) {
-                return false;
-            }
-            n++;
-        }
+    if (!chords) {
+        return false;
     }
-    if (!n || !s_lock || !usb_hid_ready()) {
+    uint8_t mods[HOTKEY_MAX], codes[HOTKEY_MAX];
+    const int n = kvm_blood_rb_parse_hotkeys((const uint8_t *)chords, strlen(chords), mods,
+                                             HOTKEY_MAX, codes, HOTKEY_MAX);
+    if (n <= 0 || !s_lock || !usb_hid_ready()) {
         return false;
     }
     /* Claimed like a run, so its keys and a runbook's never mix. */

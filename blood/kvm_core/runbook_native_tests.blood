@@ -1,0 +1,73 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+namespace kvm_core;
+
+priv fn rn_parse_s(s: str, mut meta: [u32], mut arg: [u8]) -> i32 {
+    let b = std.bytes.of_str(s)
+    rb_parse_native_line(b.view_of(), mut meta, mut arg)
+}
+
+priv fn rn_hotkeys_s(s: str, mut mods: [u8], mut codes: [u8]) -> i32 {
+    let b = std.bytes.of_str(s)
+    rb_parse_hotkeys(b.view_of(), mut mods, mut codes)
+}
+
+test "runbook_native_parse_verbs_and_errors" {
+    let meta: [u32; 6] = [0u32; 6]
+    let arg: [u8; 160] = [0u8; 160]
+
+    // Comments and blank lines skip.
+    assert(rn_parse_s("  # hello \r", mut meta[..], mut arg[..]) == RB_NAT_SKIP)
+    assert(rn_parse_s("   \t\r", mut meta[..], mut arg[..]) == RB_NAT_SKIP)
+
+    // Key chord.
+    assert(rn_parse_s("  KEY  Ctrl + Alt + Del \r", mut meta[..], mut arg[..]) == RB_NAT_STEP)
+    assert(meta[0] == RB_KIND_KEY && meta[1] == 0x05u32 && meta[2] == 0x4cu32)
+
+    // Delay & timeout.
+    assert(rn_parse_s("delay 250", mut meta[..], mut arg[..]) == RB_NAT_STEP)
+    assert(meta[0] == RB_KIND_DELAY && meta[3] == 250u32)
+    assert(rn_parse_s("delay 0", mut meta[..], mut arg[..]) == RB_NAT_ERR_DELAY)
+    assert(rn_parse_s("timeout 90", mut meta[..], mut arg[..]) == RB_NAT_STEP)
+    assert(meta[0] == RB_KIND_TIMEOUT && meta[3] == 90u32)
+
+    // Type & non-ASCII rejection.
+    assert(rn_parse_s("type root", mut meta[..], mut arg[..]) == RB_NAT_STEP)
+    assert(meta[0] == RB_KIND_TYPE && meta[5] == 4u32)
+    assert(rn_parse_s("type", mut meta[..], mut arg[..]) == RB_NAT_ERR_TYPE_EMPTY)
+
+    // Wait/gone + area non-ASCII exception.
+    assert(rn_parse_s("wait Press F2", mut meta[..], mut arg[..]) == RB_NAT_STEP)
+    assert(meta[0] == RB_KIND_WAIT)
+    assert(rn_parse_s("gone Loading", mut meta[..], mut arg[..]) == RB_NAT_STEP)
+    assert(meta[0] == RB_KIND_GONE)
+    assert(rn_parse_s("wait", mut meta[..], mut arg[..]) == RB_NAT_ERR_PHRASE_EMPTY)
+
+    // Record / timelapse / screenshot / hdmi.
+    assert(rn_parse_s("record stop", mut meta[..], mut arg[..]) == RB_NAT_STEP)
+    assert(meta[0] == RB_KIND_RECORD_STOP)
+    assert(rn_parse_s("timelapse 30 7200", mut meta[..], mut arg[..]) == RB_NAT_STEP)
+    assert(meta[0] == RB_KIND_TIMELAPSE && meta[4] == 30u32 && meta[3] == 7200u32)
+    assert(rn_parse_s("screenshot", mut meta[..], mut arg[..]) == RB_NAT_STEP)
+    assert(rn_parse_s("screenshot now", mut meta[..], mut arg[..]) == RB_NAT_ERR_SCREENSHOT)
+    assert(rn_parse_s("HDMI Wake", mut meta[..], mut arg[..]) == RB_NAT_STEP)
+    assert(meta[0] == RB_KIND_HDMI && arg[0] == 119u8)
+    assert(rn_parse_s("frobnicate now", mut meta[..], mut arg[..]) == RB_NAT_ERR_UNKNOWN_VERB)
+}
+
+test "runbook_native_parse_hotkeys" {
+    let mods: [u8; 8] = [0u8; 8]
+    let codes: [u8; 8] = [0u8; 8]
+
+    let n = rn_hotkeys_s("scrolllock scrolllock 12", mut mods[..], mut codes[..])
+    assert(n == 4i32)
+    assert(codes[0] == 0x47u8 && codes[1] == 0x47u8)
+    assert(codes[2] == 0x1eu8 && codes[3] == 0x1fu8)
+
+    let n2 = rn_hotkeys_s("Ctrl+Alt+2", mut mods[..], mut codes[..])
+    assert(n2 == 1i32 && mods[0] == 0x05u8 && codes[0] == 0x1fu8)
+
+    assert(rn_hotkeys_s("", mut mods[..], mut codes[..]) == 0i32)
+    assert(rn_hotkeys_s("badkey", mut mods[..], mut codes[..]) == 0i32)
+}

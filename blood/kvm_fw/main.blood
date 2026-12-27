@@ -1331,12 +1331,24 @@ pub fn hid_ascii_sanitize(src: [u8], mut dst: [u8]) -> u32 {
     kvm_core.hid_ascii_sanitize(src, mut dst)
 }
 
-// --- DuckyScript -> native runbook transpiler ------------------------------
+// --- DuckyScript -> native runbook transpiler & native line parser ---------
 
 @export("kvm_blood_rb_ducky_translate")
 @budget(max_heap_allocs: 0)
 pub fn rb_ducky_translate(src: [u8], mut out: [u8], mut err_info: [u32]) -> i32 {
     kvm_core.rb_ducky_translate(src, mut out, mut err_info)
+}
+
+@export("kvm_blood_rb_parse_native_line")
+@budget(max_heap_allocs: 0)
+pub fn rb_parse_native_line(line: [u8], mut out_meta: [u32], mut out_arg: [u8]) -> i32 {
+    kvm_core.rb_parse_native_line(line, mut out_meta, mut out_arg)
+}
+
+@export("kvm_blood_rb_parse_hotkeys")
+@budget(max_heap_allocs: 0)
+pub fn rb_parse_hotkeys(chords: [u8], mut out_mods: [u8], mut out_codes: [u8]) -> i32 {
+    kvm_core.rb_parse_hotkeys(chords, mut out_mods, mut out_codes)
 }
 
 // --- Settings policy, visibility rules, and RFC 8259 JSON escaper ----------
