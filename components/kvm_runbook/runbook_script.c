@@ -6,6 +6,7 @@
  * waits, and the key names are the same ones, so a macro pasted in here runs.
  */
 #include "runbook_script.h"
+#include "kvm_blood.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -724,40 +725,14 @@ bool rb_chord(const char *chord, uint8_t *mod, uint8_t *code)
 
 bool rb_ascii_usage(char c, uint8_t *usage, bool *shift)
 {
-    *shift = false;
-    if (c >= 'a' && c <= 'z') {
-        *usage = (uint8_t)(0x04 + (c - 'a'));
-        return true;
+    uint8_t out[2] = {0, 0};
+    if (!kvm_blood_hid_ascii_usage((uint8_t)c, out, 2)) {
+        *shift = false;
+        return false;
     }
-    if (c >= 'A' && c <= 'Z') {
-        *usage = (uint8_t)(0x04 + (c - 'A'));
-        *shift = true;
-        return true;
-    }
-    if (c >= '1' && c <= '9') {
-        *usage = (uint8_t)(0x1E + (c - '1'));
-        return true;
-    }
-    /* Unshifted then shifted, each pair one physical key on a US keyboard. */
-    static const char k_plain[] = "0 \n\t-=[]\\;'`,./";
-    static const uint8_t k_plain_usage[] = {0x27, 0x2C, 0x28, 0x2B, 0x2D, 0x2E, 0x2F, 0x30,
-                                            0x31, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38};
-    static const char k_shifted[] = "_+{}|:\"~<>?!@#$%^&*()";
-    static const uint8_t k_shifted_usage[] = {0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x33, 0x34,
-                                              0x35, 0x36, 0x37, 0x38, 0x1E, 0x1F, 0x20,
-                                              0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27};
-    const char *hit = c ? strchr(k_plain, c) : NULL;
-    if (hit) {
-        *usage = k_plain_usage[hit - k_plain];
-        return true;
-    }
-    hit = c ? strchr(k_shifted, c) : NULL;
-    if (hit) {
-        *usage = k_shifted_usage[hit - k_shifted];
-        *shift = true;
-        return true;
-    }
-    return false;
+    *usage = out[0];
+    *shift = out[1] != 0;
+    return true;
 }
 
 const char *rb_kind_name(rb_kind_t kind)

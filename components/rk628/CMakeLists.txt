@@ -9,6 +9,8 @@ idf_component_register(
         esp_driver_i2c
         kvm_bridge
         esp_timer
+    PRIV_REQUIRES
+        kvm_blood
 )
 # Without this the linker drops an object nobody references (kvm_bridge.h).
 target_link_libraries(${COMPONENT_LIB} INTERFACE "-u kvm_bridge_reg_rk628")

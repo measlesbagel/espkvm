@@ -5,5 +5,6 @@ idf_component_register(
         video_pipeline
         kvm_bridge
         kvm_config
+        kvm_blood
         esp_timer
 )

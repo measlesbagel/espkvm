@@ -1,0 +1,201 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood HDMI-CEC frame decoder and TV-responder state rules.
+/// Matches `components/kvm_cec/kvm_cec.c` and runs alongside Blood TC358743 CEC hardware control.
+namespace kvm_drivers;
+
+pub const CEC_OP_FEATURE_ABORT: u8 = 0x00u8
+pub const CEC_OP_IMAGE_VIEW_ON: u8 = 0x04u8
+pub const CEC_OP_TEXT_VIEW_ON: u8 = 0x0du8
+pub const CEC_OP_SET_MENU_LANG: u8 = 0x32u8
+pub const CEC_OP_STANDBY: u8 = 0x36u8
+pub const CEC_OP_GIVE_OSD_NAME: u8 = 0x46u8
+pub const CEC_OP_SET_OSD_NAME: u8 = 0x47u8
+pub const CEC_OP_ACTIVE_SOURCE: u8 = 0x82u8
+pub const CEC_OP_GIVE_PHYS_ADDR: u8 = 0x83u8
+pub const CEC_OP_REPORT_PHYS_ADDR: u8 = 0x84u8
+pub const CEC_OP_VENDOR_ID: u8 = 0x87u8
+pub const CEC_OP_GIVE_POWER: u8 = 0x8fu8
+pub const CEC_OP_REPORT_POWER: u8 = 0x90u8
+pub const CEC_OP_GET_MENU_LANG: u8 = 0x91u8
+pub const CEC_OP_INACTIVE_SOURCE: u8 = 0x9du8
+pub const CEC_OP_CEC_VERSION: u8 = 0x9eu8
+pub const CEC_OP_GET_CEC_VERSION: u8 = 0x9fu8
+pub const CEC_OP_ABORT: u8 = 0xffu8
+
+pub const CEC_ABORT_UNRECOGNIZED: u8 = 0x00u8
+pub const CEC_ABORT_REFUSED: u8 = 0x04u8
+pub const CEC_BROADCAST: u8 = 0x0fu8
+
+// Decoded event kind tags returned across C FFI
+pub const CEC_EV_NONE: u8 = 0u8
+pub const CEC_EV_PHYS_ADDR: u8 = 1u8
+pub const CEC_EV_VENDOR_ID: u8 = 2u8
+pub const CEC_EV_OSD_NAME: u8 = 3u8
+pub const CEC_EV_POWER: u8 = 4u8
+pub const CEC_EV_VERSION: u8 = 5u8
+pub const CEC_EV_ACTIVE: u8 = 6u8
+pub const CEC_EV_INACTIVE: u8 = 7u8
+pub const CEC_EV_STANDBY_BC: u8 = 8u8
+
+@derive(Copy, Eq)
+pub struct CecDecoded {
+    pub valid: bool,
+    pub from: u8,
+    pub to: u8,
+    pub op: u8,
+    pub ev_kind: u8,
+    pub value0: u32,
+    pub value1: i32,
+    pub broadcast_phys_announce: bool,
+}
+
+/// Decode a 1..16-byte HDMI-CEC frame into structured device-table update fields.
+@budget(max_heap_allocs: 0)
+pub fn cec_decode_frame(frame: [u8]) -> CecDecoded {
+    if frame.len < 2u64 {
+        return CecDecoded {
+            valid: false, from: 0u8, to: 0u8, op: 0u8, ev_kind: CEC_EV_NONE,
+            value0: 0u32, value1: 0i32, broadcast_phys_announce: false,
+        }
+    }
+    let from: u8 = frame[0] >> 4u8
+    let to: u8 = frame[0] & 0x0fu8
+    if from == CEC_BROADCAST {
+        return CecDecoded {
+            valid: false, from, to, op: 0u8, ev_kind: CEC_EV_NONE,
+            value0: 0u32, value1: 0i32, broadcast_phys_announce: false,
+        }
+    }
+    let op: u8 = frame[1]
+    let n: u64 = frame.len - 2u64
+    let ev_kind: u8 = CEC_EV_NONE
+    let value0: u32 = 0u32
+    let value1: i32 = 0i32
+    let bc_phys: bool = false
+
+    if op == CEC_OP_REPORT_PHYS_ADDR {
+        bc_phys = to == CEC_BROADCAST
+        if n >= 3u64 {
+            ev_kind = CEC_EV_PHYS_ADDR
+            value0 = (frame[2].to_u32() << 8u32) | frame[3].to_u32()
+            value1 = frame[4].to_i32()
+        }
+    } else if op == CEC_OP_VENDOR_ID {
+        if n >= 3u64 {
+            ev_kind = CEC_EV_VENDOR_ID
+            value0 = (frame[2].to_u32() << 16u32) | (frame[3].to_u32() << 8u32) | frame[4].to_u32()
+        }
+    } else if op == CEC_OP_SET_OSD_NAME {
+        if n >= 1u64 {
+            ev_kind = CEC_EV_OSD_NAME
+            value0 = n.to_u32()
+        }
+    } else if op == CEC_OP_REPORT_POWER {
+        if n >= 1u64 {
+            ev_kind = CEC_EV_POWER
+            value0 = frame[2].to_u32()
+        }
+    } else if op == CEC_OP_CEC_VERSION {
+        if n >= 1u64 {
+            ev_kind = CEC_EV_VERSION
+            value0 = frame[2].to_u32()
+        }
+    } else if op == CEC_OP_ACTIVE_SOURCE || op == CEC_OP_IMAGE_VIEW_ON || op == CEC_OP_TEXT_VIEW_ON {
+        ev_kind = CEC_EV_ACTIVE
+    } else if op == CEC_OP_INACTIVE_SOURCE {
+        ev_kind = CEC_EV_INACTIVE
+    } else if op == CEC_OP_STANDBY && to == CEC_BROADCAST {
+        ev_kind = CEC_EV_STANDBY_BC
+    }
+
+    CecDecoded {
+        valid: true,
+        from,
+        to,
+        op,
+        ev_kind,
+        value0,
+        value1,
+        broadcast_phys_announce: bc_phys,
+    }
+}
+
+/// Build the HDMI-CEC TV reply frame (if any) for an incoming frame addressed to `own`.
+/// Returns reply byte length (`0` when no reply should be sent).
+@budget(max_heap_allocs: 0)
+pub fn cec_build_tv_reply(own: u8, frame: [u8], mut reply: [u8]) -> u8 {
+    if frame.len < 2u64 || reply.len < 9u64 { return 0u8 }
+    let from: u8 = frame[0] >> 4u8
+    let to: u8 = frame[0] & 0x0fu8
+    if from == CEC_BROADCAST || to != own { return 0u8 }
+    let op: u8 = frame[1]
+    let hdr_from: u8 = (own << 4u8) | from
+    let hdr_bc: u8 = (own << 4u8) | CEC_BROADCAST
+
+    if op == CEC_OP_GIVE_PHYS_ADDR {
+        reply[0] = hdr_bc
+        reply[1] = CEC_OP_REPORT_PHYS_ADDR
+        reply[2] = 0x00u8
+        reply[3] = 0x00u8
+        reply[4] = 0x00u8
+        return 5u8
+    }
+    if op == CEC_OP_GIVE_OSD_NAME {
+        reply[0] = hdr_from
+        reply[1] = CEC_OP_SET_OSD_NAME
+        // "ESP-KVM"
+        let name: [u8; 7] = [69u8, 83u8, 80u8, 45u8, 75u8, 86u8, 77u8]
+        for i in 0u64..7u64 { reply[2u64 + i] = name[i] }
+        return 9u8
+    }
+    if op == CEC_OP_GET_CEC_VERSION {
+        reply[0] = hdr_from
+        reply[1] = CEC_OP_CEC_VERSION
+        reply[2] = 0x05u8 // CEC 1.4
+        return 3u8
+    }
+    if op == CEC_OP_GIVE_POWER {
+        reply[0] = hdr_from
+        reply[1] = CEC_OP_REPORT_POWER
+        reply[2] = 0x00u8 // On
+        return 3u8
+    }
+    if op == CEC_OP_GET_MENU_LANG {
+        reply[0] = hdr_bc
+        reply[1] = CEC_OP_SET_MENU_LANG
+        reply[2] = 101u8 // 'e'
+        reply[3] = 110u8 // 'n'
+        reply[4] = 103u8 // 'g'
+        return 5u8
+    }
+    if op == CEC_OP_ABORT {
+        reply[0] = hdr_from
+        reply[1] = CEC_OP_FEATURE_ABORT
+        reply[2] = op
+        reply[3] = CEC_ABORT_REFUSED
+        return 4u8
+    }
+    // Answers and announcements: nothing to say back.
+    if op == CEC_OP_FEATURE_ABORT
+        || op == CEC_OP_REPORT_PHYS_ADDR
+        || op == CEC_OP_VENDOR_ID
+        || op == CEC_OP_SET_OSD_NAME
+        || op == CEC_OP_REPORT_POWER
+        || op == CEC_OP_CEC_VERSION
+        || op == CEC_OP_ACTIVE_SOURCE
+        || op == CEC_OP_INACTIVE_SOURCE
+        || op == CEC_OP_IMAGE_VIEW_ON
+        || op == CEC_OP_TEXT_VIEW_ON
+        || op == CEC_OP_STANDBY
+        || op == CEC_OP_SET_MENU_LANG
+    {
+        return 0u8
+    }
+    reply[0] = hdr_from
+    reply[1] = CEC_OP_FEATURE_ABORT
+    reply[2] = op
+    reply[3] = CEC_ABORT_UNRECOGNIZED
+    4u8
+}

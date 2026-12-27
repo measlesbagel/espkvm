@@ -56,6 +56,33 @@ layer EspOledI2c: kvm_drivers.OledI2c needs { HalOledI2c } {
     }
 }
 
+extern service HalI2c32 {
+    fn read32(reg: u32, mut out_val: [u32]) -> bool = "kvm_blood_hal_i2c32_read";
+    fn write32(reg: u32, val: u32) -> bool = "kvm_blood_hal_i2c32_write";
+}
+
+extern service HalDelayUs {
+    fn delay_us(us: u32) = "kvm_blood_hal_delay_us";
+}
+
+layer EspI2c32Bus: kvm_drivers.I2c32Bus needs { HalI2c32 } {
+    fn read32(reg: u32) -> u32 fails { kvm_drivers.I2cError } {
+        let buf: [u32; 1] = [0u32]
+        if !HalI2c32.read32(reg, mut buf) { fail kvm_drivers.I2cError.Io }
+        buf[0]
+    }
+
+    fn write32(reg: u32, val: u32) fails { kvm_drivers.I2cError } {
+        if !HalI2c32.write32(reg, val) { fail kvm_drivers.I2cError.Io }
+    }
+}
+
+layer EspDelayUs: kvm_drivers.DelayUs needs { HalDelayUs } {
+    fn delay_us(us: u32) {
+        HalDelayUs.delay_us(us)
+    }
+}
+
 // --- USB endpoint / FIFO budget --------------------------------------------
 
 @export("kvm_blood_usb_fn_in_eps")
@@ -635,6 +662,294 @@ pub fn kvmsw_expand(tmpl: [u8], machine: i32, mut out: [u8]) -> i32 {
 @budget(max_heap_allocs: 0)
 pub fn kvmsw_presses_needed(cur: i32, target: i32, ports: i32) -> i32 {
     kvm_drivers.kvmsw_presses_needed(cur, target, ports)
+}
+
+// --- HDMI-CEC protocol decoder & TV responder ------------------------------
+
+@export("kvm_blood_cec_decode_frame")
+@budget(max_heap_allocs: 0)
+pub fn cec_decode_frame(frame: [u8], mut out_fields: [u32]) -> bool {
+    let d = kvm_drivers.cec_decode_frame(frame)
+    if !d.valid { return false }
+    if out_fields.len >= 7u64 {
+        out_fields[0] = d.from.to_u32()
+        out_fields[1] = d.to.to_u32()
+        out_fields[2] = d.op.to_u32()
+        out_fields[3] = d.ev_kind.to_u32()
+        out_fields[4] = d.value0
+        out_fields[5] = d.value1.to_u32()
+        out_fields[6] = if d.broadcast_phys_announce { 1u32 } else { 0u32 }
+    }
+    true
+}
+
+@export("kvm_blood_cec_build_tv_reply")
+@budget(max_heap_allocs: 0)
+pub fn cec_build_tv_reply(own: u8, frame: [u8], mut reply: [u8]) -> u8 {
+    kvm_drivers.cec_build_tv_reply(own, frame, mut reply)
+}
+
+// --- SCSI MMC-6 virtual optical drive responder ----------------------------
+
+@export("kvm_blood_mmc_command")
+@budget(max_heap_allocs: 0)
+pub fn mmc_command(
+    cdb: [u8],
+    media_present: bool,
+    media_blocks: u64,
+    media_id: u32,
+    mut ev_state: [u32],
+    mut out: [u8],
+    mut sense_out: [u8],
+) -> i32 {
+    let m = kvm_drivers.MmcMedia { present: media_present, blocks: media_blocks, id: media_id }
+    let ev_in = if ev_state.len >= 3u64 {
+        kvm_drivers.MmcEvents {
+            seen: (ev_state[0] & 1u32) != 0u32,
+            seen_present: (ev_state[0] & 2u32) != 0u32,
+            seen_id: ev_state[1],
+            pending: (ev_state[2] & 0xffu32).to_u8(),
+        }
+    } else {
+        kvm_drivers.MmcEvents { seen: false, seen_present: false, seen_id: 0u32, pending: 0u8 }
+    }
+    let rep = kvm_drivers.mmc_command(cdb, m, ev_in, mut out)
+    if ev_state.len >= 3u64 {
+        ev_state[0] = (if rep.events.seen { 1u32 } else { 0u32 })
+            | (if rep.events.seen_present { 2u32 } else { 0u32 })
+        ev_state[1] = rep.events.seen_id
+        ev_state[2] = rep.events.pending.to_u32()
+    }
+    if rep.len == -1i32 && sense_out.len >= 3u64 {
+        sense_out[0] = rep.sense.key
+        sense_out[1] = rep.sense.asc
+        sense_out[2] = rep.sense.ascq
+    }
+    rep.len
+}
+
+// --- US-ASCII HID keymap & mouse jiggler state machine ---------------------
+
+@export("kvm_blood_hid_ascii_usage")
+@budget(max_heap_allocs: 0)
+pub fn hid_ascii_usage(ch: u8, mut out_usage_shift: [u8]) -> bool {
+    let (u, sh) = kvm_core.hid_usage_from_ascii(ch)
+    if u == 0u8 { return false }
+    if out_usage_shift.len >= 2u64 {
+        out_usage_shift[0] = u
+        out_usage_shift[1] = if sh { 1u8 } else { 0u8 }
+    }
+    true
+}
+
+@export("kvm_blood_jiggler_step")
+@budget(max_heap_allocs: 0)
+pub fn jiggler_step(
+    every_s: i32,
+    flags: u8,
+    now_us: i64,
+    last_input_us: i64,
+    mut state_us: [i64],
+) -> bool {
+    if state_us.len < 2u64 { return false }
+    let inp = kvm_core.JigglerInput {
+        every_s,
+        ready: (flags & 1u8) != 0u8,
+        suspended: (flags & 2u8) != 0u8,
+        now_us,
+        last_input_us,
+    }
+    let cur = kvm_core.JigglerState { seen_us: state_us[0], next_us: state_us[1], nudge: false }
+    let nxt = kvm_core.jiggler_step(inp, cur)
+    state_us[0] = nxt.seen_us
+    state_us[1] = nxt.next_us
+    nxt.nudge
+}
+
+// --- Rockchip RK628F/H HDMI -> MIPI CSI-2 bridge driver --------------------
+
+@budget(max_heap_allocs: 0)
+priv fn unpack_rk_mode(w: [u32]) -> kvm_drivers.RkMode {
+    if w.len < 11u64 {
+        return kvm_drivers.RkMode {
+            hact: 0u16, vact: 0u16, htotal: 0u16, vtotal: 0u16,
+            hs: 0u16, hbp: 0u16, hfp: 0u16, vs: 0u16, vbp: 0u16, vfp: 0u16,
+            pclk: 0u32,
+        }
+    }
+    kvm_drivers.RkMode {
+        hact: w[0].to_u16(),
+        vact: w[1].to_u16(),
+        htotal: w[2].to_u16(),
+        vtotal: w[3].to_u16(),
+        hs: w[4].to_u16(),
+        hbp: w[5].to_u16(),
+        hfp: w[6].to_u16(),
+        vs: w[7].to_u16(),
+        vbp: w[8].to_u16(),
+        vfp: w[9].to_u16(),
+        pclk: w[10],
+    }
+}
+
+@export("kvm_blood_rk628_id_kind")
+@budget(max_heap_allocs: 0)
+pub fn rk628_id_kind(soc_version: u32) -> i32 {
+    kvm_drivers.rk628_id_kind(soc_version)
+}
+
+@export("kvm_blood_rk628_frac_word")
+@budget(max_heap_allocs: 0)
+pub fn rk628_frac_word(rate: u32, parent: u32) -> u32 {
+    kvm_drivers.rk628_frac_word(rate, parent)
+}
+
+@export("kvm_blood_rk628_tmds_mode_hz")
+@budget(max_heap_allocs: 0)
+pub fn rk628_tmds_mode_hz(samples: [u16]) -> u32 {
+    kvm_drivers.rk628_tmds_mode_hz(samples)
+}
+
+@export("kvm_blood_rk628_audio_fs_from_acr")
+@budget(max_heap_allocs: 0)
+pub fn rk628_audio_fs_from_acr(tmds: u32, n: u32, cts: u32) -> u32 {
+    kvm_drivers.rk628_audio_fs_from_acr(tmds, n, cts)
+}
+
+@export("kvm_blood_rk628_choose_output")
+@budget(max_heap_allocs: 0)
+pub fn rk628_choose_output(in_mode: [u32], mut out_mode: [u32]) -> bool {
+    match kvm_drivers.rk628_choose_output(unpack_rk_mode(in_mode)) {
+        Option.Some(o) => {
+            if out_mode.len >= 11u64 {
+                out_mode[0] = o.hact.to_u32()
+                out_mode[1] = o.vact.to_u32()
+                out_mode[2] = o.htotal.to_u32()
+                out_mode[3] = o.vtotal.to_u32()
+                out_mode[4] = o.hs.to_u32()
+                out_mode[5] = o.hbp.to_u32()
+                out_mode[6] = o.hfp.to_u32()
+                out_mode[7] = o.vs.to_u32()
+                out_mode[8] = o.vbp.to_u32()
+                out_mode[9] = o.vfp.to_u32()
+                out_mode[10] = o.pclk
+            }
+            true
+        }
+        Option.None => false
+    }
+}
+
+@export("kvm_blood_rk628_write_edid")
+@budget(max_heap_allocs: 0)
+pub fn rk628_write_edid(edid: [u8]) -> bool {
+    provide { HalI2c32, EspI2c32Bus, HalDelay, EspDelayMs } {
+        try {
+            kvm_drivers.rk628_write_edid(edid)?
+            true
+        } catch {
+            kvm_drivers.I2cError.Io => false
+        }
+    }
+}
+
+@export("kvm_blood_rk628_set_pixel_clocks")
+@budget(max_heap_allocs: 0)
+pub fn rk628_set_pixel_clocks(in_pclk: u32, out_pclk: u32) -> bool {
+    provide { HalI2c32, EspI2c32Bus, HalDelayUs, EspDelayUs } {
+        try {
+            kvm_drivers.rk628_set_pixel_clocks(in_pclk, out_pclk)?
+            true
+        } catch {
+            kvm_drivers.I2cError.Io => false
+        }
+    }
+}
+
+@export("kvm_blood_rk628_set_audio_clock")
+@budget(max_heap_allocs: 0)
+pub fn rk628_set_audio_clock(fs: u32, mut out_locked: [u8]) -> bool {
+    provide { HalI2c32, EspI2c32Bus, HalDelay, EspDelayMs } {
+        try {
+            let locked = kvm_drivers.rk628_set_audio_clock(fs)?
+            if out_locked.len >= 1u64 {
+                out_locked[0] = if locked { 1u8 } else { 0u8 }
+            }
+            true
+        } catch {
+            kvm_drivers.I2cError.Io => false
+        }
+    }
+}
+
+@export("kvm_blood_rk628_program_scaler")
+@budget(max_heap_allocs: 0)
+pub fn rk628_program_scaler(in_mode: [u32], out_mode: [u32]) -> bool {
+    let im = unpack_rk_mode(in_mode)
+    let om = unpack_rk_mode(out_mode)
+    provide { HalI2c32, EspI2c32Bus } {
+        try {
+            kvm_drivers.rk628_program_scaler(im, om)?
+            true
+        } catch {
+            kvm_drivers.I2cError.Io => false
+        }
+    }
+}
+
+@export("kvm_blood_rk628_program_csc")
+@budget(max_heap_allocs: 0)
+pub fn rk628_program_csc(avi: u32, avi_y: u8, dvi: bool) -> bool {
+    provide { HalI2c32, EspI2c32Bus } {
+        try {
+            kvm_drivers.rk628_program_csc(avi, avi_y, dvi)?
+            true
+        } catch {
+            kvm_drivers.I2cError.Io => false
+        }
+    }
+}
+
+@export("kvm_blood_rk628_cec_enable")
+@budget(max_heap_allocs: 0)
+pub fn rk628_cec_enable(on: bool, logical_addr: u8) -> bool {
+    provide { HalI2c32, EspI2c32Bus } {
+        try {
+            kvm_drivers.rk628_cec_enable(on, logical_addr)?
+            true
+        } catch {
+            kvm_drivers.I2cError.Io => false
+        }
+    }
+}
+
+@export("kvm_blood_rk628_cec_transmit")
+@budget(max_heap_allocs: 0)
+pub fn rk628_cec_transmit(msg: [u8], free_bits: u8) -> bool {
+    provide { HalI2c32, EspI2c32Bus } {
+        try {
+            kvm_drivers.rk628_cec_transmit(msg, free_bits)?
+        } catch {
+            kvm_drivers.I2cError.Io => false
+        }
+    }
+}
+
+@export("kvm_blood_rk628_cec_poll")
+@budget(max_heap_allocs: 0)
+pub fn rk628_cec_poll(mut rx: [u8], mut out_len_tx: [i32]) -> bool {
+    provide { HalI2c32, EspI2c32Bus } {
+        try {
+            let (rx_len, tx_res) = kvm_drivers.rk628_cec_poll(mut rx)?
+            if out_len_tx.len >= 2u64 {
+                out_len_tx[0] = rx_len.to_i32()
+                out_len_tx[1] = tx_res
+            }
+            true
+        } catch {
+            kvm_drivers.I2cError.Io => false
+        }
+    }
 }
 
 pub fn main() {}

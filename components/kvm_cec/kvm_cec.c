@@ -24,6 +24,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "kvm_caps.h"
+#include "kvm_blood.h"
 #include "kvm_settings.h"
 
 static const char *TAG = "cec";
@@ -198,96 +199,78 @@ static uint8_t send2(uint8_t dest, uint8_t op)
     return tx_now(&f);
 }
 
-static void feature_abort(uint8_t dest, uint8_t op, uint8_t reason)
-{
-    kvm_bridge_cec_frame_t f = {.len = 4,
-                                .data = {(uint8_t)(s_own << 4 | dest), OP_FEATURE_ABORT, op, reason}};
-    (void)tx_now(&f);
-}
-
-/* ---------------------------------------------------------------- hearing */
-
 static void handle(const kvm_bridge_cec_frame_t *f)
 {
     log_frame(false, 0, f);
-    if (f->len < 1) {
-        return;
+    uint32_t dec[7] = {0};
+    if (!f->len || !kvm_blood_cec_decode_frame(f->data, f->len, dec, 7)) {
+        return; /* a poll, empty frame, or unregistered source */
     }
-    const uint8_t from = f->data[0] >> 4;
-    const uint8_t to = f->data[0] & 0x0f;
-    if (f->len == 1 || from == BROADCAST) {
-        return; /* a poll, or an unregistered device */
-    }
-    const uint8_t op = f->data[1];
-    const uint8_t *arg = &f->data[2];
-    const int n = f->len - 2;
+    const uint8_t from = (uint8_t)dec[0];
+    const uint8_t op = (uint8_t)dec[2];
+    const uint8_t ev_kind = (uint8_t)dec[3];
+    const uint32_t val0 = dec[4];
+    const int32_t val1 = (int32_t)dec[5];
+    const bool bc_phys = dec[6] != 0;
 
     xSemaphoreTake(s_mu, portMAX_DELAY);
     kvm_cec_device_t *d = (from < KVM_CEC_DEVICES) ? &s_dev[from] : NULL;
     if (d && from != s_own) {
         d->present = true;
         d->seen_ms = now_ms();
-        /* A device we know nothing about spoke - waking up, or just plugged in:
-           ask who it is now rather than at the next scan. */
         if (!d->name[0] && op != OP_SET_OSD_NAME && now_ms() - s_asked_ms[from] > 10000) {
             s_ask |= (uint16_t)(1u << from);
         }
     }
-    switch (op) {
-    case OP_REPORT_PHYS_ADDR:
-        /* Broadcast unasked, this is a device that has just taken the
-           address: maybe another one than before (a Switch where a TV stick
-           was), so what we knew about the address is dropped and asked again.
-           Our own Give Physical Address gets the same broadcast back. */
-        if (d && from != s_own && to == BROADCAST && now_ms() - s_asked_ms[from] > 5000) {
-            d->name[0] = '\0';
-            d->vendor = 0xffffffff;
-            d->version = -1;
-            s_ask |= (uint16_t)(1u << from);
-        }
-        if (d && n >= 3) {
-            d->phys_addr = (uint16_t)(arg[0] << 8 | arg[1]);
-            d->type = (int8_t)arg[2];
+    if (d && from != s_own && bc_phys && now_ms() - s_asked_ms[from] > 5000) {
+        d->name[0] = '\0';
+        d->vendor = 0xffffffff;
+        d->version = -1;
+        s_ask |= (uint16_t)(1u << from);
+    }
+    switch (ev_kind) {
+    case 1: /* CEC_EV_PHYS_ADDR */
+        if (d) {
+            d->phys_addr = (uint16_t)val0;
+            d->type = (int8_t)val1;
         }
         break;
-    case OP_VENDOR_ID:
-        if (d && n >= 3) {
-            d->vendor = (uint32_t)arg[0] << 16 | (uint32_t)arg[1] << 8 | arg[2];
+    case 2: /* CEC_EV_VENDOR_ID */
+        if (d) {
+            d->vendor = val0;
         }
         break;
-    case OP_SET_OSD_NAME:
-        if (d && n >= 1) {
+    case 3: /* CEC_EV_OSD_NAME */
+        if (d && f->len > 2) {
+            const int n = f->len - 2;
             const int k = n < (int)sizeof(d->name) - 1 ? n : (int)sizeof(d->name) - 1;
-            memcpy(d->name, arg, k);
+            memcpy(d->name, &f->data[2], k);
             d->name[k] = '\0';
         }
         break;
-    case OP_REPORT_POWER:
-        if (d && n >= 1) {
-            d->power = (int8_t)arg[0];
+    case 4: /* CEC_EV_POWER */
+        if (d) {
+            d->power = (int8_t)val0;
         }
         break;
-    case OP_CEC_VERSION:
-        if (d && n >= 1) {
-            d->version = (int8_t)arg[0];
+    case 5: /* CEC_EV_VERSION */
+        if (d) {
+            d->version = (int8_t)val0;
         }
         break;
-    case OP_ACTIVE_SOURCE:
-    case OP_IMAGE_VIEW_ON:
-    case OP_TEXT_VIEW_ON:
+    case 6: /* CEC_EV_ACTIVE */
         s_active = (int8_t)from;
         if (d) {
             d->power = KVM_CEC_POWER_ON;
         }
         break;
-    case OP_INACTIVE_SOURCE:
+    case 7: /* CEC_EV_INACTIVE */
         if (s_active == from) {
             s_active = -1;
         }
         break;
-    case OP_STANDBY:
-        /* A device that says Standby to everyone is going to sleep itself. */
-        if (d && to == BROADCAST) {
+    case 8: /* CEC_EV_STANDBY_BC */
+        if (d) {
             d->power = KVM_CEC_POWER_STANDBY;
         }
         break;
@@ -296,60 +279,10 @@ static void handle(const kvm_bridge_cec_frame_t *f)
     }
     xSemaphoreGive(s_mu);
 
-    if (to != s_own) {
-        return; /* broadcasts are heard, not answered */
-    }
-    /* What a TV is asked. */
-    switch (op) {
-    case OP_GIVE_PHYS_ADDR: {
-        kvm_bridge_cec_frame_t r = {
-            .len = 5, .data = {(uint8_t)(s_own << 4 | BROADCAST), OP_REPORT_PHYS_ADDR, 0x00, 0x00, 0x00}};
-        (void)tx_now(&r);
-        break;
-    }
-    case OP_GIVE_OSD_NAME: {
-        static const char name[] = "ESP-KVM";
-        kvm_bridge_cec_frame_t r = {.len = 2 + sizeof(name) - 1, .data = {(uint8_t)(s_own << 4 | from), OP_SET_OSD_NAME}};
-        memcpy(&r.data[2], name, sizeof(name) - 1);
-        (void)tx_now(&r);
-        break;
-    }
-    case OP_GET_CEC_VERSION: {
-        kvm_bridge_cec_frame_t r = {.len = 3, .data = {(uint8_t)(s_own << 4 | from), OP_CEC_VERSION, 0x05}};
-        (void)tx_now(&r);
-        break;
-    }
-    case OP_GIVE_POWER: {
-        kvm_bridge_cec_frame_t r = {.len = 3, .data = {(uint8_t)(s_own << 4 | from), OP_REPORT_POWER, 0x00}};
-        (void)tx_now(&r);
-        break;
-    }
-    case OP_GET_MENU_LANG: {
-        kvm_bridge_cec_frame_t r = {
-            .len = 5, .data = {(uint8_t)(s_own << 4 | BROADCAST), OP_SET_MENU_LANG, 'e', 'n', 'g'}};
-        (void)tx_now(&r);
-        break;
-    }
-    case OP_ABORT:
-        feature_abort(from, op, ABORT_REFUSED);
-        break;
-    /* Answers and announcements: nothing to say back. */
-    case OP_FEATURE_ABORT:
-    case OP_REPORT_PHYS_ADDR:
-    case OP_VENDOR_ID:
-    case OP_SET_OSD_NAME:
-    case OP_REPORT_POWER:
-    case OP_CEC_VERSION:
-    case OP_ACTIVE_SOURCE:
-    case OP_INACTIVE_SOURCE:
-    case OP_IMAGE_VIEW_ON:
-    case OP_TEXT_VIEW_ON:
-    case OP_STANDBY:
-    case OP_SET_MENU_LANG:
-        break;
-    default:
-        feature_abort(from, op, ABORT_UNRECOGNIZED);
-        break;
+    kvm_bridge_cec_frame_t reply = {0};
+    reply.len = kvm_blood_cec_build_tv_reply(s_own, f->data, f->len, reply.data, sizeof(reply.data));
+    if (reply.len > 0) {
+        (void)tx_now(&reply);
     }
 }
 

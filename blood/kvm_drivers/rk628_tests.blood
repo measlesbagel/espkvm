@@ -1,0 +1,166 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Unit, simulator, and property tests for the Rockchip RK628F/H Blood driver.
+namespace kvm_drivers;
+
+pub struct SimI2c32State {
+    pub addrs: Vec<u32>,
+    pub vals: Vec<u32>,
+    pub count: u64,
+    pub delay_ms_total: u32,
+    pub delay_us_total: u32,
+}
+
+pub fn SimI2c32State.new() -> SimI2c32State {
+    SimI2c32State {
+        addrs: Vec.filled(512u64, 0u32),
+        vals: Vec.filled(512u64, 0u32),
+        count: 0u64,
+        delay_ms_total: 0u32,
+        delay_us_total: 0u32,
+    }
+}
+
+priv fn sim32_put(mut s: SimI2c32State, addr: u32, val: u32) {
+    for i in 0u64..s.count {
+        if s.addrs[i] == addr {
+            s.vals[i] = val
+            return
+        }
+    }
+    if s.count < 512u64 {
+        let idx = s.count
+        s.addrs[idx] = addr
+        s.vals[idx] = val
+        s.count = idx + 1u64
+    }
+}
+
+priv fn sim32_get(s: SimI2c32State, addr: u32) -> u32 {
+    for i in 0u64..s.count {
+        if s.addrs[i] == addr { return s.vals[i] }
+    }
+    0u32
+}
+
+pub service SimI2c32Ctl {
+    fn put(addr: u32, val: u32);
+    fn get(addr: u32) -> u32;
+    fn delays() -> (u32, u32);
+}
+
+pub layer SimI2c32: I2c32Bus, DelayMs, DelayUs, SimI2c32Ctl {
+    let state: Shared<Mutex<SimI2c32State>> = Shared.new_mutex(SimI2c32State.new())
+
+    fn read32(addr: u32) -> u32 fails { I2cError } {
+        state.with_mutex { s => sim32_get(s, addr) }
+    }
+
+    fn write32(addr: u32, val: u32) fails { I2cError } {
+        state.with_mutex { mut s => sim32_put(mut s, addr, val) }
+    }
+
+    fn delay_ms(ms: u32) {
+        state.with_mutex { mut s => s.delay_ms_total += ms }
+    }
+
+    fn delay_us(us: u32) {
+        state.with_mutex { mut s => s.delay_us_total += us }
+    }
+
+    fn put(addr: u32, val: u32) {
+        state.with_mutex { mut s => sim32_put(mut s, addr, val) }
+    }
+
+    fn get(addr: u32) -> u32 {
+        state.with_mutex { s => sim32_get(s, addr) }
+    }
+
+    fn delays() -> (u32, u32) {
+        state.with_mutex { s => (s.delay_ms_total, s.delay_us_total) }
+    }
+}
+
+test "rk628 clock math, mode downscaling, TMDS majority vote, and audio ACR" {
+    assert rk628_id_kind(RK628FH_ID) == 2i32
+    assert rk628_id_kind(RK628D_ID) == 1i32
+    assert rk628_id_kind(0xdeadbeefu32) == 0i32
+
+    // 148.5 MHz / 1188 MHz = 1/8 -> (1 << 16) | 8
+    assert rk628_frac_word(148500000u32, 1188000000u32) == ((1u32 << 16u32) | 8u32)
+
+    // 4K30 (297 MHz) downscales cleanly to 1080p30 (~74.25 MHz)
+    let uhd30 = RkMode {
+        hact: 3840u16, vact: 2160u16, htotal: 4400u16, vtotal: 2250u16,
+        hs: 88u16, hbp: 296u16, hfp: 176u16, vs: 10u16, vbp: 72u16, vfp: 8u16,
+        pclk: 297000000u32,
+    }
+    match rk628_choose_output(uhd30) {
+        Option.Some(o) => assert o.hact == 1920u16 && o.vact == 1080u16 && o.pclk == 74250000u32,
+        Option.None => assert false,
+    }
+
+    // TMDS jitter vote: 3000 * 49500 = 148.5 MHz
+    let samples: [u16; 9] = [2999u16, 3000u16, 3000u16, 3001u16, 3000u16, 3000u16, 2999u16, 3000u16, 3000u16]
+    assert rk628_tmds_mode_hz(samples[..]) == 148500000u32
+
+    // HDMI 148.5 MHz, N=6144, CTS=148500 -> 48000 Hz
+    assert rk628_audio_fs_from_acr(148500000u32, 6144u32, 148500u32) == 48000u32
+    assert rk628_audio_fs_from_acr(148500000u32, 0u32, 148500u32) == 0u32
+}
+
+test "rk628 EDID upload, pixel/audio clocks, scaler, CSC, and CEC over SimI2c32" {
+    provide { SimI2c32 } {
+        let edid: [u8; 256] = [0u8; 256]
+        edid[0] = 0x00u8
+        edid[1] = 0xffu8
+        edid[255] = 0xaeu8
+        let ok_e = try { rk628_write_edid(edid[..])?; true } catch { I2cError.Io => false }
+        assert ok_e
+        assert SimI2c32Ctl.get(RK_EDID + 4u32) == 0xffu32
+        assert SimI2c32Ctl.get(RK_EDID + 255u32 * 4u32) == 0xaeu32
+        assert (SimI2c32Ctl.get(RK_HDMIRX) & 1u32) == 1u32
+
+        let m1080 = RkMode {
+            hact: 1920u16, vact: 1080u16, htotal: 2200u16, vtotal: 1125u16,
+            hs: 44u16, hbp: 148u16, hfp: 88u16, vs: 5u16, vbp: 36u16, vfp: 4u16,
+            pclk: 148500000u32,
+        }
+        let ok_s = try {
+            rk628_set_pixel_clocks(m1080.pclk, m1080.pclk)?
+            rk628_program_scaler(m1080, m1080)?
+            rk628_program_csc(0u32, 0u8, false)?
+            true
+        } catch { I2cError.Io => false }
+        assert ok_s
+        // CON14/CON13 fractional divider for 148.5 MHz / 1188 MHz = 0x00010008
+        assert SimI2c32Ctl.get(RK_CRU + 0x00b8u32) == 0x0001_0008u32
+        assert SimI2c32Ctl.get(RK_CRU + 0x00b4u32) == 0x0001_0008u32
+
+        // CEC enable + TX + RX/TX poll
+        let ok_c = try { rk628_cec_enable(true, 0u8)?; true } catch { I2cError.Io => false }
+        assert ok_c && SimI2c32Ctl.get(RK_HDMIRX + 0x1f14u32) == 1u32
+        assert SimI2c32Ctl.get(RK_HDMIRX + 0x1f18u32) == 0x80u32
+
+        let tx_f: [u8; 2] = [0x04u8, 0x83u8]
+        let ok_tx = try { rk628_cec_transmit(tx_f[..], 5u8)? } catch { I2cError.Io => false }
+        assert ok_tx && SimI2c32Ctl.get(RK_HDMIRX + 0x1f1cu32) == 2u32
+
+        SimI2c32Ctl.put(RK_HDMIRX + 0x0f98u32, (1u32 << 16u32) | (1u32 << 17u32))
+        SimI2c32Ctl.put(RK_HDMIRX + 0x1f20u32, 2u32)
+        SimI2c32Ctl.put(RK_HDMIRX + 0x1f80u32, 0x40u32)
+        SimI2c32Ctl.put(RK_HDMIRX + 0x1f84u32, 0x46u32)
+        let rx: [u8; 16] = [0u8; 16]
+        let (rx_len, tx_res) = try { rk628_cec_poll(mut rx[..])? } catch { I2cError.Io => (0u8, -1i32) }
+        assert tx_res == 1i32 && rx_len == 2u8 && rx[0] == 0x40u8 && rx[1] == 0x46u8
+    }
+}
+
+test "rk628 frac_word always produces non-zero denominator within 16 bits" (seed: u64, mut random: std.Tape) {
+    let rate: u32 = (1000000u64 + random.pick(200000000u64)).to_u32()
+    let w = rk628_frac_word(rate, RK_CPLL_HZ)
+    let m: u32 = w >> 16u32
+    let n: u32 = w & 0xffffu32
+    assert n >= 1u32 && m <= 0xffffu32 && n <= 0xffffu32
+}

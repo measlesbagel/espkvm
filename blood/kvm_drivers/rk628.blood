@@ -1,0 +1,466 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood Rockchip RK628F/H HDMI -> MIPI CSI-2 bridge math and register control.
+/// Covers fractional clock synthesis, APLL VCO solver, 4K->1080p downscale timing solver,
+/// BT.709 CSC matrix/offset solver, EDID upload, pixel/audio clock setup, and HDMI-CEC.
+namespace kvm_drivers;
+
+pub const RK_GRF: u32 = 0x00000u32
+pub const RK_HDMIRX: u32 = 0x30000u32
+pub const RK_EDID: u32 = 0xa0000u32
+pub const RK_CRU: u32 = 0xc0000u32
+
+pub const RK628D_ID: u32 = 0x20200326u32
+pub const RK628FH_ID: u32 = 0x20230321u32
+pub const RK_CPLL_HZ: u32 = 1188000000u32
+pub const RK_MAX_OUT_PCLK_HZ: u32 = 150000000u32
+
+// GRF offsets
+priv const GRF_SYSTEM_CON0: u32 = 0x0000u32
+priv const SYS0_EDID_ON_APB: u32 = 1u32 << 21u32
+priv const SYS0_ADAPTER_ADDR_MASK: u32 = 7u32 << 22u32
+priv const GRF_SCALER_CON0: u32 = 0x0010u32
+priv const GRF_SCALER_CON1: u32 = 0x0014u32
+priv const GRF_SCALER_CON2: u32 = 0x0018u32
+priv const GRF_SCALER_CON3: u32 = 0x001cu32
+priv const GRF_SCALER_CON4: u32 = 0x0020u32
+priv const GRF_SCALER_CON5: u32 = 0x0024u32
+priv const GRF_SCALER_CON6: u32 = 0x0028u32
+priv const GRF_SCALER_CON7: u32 = 0x002cu32
+priv const GRF_SCALER_CON8: u32 = 0x0030u32
+priv const GRF_CSC_CTRL: u32 = 0x0038u32
+priv const GRF_RGB_DEC_CON0: u32 = 0x0040u32
+priv const GRF_CSC_MATRIX: u32 = 0x01a0u32
+
+// CRU offsets
+priv const CRU_APLL_CON0: u32 = 0x0040u32
+priv const CRU_APLL_CON1: u32 = 0x0044u32
+priv const CRU_APLL_CON2: u32 = 0x0048u32
+priv const CRU_PLL_LOCK: u32 = 1u32 << 10u32
+priv const CRU_MODE_CON00: u32 = 0x0060u32
+priv const CRU_CLKSEL_CON02: u32 = 0x0088u32
+priv const CRU_CLKSEL_CON05: u32 = 0x0094u32
+priv const CRU_CLKSEL_CON12: u32 = 0x00b0u32
+priv const CRU_CLKSEL_CON13: u32 = 0x00b4u32
+priv const CRU_CLKSEL_CON14: u32 = 0x00b8u32
+priv const CRU_SOFTRST_CON00: u32 = 0x0200u32
+priv const CRU_SOFTRST_CON02: u32 = 0x0208u32
+
+// HDMIRX & CEC offsets
+priv const RX_SETUP_CTRL: u32 = 0x0000u32
+priv const RX_AUD_CEC_IEN_CLR: u32 = 0x0f90u32
+priv const RX_AUD_CEC_IEN_SET: u32 = 0x0f94u32
+priv const RX_AUD_CEC_ISTS: u32 = 0x0f98u32
+priv const RX_AUD_CEC_ICLR: u32 = 0x0fa0u32
+priv const RX_DMI_DISABLE_IF: u32 = 0x0ff4u32
+priv const DMI_CEC_ON: u32 = 1u32 << 5u32
+priv const RX_CEC_CTRL: u32 = 0x1f00u32
+priv const RX_CEC_MASK: u32 = 0x1f08u32
+priv const RX_CEC_ADDR_L: u32 = 0x1f14u32
+priv const RX_CEC_ADDR_H: u32 = 0x1f18u32
+priv const RX_CEC_TX_CNT: u32 = 0x1f1cu32
+priv const RX_CEC_RX_CNT: u32 = 0x1f20u32
+priv const RX_CEC_TX_DATA: u32 = 0x1f40u32
+priv const RX_CEC_RX_DATA: u32 = 0x1f80u32
+priv const RX_CEC_LOCK: u32 = 0x1fc0u32
+
+priv const RK_CEC_I_TX_DONE: u32 = 1u32 << 16u32
+priv const RK_CEC_I_RX_EOM: u32 = 1u32 << 17u32
+priv const RK_CEC_I_NACK: u32 = 1u32 << 18u32
+priv const RK_CEC_I_ARB_LOST: u32 = 1u32 << 19u32
+priv const RK_CEC_I_ERROR: u32 = 1u32 << 20u32
+priv const RK_CEC_I_ALL: u32 = 0x1fu32 << 16u32
+
+@derive(Copy, Eq)
+pub struct RkMode {
+    pub hact: u16,
+    pub vact: u16,
+    pub htotal: u16,
+    pub vtotal: u16,
+    pub hs: u16,
+    pub hbp: u16,
+    pub hfp: u16,
+    pub vs: u16,
+    pub vbp: u16,
+    pub vfp: u16,
+    pub pclk: u32,
+}
+
+/// Classify `GRF_SOC_VERSION`: 2 = RK628F/H (supported), 1 = RK628D, 0 = other.
+@budget(max_heap_allocs: 0)
+pub fn rk628_id_kind(soc_version: u32) -> i32 {
+    if soc_version == RK628FH_ID { return 2i32 }
+    if soc_version == RK628D_ID { return 1i32 }
+    0i32
+}
+
+/// Continued-fraction 16-bit divider word `(m << 16) | n` with `rate ~= parent * m / n`.
+@budget(max_heap_allocs: 0)
+pub fn rk628_frac_word(rate: u32, parent: u32) -> u32 {
+    let p0: u64 = 0u64
+    let q0: u64 = 1u64
+    let p1: u64 = 1u64
+    let q1: u64 = 0u64
+    let a: u64 = rate.to_u64()
+    let b: u64 = parent.to_u64()
+    while b != 0u64 {
+        let k: u64 = a / b
+        let p2: u64 = k * p1 + p0
+        let q2: u64 = k * q1 + q0
+        if p2 > 0xffffu64 || q2 > 0xffffu64 { break }
+        p0 = p1
+        q0 = q1
+        p1 = p2
+        q1 = q2
+        let t: u64 = a - k * b
+        a = b
+        b = t
+    }
+    ((p1.to_u32()) << 16u32) | q1.to_u32()
+}
+
+/// Compute `(con0, con1, con2)` for the RK628 APLL at `hz` keeping VCO in 600..1600 MHz.
+@budget(max_heap_allocs: 0)
+pub fn rk628_apll_params(hz: u32) -> (u32, u32, u32) {
+    let pd1: u32 = 7u32
+    let pd2: u32 = 7u32
+    let found: bool = false
+    let a: u32 = 7u32
+    while a >= 1u32 && !found {
+        let b: u32 = a
+        while b >= 1u32 {
+            let vco: u64 = hz.to_u64() * (a * b).to_u64()
+            if vco >= 600000000u64 && vco <= 1600000000u64 {
+                pd1 = a
+                pd2 = b
+                found = true
+                break
+            }
+            if b == 1u32 { break }
+            b -= 1u32
+        }
+        if a == 1u32 { break }
+        a -= 1u32
+    }
+    let vco: u64 = hz.to_u64() * (pd1 * pd2).to_u64()
+    let fbdiv: u32 = (vco / 24000000u64).to_u32()
+    let frac: u32 = (((vco % 24000000u64) << 24u64) / 24000000u64).to_u32()
+    let con0: u32 = 0xffff_0000u32 | (pd1 << 12u32) | (fbdiv & 0xfffu32)
+    let dsmpd: u32 = if frac != 0u32 { 0u32 } else { 1u32 << 12u32 }
+    let con1: u32 = 0xffff_0000u32 | dsmpd | (pd2 << 6u32) | 1u32
+    let con2: u32 = frac & 0x00ff_ffffu32
+    (con0, con1, con2)
+}
+
+/// Majority-vote TMDS clock frequency in Hz from 9 raw `RX_CKM_RESULT` readings.
+@budget(max_heap_allocs: 0)
+pub fn rk628_tmds_mode_hz(samples: [u16]) -> u32 {
+    if samples.len == 0u64 { return 0u32 }
+    let best: u16 = samples[0]
+    let best_n: u64 = 0u64
+    for i in 0u64..samples.len {
+        let n: u64 = 0u64
+        for j in 0u64..samples.len {
+            if samples[j] == samples[i] { n += 1u64 }
+        }
+        if n > best_n {
+            best_n = n
+            best = samples[i]
+        }
+    }
+    best.to_u32() * 49500u32
+}
+
+/// Compute standardized HDMI audio sample rate from `TMDS * N / CTS / 128`, or 0 if invalid.
+@budget(max_heap_allocs: 0)
+pub fn rk628_audio_fs_from_acr(tmds: u32, n: u32, cts: u32) -> u32 {
+    if n == 0u32 || cts == 0u32 { return 0u32 }
+    let raw: u32 = ((tmds.to_u64() * n.to_u64()) / cts.to_u64() / 128u64).to_u32()
+    let fs: u32 = ((raw + 50u32) / 100u32) * 100u32
+    let valid: [u32; 7] = [32000u32, 44100u32, 48000u32, 88200u32, 96000u32, 176400u32, 192000u32]
+    for v in valid {
+        if fs == v { return fs }
+    }
+    0u32
+}
+
+/// Choose CSI output mode: pass through if <= 150 MHz, otherwise downscale to CEA 1080p.
+@budget(max_heap_allocs: 0)
+pub fn rk628_choose_output(in_m: RkMode) -> Option<RkMode> {
+    if in_m.pclk <= RK_MAX_OUT_PCLK_HZ {
+        return .Some(in_m)
+    }
+    if in_m.hact < 1920u16 || in_m.vact < 1080u16 || in_m.vact == 0u16 || in_m.htotal == 0u16 {
+        return .None
+    }
+    let denom: u64 = in_m.vact.to_u64() * in_m.htotal.to_u64()
+    let pclk: u32 = ((in_m.pclk.to_u64() * 1080u64 * 2200u64) / denom).to_u32()
+    if pclk > RK_MAX_OUT_PCLK_HZ {
+        return .None
+    }
+    .Some(RkMode {
+        hact: 1920u16, vact: 1080u16, htotal: 2200u16, vtotal: 1125u16,
+        hs: 44u16, hbp: 148u16, hfp: 88u16, vs: 5u16, vbp: 36u16, vfp: 4u16,
+        pclk,
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn scale_factor(in_px: u32, out_px: u32) -> (u32, u32) {
+    if out_px <= 1u32 { return (0u32, 0u32) }
+    if in_px > out_px {
+        let ratio = (in_px - 1u32) / (out_px - 1u32)
+        let f = if ratio > 2u32 {
+            ((in_px - 1u32) << 14u32) / (out_px - 1u32)
+        } else {
+            ((in_px - 2u32) << 14u32) / (out_px - 1u32)
+        }
+        return (f, 2u32)
+    }
+    if in_px < out_px {
+        return (((in_px - 1u32) << 16u32) / (out_px - 1u32), 1u32)
+    }
+    (0u32, 0u32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pack_i16_pair(lo: i32, hi: i32) -> u32 {
+    ((hi & 0xffffi32).to_u32() << 16u32) | (lo & 0xffffi32).to_u32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn csc_offset(c0: i32, c1: i32, c2: i32, d0: i32, d1: i32, d2: i32, out_dc: i32) -> u32 {
+    let s: i32 = c0 * d0 + c1 * d1 + c2 * d2 + out_dc * 1024i32
+    let r: i32 = if s >= 0i32 { (s + 512i32) / 1024i32 } else { -((-s + 512i32) / 1024i32) }
+    r.to_u32()
+}
+
+// --- Hardware register sequences over I2c32Bus + DelayMs + DelayUs ---------
+
+@budget(max_heap_allocs: 0)
+pub fn rk628_write_edid(edid: [u8]) needs { I2c32Bus, DelayMs } fails { I2cError } {
+    i2c32_upd(RK_HDMIRX + RX_SETUP_CTRL, 1u32, 0u32)?
+    i2c32_upd(RK_GRF + GRF_SYSTEM_CON0, SYS0_ADAPTER_ADDR_MASK | SYS0_EDID_ON_APB, SYS0_EDID_ON_APB)?
+    for i in 0u64..edid.len {
+        I2c32Bus.write32(RK_EDID + (i * 4u64).to_u32(), edid[i].to_u32())?
+    }
+    i2c32_upd(RK_GRF + GRF_SYSTEM_CON0, SYS0_ADAPTER_ADDR_MASK | SYS0_EDID_ON_APB, 0u32)?
+    DelayMs.delay_ms(500u32)
+    i2c32_upd(RK_HDMIRX + RX_SETUP_CTRL, 1u32, 1u32)?
+}
+
+@budget(max_heap_allocs: 0)
+pub fn rk628_set_pixel_clocks(in_pclk: u32, out_pclk: u32) needs { I2c32Bus, DelayUs } fails { I2cError } {
+    i2c32_reset_pulse(RK_CRU + CRU_SOFTRST_CON02, 10u32)?
+    i2c32_hiw(RK_CRU + CRU_CLKSEL_CON02, 0x0300u16, 0x0000u16)?
+    I2c32Bus.write32(RK_CRU + CRU_CLKSEL_CON14, rk628_frac_word(in_pclk, RK_CPLL_HZ))?
+    i2c32_reset_pulse(RK_CRU + CRU_SOFTRST_CON00, 11u32)?
+    I2c32Bus.write32(RK_CRU + CRU_CLKSEL_CON13, rk628_frac_word(out_pclk, RK_CPLL_HZ))?
+    i2c32_reset_pulse(RK_CRU + CRU_SOFTRST_CON00, 13u32)?
+}
+
+/// Program RK628 APLL and audio clock divider for `fs` Hz. Returns `true` if APLL locked.
+@budget(max_heap_allocs: 0)
+pub fn rk628_set_audio_clock(fs: u32) -> bool needs { I2c32Bus, DelayMs } fails { I2cError } {
+    let mclk: u32 = fs * 128u32
+    i2c32_hiw(RK_CRU + CRU_MODE_CON00, 0x0010u16, 0x0010u16)?
+    let (con0, con1, con2) = rk628_apll_params(mclk * 4u32)
+    I2c32Bus.write32(RK_CRU + CRU_APLL_CON0, con0)?
+    I2c32Bus.write32(RK_CRU + CRU_APLL_CON1, con1)?
+    I2c32Bus.write32(RK_CRU + CRU_APLL_CON2, con2)?
+    let locked = for _ in 0u32..10u32 {
+        if (I2c32Bus.read32(RK_CRU + CRU_APLL_CON1)? & CRU_PLL_LOCK) != 0u32 {
+            break true
+        }
+        DelayMs.delay_ms(1u32)
+    } else {
+        false
+    }
+    i2c32_hiw(RK_CRU + CRU_CLKSEL_CON05, 0xffc0u16, ((2u32 << 14u32) | (3u32 << 6u32)).to_u16())?
+    locked
+}
+
+/// Program GRF scaler timing registers (`GRF_SCALER_CON0..8`) for input -> output modes.
+@budget(max_heap_allocs: 0)
+pub fn rk628_program_scaler(in_m: RkMode, out_m: RkMode) needs { I2c32Bus } fails { I2cError } {
+    if in_m.pclk == 0u32 || out_m.pclk == 0u32 || in_m.htotal == 0u16 || out_m.vact == 0u16 {
+        return
+    }
+    let (hf, hmode) = scale_factor(in_m.hact.to_u32(), out_m.hact.to_u32())
+    let (vf, vmode) = scale_factor(in_m.vact.to_u32(), out_m.vact.to_u32())
+
+    let p_in: u64 = 1000000000000u64 / in_m.pclk.to_u64()
+    let p_out: u64 = 1000000000000u64 / out_m.pclk.to_u64()
+    let bp_in: u64 = (in_m.vbp + in_m.vs).to_u64() * in_m.htotal.to_u64() + (in_m.hs + in_m.hbp).to_u64()
+    let bp_out: u64 = (out_m.vbp + out_m.vs).to_u64() * out_m.htotal.to_u64() + (out_m.hs + out_m.hbp).to_u64()
+    let t_in: u64 = bp_in * p_in
+    let t_out: u64 = bp_out * p_out
+    let frame: u64 = in_m.vtotal.to_u64() * in_m.htotal.to_u64() * p_in
+    let lines_d: u64 = if (in_m.vact / out_m.vact) <= 2u16 { 5u64 } else { 12u64 }
+    let delta: u64 = lines_d * in_m.htotal.to_u64() * p_in
+    let t: u64 = if t_in + delta > t_out {
+        t_in + delta - t_out
+    } else {
+        frame - (t_out - (t_in + delta))
+    }
+    let n: u64 = if p_in > 0u64 { t / p_in } else { 0u64 }
+    let hst: u32 = (n % in_m.htotal.to_u64()).to_u32()
+    let vst: u32 = (n / in_m.htotal.to_u64()).to_u32()
+    if vst > in_m.vfp.to_u32() { vst = in_m.vfp.to_u32() }
+
+    let hact_st: u32 = (out_m.hs + out_m.hbp).to_u32()
+    let hact_end: u32 = hact_st + out_m.hact.to_u32()
+    let vact_st: u32 = (out_m.vs + out_m.vbp).to_u32()
+    let vact_end: u32 = vact_st + out_m.vact.to_u32()
+
+    i2c32_upd(RK_GRF + GRF_RGB_DEC_CON0, 0x1fffu32 << 16u32, in_m.hact.to_u32() << 16u32)?
+    i2c32_hiw(RK_GRF + GRF_SCALER_CON0, 0x01ffu16, ((vmode << 3u32) | (hmode << 1u32) | 1u32).to_u16())?
+    I2c32Bus.write32(RK_GRF + GRF_SCALER_CON1, (vf << 16u32) | (hf & 0xffffu32))?
+    I2c32Bus.write32(RK_GRF + GRF_SCALER_CON2, (vst << 16u32) | hst)?
+    I2c32Bus.write32(RK_GRF + GRF_SCALER_CON3, (out_m.hs.to_u32() << 16u32) | out_m.htotal.to_u32())?
+    I2c32Bus.write32(RK_GRF + GRF_SCALER_CON4, (hact_st << 16u32) | hact_end)?
+    I2c32Bus.write32(RK_GRF + GRF_SCALER_CON5, (out_m.vs.to_u32() << 16u32) | out_m.vtotal.to_u32())?
+    I2c32Bus.write32(RK_GRF + GRF_SCALER_CON6, (vact_st << 16u32) | vact_end)?
+    I2c32Bus.write32(RK_GRF + GRF_SCALER_CON7, (hact_st << 16u32) | hact_end)?
+    I2c32Bus.write32(RK_GRF + GRF_SCALER_CON8, (vact_st << 16u32) | vact_end)?
+}
+
+/// Program GRF 3x3 fixed-point CSC matrix & offsets for BT.709 full-range YCbCr output.
+@budget(max_heap_allocs: 0)
+pub fn rk628_program_csc(avi: u32, avi_y: u8, dvi: bool) needs { I2c32Bus } fails { I2cError } {
+    let q: u32 = (avi >> 18u32) & 3u32
+    let vic: u32 = (avi >> 24u32) & 0x7fu32
+    let col: u32 = (avi >> 14u32) & 3u32
+    let ec: u32 = (avi >> 20u32) & 7u32
+
+    // Select matrix index: 0=rgb_full, 1=rgb_lim, 2=yuv709_lim, 3=yuv709_full, 4=yuv601_lim, 5=yuv601_full
+    let idx: u32 = if avi_y == 0u8 || dvi {
+        let limited = q == 1u32 || (q == 0u32 && vic != 0u32 && !dvi)
+        if limited { 1u32 } else { 0u32 }
+    } else {
+        let full = q == 2u32
+        let is601 = col == 1u32 || (col == 3u32 && (ec == 0u32 || ec == 2u32))
+        if is601 {
+            if full { 5u32 } else { 4u32 }
+        } else {
+            if full { 3u32 } else { 2u32 }
+        }
+    }
+
+    let c: [i32; 9] = if idx == 0u32 {
+        [218i32, 732i32, 74i32, -117i32, -395i32, 512i32, 512i32, -465i32, -47i32]
+    } else if idx == 1u32 {
+        [254i32, 855i32, 86i32, -137i32, -461i32, 598i32, 598i32, -543i32, -55i32]
+    } else if idx == 2u32 {
+        [1196i32, 0i32, 0i32, 0i32, 1169i32, 0i32, 0i32, 0i32, 1169i32]
+    } else if idx == 3u32 {
+        [1024i32, 0i32, 0i32, 0i32, 1024i32, 0i32, 0i32, 0i32, 1024i32]
+    } else if idx == 4u32 {
+        [1196i32, -138i32, -249i32, 0i32, 1191i32, 134i32, 0i32, 88i32, 1199i32]
+    } else {
+        [1024i32, -121i32, -218i32, 0i32, 1043i32, 117i32, 0i32, 77i32, 1050i32]
+    }
+    let dc: [i32; 3] = if idx == 0u32 {
+        [0i32, 0i32, 0i32]
+    } else if idx == 1u32 {
+        [-64i32, -64i32, -64i32]
+    } else if idx == 2u32 || idx == 4u32 {
+        [-64i32, -512i32, -512i32]
+    } else {
+        [0i32, -512i32, -512i32]
+    }
+
+    let off0 = csc_offset(c[0], c[1], c[2], dc[0], dc[1], dc[2], 0i32)
+    let off1 = csc_offset(c[3], c[4], c[5], dc[0], dc[1], dc[2], 512i32)
+    let off2 = csc_offset(c[6], c[7], c[8], dc[0], dc[1], dc[2], 512i32)
+
+    i2c32_hiw(RK_GRF + GRF_CSC_CTRL, 0x0100u16, 0x0100u16)?
+    I2c32Bus.write32(RK_GRF + GRF_CSC_MATRIX + 0x00u32, pack_i16_pair(c[0], c[1]))?
+    I2c32Bus.write32(RK_GRF + GRF_CSC_MATRIX + 0x04u32, pack_i16_pair(c[2], c[3]))?
+    I2c32Bus.write32(RK_GRF + GRF_CSC_MATRIX + 0x08u32, pack_i16_pair(c[4], c[5]))?
+    I2c32Bus.write32(RK_GRF + GRF_CSC_MATRIX + 0x0cu32, pack_i16_pair(c[6], c[7]))?
+    I2c32Bus.write32(RK_GRF + GRF_CSC_MATRIX + 0x10u32, (c[8] & 0xffffi32).to_u32())?
+    I2c32Bus.write32(RK_GRF + GRF_CSC_MATRIX + 0x14u32, off0)?
+    I2c32Bus.write32(RK_GRF + GRF_CSC_MATRIX + 0x18u32, off1)?
+    I2c32Bus.write32(RK_GRF + GRF_CSC_MATRIX + 0x1cu32, off2)?
+    i2c32_hiw(RK_GRF + GRF_CSC_CTRL, 0x0800u16, 0x0800u16)?
+    i2c32_hiw(RK_GRF + GRF_SCALER_CON0, 0x0001u16, 0x0001u16)?
+}
+
+// --- RK628 HDMI-CEC hardware controller ------------------------------------
+
+@budget(max_heap_allocs: 0)
+pub fn rk628_cec_enable(on: bool, logical_addr: u8) needs { I2c32Bus } fails { I2cError } {
+    if !on {
+        I2c32Bus.write32(RK_HDMIRX + RX_AUD_CEC_IEN_CLR, RK_CEC_I_ALL)?
+        let dmi = I2c32Bus.read32(RK_HDMIRX + RX_DMI_DISABLE_IF)?
+        I2c32Bus.write32(RK_HDMIRX + RX_DMI_DISABLE_IF, dmi & ~DMI_CEC_ON)?
+        return
+    }
+    I2c32Bus.write32(RK_CRU + CRU_CLKSEL_CON12, rk628_frac_word(32768u32, 24000000u32))?
+    I2c32Bus.write32(RK_HDMIRX + RX_CEC_MASK, 0u32)?
+    I2c32Bus.write32(RK_HDMIRX + RX_CEC_TX_CNT, 0u32)?
+    I2c32Bus.write32(RK_HDMIRX + RX_AUD_CEC_IEN_CLR, RK_CEC_I_ALL)?
+    I2c32Bus.write32(RK_HDMIRX + RX_AUD_CEC_ICLR, RK_CEC_I_ALL)?
+    I2c32Bus.write32(RK_HDMIRX + RX_CEC_CTRL, 0u32)?
+    I2c32Bus.write32(RK_HDMIRX + RX_CEC_LOCK, 0u32)?
+    I2c32Bus.write32(RK_HDMIRX + RX_AUD_CEC_IEN_SET, RK_CEC_I_ALL & ~RK_CEC_I_ARB_LOST)?
+    let dmi = I2c32Bus.read32(RK_HDMIRX + RX_DMI_DISABLE_IF)?
+    I2c32Bus.write32(RK_HDMIRX + RX_DMI_DISABLE_IF, dmi | DMI_CEC_ON)?
+    let bits: u32 = if logical_addr < 15u8 { (1u32 << logical_addr.to_u32()) | (1u32 << 15u32) } else { 0u32 }
+    I2c32Bus.write32(RK_HDMIRX + RX_CEC_ADDR_L, bits & 0xffu32)?
+    I2c32Bus.write32(RK_HDMIRX + RX_CEC_ADDR_H, bits >> 8u32)?
+}
+
+@budget(max_heap_allocs: 0)
+pub fn rk628_cec_transmit(msg: [u8], free_bits: u8) -> bool needs { I2c32Bus } fails { I2cError } {
+    if msg.len < 1u64 || msg.len > 16u64 { return false }
+    let wait: u32 = if free_bits == 0u8 {
+        1u32
+    } else if free_bits <= 3u8 {
+        2u32
+    } else if free_bits <= 5u8 {
+        1u32
+    } else {
+        0u32
+    }
+    for i in 0u64..msg.len {
+        I2c32Bus.write32(RK_HDMIRX + RX_CEC_TX_DATA + (i * 4u64).to_u32(), msg[i].to_u32())?
+    }
+    I2c32Bus.write32(RK_HDMIRX + RX_CEC_TX_CNT, msg.len.to_u32())?
+    I2c32Bus.write32(RK_HDMIRX + RX_CEC_CTRL, (wait << 1u32) | 1u32)?
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn rk628_cec_poll(mut rx: [u8]) -> (u8, i32) needs { I2c32Bus } fails { I2cError } {
+    let is_bits: u32 = I2c32Bus.read32(RK_HDMIRX + RX_AUD_CEC_ISTS)? & RK_CEC_I_ALL
+    if is_bits == 0u32 { return (0u8, 0i32) }
+    I2c32Bus.write32(RK_HDMIRX + RX_AUD_CEC_ICLR, is_bits)?
+
+    let tx_res: i32 = if (is_bits & RK_CEC_I_NACK) != 0u32 {
+        2i32
+    } else if (is_bits & RK_CEC_I_ARB_LOST) != 0u32 {
+        3i32
+    } else if (is_bits & RK_CEC_I_ERROR) != 0u32 {
+        4i32
+    } else if (is_bits & RK_CEC_I_TX_DONE) != 0u32 {
+        1i32
+    } else {
+        0i32
+    }
+
+    let rx_len: u8 = 0u8
+    if (is_bits & RK_CEC_I_RX_EOM) != 0u32 {
+        let n: u64 = (I2c32Bus.read32(RK_HDMIRX + RX_CEC_RX_CNT)? & 0x1fu32).to_u64()
+        let lim: u64 = if n > 16u64 { 16u64 } else { n }
+        let cap: u64 = if lim > rx.len { rx.len } else { lim }
+        for i in 0u64..cap {
+            rx[i] = (I2c32Bus.read32(RK_HDMIRX + RX_CEC_RX_DATA + (i * 4u64).to_u32())? & 0xffu32).to_u8()
+        }
+        I2c32Bus.write32(RK_HDMIRX + RX_CEC_LOCK, 0u32)?
+        rx_len = cap.to_u8()
+    }
+    (rx_len, tx_res)
+}

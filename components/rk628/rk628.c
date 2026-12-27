@@ -48,7 +48,9 @@
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "kvm_blood.h"
 #include "kvm_bridge.h"
 #include "rk628_regs.h"
 #include "sdkconfig.h"
@@ -116,6 +118,89 @@ static esp_err_t raw_read(rk628_t *d, uint32_t addr, uint32_t *val)
     return err;
 }
 
+/* Serializes Blood I2c32Bus HAL callbacks across capture and CEC tasks. */
+static portMUX_TYPE s_rk_init_mux = portMUX_INITIALIZER_UNLOCKED;
+static StaticSemaphore_t s_rk_mu_buf;
+static SemaphoreHandle_t s_rk_mu;
+static rk628_t *s_active_rk;
+
+static void rk_lock(rk628_t *d)
+{
+    if (!s_rk_mu) {
+        portENTER_CRITICAL(&s_rk_init_mux);
+        if (!s_rk_mu) {
+            s_rk_mu = xSemaphoreCreateRecursiveMutexStatic(&s_rk_mu_buf);
+        }
+        portEXIT_CRITICAL(&s_rk_init_mux);
+    }
+    xSemaphoreTakeRecursive(s_rk_mu, portMAX_DELAY);
+    s_active_rk = d;
+}
+
+static void rk_unlock(void)
+{
+    s_active_rk = NULL;
+    if (s_rk_mu) {
+        xSemaphoreGiveRecursive(s_rk_mu);
+    }
+}
+
+bool kvm_blood_hal_i2c32_read(uint32_t reg, uint32_t *out_val, size_t len)
+{
+    if (!s_active_rk || !out_val || len < 1) {
+        return false;
+    }
+    uint32_t v = 0;
+    if (raw_read(s_active_rk, reg, &v) != ESP_OK) {
+        return false;
+    }
+    out_val[0] = v;
+    return true;
+}
+
+bool kvm_blood_hal_i2c32_write(uint32_t reg, uint32_t val)
+{
+    if (!s_active_rk) {
+        return false;
+    }
+    return raw_write(s_active_rk, reg, val) == ESP_OK;
+}
+
+void kvm_blood_hal_delay_us(uint32_t us)
+{
+    esp_rom_delay_us(us);
+}
+
+static void pack_mode(const rk_mode_t *m, uint32_t w[11])
+{
+    w[0] = m->hact;
+    w[1] = m->vact;
+    w[2] = m->htotal;
+    w[3] = m->vtotal;
+    w[4] = m->hs;
+    w[5] = m->hbp;
+    w[6] = m->hfp;
+    w[7] = m->vs;
+    w[8] = m->vbp;
+    w[9] = m->vfp;
+    w[10] = m->pclk;
+}
+
+static void unpack_mode(const uint32_t w[11], rk_mode_t *m)
+{
+    m->hact = (uint16_t)w[0];
+    m->vact = (uint16_t)w[1];
+    m->htotal = (uint16_t)w[2];
+    m->vtotal = (uint16_t)w[3];
+    m->hs = (uint16_t)w[4];
+    m->hbp = (uint16_t)w[5];
+    m->hfp = (uint16_t)w[6];
+    m->vs = (uint16_t)w[7];
+    m->vbp = (uint16_t)w[8];
+    m->vfp = (uint16_t)w[9];
+    m->pclk = w[10];
+}
+
 /* Sequences are long; the first failure is kept and the rest skipped, so each
  * step does not need its own check. The caller looks at d->err at the end. */
 static void wr(rk628_t *d, uint32_t addr, uint32_t val)
@@ -159,82 +244,37 @@ static void sleep_ms(int ms)
     vTaskDelay(pdMS_TO_TICKS(ms > 0 ? ms : 1));
 }
 
-/* ---- clocks -------------------------------------------------------------------- */
+/* ---- clocks (delegated to pure-Blood `blood/kvm_drivers/rk628.blood`) ----------- */
 
-/* A fractional divider word m << 16 | n with rate = parent * m / n, the closest
- * 16-bit pair (continued fractions). */
-static uint32_t frac_word(uint32_t rate, uint32_t parent)
-{
-    uint64_t p0 = 0, q0 = 1, p1 = 1, q1 = 0;
-    uint64_t a = rate, b = parent;
-    while (b) {
-        const uint64_t k = a / b;
-        const uint64_t p2 = k * p1 + p0, q2 = k * q1 + q0;
-        if (p2 > 0xffff || q2 > 0xffff) {
-            break;
-        }
-        p0 = p1;
-        q0 = q1;
-        p1 = p2;
-        q1 = q2;
-        const uint64_t t = a - k * b;
-        a = b;
-        b = t;
-    }
-    return (uint32_t)(p1 << 16 | q1);
-}
-
-/* The receiver's read clock (the source's pixel clock) and the VOP clock (the
- * output's), both from the CPLL, each followed by its reset. */
 static void set_pixel_clocks(rk628_t *d)
 {
-    reset_pulse(d, CRU_SOFTRST_CON02, RST2_DECODER);
-    hiw(d, RK_CRU + CRU_CLKSEL_CON02, 0x0300, 0x0000); /* both from the CPLL */
-    wr(d, RK_CRU + CRU_CLKSEL_CON14, frac_word(d->in.pclk, RK_CPLL_HZ));
-    reset_pulse(d, CRU_SOFTRST_CON00, RST0_CLK_RX);
-    wr(d, RK_CRU + CRU_CLKSEL_CON13, frac_word(d->out.pclk, RK_CPLL_HZ));
-    reset_pulse(d, CRU_SOFTRST_CON00, RST0_VOP);
+    if (d->err != ESP_OK) {
+        return;
+    }
+    rk_lock(d);
+    const bool ok = kvm_blood_rk628_set_pixel_clocks(d->in.pclk, d->out.pclk);
+    rk_unlock();
+    if (!ok) {
+        d->err = ESP_FAIL;
+    }
 }
 
-/* The APLL at @p hz: 24 MHz / refdiv * (fbdiv + frac / 2^24) / pd1 / pd2, with
- * the VCO kept at 600-1600 MHz. */
-static void set_apll(rk628_t *d, uint32_t hz)
-{
-    int pd1 = 7, pd2 = 7;
-    for (int a = 7; a >= 1; a--) {
-        for (int b = a; b >= 1; b--) {
-            const uint64_t vco = (uint64_t)hz * (uint64_t)(a * b);
-            if (vco >= 600000000ull && vco <= 1600000000ull) {
-                pd1 = a;
-                pd2 = b;
-                goto found;
-            }
-        }
-    }
-found:;
-    const uint64_t vco = (uint64_t)hz * (uint64_t)(pd1 * pd2);
-    const uint32_t fbdiv = (uint32_t)(vco / 24000000u);
-    const uint32_t frac = (uint32_t)(((vco % 24000000u) << 24) / 24000000u);
-    wr(d, RK_CRU + CRU_APLL_CON0, 0xffff0000u | (uint32_t)pd1 << 12 | (fbdiv & 0xfff));
-    wr(d, RK_CRU + CRU_APLL_CON1, 0xffff0000u | (frac ? 0 : 1u << 12) | (uint32_t)pd2 << 6 | 1u);
-    wr(d, RK_CRU + CRU_APLL_CON2, frac & 0xffffff);
-    for (int i = 0; i < 10 && d->err == ESP_OK; i++) {
-        if (rd(d, RK_CRU + CRU_APLL_CON1) & PLL_LOCK) {
-            return;
-        }
-        sleep_ms(1);
-    }
-    ESP_LOGW(TAG, "APLL did not lock at %" PRIu32 " Hz", hz);
-}
-
-/* The audio clock is 128 times the sample rate: the APLL at four times that,
- * divided by four. */
 static void set_audio_clock(rk628_t *d, uint32_t fs)
 {
-    const uint32_t mclk = fs * 128u;
-    hiw(d, RK_CRU + CRU_MODE_CON00, 0x0010, 0x0010);
-    set_apll(d, mclk * 4u);
-    hiw(d, RK_CRU + CRU_CLKSEL_CON05, 0xffc0, (uint16_t)(2u << 14 | (4u - 1u) << 6));
+    if (d->err != ESP_OK) {
+        return;
+    }
+    uint8_t locked = 0;
+    rk_lock(d);
+    const bool ok = kvm_blood_rk628_set_audio_clock(fs, &locked, 1);
+    rk_unlock();
+    if (!ok) {
+        d->err = ESP_FAIL;
+        return;
+    }
+    if (!locked) {
+        ESP_LOGW(TAG, "APLL did not lock at %" PRIu32 " Hz", fs * 512u);
+    }
 }
 
 /* ---- EDID and hotplug ------------------------------------------------------------ */
@@ -244,27 +284,21 @@ static void hpd(rk628_t *d, bool on)
     upd(d, RK_HDMIRX + RX_SETUP_CTRL, 1u, on ? 1u : 0u);
 }
 
-/*
- * Hotplug low, the EDID into the chip's RAM (one byte per 32-bit word, while
- * the RAM is switched to the host), back to the DDC, hotplug high again. The
- * Linux driver does not raise hotplug again on this chip generation after an
- * EDID write; a source then never reads the new EDID. Half a second low is
- * what a source reliably notices.
- */
 static void write_edid(rk628_t *d)
 {
     uint8_t e[KVM_BRIDGE_EDID_LEN];
     const char *what = NULL;
     kvm_bridge_edid_build(d->profile, &d->edid_id, e, &what);
     ESP_LOGI(TAG, "EDID profile: %s", what);
-    hpd(d, false);
-    upd(d, RK_GRF + GRF_SYSTEM_CON0, SYS0_ADAPTER_ADDR_MASK | SYS0_EDID_ON_APB, SYS0_EDID_ON_APB);
-    for (size_t i = 0; i < sizeof(e) && d->err == ESP_OK; i++) {
-        wr(d, RK_EDID + 4u * i, e[i]);
+    if (d->err != ESP_OK) {
+        return;
     }
-    upd(d, RK_GRF + GRF_SYSTEM_CON0, SYS0_ADAPTER_ADDR_MASK | SYS0_EDID_ON_APB, 0);
-    sleep_ms(500);
-    hpd(d, true);
+    rk_lock(d);
+    const bool ok = kvm_blood_rk628_write_edid(e, sizeof(e));
+    rk_unlock();
+    if (!ok) {
+        d->err = ESP_FAIL;
+    }
 }
 
 /* ---- the receiver --------------------------------------------------------------- */
@@ -374,27 +408,14 @@ static bool rx_locked(rk628_t *d)
     return (rd(d, RK_HDMIRX + RX_SCDC_REGS1) & 0xf00u) == 0xf00u;
 }
 
-/* The TMDS clock: cycles per 1000 cycles of the 49.5 MHz measure clock. The
- * counter jitters by a count or two, so the most common of a few reads. */
+/* The TMDS clock: cycles per 1000 cycles of the 49.5 MHz measure clock. */
 static uint32_t tmds_hz(rk628_t *d)
 {
     uint16_t v[9];
     for (int i = 0; i < 9; i++) {
         v[i] = (uint16_t)rd(d, RK_HDMIRX + RX_CKM_RESULT);
     }
-    uint16_t best = v[0];
-    int best_n = 0;
-    for (int i = 0; i < 9; i++) {
-        int n = 0;
-        for (int j = 0; j < 9; j++) {
-            n += v[j] == v[i];
-        }
-        if (n > best_n) {
-            best_n = n;
-            best = v[i];
-        }
-    }
-    return (uint32_t)best * 49500u;
+    return kvm_blood_rk628_tmds_mode_hz(v, 9);
 }
 
 /* One reading of the source's mode. False when it does not hold together. */
@@ -479,124 +500,44 @@ static bool stable_mode(rk628_t *d, rk_mode_t *out)
 
 /* ---- the output: scaler, colour, CSI, PHYs ---------------------------------------- */
 
-/* What leaves the chip for a given source: the same mode while two lanes carry
- * it, else CEA 1080p at the source's frame rate. */
 static bool choose_output(rk628_t *d)
 {
-    d->out = d->in;
-    if (d->in.pclk <= MAX_OUT_PCLK_HZ) {
-        return true;
-    }
-    rk_mode_t o = {.hact = 1920, .vact = 1080, .htotal = 2200, .vtotal = 1125,
-                 .hs = 44, .hbp = 148, .hfp = 88, .vs = 5, .vbp = 36, .vfp = 4};
-    o.pclk = (uint32_t)((uint64_t)d->in.pclk * o.vact * o.htotal / ((uint64_t)d->in.vact * d->in.htotal));
-    if (o.pclk > MAX_OUT_PCLK_HZ || d->in.hact < o.hact || d->in.vact < o.vact) {
+    uint32_t in_w[11], out_w[11] = {0};
+    pack_mode(&d->in, in_w);
+    if (!kvm_blood_rk628_choose_output(in_w, 11, out_w, 11)) {
         return false;
     }
-    d->out = o;
+    unpack_mode(out_w, &d->out);
     return true;
 }
 
-static uint32_t scale_factor(uint32_t in, uint32_t out, uint32_t *mode)
-{
-    if (in > out) {
-        *mode = 2;
-        return ((in - 1) / (out - 1) > 2) ? ((in - 1) << 14) / (out - 1) : ((in - 2) << 14) / (out - 1);
-    }
-    if (in < out) {
-        *mode = 1;
-        return ((in - 1) << 16) / (out - 1);
-    }
-    *mode = 0;
-    return 0;
-}
-
-/*
- * The scaler times the output the CSI transmitter sends, so it runs even 1:1.
- * Where the output frame starts inside the input frame is worked out in
- * picoseconds, as the Linux driver does.
- */
 static void program_scaler(rk628_t *d)
 {
-    const rk_mode_t *i = &d->in, *o = &d->out;
-    uint32_t hmode, vmode;
-    const uint32_t hf = scale_factor(i->hact, o->hact, &hmode);
-    const uint32_t vf = scale_factor(i->vact, o->vact, &vmode);
-
-    const uint64_t p_in = 1000000000000ull / i->pclk, p_out = 1000000000000ull / o->pclk;
-    const uint64_t bp_in = (uint64_t)(i->vbp + i->vs) * i->htotal + i->hs + i->hbp;
-    const uint64_t bp_out = (uint64_t)(o->vbp + o->vs) * o->htotal + o->hs + o->hbp;
-    const uint64_t t_in = bp_in * p_in, t_out = bp_out * p_out;
-    const uint64_t frame = (uint64_t)i->vtotal * i->htotal * p_in;
-    const uint64_t delta = ((i->vact / o->vact) <= 2 ? 5u : 12u) * (uint64_t)i->htotal * p_in;
-    const uint64_t t = (t_in + delta > t_out) ? t_in + delta - t_out : frame - (t_out - (t_in + delta));
-    const uint64_t n = t / p_in;
-    const uint32_t hst = (uint32_t)(n % i->htotal);
-    uint32_t vst = (uint32_t)(n / i->htotal);
-    if (vst > i->vfp) {
-        vst = i->vfp;
+    if (d->err != ESP_OK) {
+        return;
     }
-
-    const uint32_t hact_st = o->hs + o->hbp, hact_end = hact_st + o->hact;
-    const uint32_t vact_st = o->vs + o->vbp, vact_end = vact_st + o->vact;
-    upd(d, RK_GRF + GRF_RGB_DEC_CON0, 0x1fffu << 16, (uint32_t)i->hact << 16);
-    hiw(d, RK_GRF + GRF_SCALER_CON0, 0x01ff, (uint16_t)(vmode << 3 | hmode << 1 | 1u));
-    wr(d, RK_GRF + GRF_SCALER_CON1, vf << 16 | (hf & 0xffffu));
-    wr(d, RK_GRF + GRF_SCALER_CON2, vst << 16 | hst);
-    wr(d, RK_GRF + GRF_SCALER_CON3, (uint32_t)o->hs << 16 | o->htotal);
-    wr(d, RK_GRF + GRF_SCALER_CON4, hact_st << 16 | hact_end);
-    wr(d, RK_GRF + GRF_SCALER_CON5, (uint32_t)o->vs << 16 | o->vtotal);
-    wr(d, RK_GRF + GRF_SCALER_CON6, vact_st << 16 | vact_end);
-    wr(d, RK_GRF + GRF_SCALER_CON7, hact_st << 16 | hact_end);
-    wr(d, RK_GRF + GRF_SCALER_CON8, vact_st << 16 | vact_end);
+    uint32_t in_w[11], out_w[11];
+    pack_mode(&d->in, in_w);
+    pack_mode(&d->out, out_w);
+    rk_lock(d);
+    const bool ok = kvm_blood_rk628_program_scaler(in_w, 11, out_w, 11);
+    rk_unlock();
+    if (!ok) {
+        d->err = ESP_FAIL;
+    }
 }
 
-/*
- * Whatever the source sends, to BT.709 full-range YCbCr. A 3x3 matrix in
- * 10-bit fixed point (1024 = 1.0) and an offset per row, on 10-bit codes.
- */
 static void program_csc(rk628_t *d, uint32_t avi)
 {
-    typedef struct {
-        int16_t c[9];
-        int16_t in_dc[3];
-    } csc_t;
-    static const csc_t rgb_full = {{218, 732, 74, -117, -395, 512, 512, -465, -47}, {0, 0, 0}};
-    static const csc_t rgb_limited = {{254, 855, 86, -137, -461, 598, 598, -543, -55}, {-64, -64, -64}};
-    static const csc_t yuv709_limited = {{1196, 0, 0, 0, 1169, 0, 0, 0, 1169}, {-64, -512, -512}};
-    static const csc_t yuv709_full = {{1024, 0, 0, 0, 1024, 0, 0, 0, 1024}, {0, -512, -512}};
-    static const csc_t yuv601_limited = {{1196, -138, -249, 0, 1191, 134, 0, 88, 1199}, {-64, -512, -512}};
-    static const csc_t yuv601_full = {{1024, -121, -218, 0, 1043, 117, 0, 77, 1050}, {0, -512, -512}};
-    static const int16_t out_dc[3] = {0, 512, 512};
-
-    const uint32_t q = (avi >> 18) & 3u, vic = (avi >> 24) & 0x7fu, c = (avi >> 14) & 3u, ec = (avi >> 20) & 7u;
-    const csc_t *m;
-    if (d->avi_y == 0 || d->dvi) {
-        /* RGB: limited for a CEA mode unless the source says otherwise. */
-        const bool limited = q == 1 || (q == 0 && vic != 0 && !d->dvi);
-        m = limited ? &rgb_limited : &rgb_full;
-    } else {
-        const bool full = q == 2;
-        const bool is601 = c == 1 || (c == 3 && (ec == 0 || ec == 2)); /* xvYCC601, sYCC601 */
-        m = is601 ? (full ? &yuv601_full : &yuv601_limited) : (full ? &yuv709_full : &yuv709_limited);
+    if (d->err != ESP_OK) {
+        return;
     }
-    int32_t off[3];
-    for (int r = 0; r < 3; r++) {
-        int32_t s = m->c[3 * r] * m->in_dc[0] + m->c[3 * r + 1] * m->in_dc[1] + m->c[3 * r + 2] * m->in_dc[2] +
-                    out_dc[r] * 1024;
-        off[r] = s >= 0 ? (s + 512) / 1024 : -((-s + 512) / 1024);
+    rk_lock(d);
+    const bool ok = kvm_blood_rk628_program_csc(avi, d->avi_y, d->dvi);
+    rk_unlock();
+    if (!ok) {
+        d->err = ESP_FAIL;
     }
-    hiw(d, RK_GRF + GRF_CSC_CTRL, 0x0100, 0x0100);
-    wr(d, RK_GRF + GRF_CSC_MATRIX + 0x00, (uint32_t)(uint16_t)m->c[1] << 16 | (uint16_t)m->c[0]);
-    wr(d, RK_GRF + GRF_CSC_MATRIX + 0x04, (uint32_t)(uint16_t)m->c[3] << 16 | (uint16_t)m->c[2]);
-    wr(d, RK_GRF + GRF_CSC_MATRIX + 0x08, (uint32_t)(uint16_t)m->c[5] << 16 | (uint16_t)m->c[4]);
-    wr(d, RK_GRF + GRF_CSC_MATRIX + 0x0c, (uint32_t)(uint16_t)m->c[7] << 16 | (uint16_t)m->c[6]);
-    wr(d, RK_GRF + GRF_CSC_MATRIX + 0x10, (uint16_t)m->c[8]);
-    wr(d, RK_GRF + GRF_CSC_MATRIX + 0x14, (uint32_t)off[0]);
-    wr(d, RK_GRF + GRF_CSC_MATRIX + 0x18, (uint32_t)off[1]);
-    wr(d, RK_GRF + GRF_CSC_MATRIX + 0x1c, (uint32_t)off[2]);
-    hiw(d, RK_GRF + GRF_CSC_CTRL, 0x0800, 0x0800);
-    hiw(d, RK_GRF + GRF_SCALER_CON0, 0x0001, 0x0001);
 }
 
 /* One D-PHY test register: the code on a falling test clock with enable high,
@@ -826,20 +767,12 @@ static bool try_signal(rk628_t *d)
 /* The audio sample rate from the clock-regeneration numbers: TMDS * N / CTS / 128. */
 static uint32_t audio_fs(rk628_t *d)
 {
-    static const uint32_t valid[] = {32000, 44100, 48000, 88200, 96000, 176400, 192000};
-    const uint64_t tmds = tmds_hz(d);
+    const uint32_t tmds = tmds_hz(d);
     const uint32_t n = rd(d, RK_HDMIRX + RX_PDEC_ACR_N), cts = rd(d, RK_HDMIRX + RX_PDEC_ACR_CTS);
-    if (!n || !cts || d->err != ESP_OK) {
+    if (d->err != ESP_OK) {
         return 0;
     }
-    uint32_t fs = (uint32_t)(tmds * n / cts / 128u);
-    fs = (fs + 50u) / 100u * 100u;
-    for (size_t i = 0; i < sizeof(valid) / sizeof(valid[0]); i++) {
-        if (fs == valid[i]) {
-            return fs;
-        }
-    }
-    return 0;
+    return kvm_blood_rk628_audio_fs_from_acr(tmds, n, cts);
 }
 
 static void audio_follow(rk628_t *d)
@@ -858,49 +791,14 @@ static void audio_follow(rk628_t *d)
     }
 }
 
-/* ---- CEC ----------------------------------------------------------------------- */
+/* ---- CEC (delegated to pure-Blood `blood/kvm_drivers/rk628.blood`) -------------- */
 
-/*
- * The receiver's own CEC controller, on GPIO1_B3 (the pin mux in
- * op_init_streaming). Whether a board wires the HDMI socket's CEC pin there is
- * up to the board: the Waveshare overlay for Linux leaves CEC off.
- *
- * These are called from the CEC task while the capture side drives the chip,
- * so they use raw reads and writes and leave d->err to the capture side.
- */
-static esp_err_t cec_write_addr(rk628_t *d)
-{
-    const uint32_t bits = d->cec_la < 15 ? (1u << d->cec_la | 1u << 15) : 0;
-    esp_err_t err = raw_write(d, RK_HDMIRX + RX_CEC_ADDR_L, bits & 0xffu);
-    return err == ESP_OK ? raw_write(d, RK_HDMIRX + RX_CEC_ADDR_H, bits >> 8) : err;
-}
-
-/* Clock, buffers, interrupts and address, in the order the Linux driver uses
- * after each bring-up of the receiver, which resets the block. */
 static esp_err_t cec_setup(rk628_t *d)
 {
-    const uint32_t seq[][2] = {
-        {RK_CRU + CRU_CLKSEL_CON12, frac_word(32768u, 24000000u)},
-        {RK_HDMIRX + RX_CEC_MASK, 0},
-        {RK_HDMIRX + RX_CEC_TX_CNT, 0},
-        {RK_HDMIRX + RX_AUD_CEC_IEN_CLR, CEC_I_ALL},
-        {RK_HDMIRX + RX_AUD_CEC_ICLR, CEC_I_ALL},
-        {RK_HDMIRX + RX_CEC_CTRL, 0},
-        {RK_HDMIRX + RX_CEC_LOCK, 0},
-        {RK_HDMIRX + RX_AUD_CEC_IEN_SET, CEC_I_ALL & ~CEC_I_ARB_LOST},
-    };
-    esp_err_t err = ESP_OK;
-    for (size_t i = 0; i < sizeof(seq) / sizeof(seq[0]) && err == ESP_OK; i++) {
-        err = raw_write(d, seq[i][0], seq[i][1]);
-    }
-    uint32_t dmi = 0;
-    if (err == ESP_OK) {
-        err = raw_read(d, RK_HDMIRX + RX_DMI_DISABLE_IF, &dmi);
-    }
-    if (err == ESP_OK) {
-        err = raw_write(d, RK_HDMIRX + RX_DMI_DISABLE_IF, dmi | DMI_CEC_ON);
-    }
-    return err == ESP_OK ? cec_write_addr(d) : err;
+    rk_lock(d);
+    const bool ok = kvm_blood_rk628_cec_enable(true, d->cec_la);
+    rk_unlock();
+    return ok ? ESP_OK : ESP_FAIL;
 }
 
 /* After a receiver reset: CEC back as it was, if it is on. */
@@ -916,15 +814,10 @@ static esp_err_t op_cec_enable(void *dev, bool on, uint8_t logical_addr)
     rk628_t *d = dev;
     d->cec_la = logical_addr;
     d->cec_on = on;
-    if (on) {
-        return cec_setup(d);
-    }
-    uint32_t dmi = 0;
-    esp_err_t err = raw_write(d, RK_HDMIRX + RX_AUD_CEC_IEN_CLR, CEC_I_ALL);
-    if (err == ESP_OK) {
-        err = raw_read(d, RK_HDMIRX + RX_DMI_DISABLE_IF, &dmi);
-    }
-    return err == ESP_OK ? raw_write(d, RK_HDMIRX + RX_DMI_DISABLE_IF, dmi & ~DMI_CEC_ON) : err;
+    rk_lock(d);
+    const bool ok = kvm_blood_rk628_cec_enable(on, logical_addr);
+    rk_unlock();
+    return ok ? ESP_OK : ESP_FAIL;
 }
 
 static esp_err_t op_cec_transmit(void *dev, const kvm_bridge_cec_frame_t *f, uint8_t free_bits)
@@ -933,17 +826,10 @@ static esp_err_t op_cec_transmit(void *dev, const kvm_bridge_cec_frame_t *f, uin
     if (!d->cec_on || f->len < 1 || f->len > 16) {
         return ESP_ERR_INVALID_ARG;
     }
-    /* The wait before sending, in bit periods: 3 to follow our own frame, 5 as
-     * a new initiator (the default), 7 to retry. */
-    const uint32_t wait = free_bits == 0 ? 1u : free_bits <= 3 ? 2u : free_bits <= 5 ? 1u : 0u;
-    esp_err_t err = ESP_OK;
-    for (int i = 0; i < f->len && err == ESP_OK; i++) {
-        err = raw_write(d, RK_HDMIRX + RX_CEC_TX_DATA + 4u * (uint32_t)i, f->data[i]);
-    }
-    if (err == ESP_OK) {
-        err = raw_write(d, RK_HDMIRX + RX_CEC_TX_CNT, f->len);
-    }
-    return err == ESP_OK ? raw_write(d, RK_HDMIRX + RX_CEC_CTRL, wait << 1 | 1u) : err;
+    rk_lock(d);
+    const bool ok = kvm_blood_rk628_cec_transmit(f->data, f->len, free_bits);
+    rk_unlock();
+    return ok ? ESP_OK : ESP_FAIL;
 }
 
 static esp_err_t op_cec_poll(void *dev, kvm_bridge_cec_frame_t *rx, bool *got_rx, kvm_bridge_cec_tx_t *tx)
@@ -954,40 +840,18 @@ static esp_err_t op_cec_poll(void *dev, kvm_bridge_cec_frame_t *rx, bool *got_rx
     if (!d->cec_on) {
         return ESP_ERR_INVALID_STATE;
     }
-    uint32_t is = 0;
-    ESP_RETURN_ON_ERROR(raw_read(d, RK_HDMIRX + RX_AUD_CEC_ISTS, &is), TAG, "CEC status");
-    is &= CEC_I_ALL;
-    if (!is) {
-        return ESP_OK;
+    int32_t len_tx[2] = {0, 0};
+    rk_lock(d);
+    const bool ok = kvm_blood_rk628_cec_poll(rx->data, sizeof(rx->data), len_tx, 2);
+    rk_unlock();
+    if (!ok) {
+        return ESP_FAIL;
     }
-    ESP_RETURN_ON_ERROR(raw_write(d, RK_HDMIRX + RX_AUD_CEC_ICLR, is), TAG, "CEC clear");
-    if (is & CEC_I_NACK) {
-        *tx = KVM_BRIDGE_CEC_TX_NACK;
-    } else if (is & CEC_I_ARB_LOST) {
-        *tx = KVM_BRIDGE_CEC_TX_ARB_LOST;
-    } else if (is & CEC_I_ERROR) {
-        *tx = KVM_BRIDGE_CEC_TX_ERROR;
-    } else if (is & CEC_I_TX_DONE) {
-        *tx = KVM_BRIDGE_CEC_TX_OK;
+    if (len_tx[0] > 0) {
+        rx->len = (uint8_t)len_tx[0];
+        *got_rx = true;
     }
-    if (is & CEC_I_RX_EOM) {
-        uint32_t n = 0;
-        esp_err_t err = raw_read(d, RK_HDMIRX + RX_CEC_RX_CNT, &n);
-        n &= 0x1fu;
-        if (n > 16) {
-            n = 16;
-        }
-        for (uint32_t i = 0; i < n && err == ESP_OK; i++) {
-            uint32_t v = 0;
-            err = raw_read(d, RK_HDMIRX + RX_CEC_RX_DATA + 4u * i, &v);
-            rx->data[i] = (uint8_t)v;
-        }
-        (void)raw_write(d, RK_HDMIRX + RX_CEC_LOCK, 0);
-        if (err == ESP_OK && n > 0) {
-            rx->len = (uint8_t)n;
-            *got_rx = true;
-        }
-    }
+    *tx = (kvm_bridge_cec_tx_t)len_tx[1];
     return ESP_OK;
 }
 
@@ -1211,8 +1075,9 @@ static esp_err_t rk628_detect(i2c_master_bus_handle_t bus, kvm_bridge_t *out)
      * version register says RK628F/H is taken. */
     uint32_t id = 0;
     err = raw_read(d, RK_GRF + GRF_SOC_VERSION, &id);
-    if (err != ESP_OK || id != RK628FH_ID) {
-        if (err == ESP_OK && id == RK628D_ID) {
+    const int32_t kind = (err == ESP_OK) ? kvm_blood_rk628_id_kind(id) : 0;
+    if (kind != 2) {
+        if (kind == 1) {
             ESP_LOGW(TAG, "RK628D found: only the F/H generation is supported (its receiver PHY differs)");
         }
         (void)i2c_master_bus_rm_device(d->i2c);

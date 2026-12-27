@@ -183,3 +183,97 @@ pub fn hid_usage_from_dom_code(code: [u8]) -> u8 {
 
     0u8
 }
+
+/// Map a US-ASCII character byte into `(hid_usage, needs_shift)`.
+/// Returns `(0, false)` for characters the US keyboard layout cannot type.
+/// Matches `rb_ascii_usage` in `components/kvm_runbook/runbook_script.c`.
+@budget(max_heap_allocs: 0)
+pub fn hid_usage_from_ascii(c: u8) -> (u8, bool) {
+    if c >= 97u8 && c <= 122u8 { return (0x04u8 + (c - 97u8), false) } // 'a'..'z'
+    if c >= 65u8 && c <= 90u8 { return (0x04u8 + (c - 65u8), true) }   // 'A'..'Z'
+    if c >= 49u8 && c <= 57u8 { return (0x1eu8 + (c - 49u8), false) }  // '1'..'9'
+    if c == 48u8 { return (0x27u8, false) } // '0'
+    if c == 32u8 { return (0x2cu8, false) } // ' '
+    if c == 10u8 { return (0x28u8, false) } // '\n'
+    if c == 9u8 { return (0x2bu8, false) }  // '\t'
+    if c == 45u8 { return (0x2du8, false) } // '-'
+    if c == 61u8 { return (0x2eu8, false) } // '='
+    if c == 91u8 { return (0x2fu8, false) } // '['
+    if c == 93u8 { return (0x30u8, false) } // ']'
+    if c == 92u8 { return (0x31u8, false) } // '\\'
+    if c == 59u8 { return (0x33u8, false) } // ';'
+    if c == 39u8 { return (0x34u8, false) } // '\''
+    if c == 96u8 { return (0x35u8, false) } // '`'
+    if c == 44u8 { return (0x36u8, false) } // ','
+    if c == 46u8 { return (0x37u8, false) } // '.'
+    if c == 47u8 { return (0x38u8, false) } // '/'
+    // Shifted US punctuation & top-row symbols
+    if c == 95u8 { return (0x2du8, true) }  // '_'
+    if c == 43u8 { return (0x2eu8, true) }  // '+'
+    if c == 123u8 { return (0x2fu8, true) } // '{'
+    if c == 125u8 { return (0x30u8, true) } // '}'
+    if c == 124u8 { return (0x31u8, true) } // '|'
+    if c == 58u8 { return (0x33u8, true) }  // ':'
+    if c == 34u8 { return (0x34u8, true) }  // '"'
+    if c == 126u8 { return (0x35u8, true) } // '~'
+    if c == 60u8 { return (0x36u8, true) }  // '<'
+    if c == 62u8 { return (0x37u8, true) }  // '>'
+    if c == 63u8 { return (0x38u8, true) }  // '?'
+    if c == 33u8 { return (0x1eu8, true) }  // '!'
+    if c == 64u8 { return (0x1fu8, true) }  // '@'
+    if c == 35u8 { return (0x20u8, true) }  // '#'
+    if c == 36u8 { return (0x21u8, true) }  // '$'
+    if c == 37u8 { return (0x22u8, true) }  // '%'
+    if c == 94u8 { return (0x23u8, true) }  // '^'
+    if c == 38u8 { return (0x24u8, true) }  // '&'
+    if c == 42u8 { return (0x25u8, true) }  // '*'
+    if c == 40u8 { return (0x26u8, true) }  // '('
+    if c == 41u8 { return (0x27u8, true) }  // ')'
+    (0u8, false)
+}
+
+@derive(Copy, Eq)
+pub struct JigglerState {
+    pub seen_us: i64,
+    pub next_us: i64,
+    pub nudge: bool,
+}
+
+@derive(Copy, Eq)
+pub struct JigglerInput {
+    pub every_s: i32,
+    pub ready: bool,
+    pub suspended: bool,
+    pub now_us: i64,
+    pub last_input_us: i64,
+}
+
+/// Pure mouse-jiggler step matching `components/kvm_hid/jiggler.c`.
+/// Never fights real operator input and never wakes a suspended target.
+@budget(max_heap_allocs: 0)
+pub fn jiggler_step(inp: JigglerInput, cur: JigglerState) -> JigglerState {
+    if inp.every_s <= 0i32 {
+        return JigglerState { seen_us: cur.seen_us, next_us: 0i64, nudge: false }
+    }
+    if !inp.ready {
+        return JigglerState { seen_us: cur.seen_us, next_us: cur.next_us, nudge: false }
+    }
+    let every_us: i64 = inp.every_s.to_i64() * 1000000i64
+    if inp.last_input_us != cur.seen_us {
+        return JigglerState {
+            seen_us: inp.last_input_us,
+            next_us: inp.last_input_us + every_us,
+            nudge: false,
+        }
+    }
+    if cur.next_us == 0i64 {
+        return JigglerState { seen_us: cur.seen_us, next_us: inp.now_us + every_us, nudge: false }
+    }
+    if inp.now_us < cur.next_us {
+        return JigglerState { seen_us: cur.seen_us, next_us: cur.next_us, nudge: false }
+    }
+    if inp.suspended {
+        return JigglerState { seen_us: cur.seen_us, next_us: inp.now_us + every_us, nudge: false }
+    }
+    JigglerState { seen_us: cur.seen_us, next_us: inp.now_us + every_us, nudge: true }
+}

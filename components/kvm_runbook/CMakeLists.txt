@@ -7,6 +7,7 @@ idf_component_register(
         espressif__cjson
         esp_timer
         kvm_config
+        kvm_blood
         kvm_hid
         kvm_screentext
         kvm_record

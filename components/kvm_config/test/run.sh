@@ -44,10 +44,20 @@ cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" \
    -lpthread -lm -o "$out/test_tc358743_ffi"
 "$out/test_tc358743_ffi"
 
+cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" \
+   "$here/test_rk628_ffi.c" "$rt_c" "$out/blood/libkvm_blood.a" \
+   -lpthread -lm -o "$out/test_rk628_ffi"
+"$out/test_rk628_ffi"
+
 cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_atx/include" \
    "$here/../../kvm_atx/test/test_kvmsw_expand.c" "$here/../../kvm_atx/kvmsw_expand.c" \
    "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_kvmsw_expand"
 "$out/test_kvmsw_expand"
+
+cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_hid/include" \
+   "$here/../../kvm_hid/test/test_mmc.c" "$here/../../kvm_hid/mmc.c" \
+   "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_mmc"
+"$out/test_mmc"
 
 # Set means meant: a job that names a cJSON must not skip these quietly, nor
 # compile any other cJSON than the one the firmware ships.

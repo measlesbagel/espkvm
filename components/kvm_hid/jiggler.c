@@ -24,6 +24,7 @@
 
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "kvm_blood.h"
 #include "kvm_settings.h"
 
 static const char *TAG = "jiggler";
@@ -55,68 +56,19 @@ uint32_t usb_hid_jiggler_nudges(void)
 static void tick(void *arg)
 {
     (void)arg;
-
     const int32_t every_s = kvm_setting_int("jiggle_s");
-    if (every_s <= 0) {
-        s_next_us = 0; /* switched off: start the wait afresh when it comes back */
+    const uint8_t flags = (usb_hid_ready() ? 1u : 0u) | (usb_hid_target_suspended() ? 2u : 0u);
+    int64_t st[2] = {s_seen, s_next_us};
+    const bool nudge = kvm_blood_jiggler_step(every_s, flags, esp_timer_get_time(),
+                                              usb_hid_last_input_us(), st, 2);
+    s_seen = st[0];
+    s_next_us = st[1];
+    if (!nudge) {
         return;
     }
-    if (!usb_hid_ready()) {
-        return; /* nothing attached to nudge */
-    }
-
-    const int64_t now = esp_timer_get_time();
-    const int64_t every_us = (int64_t)every_s * 1000000;
-
-    /*
-     * Stand aside while the operator is using it.
-     *
-     * Our own nudge lands in the same timestamp, so it cannot be told from real
-     * input by the clock alone - hence remembering the value we left. Anything
-     * later than that is somebody real, and the wait starts again from them:
-     * a target being used is awake already, which is the whole point.
-     */
-    const int64_t last = usb_hid_last_input_us();
-    if (last != s_seen) {
-        /*
-         * Somebody real used it, so the wait starts again from them - a target
-         * being used is awake already. Remember the value, or every later tick
-         * would read the same input as new and the nudge would never come:
-         * clearing this instead of recording it is exactly that bug, and it
-         * left the jiggler silent for good after the operator's first move.
-         */
-        s_seen = last;
-        s_next_us = last + every_us;
-        return;
-    }
-    if (s_next_us == 0) {
-        s_next_us = now + every_us;
-        return;
-    }
-    if (now < s_next_us) {
-        return;
-    }
-
-    /*
-     * Not at a sleeping target. Input now wakes one, and a jiggler is for
-     * keeping a machine awake through a session, not for overruling somebody
-     * who put it to sleep on purpose. Wait for it to come back instead.
-     */
-    if (usb_hid_target_suspended()) {
-        s_next_us = now + every_us;
-        return;
-    }
-
-    /*
-     * Two reports, not one folded into nothing. The queue coalesces motion, and
-     * these two cancel: sent the ordinary way the target received a report with
-     * dx=0, which its input layer drops, so the jiggler counted 1245 nudges
-     * while the screen it was meant to keep awake went dark anyway.
-     */
     usb_hid_mouse_nudge(1, 0);
     usb_hid_mouse_nudge(-1, 0);
     s_seen = usb_hid_last_input_us();
-    s_next_us = now + every_us;
     s_nudges++;
 }
 

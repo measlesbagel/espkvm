@@ -140,6 +140,24 @@ test "hid 6KRO state machine, DOM code lookup, and abs coordinate scaling" {
     assert abs_coord_from_px(960i32, 1920i32) == 16384u16
     assert abs_coord_from_px(1920i32, 1920i32) == 32767u16
     assert abs_coord_from_px(2500i32, 1920i32) == 32767u16
+
+    // US-ASCII -> HID usage + shift
+    let (u_a, s_a) = hid_usage_from_ascii(97u8)
+    let (u_A, s_A) = hid_usage_from_ascii(65u8)
+    assert u_a == 0x04u8 && !s_a && u_A == 0x04u8 && s_A
+    let (u_bang, s_bang) = hid_usage_from_ascii(33u8)
+    assert u_bang == 0x1eu8 && s_bang
+    let (u_cr, _) = hid_usage_from_ascii(13u8)
+    assert u_cr == 0u8
+
+    // Mouse jiggler state machine
+    let j0 = JigglerState { seen_us: 0i64, next_us: 0i64, nudge: false }
+    let j1 = jiggler_step(JigglerInput { every_s: 60i32, ready: true, suspended: false, now_us: 10_000_000i64, last_input_us: 0i64 }, j0)
+    assert !j1.nudge && j1.next_us == 70_000_000i64
+    let j2 = jiggler_step(JigglerInput { every_s: 60i32, ready: true, suspended: false, now_us: 70_000_000i64, last_input_us: 0i64 }, j1)
+    assert j2.nudge && j2.next_us == 130_000_000i64
+    let j_susp = jiggler_step(JigglerInput { every_s: 60i32, ready: true, suspended: true, now_us: 140_000_000i64, last_input_us: 0i64 }, j2)
+    assert !j_susp.nudge
 }
 
 test "mouse abs and rel frames round-trip for arbitrary payloads" (seed: u64, mut random: std.Tape) {

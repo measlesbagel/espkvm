@@ -2643,6 +2643,8 @@ esp_err_t usb_hid_init(void)
     }
 
     tinyusb_config_t tusb_cfg = TINYUSB_DEFAULT_CONFIG(tinyusb_on_event);
+    /* 8 KiB gives Blood SCSI MMC-6 callbacks clean stack headroom in TinyUSB task. */
+    tusb_cfg.task.size = 8192;
     s_rhport = (uint8_t)tusb_cfg.port;
     if (with_cdc || with_audio || with_net) {
         /* All three come as an interface association. */

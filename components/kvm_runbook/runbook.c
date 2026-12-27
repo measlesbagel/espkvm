@@ -34,7 +34,7 @@
 
 static const char *TAG = "runbook";
 
-#define TASK_STACK 6144
+#define TASK_STACK 8192
 #define TASK_PRIO 5
 /* A chord is held this long and released for as long, the same as the console. */
 #define CHORD_MS 40
