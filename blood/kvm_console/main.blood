@@ -346,4 +346,10 @@ pub fn kvm_ui_auth_rc_normalize(src: [u8], mut out: [u8]) -> bool {
     kvm_core.auth_rc_normalize(src, mut out)
 }
 
+@export("kvm_ui_hostname_ok")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_hostname_ok(h: [u8]) -> bool {
+    kvm_core.cfg_hostname_ok(h)
+}
+
 pub fn main() -> () {}

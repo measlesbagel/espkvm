@@ -186,6 +186,8 @@ assert((e.kvm_ui_pin_bus_role(vbuf, writeStr('rtc_sda', vbuf)) & 0xff) === 2, 'p
 assert(e.kvm_ui_storage_image_name_ok(vbuf, writeStr('debian.iso', vbuf)) === 1, 'storage img ok');
 assert(e.kvm_ui_storage_image_name_ok(vbuf, writeStr('../bad.iso', vbuf)) === 0, 'storage img trav rejected');
 assert(e.kvm_ui_auth_rc_normalize(vbuf, writeStr('ab23-cd45', vbuf), vfields, 9) === 1, 'rc normalize ok');
+assert(e.kvm_ui_hostname_ok(vbuf, writeStr('albipes-kvm', vbuf)) === 1, 'hostname ok');
+assert(e.kvm_ui_hostname_ok(vbuf, writeStr('-bad.host', vbuf)) === 0, 'hostname bad');
 
 const gpiosPtr = e.blood_alloc(16, 4) >>> 0;
 const flagsPtr = e.blood_alloc(8, 1) >>> 0;

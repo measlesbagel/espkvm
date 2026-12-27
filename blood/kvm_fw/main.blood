@@ -2612,4 +2612,30 @@ pub fn http_json_error_escape(src: [u8], mut dst: [u8]) -> u32 {
     kvm_core.http_json_error_escape(src, mut dst)
 }
 
+// --- SDMMC clock ladder & display panel geometry table ---------------------
+
+@export("kvm_blood_sd_step_below")
+@budget(max_heap_allocs: 0)
+pub fn sd_step_below(khz: u32) -> u32 {
+    kvm_drivers.sd_step_below(khz)
+}
+
+@export("kvm_blood_sd_step_above")
+@budget(max_heap_allocs: 0)
+pub fn sd_step_above(khz: u32, start_khz: u32) -> u32 {
+    kvm_drivers.sd_step_above(khz, start_khz)
+}
+
+@export("kvm_blood_sd_start_khz")
+@budget(max_heap_allocs: 0)
+pub fn sd_start_khz(choice: i32, board_max_khz: u32) -> u32 {
+    kvm_drivers.sd_start_khz(choice, board_max_khz)
+}
+
+@export("kvm_blood_panel_spec")
+@budget(max_heap_allocs: 0)
+pub fn panel_spec(idx_in: i32, mut out: [u16]) {
+    kvm_drivers.panel_spec(idx_in, mut out)
+}
+
 pub fn main() {}

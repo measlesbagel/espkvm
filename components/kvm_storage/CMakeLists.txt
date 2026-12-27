@@ -6,6 +6,7 @@ idf_component_register(
     PRIV_REQUIRES
         kvm_board
         kvm_config
+        kvm_blood
         esp_driver_sdmmc
         fatfs
         esp_driver_gpio

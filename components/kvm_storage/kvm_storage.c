@@ -33,6 +33,7 @@
 #include "kvm_board.h"
 #include "kvm_caps.h"
 #include "kvm_settings.h"
+#include "kvm_blood.h"
 
 #define TAG "storage"
 
@@ -66,8 +67,6 @@ static sdmmc_card_t *s_card;
  * before the next try, so a card that really cannot go faster costs one failed
  * transfer every few minutes, and a one-off glitch costs half a minute.
  */
-static const uint32_t k_sd_steps_khz[] = {40000, 20000, 10000, 4000, 2000};
-#define SD_N_STEPS (sizeof(k_sd_steps_khz) / sizeof(k_sd_steps_khz[0]))
 #define SD_FLOOR_KHZ 2000u
 #define SD_PROBE_FIRST_S 30
 #define SD_PROBE_MAX_S 600
@@ -99,32 +98,18 @@ static void sd_driver_logs(esp_log_level_t level);
 
 static uint32_t sd_step_below(uint32_t khz)
 {
-    for (size_t i = 0; i < SD_N_STEPS; i++) {
-        if (k_sd_steps_khz[i] < khz) {
-            return k_sd_steps_khz[i];
-        }
-    }
-    return SD_FLOOR_KHZ;
+    return kvm_blood_sd_step_below(khz);
 }
 
 static uint32_t sd_step_above(uint32_t khz)
 {
-    for (size_t i = SD_N_STEPS; i-- > 0;) {
-        if (k_sd_steps_khz[i] > khz) {
-            return k_sd_steps_khz[i] < s_start_khz ? k_sd_steps_khz[i] : s_start_khz;
-        }
-    }
-    return s_start_khz;
+    return kvm_blood_sd_step_above(khz, s_start_khz);
 }
 
 /* The fastest clock to try: the "sd_speed" setting, or the board's own limit. */
 static uint32_t sd_start_khz(void)
 {
-    const int32_t choice = kvm_setting_int("sd_speed"); /* 0 auto, then the steps */
-    if (choice >= 1 && choice <= (int32_t)SD_N_STEPS) {
-        return k_sd_steps_khz[choice - 1];
-    }
-    return CONFIG_KVM_SD_MAX_KHZ;
+    return kvm_blood_sd_start_khz(kvm_setting_int("sd_speed"), CONFIG_KVM_SD_MAX_KHZ);
 }
 
 void kvm_storage_set_other_slot_busy(bool busy)
@@ -1321,7 +1306,7 @@ esp_err_t kvm_storage_init(void)
     static bool s_probe_started;
     if (!s_probe_started) {
         s_probe_started =
-            xTaskCreate(sd_probe_task, "sd_probe", 4096, NULL, tskIDLE_PRIORITY + 1, NULL) == pdPASS;
+            xTaskCreate(sd_probe_task, "sd_probe", 8192, NULL, tskIDLE_PRIORITY + 1, NULL) == pdPASS;
     }
 
     if (err != ESP_OK) {

@@ -1290,6 +1290,16 @@ GUI r</textarea>
     if (key === 'msc_url') {
       return { ok: true, msg: 'Blood WASM shown URL: ' + redactUrlWasm(val) };
     }
+    if (key === 'msc_image' && val !== '@rescue' && wasm.kvm_ui_storage_image_name_ok) {
+      const n = writeScratchStr(val, 80);
+      const ok = wasm.kvm_ui_storage_image_name_ok(nalPtr, n) !== 0;
+      return { ok, msg: ok ? 'Blood WASM: valid microSD image filename' : 'Blood WASM: unsafe filename (no /, .., quotes or control chars)' };
+    }
+    if (key === 'net_hostname' && wasm.kvm_ui_hostname_ok) {
+      const n = writeScratchStr(val, 64);
+      const ok = wasm.kvm_ui_hostname_ok(nalPtr, n) !== 0;
+      return { ok, msg: ok ? 'Blood WASM: valid RFC 1123 mDNS hostname' : 'Blood WASM: hostname must use A-Z, 0-9, or - (not at ends)' };
+    }
     if (/^wg_awg_h[1-4]$/.test(key)) {
       const n = writeScratchStr(val, 48);
       const ok = wasm.kvm_ui_awg_parse_range(nalPtr, n, fieldsPtr, 2) !== 0;
