@@ -6,6 +6,8 @@
 
 #include <string.h>
 
+#include "kvm_blood.h"
+
 void frame_ring_init(frame_ring_t *r, uint8_t *buf, size_t cap, frame_ring_entry_t *entries,
                      size_t max_entries)
 {
@@ -56,15 +58,6 @@ void frame_ring_drop_group(frame_ring_t *r)
     }
 }
 
-static void copy_in(frame_ring_t *r, uint32_t off, const uint8_t *data, size_t len)
-{
-    const size_t first = (off + len <= r->cap) ? len : r->cap - off;
-    memcpy(r->buf + off, data, first);
-    if (first < len) {
-        memcpy(r->buf, data + first, len - first);
-    }
-}
-
 bool frame_ring_push(frame_ring_t *r, const uint8_t *data, size_t len, int64_t at_us, bool keyframe,
                      bool evict)
 {
@@ -85,8 +78,7 @@ bool frame_ring_push(frame_ring_t *r, const uint8_t *data, size_t len, int64_t a
     const size_t idx = (r->head + r->count) % r->max_entries;
     r->entries[idx] = (frame_ring_entry_t){.off = r->wpos, .len = (uint32_t)len, .at_us = at_us,
                                            .keyframe = keyframe};
-    copy_in(r, r->wpos, data, len);
-    r->wpos = (uint32_t)((r->wpos + len) % r->cap);
+    r->wpos = kvm_blood_frame_ring_copy_in(r->buf, r->cap, r->wpos, data, len);
     r->count++;
     r->used += len;
     return true;
@@ -111,10 +103,9 @@ bool frame_ring_pop(frame_ring_t *r, uint8_t *out, size_t out_cap, frame_ring_en
         drop_oldest(r); /* cannot be delivered; do not jam the ring on it */
         return false;
     }
-    const size_t first = (e.off + e.len <= r->cap) ? e.len : r->cap - e.off;
-    memcpy(out, r->buf + e.off, first);
-    if (first < e.len) {
-        memcpy(out + first, r->buf, e.len - first);
+    if (!kvm_blood_frame_ring_copy_out(r->buf, r->cap, e.off, out, e.len)) {
+        drop_oldest(r);
+        return false;
     }
     if (info) {
         *info = e;

@@ -2056,4 +2056,49 @@ pub fn keylog_consumer_name(usage: u16, mut out: [u8]) -> u32 {
     kvm_core.keylog_consumer_name(usage, mut out)
 }
 
+// --- USB XInput/XID descriptors, control responder, NCM retry & frame_ring -
+
+@export("kvm_blood_xid_iface_desc")
+@budget(max_heap_allocs: 0)
+pub fn xid_iface_desc(ep_in: u8, ep_out: u8, mut out: [u8]) -> u32 {
+    kvm_drivers.xid_iface_desc(ep_in, ep_out, mut out)
+}
+
+@export("kvm_blood_xinput_iface_desc")
+@budget(max_heap_allocs: 0)
+pub fn xinput_iface_desc(itf: u8, ep_in: u8, ep_out: u8, mut out: [u8]) -> u32 {
+    kvm_drivers.xinput_iface_desc(itf, ep_in, ep_out, mut out)
+}
+
+@export("kvm_blood_xid_control_reply")
+@budget(max_heap_allocs: 0)
+pub fn xid_control_reply(
+    bm_req_type: u8,
+    b_req: u8,
+    w_value: u16,
+    w_length: u16,
+    last_report: [u8],
+    mut out: [u8],
+) -> i32 {
+    kvm_drivers.xid_control_reply(bm_req_type, b_req, w_value, w_length, last_report, mut out)
+}
+
+@export("kvm_blood_usb_net_retry_next")
+@budget(max_heap_allocs: 0)
+pub fn usb_net_retry_next(delay_us: u32, armed_now: bool) -> u32 {
+    kvm_drivers.usb_net_retry_next(delay_us, armed_now)
+}
+
+@export("kvm_blood_frame_ring_copy_in")
+@budget(max_heap_allocs: 0)
+pub fn frame_ring_copy_in(mut ring: [u8], off: u32, src: [u8]) -> u32 {
+    kvm_core.frame_ring_copy_in(mut ring, off, src)
+}
+
+@export("kvm_blood_frame_ring_copy_out")
+@budget(max_heap_allocs: 0)
+pub fn frame_ring_copy_out(ring: [u8], off: u32, mut dst: [u8]) -> bool {
+    kvm_core.frame_ring_copy_out(ring, off, mut dst)
+}
+
 pub fn main() {}

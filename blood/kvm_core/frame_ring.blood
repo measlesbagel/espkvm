@@ -1,0 +1,47 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Pure-Blood circular byte-ring wrap copy helpers for kvm_record/frame_ring.c.
+
+namespace kvm_core;
+
+// Copy `src` into circular buffer `ring` starting at `off`, wrapping around `ring.len`.
+// Returns the new write position `(off + src.len) % ring.len`.
+@budget(max_heap_allocs: 0)
+pub fn frame_ring_copy_in(mut ring: [u8], off: u32, src: [u8]) -> u32 {
+    if ring.len == 0u64 || src.len > ring.len { return off }
+    let start = off.to_u64() % ring.len
+    let first = if start + src.len <= ring.len { src.len } else { ring.len - start }
+    let i: u64 = 0u64
+    while i < first {
+        ring[start + i] = src[i]
+        i = i + 1u64
+    }
+    let rem = src.len - first
+    let j: u64 = 0u64
+    while j < rem {
+        ring[j] = src[first + j]
+        j = j + 1u64
+    }
+    ((start + src.len) % ring.len).to_u32()
+}
+
+// Copy `dst.len` bytes out of circular buffer `ring` starting at `off`, wrapping around `ring.len`.
+@budget(max_heap_allocs: 0)
+pub fn frame_ring_copy_out(ring: [u8], off: u32, mut dst: [u8]) -> bool {
+    if ring.len == 0u64 || dst.len > ring.len { return false }
+    let start = off.to_u64() % ring.len
+    let first = if start + dst.len <= ring.len { dst.len } else { ring.len - start }
+    let i: u64 = 0u64
+    while i < first {
+        dst[i] = ring[start + i]
+        i = i + 1u64
+    }
+    let rem = dst.len - first
+    let j: u64 = 0u64
+    while j < rem {
+        dst[first + j] = ring[j]
+        j = j + 1u64
+    }
+    true
+}

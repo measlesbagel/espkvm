@@ -12,6 +12,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "kvm_blood.h"
+
 #define USB_NET_RETRY_US 250
 #define USB_NET_RETRY_MAX_US 50000
 
@@ -23,8 +25,5 @@
  */
 static inline uint32_t usb_net_retry(uint32_t delay_us, bool (*start)(uint32_t us))
 {
-    if (!start(delay_us)) {
-        return delay_us;
-    }
-    return delay_us >= USB_NET_RETRY_MAX_US / 2 ? USB_NET_RETRY_MAX_US : delay_us * 2;
+    return kvm_blood_usb_net_retry_next(delay_us, start(delay_us));
 }

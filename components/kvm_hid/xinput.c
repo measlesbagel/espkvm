@@ -27,6 +27,7 @@
 #include "usb_video_driver.h"
 #endif
 #include "esp_log.h"
+#include "kvm_blood.h"
 #include "tusb.h"
 
 static const char *TAG = "xinput";
@@ -64,37 +65,16 @@ const tusb_desc_device_t xid_device_desc = {
     .bNumConfigurations = 1,
 };
 
-/* GET_DESCRIPTOR 0x42: XID 1.00, type gamepad, 20 bytes in, 6 out. */
-static const uint8_t k_xid_desc[16] = {16, 0x42, 0x00, 0x01, 0x01, 0x02, 20, 6,
-                                       255, 255, 255, 255, 255, 255, 255, 255};
-
 static bool s_xid;
 
 size_t xid_iface_desc(uint8_t *out, uint8_t ep_in, uint8_t ep_out)
 {
-    const uint8_t d[XID_IFACE_DESC_LEN] = {
-        0x09, TUSB_DESC_INTERFACE, 0, 0x00, 0x02, XID_CLASS, XID_SUBCLASS, 0x00, 0x00,
-        0x07, TUSB_DESC_ENDPOINT, ep_in, TUSB_XFER_INTERRUPT, 0x20, 0x00, 0x04,
-        0x07, TUSB_DESC_ENDPOINT, ep_out, TUSB_XFER_INTERRUPT, 0x20, 0x00, 0x04,
-    };
-    memcpy(out, d, sizeof(d));
-    return sizeof(d);
+    return kvm_blood_xid_iface_desc(ep_in, ep_out, out, XID_IFACE_DESC_LEN);
 }
 
 size_t xinput_iface_desc(uint8_t *out, uint8_t itf, uint8_t ep_in, uint8_t ep_out)
 {
-    const uint8_t d[XINPUT_IFACE_DESC_LEN] = {
-        /* interface: 2 endpoints, vendor class 0xFF / 0x5D / 0x01 */
-        0x09, TUSB_DESC_INTERFACE, itf, 0x00, 0x02, 0xFF, XINPUT_SUBCLASS, XINPUT_PROTOCOL, 0x00,
-        /* the pad's own class descriptor, copied byte for byte */
-        0x11, 0x21, 0x00, 0x01, 0x01, 0x25, ep_in, 0x14, 0x00, 0x00, 0x00, 0x00, 0x13, ep_out, 0x08,
-        0x00, 0x00,
-        /* interrupt IN, 32 bytes, every frame; interrupt OUT, 32 bytes */
-        0x07, TUSB_DESC_ENDPOINT, ep_in, TUSB_XFER_INTERRUPT, 0x20, 0x00, 0x01,
-        0x07, TUSB_DESC_ENDPOINT, ep_out, TUSB_XFER_INTERRUPT, 0x20, 0x00, 0x08,
-    };
-    memcpy(out, d, sizeof(d));
-    return sizeof(d);
+    return kvm_blood_xinput_iface_desc(itf, ep_in, ep_out, out, XINPUT_IFACE_DESC_LEN);
 }
 
 static uint8_t s_rhport;
@@ -172,32 +152,13 @@ static bool xi_control(uint8_t rhport, uint8_t stage, tusb_control_request_t con
     if (stage != CONTROL_STAGE_SETUP) {
         return true;
     }
-    const uint8_t type = req->bmRequestType;
-    /* The XID descriptor. */
-    if (type == 0xC1 && req->bRequest == 0x06 && req->wValue == 0x4200) {
-        return tud_control_xfer(rhport, req, (void *)k_xid_desc, sizeof(k_xid_desc));
+    const int32_t n = kvm_blood_xid_control_reply(
+        req->bmRequestType, req->bRequest, req->wValue, req->wLength,
+        s_last, sizeof(s_last), s_ctrl_buf, sizeof(s_ctrl_buf));
+    if (n < 0) {
+        return false;
     }
-    /* Capabilities: which input (0x0100) and output (0x0200) bytes are real. */
-    if (type == 0xC1 && req->bRequest == 0x01 && (req->wValue == 0x0100 || req->wValue == 0x0200)) {
-        const uint16_t n = req->wValue == 0x0100 ? XINPUT_REPORT_LEN : 6;
-        memset(s_ctrl_buf, 0xFF, n);
-        s_ctrl_buf[0] = 0;
-        s_ctrl_buf[1] = (uint8_t)n;
-        if (n == XINPUT_REPORT_LEN) {
-            s_ctrl_buf[3] = 0;
-        }
-        return tud_control_xfer(rhport, req, s_ctrl_buf, n);
-    }
-    /* HID-style GET_REPORT: the state now. */
-    if (type == 0xA1 && req->bRequest == 0x01 && req->wValue == 0x0100) {
-        memcpy(s_ctrl_buf, s_last, XINPUT_REPORT_LEN);
-        return tud_control_xfer(rhport, req, s_ctrl_buf, XINPUT_REPORT_LEN);
-    }
-    /* SET_REPORT with the rumble motors: taken and dropped. */
-    if (type == 0x21 && req->bRequest == 0x09 && req->wValue == 0x0200 && req->wLength == 6) {
-        return tud_control_xfer(rhport, req, s_ctrl_buf, 6);
-    }
-    return false;
+    return tud_control_xfer(rhport, req, s_ctrl_buf, (uint16_t)n);
 }
 
 static bool xi_xfer(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_t xferred)
