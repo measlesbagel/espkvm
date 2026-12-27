@@ -31,7 +31,7 @@
 #include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
-#include "mbedtls/base64.h"
+#include "kvm_blood.h"
 
 #include "capture.h"
 #include "ethernet.h"
@@ -140,16 +140,6 @@ static void add_status(cJSON *o, const char *state)
 
 /* ---- sign-in ---------------------------------------------------------- */
 
-static bool equal_ct(const char *a, const char *b)
-{
-    const size_t la = strlen(a), lb = strlen(b);
-    unsigned char diff = (unsigned char)(la != lb);
-    for (size_t i = 0; i < la; i++) {
-        diff |= (unsigned char)a[i] ^ (unsigned char)(i < lb ? b[i] : 0);
-    }
-    return diff == 0;
-}
-
 /* True when the request carries the Redfish password. Otherwise the answer
  * has gone out and *sent holds its result. */
 static bool signed_in(httpd_req_t *req, esp_err_t *sent)
@@ -167,24 +157,17 @@ static bool signed_in(httpd_req_t *req, esp_err_t *sent)
         return false;
     }
     char hdr[200];
-    char decoded[160];
-    size_t n = 0;
     bool ok = false;
-    if (httpd_req_get_hdr_value_str(req, "Authorization", hdr, sizeof(hdr)) == ESP_OK &&
-        strncasecmp(hdr, "Basic ", 6) == 0 &&
-        mbedtls_base64_decode((unsigned char *)decoded, sizeof(decoded) - 1, &n,
-                              (const unsigned char *)hdr + 6, strlen(hdr + 6)) == 0) {
-        decoded[n] = '\0';
-        const char *colon = strchr(decoded, ':');
-        ok = colon && equal_ct(colon + 1, want);
-        if (!ok) {
+    if (httpd_req_get_hdr_value_str(req, "Authorization", hdr, sizeof(hdr)) == ESP_OK) {
+        ok = kvm_blood_redfish_basic_auth_check((const uint8_t *)hdr, strlen(hdr),
+                                                (const uint8_t *)want, strlen(want));
+        if (!ok && strncasecmp(hdr, "Basic ", 6) == 0) {
             kvm_auth_attempt_failed();
             char ip[48];
             kvm_web_peer_ip(httpd_req_to_sockfd(req), ip, sizeof(ip));
             ESP_LOGW(TAG, "wrong password from %s", ip);
         }
     }
-    memset(decoded, 0, sizeof(decoded));
     memset(hdr, 0, sizeof(hdr));
     if (!ok) {
         httpd_resp_set_hdr(req, "WWW-Authenticate", "Basic realm=\"ESP-KVM Redfish\"");
@@ -264,7 +247,8 @@ static esp_err_t reset_system(httpd_req_t *req, const char *type)
     kvm_atx_status_t atx;
     kvm_atx_status(&atx);
     ESP_LOGW(TAG, "Reset %s", type);
-    if (strcmp(type, "On") == 0 || strcmp(type, "ForceOn") == 0) {
+    const uint8_t kind = kvm_blood_redfish_parse_reset_type((const uint8_t *)type, strlen(type));
+    if (kind == 1) {
         const char *ps = power_state();
         if (ps && strcmp(ps, "On") == 0) {
             return send_done(req);
@@ -285,16 +269,16 @@ static esp_err_t reset_system(httpd_req_t *req, const char *type)
         return send_error(req, "400 Bad Request", "ActionParameterNotSupported",
                           "Only On works without ATX wiring (Settings, Power)");
     }
-    if (strcmp(type, "ForceOff") == 0) {
+    if (kind == 2) {
         return atx_result(req, kvm_atx_power_hold());
     }
-    if (strcmp(type, "ForceRestart") == 0) {
+    if (kind == 3) {
         return atx_result(req, kvm_atx_reset());
     }
-    if (strcmp(type, "PushPowerButton") == 0) {
+    if (kind == 4) {
         return atx_result(req, kvm_atx_power_click());
     }
-    if (strcmp(type, "GracefulShutdown") == 0) {
+    if (kind == 5) {
         const char *ps = power_state();
         if (ps && strcmp(ps, "Off") == 0) {
             return send_done(req);

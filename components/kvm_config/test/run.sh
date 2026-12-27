@@ -209,6 +209,11 @@ cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" \
    "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_notify_push_hid_ffi"
 "$out/test_notify_push_hid_ffi"
 
+cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_vnc" \
+   "$here/../../kvm_vnc/test/test_vencrypt.c" "$here/../../kvm_vnc/vencrypt_protocol.c" \
+   "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_vencrypt"
+"$out/test_vencrypt"
+
 # Set means meant: a job that names a cJSON must not skip these quietly, nor
 # compile any other cJSON than the one the firmware ships.
 if [ -n "${CJSON_DIR+set}" ]; then
@@ -252,6 +257,15 @@ if [ -f "$cjson/cJSON.c" ] && [ -f "$cjson/cJSON.h" ]; then
        "$here/../../kvm_usb_video/usb_video_info.c" \
        "$rt_c" "$cjson/cJSON.c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_usb_video_info"
     "$out/test_usb_video_info"
+
+    cc -std=gnu11 -pthread -Wall -Wextra -O2 -I "$here/stub" -I "$here/.." -I "$here/../include" \
+       -I "$out/blood" -I "$here/../../kvm_board/include" -I "$here/../../kvm_web" -I "$cjson" \
+       "$here/../../kvm_web/test/test_net_snap.c" "$here/../../kvm_web/net_snap.c" \
+       "$here/fake_nvs.c" "$here/../kvm_settings.c" "$here/../kvm_settings_table.c" \
+       "$here/../kvm_profiles.c" "$here/../profile_match.c" "$here/../pin_conflict.c" \
+       "$here/../usb_budget.c" "$rt_c" "$cjson/cJSON.c" \
+       "$out/blood/libkvm_blood.a" -lm -o "$out/test_net_snap"
+    "$out/test_net_snap"
 else
     echo "profiles: skipped, no cJSON at $cjson (build the firmware once, or set CJSON_DIR)"
 fi

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "vencrypt_protocol.h"
+#include "kvm_blood.h"
 
 static bool send_exact(const vencrypt_io_t *io, const uint8_t *data, size_t len)
 {
@@ -42,11 +43,6 @@ static bool recv_exact(const vencrypt_io_t *io, uint8_t *data, size_t len)
     return true;
 }
 
-static uint32_t get_be32(const uint8_t p[4])
-{
-    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
-}
-
 vencrypt_result_t vencrypt_server_negotiate(const vencrypt_io_t *io, uint32_t *subtype)
 {
     if (!io || !io->send || !io->recv || !io->wait || !subtype) {
@@ -59,33 +55,29 @@ vencrypt_result_t vencrypt_server_negotiate(const vencrypt_io_t *io, uint32_t *s
         !recv_exact(io, client_version, sizeof(client_version))) {
         return VENC_RESULT_IO_ERROR;
     }
-    if (client_version[0] != version[0] || client_version[1] != version[1]) {
+    if (!kvm_blood_vencrypt_check_client_version(client_version, sizeof(client_version))) {
         const uint8_t rejected = 1;
         (void)send_exact(io, &rejected, sizeof(rejected));
         return VENC_RESULT_BAD_VERSION;
     }
 
     /* No TLS bytes are consumed here: the next bytes belong to ClientHello. */
-    static const uint8_t offer[] = {
-        0,                   /* VeNCrypt version accepted */
-        2,                   /* number of subtypes */
-        0, 0, 1, 5,          /* X509Vnc (261) */
-        0, 0, 1, 2,          /* TLSVnc (258) */
-    };
+    uint8_t offer[10];
+    const uint32_t offer_len = kvm_blood_vencrypt_build_offer(offer, sizeof(offer));
     uint8_t selection[4];
-    if (!send_exact(io, offer, sizeof(offer)) || !recv_exact(io, selection, sizeof(selection))) {
+    if (!send_exact(io, offer, offer_len) || !recv_exact(io, selection, sizeof(selection))) {
         return VENC_RESULT_IO_ERROR;
     }
 
-    *subtype = get_be32(selection);
-    if (*subtype != VENC_SUBTYPE_TLS_VNC && *subtype != VENC_SUBTYPE_X509_VNC) {
+    uint32_t parsed = 0;
+    const bool sub_ok = kvm_blood_vencrypt_parse_subtype(selection, sizeof(selection), &parsed, 1);
+    *subtype = parsed;
+    if (!sub_ok) {
         const uint8_t refused = 0;
         (void)send_exact(io, &refused, sizeof(refused));
         return VENC_RESULT_BAD_SUBTYPE;
     }
 
-    /* 1 accepts the subtype, 0 refuses it (TigerVNC, libvncclient). With 0
-       every client gave up before the TLS handshake. */
     const uint8_t status = 1;
     if (!send_exact(io, &status, sizeof(status))) {
         return VENC_RESULT_IO_ERROR;

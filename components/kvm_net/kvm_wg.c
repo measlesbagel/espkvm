@@ -49,6 +49,7 @@
 #include "kvm_caps.h"
 #include "kvm_ipv6.h"
 #include "kvm_settings.h"
+#include "kvm_blood.h"
 
 #define TAG "kvm_wg"
 #define WG_LISTEN_PORT 51820
@@ -423,19 +424,10 @@ static void wg_reconcile(void)
         return;
     }
 
-    /* Endpoint "host:port"; the port defaults to the standard WireGuard port
-     * when the endpoint omits it. */
+    /* Endpoint "host:port" parsed in pure Blood. */
     char host[64];
-    int port = WG_LISTEN_PORT;
-    snprintf(host, sizeof(host), "%s", endp);
-    char *colon = strrchr(host, ':');
-    if (colon) {
-        *colon = '\0';
-        const int p = atoi(colon + 1);
-        if (p > 0 && p <= 65535) {
-            port = p;
-        }
-    }
+    const int port = kvm_blood_wg_parse_endpoint((const uint8_t *)endp, strlen(endp),
+                                                 (uint8_t *)host, sizeof(host), WG_LISTEN_PORT);
     ip_addr_t endpoint_ip;
     if (!resolve_ipv4(host, &endpoint_ip)) {
         /* Runtime/config errors below keep the cap AVAILABLE (fields stay editable
@@ -446,22 +438,10 @@ static void wg_reconcile(void)
         return;
     }
 
-    /* Tunnel address, and the subnet that routes through WireGuard: the prefix
-     * the address carries (10.9.0.2/24), else a /24 - enough to reach the hub
-     * and other spokes while leaving the LAN (and the console) on the default
-     * route. A /32, as a .conf gives a client, is taken as that /24 too: alone
-     * it would route nothing through the tunnel, not even the hub. */
+    /* Tunnel address & prefix parsed in pure Blood. */
     char addr_ip[40];
-    snprintf(addr_ip, sizeof(addr_ip), "%s", addr);
-    int prefix = 24;
-    char *slash = strchr(addr_ip, '/');
-    if (slash) {
-        *slash = '\0';
-        const int p = atoi(slash + 1);
-        if (p >= 8 && p <= 30) {
-            prefix = p;
-        }
-    }
+    const int prefix = kvm_blood_wg_parse_cidr((const uint8_t *)addr, strlen(addr),
+                                               (uint8_t *)addr_ip, sizeof(addr_ip));
     ip_addr_t tun_ip;
     if (!ipaddr_aton(addr_ip, &tun_ip) || !IP_IS_V4(&tun_ip)) {
         ESP_LOGW(TAG, "WireGuard tunnel address '%s' is not valid", addr);

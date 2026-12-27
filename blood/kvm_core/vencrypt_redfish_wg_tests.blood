@@ -1,0 +1,57 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+namespace kvm_core;
+
+test "vencrypt wire codecs" {
+    let ok_v: [u8; 2] = [0u8, 2u8]
+    let bad_v: [u8; 2] = [0u8, 1u8]
+    assert(vencrypt_check_client_version(ok_v[..]))
+    assert(!vencrypt_check_client_version(bad_v[..]))
+
+    let offer: [u8; 10] = [0u8; 10]
+    assert(vencrypt_build_offer(mut offer[..]) == 10u32)
+    assert(offer[0] == 0u8 && offer[1] == 2u8 && offer[5] == 5u8 && offer[9] == 2u8)
+
+    let sel_tls: [u8; 4] = [0u8, 0u8, 1u8, 2u8]
+    let sel_bad: [u8; 4] = [0u8, 0u8, 1u8, 9u8]
+    let out_sub: [u32; 1] = [0u32]
+    assert(vencrypt_parse_subtype(sel_tls[..], mut out_sub[..]) && out_sub[0] == 258u32)
+    assert(!vencrypt_parse_subtype(sel_bad[..], mut out_sub[..]) && out_sub[0] == 265u32)
+}
+
+test "redfish auth, reset type, and wireguard endpoint/cidr" {
+    // base64("admin:secret") == "YWRtaW46c2VjcmV0"
+    let hdr_ok = std.bytes.of_str("Basic YWRtaW46c2VjcmV0")
+    let hdr_lc = std.bytes.of_str("basic YWRtaW46c2VjcmV0")
+    let want = std.bytes.of_str("secret")
+    let wrong = std.bytes.of_str("nope")
+    assert(redfish_basic_auth_check(hdr_ok.view_of(), want.view_of()))
+    assert(redfish_basic_auth_check(hdr_lc.view_of(), want.view_of()))
+    assert(!redfish_basic_auth_check(hdr_ok.view_of(), wrong.view_of()))
+
+    let r_on = std.bytes.of_str("On")
+    let r_off = std.bytes.of_str("ForceOff")
+    let r_gr = std.bytes.of_str("GracefulShutdown")
+    let r_bad = std.bytes.of_str("Nmi")
+    assert(redfish_parse_reset_type(r_on.view_of()) == REDFISH_RESET_ON)
+    assert(redfish_parse_reset_type(r_off.view_of()) == REDFISH_RESET_FORCE_OFF)
+    assert(redfish_parse_reset_type(r_gr.view_of()) == REDFISH_RESET_GRACEFUL_OFF)
+    assert(redfish_parse_reset_type(r_bad.view_of()) == REDFISH_RESET_UNKNOWN)
+
+    let ep = std.bytes.of_str("vpn.example.com:51821")
+    let host: [u8; 32] = [0u8; 32]
+    assert(wg_parse_endpoint(ep.view_of(), mut host[..], 51820i32) == 51821i32)
+    assert(host[0] == 118u8 && host[15] == 0u8)
+
+    let ep_def = std.bytes.of_str("vpn.example.com")
+    assert(wg_parse_endpoint(ep_def.view_of(), mut host[..], 51820i32) == 51820i32)
+
+    let cidr = std.bytes.of_str("10.9.0.2/16")
+    let ip: [u8; 24] = [0u8; 24]
+    assert(wg_parse_cidr(cidr.view_of(), mut ip[..]) == 16i32)
+    assert(ip[0] == 49u8 && ip[8] == 0u8)
+
+    let cidr32 = std.bytes.of_str("10.9.0.2/32")
+    assert(wg_parse_cidr(cidr32.view_of(), mut ip[..]) == 24i32)
+}

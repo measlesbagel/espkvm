@@ -2529,4 +2529,48 @@ pub fn net_wol_build_packet(mac_str: [u8], mut pkt: [u8]) -> bool {
     kvm_core.net_wol_build_packet(mac_str, mut pkt)
 }
 
+// --- VeNCrypt wire codecs, Redfish Basic Auth/Reset & WireGuard parsers ----
+
+@export("kvm_blood_vencrypt_check_client_version")
+@budget(max_heap_allocs: 0)
+pub fn vencrypt_check_client_version(ver: [u8]) -> bool {
+    kvm_core.vencrypt_check_client_version(ver)
+}
+
+@export("kvm_blood_vencrypt_build_offer")
+@budget(max_heap_allocs: 0)
+pub fn vencrypt_build_offer(mut out: [u8]) -> u32 {
+    kvm_core.vencrypt_build_offer(mut out)
+}
+
+@export("kvm_blood_vencrypt_parse_subtype")
+@budget(max_heap_allocs: 0)
+pub fn vencrypt_parse_subtype(sel: [u8], mut out_sub: [u32]) -> bool {
+    kvm_core.vencrypt_parse_subtype(sel, mut out_sub)
+}
+
+@export("kvm_blood_redfish_basic_auth_check")
+@budget(max_heap_allocs: 0)
+pub fn redfish_basic_auth_check(hdr: [u8], want_pass: [u8]) -> bool {
+    kvm_core.redfish_basic_auth_check(hdr, want_pass)
+}
+
+@export("kvm_blood_redfish_parse_reset_type")
+@budget(max_heap_allocs: 0)
+pub fn redfish_parse_reset_type(s: [u8]) -> u8 {
+    kvm_core.redfish_parse_reset_type(s)
+}
+
+@export("kvm_blood_wg_parse_endpoint")
+@budget(max_heap_allocs: 0)
+pub fn wg_parse_endpoint(endp: [u8], mut host_out: [u8], default_port: i32) -> i32 {
+    kvm_core.wg_parse_endpoint(endp, mut host_out, default_port)
+}
+
+@export("kvm_blood_wg_parse_cidr")
+@budget(max_heap_allocs: 0)
+pub fn wg_parse_cidr(addr: [u8], mut ip_out: [u8]) -> i32 {
+    kvm_core.wg_parse_cidr(addr, mut ip_out)
+}
+
 pub fn main() {}

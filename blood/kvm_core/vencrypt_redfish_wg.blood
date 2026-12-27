@@ -1,0 +1,177 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood VeNCrypt wire codecs, Redfish Basic Auth + ResetType parser, and
+/// WireGuard endpoint/CIDR parsers (zero heap allocations):
+/// - `vencrypt_*` (`components/kvm_vnc/vencrypt_protocol.c`)
+/// - `redfish_basic_auth_check`, `redfish_parse_reset_type` (`components/kvm_web/redfish_api.c`)
+/// - `wg_parse_endpoint`, `wg_parse_cidr` (`components/kvm_net/kvm_wg.c`)
+namespace kvm_core;
+
+// --- VeNCrypt wire negotiation codecs --------------------------------------
+
+pub const VENC_SUBTYPE_TLS_VNC: u32 = 258u32
+pub const VENC_SUBTYPE_X509_VNC: u32 = 261u32
+
+@budget(max_heap_allocs: 0)
+pub fn vencrypt_check_client_version(ver: [u8]) -> bool {
+    ver.len >= 2u64 && ver[0] == 0u8 && ver[1] == 2u8
+}
+
+@budget(max_heap_allocs: 0)
+pub fn vencrypt_build_offer(mut out: [u8]) -> u32 {
+    if out.len < 10u64 { return 0u32 }
+    out[0] = 0u8 // version accepted
+    out[1] = 2u8 // 2 subtypes
+    // X509Vnc (261 = 0x00000105)
+    out[2] = 0u8
+    out[3] = 0u8
+    out[4] = 1u8
+    out[5] = 5u8
+    // TLSVnc (258 = 0x00000102)
+    out[6] = 0u8
+    out[7] = 0u8
+    out[8] = 1u8
+    out[9] = 2u8
+    10u32
+}
+
+/// Parse big-endian 4-byte client subtype selection into `out_sub[0]`.
+/// Returns true iff it is TLSVnc (258) or X509Vnc (261).
+@budget(max_heap_allocs: 0)
+pub fn vencrypt_parse_subtype(sel: [u8], mut out_sub: [u32]) -> bool {
+    if sel.len < 4u64 { return false }
+    let sub = (sel[0].to_u32() << 24u32)
+        | (sel[1].to_u32() << 16u32)
+        | (sel[2].to_u32() << 8u32)
+        | sel[3].to_u32()
+    if out_sub.len >= 1u64 { out_sub[0] = sub }
+    sub == VENC_SUBTYPE_TLS_VNC || sub == VENC_SUBTYPE_X509_VNC
+}
+
+// --- Redfish Basic Auth & ResetType ----------------------------------------
+
+pub const REDFISH_RESET_UNKNOWN: u8 = 0u8
+pub const REDFISH_RESET_ON: u8 = 1u8
+pub const REDFISH_RESET_FORCE_OFF: u8 = 2u8
+pub const REDFISH_RESET_FORCE_RESTART: u8 = 3u8
+pub const REDFISH_RESET_PUSH_POWER: u8 = 4u8
+pub const REDFISH_RESET_GRACEFUL_OFF: u8 = 5u8
+
+@budget(max_heap_allocs: 0)
+priv fn rf_lower(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rf_eq_lit(s: [u8], lit: str) -> bool {
+    if s.len != lit.len { return false }
+    for i in 0u64..s.len {
+        if s[i] != lit.byte(i) { return false }
+    }
+    true
+}
+
+/// Verify HTTP `Authorization: Basic <base64(user:pass)>` against `want_pass`
+/// in constant time (any username accepted, per Redfish spec here).
+@budget(max_heap_allocs: 0)
+pub fn redfish_basic_auth_check(hdr: [u8], want_pass: [u8]) -> bool {
+    if want_pass.len == 0u64 || hdr.len < 7u64 { return false }
+    let pfx = "basic "
+    for i in 0u64..6u64 {
+        if rf_lower(hdr[i]) != pfx.byte(i) { return false }
+    }
+    let decoded: [u8; 160] = [0u8; 160]
+    let dlen = push_b64_decode(hdr[6u64..hdr.len], mut decoded[..])
+    if dlen <= 0i32 { return false }
+    let n = dlen.to_u64()
+    let colon = n
+    for i in 0u64..n {
+        if decoded[i] == 58u8 { // ':'
+            colon = i
+            break
+        }
+    }
+    let ok = if colon < n {
+        auth_equal_ct(decoded[(colon + 1u64)..n], want_pass)
+    } else {
+        false
+    }
+    for i in 0u64..160u64 { decoded[i] = 0u8 }
+    ok
+}
+
+@budget(max_heap_allocs: 0)
+pub fn redfish_parse_reset_type(s: [u8]) -> u8 {
+    if rf_eq_lit(s, "On") || rf_eq_lit(s, "ForceOn") { return REDFISH_RESET_ON }
+    if rf_eq_lit(s, "ForceOff") { return REDFISH_RESET_FORCE_OFF }
+    if rf_eq_lit(s, "ForceRestart") { return REDFISH_RESET_FORCE_RESTART }
+    if rf_eq_lit(s, "PushPowerButton") { return REDFISH_RESET_PUSH_POWER }
+    if rf_eq_lit(s, "GracefulShutdown") { return REDFISH_RESET_GRACEFUL_OFF }
+    REDFISH_RESET_UNKNOWN
+}
+
+// --- WireGuard endpoint & CIDR parsers -------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn parse_pos_int(s: [u8]) -> i32 {
+    if s.len == 0u64 { return -1i32 }
+    let v: i64 = 0i64
+    let i: u64 = 0u64
+    while i < s.len && s[i] >= 48u8 && s[i] <= 57u8 {
+        v = v * 10i64 + (s[i] - 48u8).to_i64()
+        if v > 1_000_000i64 { return -1i32 }
+        i += 1u64
+    }
+    if i == 0u64 { -1i32 } else { v.to_i32() }
+}
+
+/// Split `"host:port"` at the last `:` into NUL-terminated `host_out`.
+/// Returns parsed port (1..=65535) or `default_port`.
+@budget(max_heap_allocs: 0)
+pub fn wg_parse_endpoint(endp: [u8], mut host_out: [u8], default_port: i32) -> i32 {
+    if host_out.len == 0u64 { return default_port }
+    let n = endp.len
+    let colon = n
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if endp[i] == 58u8 { // ':'
+            colon = i
+            break
+        }
+    }
+    let hlen = if colon < n { colon } else { n }
+    let copy_n = if hlen < host_out.len - 1u64 { hlen } else { host_out.len - 1u64 }
+    for k in 0u64..copy_n { host_out[k] = endp[k] }
+    host_out[copy_n] = 0u8
+    if colon < n {
+        let p = parse_pos_int(endp[(colon + 1u64)..n])
+        if p > 0i32 && p <= 65535i32 { return p }
+    }
+    default_port
+}
+
+/// Split `"10.9.0.2/24"` into NUL-terminated IP string in `ip_out`.
+/// Returns prefix length in 8..=30, else 24 (matches `kvm_wg.c`).
+@budget(max_heap_allocs: 0)
+pub fn wg_parse_cidr(addr: [u8], mut ip_out: [u8]) -> i32 {
+    if ip_out.len == 0u64 { return 24i32 }
+    let n = addr.len
+    let slash = n
+    for i in 0u64..n {
+        if addr[i] == 47u8 { // '/'
+            slash = i
+            break
+        }
+    }
+    let ilen = if slash < n { slash } else { n }
+    let copy_n = if ilen < ip_out.len - 1u64 { ilen } else { ip_out.len - 1u64 }
+    for k in 0u64..copy_n { ip_out[k] = addr[k] }
+    ip_out[copy_n] = 0u8
+    if slash < n {
+        let p = parse_pos_int(addr[(slash + 1u64)..n])
+        if p >= 8i32 && p <= 30i32 { return p }
+    }
+    24i32
+}
