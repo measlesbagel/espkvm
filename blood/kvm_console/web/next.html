@@ -51,11 +51,19 @@
   a.btn:hover, button:hover { border-color: var(--accent); }
   button.active { background: #1c3556; border-color: var(--accent); color: #d8ebff; }
   button.danger:hover { border-color: var(--bad); color: #ffb3b3; }
-  main {
-    display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(320px, 1fr);
-    gap: 14px; padding: 14px; max-width: 1720px; margin: 0 auto;
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  input[type="text"], textarea {
+    width: 100%; background: #0b0f17; color: var(--text);
+    border: 1px solid var(--border); border-radius: 7px;
+    padding: 7px 9px; font: 12.5px/1.4 var(--mono); outline: none;
   }
-  @media (max-width: 980px) { main { grid-template-columns: 1fr; } }
+  input[type="text"]:focus, textarea:focus { border-color: var(--accent); }
+  textarea { resize: vertical; min-height: 68px; }
+  main {
+    display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(350px, 1fr);
+    gap: 14px; padding: 14px; max-width: 1760px; margin: 0 auto;
+  }
+  @media (max-width: 1020px) { main { grid-template-columns: 1fr; } }
   .card {
     background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
     overflow: hidden; display: flex; flex-direction: column;
@@ -65,15 +73,26 @@
     padding: 9px 13px; border-bottom: 1px solid var(--border); background: var(--panel-2);
     font-weight: 600; font-size: 13px;
   }
-  .card-bd { padding: 12px 13px; display: flex; flex-direction: column; gap: 12px; }
+  .card-bd { padding: 12px 13px; display: flex; flex-direction: column; gap: 11px; }
+  .tabs {
+    display: flex; gap: 4px; padding: 8px 10px; border-bottom: 1px solid var(--border);
+    background: var(--panel-2); flex-wrap: wrap;
+  }
+  .tab-pane { display: none; flex-direction: column; gap: 12px; padding: 12px 13px; }
+  .tab-pane.active { display: flex; }
+  .sub-hd {
+    font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.06em;
+    color: var(--muted); font-weight: 700; margin-top: 2px;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
   .stage {
-    position: relative; background: #05070a; min-height: 400px;
+    position: relative; background: #05070a; min-height: 440px;
     display: flex; align-items: center; justify-content: center; flex: 1;
     outline: none; user-select: none; cursor: crosshair;
   }
   .stage:focus { box-shadow: inset 0 0 0 2px var(--accent); }
   .stage canvas {
-    max-width: 100%; max-height: 75vh; object-fit: contain; display: block;
+    max-width: 100%; max-height: 76vh; object-fit: contain; display: block;
     background: #000;
   }
   .stage-msg {
@@ -101,7 +120,7 @@
   }
   .fn-btn .sub { font: 11px var(--mono); color: var(--muted); }
   .fn-btn.dropped { border-style: dashed; border-color: var(--warn); }
-  .kv { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 5px 10px; font-size: 12.5px; }
+  .kv { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 5px 10px; font-size: 12.5px; margin: 0; }
   .kv dt { color: var(--muted); }
   .kv dd { margin: 0; font-family: var(--mono); word-break: break-word; }
   .note {
@@ -110,6 +129,19 @@
   }
   .note.bad { color: #ffb3b3; border-color: #5e2323; background: #1d1114; }
   .note.ok { color: #9ff0d3; border-color: #215744; background: #0e1d18; }
+  .note.warn { color: #fde3a7; border-color: #5c4618; background: #1d180e; }
+  pre.logbox {
+    margin: 0; padding: 9px 10px; border-radius: 7px; background: #080b10;
+    border: 1px solid var(--border); color: #c7d5e8;
+    font: 11.5px/1.4 var(--mono); max-height: 270px; overflow: auto;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .list { display: flex; flex-direction: column; gap: 6px; }
+  .list-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 7px 9px; border-radius: 7px; background: #10151f; border: 1px solid var(--border);
+    font: 12px var(--mono);
+  }
 </style>
 </head>
 <body>
@@ -124,6 +156,7 @@
   <span class="pill" id="vid-pill">Video: --</span>
   <span class="pill" id="sys-pill">Device: --</span>
   <span class="spacer"></span>
+  <span class="pill" id="parity-pill">Parity: pending</span>
   <a class="btn" href="/">Classic Console (/)</a>
 </header>
 
@@ -157,49 +190,138 @@
     </div>
   </section>
 
-  <div style="display:flex;flex-direction:column;gap:14px;">
-    <section class="card">
-      <div class="card-hd">
-        <span>USB DWC2 Budget Planner (Blood WASM)</span>
-        <span class="pill" id="parity-pill">Parity: pending</span>
+  <section class="card">
+    <div class="tabs" id="sidebar-tabs">
+      <button type="button" class="active" data-tab="control">Control</button>
+      <button type="button" data-tab="usb">USB &amp; Media</button>
+      <button type="button" data-tab="auto">Automation</button>
+      <button type="button" data-tab="logs">Logs &amp; System</button>
+    </div>
+
+    <!-- Tab 1: Control (Paste, Chords, ATX Power, CEC) -->
+    <div class="tab-pane active" id="tab-control">
+      <div class="sub-hd">
+        <span>Quick Paste (Blood ASCII Validator)</span>
+        <span class="pill" id="paste-pill">Ready</span>
       </div>
-      <div class="card-bd">
-        <div class="row">
-          <button id="btn-hs" type="button" class="active">High-Speed (480M)</button>
-          <button id="btn-fs" type="button">Full-Speed (12M)</button>
-          <span class="spacer"></span>
-          <button id="btn-preset-live" type="button">Live</button>
-          <button id="btn-preset-hid" type="button">HID</button>
-          <button id="btn-preset-all" type="button">All</button>
-        </div>
-
-        <div class="fn-grid" id="fn-grid"></div>
-
-        <div class="meter">
-          <div class="meter-hd"><span>IN Endpoints</span><span id="in-txt">--</span></div>
-          <div class="bar"><i id="in-bar"></i></div>
-        </div>
-        <div class="meter">
-          <div class="meter-hd"><span>DWC2 FIFO RAM</span><span id="fifo-txt">--</span></div>
-          <div class="bar"><i id="fifo-bar"></i></div>
-        </div>
-
-        <div class="note" id="trim-note">Loading kvm_console.wasm...</div>
+      <textarea id="paste-input" placeholder="Type or paste ASCII text to type onto the target..."></textarea>
+      <div class="row">
+        <button id="btn-paste-send" type="button">Type on Target</button>
+        <button id="btn-paste-clear" type="button">Clear</button>
       </div>
-    </section>
 
-    <section class="card">
-      <div class="card-hd">
+      <div class="sub-hd">
+        <span>Key Chord Sender (Blood Chord Parser)</span>
+        <span class="pill" id="chord-pill">ctrl+alt+del</span>
+      </div>
+      <div class="row">
+        <input id="chord-input" type="text" value="ctrl+alt+f2" style="flex:1;min-width:160px;">
+        <button id="btn-chord-send" type="button">Send Chord</button>
+      </div>
+      <div class="row">
+        <button type="button" data-quick-chord="ctrl+alt+del">Ctrl+Alt+Del</button>
+        <button type="button" data-quick-chord="alt+tab">Alt+Tab</button>
+        <button type="button" data-quick-chord="gui">Win/Super</button>
+        <button type="button" data-quick-chord="ctrl+alt+f1">TTY1</button>
+        <button type="button" data-quick-chord="ctrl+alt+f2">TTY2</button>
+        <button type="button" data-quick-chord="esc">Esc</button>
+      </div>
+
+      <div class="sub-hd"><span>Power, USB &amp; HDMI-CEC</span></div>
+      <div class="row">
+        <button id="btn-atx-click2" type="button">ATX Click</button>
+        <button id="btn-atx-hold" type="button" class="danger">ATX Hold (Hard Off)</button>
+        <button id="btn-atx-reset2" type="button" class="danger">ATX Reset</button>
+        <button id="btn-wol" type="button">Wake-on-LAN</button>
+        <button id="btn-usb-wake" type="button">USB Wake</button>
+        <button id="btn-usb-reattach" type="button">USB Reattach</button>
+      </div>
+      <div class="row">
+        <button id="btn-cec-wake" type="button">CEC Wake</button>
+        <button id="btn-cec-standby" type="button">CEC Standby</button>
+        <button id="btn-cec-scan" type="button">CEC Scan</button>
+      </div>
+      <div class="note" id="action-note">Actions use authenticated POST with X-ESP-KVM CSRF header.</div>
+    </div>
+
+    <!-- Tab 2: USB DWC2 Budget Planner & Virtual Media -->
+    <div class="tab-pane" id="tab-usb">
+      <div class="sub-hd"><span>USB DWC2 Budget Planner (Blood WASM)</span></div>
+      <div class="row">
+        <button id="btn-hs" type="button" class="active">High-Speed (480M)</button>
+        <button id="btn-fs" type="button">Full-Speed (12M)</button>
+        <span class="spacer"></span>
+        <button id="btn-preset-live" type="button">Live</button>
+        <button id="btn-preset-hid" type="button">HID</button>
+        <button id="btn-preset-all" type="button">All</button>
+      </div>
+      <div class="fn-grid" id="fn-grid"></div>
+      <div class="meter">
+        <div class="meter-hd"><span>IN Endpoints</span><span id="in-txt">--</span></div>
+        <div class="bar"><i id="in-bar"></i></div>
+      </div>
+      <div class="meter">
+        <div class="meter-hd"><span>DWC2 FIFO RAM</span><span id="fifo-txt">--</span></div>
+        <div class="bar"><i id="fifo-bar"></i></div>
+      </div>
+      <div class="note" id="trim-note">Loading kvm_console.wasm...</div>
+
+      <div class="sub-hd">
+        <span>Virtual Media (SD Images)</span>
+        <button id="btn-media-refresh" type="button">Refresh</button>
+      </div>
+      <div class="list" id="media-list"><div class="note">Open tab or click Refresh to load images.</div></div>
+    </div>
+
+    <!-- Tab 3: Automation (Runbook + Cron Blood Validators) -->
+    <div class="tab-pane" id="tab-auto">
+      <div class="sub-hd">
+        <span>Cron Expression Validator (Blood WASM)</span>
+        <span class="pill ok" id="cron-pill">Valid</span>
+      </div>
+      <input id="cron-input" type="text" value="*/15 9-17 * * 1-5" placeholder="min hour dom month dow">
+      <div class="note ok" id="cron-note">Matches firmware Blood cron parser (`kvm_sched`).</div>
+
+      <div class="sub-hd">
+        <span>Runbook / DuckyScript Inspector (Blood WASM)</span>
+        <span class="pill" id="rb-lang-pill">Native</span>
+      </div>
+      <textarea id="rb-input" placeholder="Paste native runbook or DuckyScript...">REM Quick wake &amp; terminal
+DELAY 300
+GUI r</textarea>
+      <div class="row">
+        <button id="btn-auto-refresh" type="button">Refresh Status</button>
+        <button id="btn-rb-stop" type="button" class="danger">Stop Running Runbook</button>
+      </div>
+      <pre class="logbox" id="auto-status">Click Refresh Status to inspect active runbooks and schedules.</pre>
+    </div>
+
+    <!-- Tab 4: Logs, Screen Text OCR, Hardware & OTA -->
+    <div class="tab-pane" id="tab-logs">
+      <div class="sub-hd">
         <span>Hardware &amp; Runtime</span>
         <button id="btn-refresh" type="button">Refresh</button>
       </div>
-      <div class="card-bd">
-        <dl class="kv" id="sys-kv">
-          <dt>Status</dt><dd>Fetching /api/v1/system/info...</dd>
-        </dl>
+      <dl class="kv" id="sys-kv">
+        <dt>Status</dt><dd>Fetching /api/v1/system/info...</dd>
+      </dl>
+      <div class="row" id="trial-bar" hidden>
+        <span class="pill warn" id="trial-pill">Trial OTA active</span>
+        <button id="btn-ota-keep" type="button">Keep Firmware</button>
+        <button id="btn-ota-rollback" type="button" class="danger">Rollback</button>
       </div>
-    </section>
-  </div>
+
+      <div class="sub-hd">
+        <span>System Log (/api/v1/system/log)</span>
+        <div class="row">
+          <button id="btn-log-refresh" type="button">Fetch</button>
+          <button id="btn-ocr-refresh" type="button">Screen Text OCR</button>
+        </div>
+      </div>
+      <input id="log-filter" type="text" placeholder="Filter log lines (e.g. blood, usb, cec, tc358743)...">
+      <pre class="logbox" id="log-box">Click Fetch to load device boot/runtime logs.</pre>
+    </div>
+  </section>
 </main>
 
 <script>
@@ -210,6 +332,16 @@
     'Keyboard', 'Pointer', 'Rel Mouse',
     'Gamepad', 'Mass Storage', 'Serial',
     'Speaker', 'USB Video', 'USB Net'
+  ];
+  const CRON_ERR_NAMES = [
+    'Valid 5-field cron expression (exact match with firmware kvm_sched).',
+    'Schedule is too long (>= 128 bytes).',
+    'Must have exactly 5 fields: minute hour day month weekday.',
+    'Invalid minute field (0-59).',
+    'Invalid hour field (0-23).',
+    'Invalid day-of-month field (1-31).',
+    'Invalid month field (1-12).',
+    'Invalid weekday field (0-7).'
   ];
   const WS_D2C_STATUS = 0x81;
   const WS_D2C_PONG = 0x82;
@@ -232,6 +364,7 @@
   const fnGrid = $('fn-grid');
   const trimNote = $('trim-note');
   const sysKv = $('sys-kv');
+  const actionNote = $('action-note');
   const stage = $('stage');
   const videoCanvas = $('video-canvas');
   const videoCtx = videoCanvas.getContext('2d', { alpha: false });
@@ -241,13 +374,12 @@
 
   let wasm = null;
   let scratchPtr = 0;
-  let bufPtr = 0;    // 16 B: wire frames & 12-byte /video header
-  let kbdPtr = 0;    // 7 B: [modifier, k0..k5]
-  let codePtr = 0;   // 24 B: DOM KeyboardEvent.code
-  let fieldsPtr = 0; // 32 B: up to 8 x i32 decoded fields
-  let nalPtr = 0;    // 256 B: H.264 Annex-B header bytes
+  let bufPtr = 0;     // 16 B: wire frames & 12-byte /video header
+  let kbdPtr = 0;     // 7 B: [modifier, k0..k5]
+  let codePtr = 0;    // 24 B: DOM KeyboardEvent.code
+  let fieldsPtr = 0;  // 32 B: decoded fields / validator out
+  let nalPtr = 0;     // 256 B: H.264 Annex-B header / text validation scratch
 
-  // /ws control state
   let ws = null;
   let wsRetryTimer = null;
   let pingTimer = null;
@@ -256,7 +388,6 @@
   let lastAbsY = 16384;
   let txCount = 0;
 
-  // /video WebSocket + H.264 WebCodecs / JPEG decoder state
   let videoWs = null;
   let videoRetryTimer = null;
   let videoPaused = false;
@@ -270,11 +401,11 @@
   let shownFps = 0;
   let lastFrameSeq = 0;
 
-  // USB budget planner state
   let highSpeed = true;
   let mask = 3;
   let liveMask = null;
   let fwSets = null;
+  let cachedLogText = '';
 
   const memU8 = () => new Uint8Array(wasm.memory.buffer);
   const memI32 = () => new Int32Array(wasm.memory.buffer);
@@ -284,20 +415,39 @@
     el.className = 'pill' + (cls ? ' ' + cls : '');
   }
 
+  function setNote(el, text, cls) {
+    el.textContent = text;
+    el.className = 'note' + (cls ? ' ' + cls : '');
+  }
+
   function showStageMsg(text) {
-    if (!text) {
-      stageMsg.hidden = true;
-      stageMsg.textContent = '';
-    } else {
-      stageMsg.hidden = false;
-      stageMsg.textContent = text;
-    }
+    stageMsg.hidden = !text;
+    stageMsg.textContent = text || '';
   }
 
   function wsUrl(path) {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     return `${proto}//${location.host}${path}`;
   }
+
+  function writeScratchStr(s, maxLen) {
+    const raw = enc.encode(s || '');
+    const n = Math.min(raw.length, maxLen);
+    memU8().set(raw.subarray(0, n), nalPtr);
+    return n;
+  }
+
+  // --- Tabs ---
+  document.querySelectorAll('#sidebar-tabs button').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const target = btn.dataset.tab;
+      document.querySelectorAll('#sidebar-tabs button').forEach(b => b.classList.toggle('active', b === btn));
+      document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === 'tab-' + target));
+      if (target === 'usb') refreshMedia();
+      if (target === 'auto') refreshAutomation();
+      if (target === 'logs' && !cachedLogText) refreshLogs();
+    });
+  });
 
   // --- /video WebSocket (H.264 WebCodecs + JPEG) ---
 
@@ -308,9 +458,7 @@
   }
 
   function requestVideoKeyframe() {
-    if (videoWs && videoWs.readyState === WebSocket.OPEN) {
-      videoWs.send(new Uint8Array([1]));
-    }
+    if (videoWs && videoWs.readyState === WebSocket.OPEN) videoWs.send(new Uint8Array([1]));
   }
 
   function noteFrameDrawn(kind, w, h) {
@@ -341,15 +489,13 @@
   function ensureH264Decoder(avc1Val) {
     if (typeof VideoDecoder === 'undefined') {
       setPill(decPill, 'WebCodecs unavailable (needs HTTPS)', 'bad');
-      showStageMsg('Device is streaming H.264, which requires WebCodecs (open over HTTPS or switch codec to MJPEG).');
+      showStageMsg('H.264 requires WebCodecs (open over HTTPS or switch codec to MJPEG).');
       return false;
     }
     const codec = avc1Val
       ? 'avc1.' + avc1Val.toString(16).padStart(6, '0')
       : (h264Codec || 'avc1.42e01f');
-    if (h264Decoder && h264Decoder.state === 'configured' && h264Codec === codec) {
-      return true;
-    }
+    if (h264Decoder && h264Decoder.state === 'configured' && h264Codec === codec) return true;
     resetH264Decoder();
     try {
       h264Decoder = new VideoDecoder({
@@ -364,7 +510,7 @@
           frame.close();
           noteFrameDrawn('H.264', w, h);
         },
-        error(err) {
+        error() {
           setPill(decPill, 'H.264 error: recovering', 'warn');
           resetH264Decoder();
           requestVideoKeyframe();
@@ -391,10 +537,7 @@
       return;
     }
     if (raw.length < 12) return;
-    if (videoPaused) {
-      sendVideoAck();
-      return;
-    }
+    if (videoPaused) { sendVideoAck(); return; }
 
     memU8().set(raw.subarray(0, 12), bufPtr);
     if (wasm.kvm_ui_video_decode_hdr(bufPtr, 12, fieldsPtr, 5) === 0) return;
@@ -406,19 +549,13 @@
     const height = f[base + 2];
     const seq = f[base + 3] >>> 0;
     const payload = raw.subarray(12);
-    if (!payload.length) {
-      sendVideoAck();
-      return;
-    }
+    if (!payload.length) { sendVideoAck(); return; }
 
     const missed = lastFrameSeq !== 0 && ((seq - lastFrameSeq) >>> 0) > 1;
     lastFrameSeq = seq;
 
     if (ptype === VIDEO_TYPE_JPEG) {
-      if (jpegBusy) {
-        sendVideoAck();
-        return;
-      }
+      if (jpegBusy) { sendVideoAck(); return; }
       jpegBusy = true;
       const blob = new Blob([payload], { type: 'image/jpeg' });
       createImageBitmap(blob).then(bmp => {
@@ -441,24 +578,11 @@
       memU8().set(payload.subarray(0, headLen), nalPtr);
       const isKey = wasm.kvm_ui_h264_is_keyframe(nalPtr, headLen) !== 0;
       const avc1 = wasm.kvm_ui_h264_sps_avc1(nalPtr, headLen) >>> 0;
-
-      if (missed && !isKey) {
-        requestVideoKeyframe();
-      }
-      if (!ensureH264Decoder(avc1)) {
-        sendVideoAck();
-        return;
-      }
-      if (h264NeedKey && !isKey) {
-        requestVideoKeyframe();
-        sendVideoAck();
-        return;
-      }
+      if (missed && !isKey) requestVideoKeyframe();
+      if (!ensureH264Decoder(avc1)) { sendVideoAck(); return; }
+      if (h264NeedKey && !isKey) { requestVideoKeyframe(); sendVideoAck(); return; }
       if (h264Decoder.decodeQueueSize > 4 && !isKey) {
-        h264NeedKey = true;
-        requestVideoKeyframe();
-        sendVideoAck();
-        return;
+        h264NeedKey = true; requestVideoKeyframe(); sendVideoAck(); return;
       }
       try {
         h264Decoder.decode(new EncodedVideoChunk({
@@ -467,7 +591,7 @@
           data: payload
         }));
         if (isKey) h264NeedKey = false;
-      } catch (err) {
+      } catch (_) {
         resetH264Decoder();
         requestVideoKeyframe();
       }
@@ -494,13 +618,11 @@
       resetH264Decoder();
       if (!videoPaused) {
         setPill(decPill, '/video: reconnecting...', 'warn');
-        showStageMsg('Video stream reconnecting (if auth is enabled, sign in at / first).');
+        showStageMsg('Video stream reconnecting (sign in at / if auth is enabled).');
         videoRetryTimer = setTimeout(connectVideoWs, 1500);
       }
     });
-    videoWs.addEventListener('error', () => {
-      setPill(decPill, '/video: error', 'bad');
-    });
+    videoWs.addEventListener('error', () => setPill(decPill, '/video: error', 'bad'));
   }
 
   // --- /ws control & HID ---
@@ -512,16 +634,8 @@
     return true;
   }
 
-  function sendPing() {
-    if (!wasm) return;
-    wsSendEncoded(wasm.kvm_ui_ws_encode_ping(bufPtr, 16) >>> 0);
-  }
-
-  function sendTakeover() {
-    if (!wasm) return;
-    wsSendEncoded(wasm.kvm_ui_ws_encode_takeover(bufPtr, 16) >>> 0);
-  }
-
+  function sendPing() { if (wasm) wsSendEncoded(wasm.kvm_ui_ws_encode_ping(bufPtr, 16) >>> 0); }
+  function sendTakeover() { if (wasm) wsSendEncoded(wasm.kvm_ui_ws_encode_takeover(bufPtr, 16) >>> 0); }
   function sendReleaseAll() {
     if (!wasm) return;
     wasm.kvm_ui_kbd_clear(kbdPtr, 7);
@@ -529,7 +643,6 @@
     wsSendEncoded(wasm.kvm_ui_ws_encode_release_all(bufPtr, 16) >>> 0);
     updateKbdPill();
   }
-
   function sendCurrentKeyboard() {
     if (!wasm) return;
     const mod = memU8()[kbdPtr];
@@ -538,17 +651,28 @@
     updateKbdPill();
   }
 
+  function sendParsedChord(chordStr) {
+    if (!wasm) return false;
+    const n = writeScratchStr(chordStr, 64);
+    const rc = wasm.kvm_ui_rb_parse_chord(nalPtr, n, fieldsPtr, 2);
+    if (rc !== 0) return false;
+    const mod = memU8()[fieldsPtr];
+    const code = memU8()[fieldsPtr + 1];
+    memU8()[kbdPtr] = mod;
+    for (let i = 1; i <= 6; i++) memU8()[kbdPtr + i] = (i === 1 ? code : 0);
+    sendCurrentKeyboard();
+    setTimeout(sendReleaseAll, 110);
+    return true;
+  }
+
   function updateKbdPill() {
     if (!wasm) return;
     const focused = document.activeElement === stage;
     const mod = memU8()[kbdPtr];
     let held = 0;
     for (let i = 1; i <= 6; i++) if (memU8()[kbdPtr + i] !== 0) held++;
-    if (!focused) {
-      setPill(kbdPill, 'Keys: click viewport to capture', '');
-    } else {
-      setPill(kbdPill, `Keys: active (mod 0x${mod.toString(16)}, ${held} held, ${txCount} tx)`, 'ok');
-    }
+    if (!focused) setPill(kbdPill, 'Keys: click viewport to capture', '');
+    else setPill(kbdPill, `Keys: active (mod 0x${mod.toString(16)}, ${held} held, ${txCount} tx)`, 'ok');
   }
 
   function updateLeds(leds) {
@@ -566,10 +690,8 @@
     const f = memI32();
     const base = fieldsPtr >> 2;
     if (op === WS_D2C_STATUS) {
-      const flags = f[base];
-      const leds = f[base + 1];
-      const ready = (flags & 1) !== 0;
-      const alive = (flags & 2) !== 0;
+      const flags = f[base], leds = f[base + 1];
+      const ready = (flags & 1) !== 0, alive = (flags & 2) !== 0;
       setPill(usbPill, ready ? 'USB: ready' : alive ? 'USB: bus alive' : 'USB: detached',
         ready ? 'ok' : alive ? 'warn' : 'bad');
       updateLeds(leds);
@@ -606,13 +728,7 @@
       setPill(ctrlPill, 'Control: --', '');
       wsRetryTimer = setTimeout(connectWs, 2000);
     });
-    ws.addEventListener('error', () => {
-      setPill(wsPill, '/ws: error', 'bad');
-    });
-  }
-
-  function domButtonsToHid(maskBits) {
-    return maskBits & 0x1f;
+    ws.addEventListener('error', () => setPill(wsPill, '/ws: error', 'bad'));
   }
 
   function pointerAbsCoords(ev) {
@@ -620,27 +736,23 @@
     if (rect.width <= 1 || rect.height <= 1) return [lastAbsX, lastAbsY];
     const rx = Math.round(ev.clientX - rect.left);
     const ry = Math.round(ev.clientY - rect.top);
-    const w = Math.round(rect.width);
-    const h = Math.round(rect.height);
-    lastAbsX = wasm.kvm_ui_abs_coord(rx, w) & 0xffff;
-    lastAbsY = wasm.kvm_ui_abs_coord(ry, h) & 0xffff;
+    lastAbsX = wasm.kvm_ui_abs_coord(rx, Math.round(rect.width)) & 0xffff;
+    lastAbsY = wasm.kvm_ui_abs_coord(ry, Math.round(rect.height)) & 0xffff;
     return [lastAbsX, lastAbsY];
   }
 
   function sendMouseEvent(ev, wheel, pan) {
     if (!wasm || !ws || ws.readyState !== WebSocket.OPEN) return;
-    mouseButtons = domButtonsToHid(ev.buttons);
+    mouseButtons = ev.buttons & 0x1f;
     const w = Math.max(-127, Math.min(127, wheel | 0));
     const p = Math.max(-127, Math.min(127, pan | 0));
     if (document.pointerLockElement === stage) {
       const dx = Math.max(-32767, Math.min(32767, Math.round(ev.movementX || 0)));
       const dy = Math.max(-32767, Math.min(32767, Math.round(ev.movementY || 0)));
-      const n = wasm.kvm_ui_ws_encode_mouse_rel(mouseButtons, dx, dy, w, p, bufPtr, 16) >>> 0;
-      wsSendEncoded(n);
+      wsSendEncoded(wasm.kvm_ui_ws_encode_mouse_rel(mouseButtons, dx, dy, w, p, bufPtr, 16) >>> 0);
     } else {
       const [x, y] = pointerAbsCoords(ev);
-      const n = wasm.kvm_ui_ws_encode_mouse_abs(mouseButtons, x, y, w, p, bufPtr, 16) >>> 0;
-      wsSendEncoded(n);
+      wsSendEncoded(wasm.kvm_ui_ws_encode_mouse_abs(mouseButtons, x, y, w, p, bufPtr, 16) >>> 0);
     }
     updateKbdPill();
   }
@@ -654,39 +766,17 @@
     if (!usage) return;
     ev.preventDefault();
     ev.stopPropagation();
-    const changed = wasm.kvm_ui_kbd_apply(usage, pressed ? 1 : 0, kbdPtr, 7) !== 0;
-    if (changed) sendCurrentKeyboard();
+    if (wasm.kvm_ui_kbd_apply(usage, pressed ? 1 : 0, kbdPtr, 7) !== 0) sendCurrentKeyboard();
   }
 
-  function sendCtrlAltDel() {
-    if (!wasm) return;
-    wasm.kvm_ui_kbd_clear(kbdPtr, 7);
-    wasm.kvm_ui_kbd_apply(0xe0, 1, kbdPtr, 7);
-    wasm.kvm_ui_kbd_apply(0xe2, 1, kbdPtr, 7);
-    wasm.kvm_ui_kbd_apply(0x4c, 1, kbdPtr, 7);
-    sendCurrentKeyboard();
-    setTimeout(sendReleaseAll, 120);
-  }
-
-  stage.addEventListener('pointerdown', ev => {
-    stage.focus();
-    ev.preventDefault();
-    sendMouseEvent(ev, 0, 0);
-  });
-  stage.addEventListener('pointerup', ev => {
-    ev.preventDefault();
-    sendMouseEvent(ev, 0, 0);
-  });
+  stage.addEventListener('pointerdown', ev => { stage.focus(); ev.preventDefault(); sendMouseEvent(ev, 0, 0); });
+  stage.addEventListener('pointerup', ev => { ev.preventDefault(); sendMouseEvent(ev, 0, 0); });
   stage.addEventListener('pointermove', ev => {
-    if (document.pointerLockElement === stage || document.activeElement === stage || ev.buttons) {
-      sendMouseEvent(ev, 0, 0);
-    }
+    if (document.pointerLockElement === stage || document.activeElement === stage || ev.buttons) sendMouseEvent(ev, 0, 0);
   });
   stage.addEventListener('wheel', ev => {
     ev.preventDefault();
-    const wy = ev.deltaY === 0 ? 0 : (ev.deltaY < 0 ? 1 : -1);
-    const wx = ev.deltaX === 0 ? 0 : (ev.deltaX > 0 ? 1 : -1);
-    sendMouseEvent(ev, wy, wx);
+    sendMouseEvent(ev, ev.deltaY === 0 ? 0 : (ev.deltaY < 0 ? 1 : -1), ev.deltaX === 0 ? 0 : (ev.deltaX < 0 ? 1 : -1));
   }, { passive: false });
   stage.addEventListener('contextmenu', ev => ev.preventDefault());
   stage.addEventListener('focus', updateKbdPill);
@@ -696,22 +786,73 @@
   window.addEventListener('keyup', ev => handleKey(ev, false));
   window.addEventListener('blur', sendReleaseAll);
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && !videoPaused) {
-      h264NeedKey = true;
-      requestVideoKeyframe();
-    }
+    if (!document.hidden && !videoPaused) { h264NeedKey = true; requestVideoKeyframe(); }
   });
   document.addEventListener('pointerlockchange', () => {
     $('btn-rel-mouse').classList.toggle('active', document.pointerLockElement === stage);
   });
 
+  // --- Shared Blood WASM live validators (Paste, Chord, Cron, Runbook) ---
+
+  function validatePaste() {
+    if (!wasm) return true;
+    const text = $('paste-input').value;
+    if (!text) { setPill($('paste-pill'), 'Ready', ''); return true; }
+    let bad = 0;
+    for (let i = 0; i < text.length; i++) {
+      const cp = text.charCodeAt(i);
+      if (cp === 13) continue;
+      if (cp > 127 || wasm.kvm_ui_hid_ascii_usage(cp, fieldsPtr, 2) === 0) bad++;
+    }
+    if (bad > 0) {
+      setPill($('paste-pill'), `${bad} non-US-ASCII char(s)`, 'warn');
+      return false;
+    }
+    setPill($('paste-pill'), `${text.length} chars OK`, 'ok');
+    return true;
+  }
+
+  function validateChord() {
+    if (!wasm) return false;
+    const s = $('chord-input').value.trim();
+    const n = writeScratchStr(s, 64);
+    const rc = wasm.kvm_ui_rb_parse_chord(nalPtr, n, fieldsPtr, 2);
+    if (rc === 0) {
+      const mod = memU8()[fieldsPtr], code = memU8()[fieldsPtr + 1];
+      setPill($('chord-pill'), `mod 0x${mod.toString(16)} usage 0x${code.toString(16)}`, 'ok');
+      return true;
+    }
+    setPill($('chord-pill'), rc === 2 ? 'Multi-key invalid' : rc === 3 ? 'Unknown key' : 'Invalid chord', 'bad');
+    return false;
+  }
+
+  function validateCron() {
+    if (!wasm) return;
+    const s = $('cron-input').value;
+    const n = writeScratchStr(s, 160);
+    const rc = wasm.kvm_ui_cron_validate(nalPtr, n);
+    if (rc === 0) {
+      setPill($('cron-pill'), 'Valid', 'ok');
+      setNote($('cron-note'), CRON_ERR_NAMES[0], 'ok');
+    } else {
+      setPill($('cron-pill'), 'Invalid', 'bad');
+      setNote($('cron-note'), CRON_ERR_NAMES[rc] || 'Invalid cron expression.', 'bad');
+    }
+  }
+
+  function inspectRunbook() {
+    if (!wasm) return;
+    const s = $('rb-input').value;
+    const n = writeScratchStr(s, 256);
+    const ducky = wasm.kvm_ui_rb_is_ducky(nalPtr, n) !== 0;
+    setPill($('rb-lang-pill'), ducky ? 'DuckyScript detected' : 'Native runbook', ducky ? 'ok' : '');
+  }
+
   // --- USB DWC2 budget planner ---
 
   function formatNames(bitmask) {
     const out = [];
-    for (let i = 0; i < FN_LABELS.length; i++) {
-      if ((bitmask & (1 << i)) !== 0) out.push(FN_LABELS[i]);
-    }
+    for (let i = 0; i < FN_LABELS.length; i++) if ((bitmask & (1 << i)) !== 0) out.push(FN_LABELS[i]);
     return out.length ? out.join(', ') : 'none';
   }
 
@@ -735,9 +876,6 @@
       const bit = 1 << i;
       const on = (mask & bit) !== 0;
       const isDropped = (dropped & bit) !== 0;
-      const inEp = wasm.kvm_ui_usb_fn_in_eps(i);
-      const outEp = wasm.kvm_ui_usb_fn_out_eps(i);
-
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'fn-btn' + (on ? ' active' : '') + (isDropped ? ' dropped' : '');
@@ -745,12 +883,9 @@
       title.textContent = FN_LABELS[i] || ('Fn ' + i);
       const sub = document.createElement('span');
       sub.className = 'sub';
-      sub.textContent = `${inEp} IN / ${outEp} OUT` + (isDropped ? ' (trimmed)' : '');
+      sub.textContent = `${wasm.kvm_ui_usb_fn_in_eps(i)} IN / ${wasm.kvm_ui_usb_fn_out_eps(i)} OUT` + (isDropped ? ' (trimmed)' : '');
       b.append(title, sub);
-      b.addEventListener('click', () => {
-        mask = wasm.kvm_ui_usb_toggle_fn(mask, i) >>> 0;
-        renderPlanner();
-      });
+      b.addEventListener('click', () => { mask = wasm.kvm_ui_usb_toggle_fn(mask, i) >>> 0; renderPlanner(); });
       fnGrid.append(b);
     }
 
@@ -758,25 +893,17 @@
     const fifoPct = wasm.kvm_ui_pct_of(fifoBytes, fifoMax);
     $('in-txt').textContent = `${inUsed} / ${inMax} (${inPct}%)`;
     $('fifo-txt').textContent = `${fifoBytes} / ${fifoMax} B (${fifoPct}%)`;
-
-    const inBar = $('in-bar');
-    inBar.style.width = Math.min(100, inPct) + '%';
-    inBar.className = inUsed > inMax ? 'bad' : inPct >= 85 ? 'warn' : '';
-
-    const fifoBar = $('fifo-bar');
-    fifoBar.style.width = Math.min(100, fifoPct) + '%';
-    fifoBar.className = fifoBytes > fifoMax ? 'bad' : fifoPct >= 85 ? 'warn' : '';
+    $('in-bar').style.width = Math.min(100, inPct) + '%';
+    $('in-bar').className = inUsed > inMax ? 'bad' : inPct >= 85 ? 'warn' : '';
+    $('fifo-bar').style.width = Math.min(100, fifoPct) + '%';
+    $('fifo-bar').className = fifoBytes > fifoMax ? 'bad' : fifoPct >= 85 ? 'warn' : '';
 
     if (fits) {
-      trimNote.className = 'note ok';
-      trimNote.textContent = `Fits DWC2 budget (mask 0x${mask.toString(16)}). No functions trimmed.`;
+      setNote(trimNote, `Fits DWC2 budget (mask 0x${mask.toString(16)}). No functions trimmed.`, 'ok');
     } else {
       const effIn = wasm.kvm_ui_usb_in_used(kept, hs);
       const effFifo = wasm.kvm_ui_usb_fifo_bytes(kept, hs);
-      trimNote.className = 'note bad';
-      trimNote.textContent =
-        `Over budget - firmware trims: ${formatNames(dropped)}. ` +
-        `Effective mask 0x${kept.toString(16)} (${effIn}/${inMax} IN, ${effFifo}/${fifoMax} B).`;
+      setNote(trimNote, `Over budget - firmware trims: ${formatNames(dropped)}. Effective mask 0x${kept.toString(16)} (${effIn}/${inMax} IN, ${effFifo}/${fifoMax} B).`, 'bad');
     }
   }
 
@@ -785,15 +912,10 @@
     let mismatches = 0;
     for (let m = 0; m < fwSets.length; m++) {
       const [fwIn, fwBytes] = fwSets[m];
-      const wIn = wasm.kvm_ui_usb_in_used(m, 1);
-      const wBytes = wasm.kvm_ui_usb_fifo_bytes(m, 1);
-      if (wIn !== fwIn || wBytes !== fwBytes) mismatches++;
+      if (wasm.kvm_ui_usb_in_used(m, 1) !== fwIn || wasm.kvm_ui_usb_fifo_bytes(m, 1) !== fwBytes) mismatches++;
     }
-    if (mismatches === 0) {
-      setPill(parityPill, `Parity: ${fwSets.length}/${fwSets.length} exact`, 'ok');
-    } else {
-      setPill(parityPill, `Parity: ${mismatches} mismatches`, 'bad');
-    }
+    setPill(parityPill, mismatches === 0 ? `Parity: ${fwSets.length}/${fwSets.length} exact` : `Parity: ${mismatches} mismatches`,
+      mismatches === 0 ? 'ok' : 'bad');
   }
 
   async function loadWasm() {
@@ -813,29 +935,28 @@
       wasm.kvm_ui_kbd_clear(kbdPtr, 7);
 
       const abi = wasm.kvm_ui_abi_version() >>> 0;
-      const kb = (bytes.byteLength / 1024).toFixed(1);
-      setPill(wasmPill, `Blood WASM v${abi} (${kb} KiB)`, 'ok');
+      setPill(wasmPill, `Blood WASM v${abi} (${(bytes.byteLength / 1024).toFixed(1)} KiB)`, 'ok');
       renderPlanner();
       verifyFirmwareParity();
       updateKbdPill();
+      validateChord();
+      validateCron();
+      inspectRunbook();
       connectWs();
       connectVideoWs();
     } catch (err) {
       setPill(wasmPill, 'WASM failed', 'bad');
-      trimNote.className = 'note bad';
-      trimNote.textContent = 'Failed to load /next/app.wasm: ' + err.message;
+      setNote(trimNote, 'Failed to load /next/app.wasm: ' + err.message, 'bad');
     }
   }
 
-  // --- Device telemetry & ATX actions ---
+  // --- REST API helpers & panels ---
 
   function renderKv(rows) {
     sysKv.textContent = '';
     for (const [k, v] of rows) {
-      const dt = document.createElement('dt');
-      dt.textContent = k;
-      const dd = document.createElement('dd');
-      dd.textContent = v;
+      const dt = document.createElement('dt'); dt.textContent = k;
+      const dd = document.createElement('dd'); dd.textContent = v;
       sysKv.append(dt, dd);
     }
   }
@@ -847,31 +968,109 @@
     return r.json();
   }
 
-  async function postAction(url) {
+  async function postJson(url, bodyObj) {
     try {
-      const r = await fetch(url, { method: 'POST', credentials: 'same-origin' });
-      if (!r.ok) alert(`Action failed (${url}): HTTP ${r.status}`);
+      const opts = {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'X-ESP-KVM': '1' }
+      };
+      if (bodyObj !== undefined) {
+        opts.headers['Content-Type'] = 'application/json';
+        opts.body = JSON.stringify(bodyObj);
+      }
+      const r = await fetch(url, opts);
+      const txt = await r.text();
+      setNote(actionNote, `${url} -> HTTP ${r.status}${txt ? ': ' + txt.slice(0, 140) : ''}`, r.ok ? 'ok' : 'bad');
+      return r.ok;
     } catch (err) {
-      alert(`Action failed (${url}): ${err.message}`);
+      setNote(actionNote, `${url} failed: ${err.message}`, 'bad');
+      return false;
     }
   }
 
   async function refreshUsb() {
     try {
       const data = await fetchJson('/api/v1/usb');
-      if (data._auth) {
-        setPill(parityPill, 'Sign in at /', 'warn');
-        return;
-      }
-      if (typeof data.on === 'number') {
-        liveMask = data.on >>> 0;
-        mask = liveMask;
-      }
+      if (data._auth) { setPill(parityPill, 'Sign in at /', 'warn'); return; }
+      if (typeof data.on === 'number') { liveMask = data.on >>> 0; mask = liveMask; }
       fwSets = data.sets || null;
       renderPlanner();
       verifyFirmwareParity();
-    } catch (err) {
+    } catch (_) {
       setPill(parityPill, 'USB API offline', 'warn');
+    }
+  }
+
+  async function refreshMedia() {
+    const list = $('media-list');
+    try {
+      const data = await fetchJson('/api/v1/storage/images');
+      if (data._auth) { list.innerHTML = '<div class="note warn">Sign in at / first.</div>'; return; }
+      const imgs = Array.isArray(data.images) ? data.images : (Array.isArray(data) ? data : []);
+      list.textContent = '';
+      if (!imgs.length) {
+        const d = document.createElement('div');
+        d.className = 'note';
+        d.textContent = data.sdPresent === false ? 'No SD card inserted.' : 'No ISO/IMG files on SD card.';
+        list.append(d);
+        return;
+      }
+      for (const img of imgs) {
+        const row = document.createElement('div');
+        row.className = 'list-item';
+        const name = typeof img === 'string' ? img : (img.name || img.path || '?');
+        const sz = img.size ? ` (${Math.round(img.size / (1024 * 1024))} MiB)` : '';
+        const span = document.createElement('span');
+        span.textContent = name + sz + (img.mounted ? ' [MOUNTED]' : '');
+        row.append(span);
+        list.append(row);
+      }
+    } catch (err) {
+      list.innerHTML = '';
+      const d = document.createElement('div');
+      d.className = 'note warn';
+      d.textContent = 'Storage API unavailable: ' + err.message;
+      list.append(d);
+    }
+  }
+
+  async function refreshAutomation() {
+    const box = $('auto-status');
+    try {
+      const [rb, sc] = await Promise.all([
+        fetchJson('/api/v1/runbooks/status'),
+        fetchJson('/api/v1/schedules/status')
+      ]);
+      box.textContent = JSON.stringify({ runbooks: rb, schedules: sc }, null, 2);
+    } catch (err) {
+      box.textContent = 'Automation status error: ' + err.message;
+    }
+  }
+
+  function renderFilteredLog() {
+    const q = $('log-filter').value.trim().toLowerCase();
+    if (!q) { $('log-box').textContent = cachedLogText || '(empty)'; return; }
+    const lines = cachedLogText.split('\n').filter(l => l.toLowerCase().includes(q));
+    $('log-box').textContent = lines.length ? lines.join('\n') : '(no matching log lines)';
+  }
+
+  async function refreshLogs() {
+    try {
+      const r = await fetch('/api/v1/system/log', { credentials: 'same-origin', cache: 'no-store' });
+      cachedLogText = r.ok ? await r.text() : `HTTP ${r.status}`;
+      renderFilteredLog();
+    } catch (err) {
+      $('log-box').textContent = 'Log fetch failed: ' + err.message;
+    }
+  }
+
+  async function refreshOcr() {
+    try {
+      const r = await fetch('/api/v1/screen/text', { credentials: 'same-origin', cache: 'no-store' });
+      $('log-box').textContent = r.ok ? (await r.text() || '(no text screen detected)') : `Screen text HTTP ${r.status}`;
+    } catch (err) {
+      $('log-box').textContent = 'Screen text error: ' + err.message;
     }
   }
 
@@ -884,19 +1083,20 @@
       if (vid._auth || sys._auth) {
         setPill(vidPill, 'Auth required', 'warn');
         setPill(sysPill, 'Sign in via Classic Console (/)', 'warn');
-        showStageMsg('Authentication is enabled on this ESP-KVM. Sign in on Classic Console (/), then return to /next.');
+        showStageMsg('Authentication is enabled. Sign in on Classic Console (/), then return to /next.');
         return;
       }
-      if (vid.signal) {
-        setPill(vidPill, `${vid.width}x${vid.height}@${vid.inputHz}Hz | ${vid.fps} fps | ${vid.codec}`, 'ok');
-      } else {
-        setPill(vidPill, 'No HDMI signal', 'warn');
-      }
+      if (vid.signal) setPill(vidPill, `${vid.width}x${vid.height}@${vid.inputHz}Hz | ${vid.fps} fps | ${vid.codec}`, 'ok');
+      else setPill(vidPill, 'No HDMI signal', 'warn');
 
       const revMajor = Math.floor((sys.chipRev || 0) / 100);
       const revMinor = (sys.chipRev || 0) % 100;
       const revStr = sys.chipRev ? `ESP32-P4 v${revMajor}.${revMinor}` : 'ESP32-P4';
       setPill(sysPill, `${revStr} | ${sys.tempC} C`, 'ok');
+
+      const trial = sys.trialSeconds || 0;
+      $('trial-bar').hidden = trial <= 0;
+      if (trial > 0) setPill($('trial-pill'), `Trial OTA: ${trial}s left`, 'warn');
 
       const upMin = Math.floor((sys.uptimeSeconds || 0) / 60);
       const rtcStr = sys.rtc
@@ -905,6 +1105,7 @@
       const net = sys.net || {};
       renderKv([
         ['Firmware', `${sys.version || '?'} (${sys.partition || '?'})`],
+        ['Built', sys.built || '?'],
         ['ESP-IDF', `${sys.idf || '?'} | ${revStr}`],
         ['Board', sys.boardId || '?'],
         ['Network', `${net.active || '?'} | ${net.ip4 || '--'} (${net.hostname || '--'})`],
@@ -912,42 +1113,79 @@
         ['Memory', `Internal ${Math.round((sys.internalFree || 0) / 1024)} KiB | PSRAM ${Math.round((sys.psramFree || 0) / 1024)} KiB`],
         ['Uptime', `${Math.floor(upMin / 60)}h ${upMin % 60}m`]
       ]);
-    } catch (err) {
+    } catch (_) {
       setPill(sysPill, 'Telemetry error', 'warn');
     }
   }
 
+  // --- Wire UI buttons ---
   $('btn-takeover').addEventListener('click', sendTakeover);
-  $('btn-cad').addEventListener('click', sendCtrlAltDel);
+  $('btn-cad').addEventListener('click', () => sendParsedChord('ctrl+alt+del'));
   $('btn-release').addEventListener('click', sendReleaseAll);
   $('btn-rel-mouse').addEventListener('click', () => {
     if (document.pointerLockElement === stage) document.exitPointerLock?.();
     else stage.requestPointerLock?.();
   });
-  $('btn-pwr-click').addEventListener('click', () => postAction('/api/v1/power/click'));
-  $('btn-pwr-reset').addEventListener('click', () => {
-    if (confirm('Pulse ATX Reset on target machine?')) postAction('/api/v1/power/reset');
+
+  $('paste-input').addEventListener('input', validatePaste);
+  $('btn-paste-clear').addEventListener('click', () => { $('paste-input').value = ''; validatePaste(); });
+  $('btn-paste-send').addEventListener('click', () => {
+    const text = $('paste-input').value;
+    if (!text) return;
+    postJson('/api/v1/hid/type', { text });
   });
+
+  $('chord-input').addEventListener('input', validateChord);
+  $('btn-chord-send').addEventListener('click', () => {
+    const s = $('chord-input').value.trim();
+    if (sendParsedChord(s)) setNote(actionNote, `Sent chord "${s}" over /ws (Blood WASM).`, 'ok');
+    else setNote(actionNote, `Invalid chord "${s}".`, 'bad');
+  });
+  document.querySelectorAll('[data-quick-chord]').forEach(b => {
+    b.addEventListener('click', () => {
+      const c = b.dataset.quickChord;
+      if (sendParsedChord(c)) setNote(actionNote, `Sent chord "${c}" over /ws.`, 'ok');
+    });
+  });
+
+  const doPwrClick = () => postJson('/api/v1/power/click');
+  const doPwrReset = () => { if (confirm('Pulse ATX Reset on target machine?')) postJson('/api/v1/power/reset'); };
+  $('btn-pwr-click').addEventListener('click', doPwrClick);
+  $('btn-atx-click2').addEventListener('click', doPwrClick);
+  $('btn-pwr-reset').addEventListener('click', doPwrReset);
+  $('btn-atx-reset2').addEventListener('click', doPwrReset);
+  $('btn-atx-hold').addEventListener('click', () => { if (confirm('Hold ATX Power (hard off)?')) postJson('/api/v1/power/hold'); });
+  $('btn-wol').addEventListener('click', () => postJson('/api/v1/power/wake'));
+  $('btn-usb-wake').addEventListener('click', () => postJson('/api/v1/power/usb'));
+  $('btn-usb-reattach').addEventListener('click', () => postJson('/api/v1/hid/reattach'));
+  $('btn-cec-wake').addEventListener('click', () => postJson('/api/v1/cec/power', { on: true }));
+  $('btn-cec-standby').addEventListener('click', () => postJson('/api/v1/cec/power', { on: false }));
+  $('btn-cec-scan').addEventListener('click', () => postJson('/api/v1/cec/scan'));
 
   $('btn-hs').addEventListener('click', () => { highSpeed = true; renderPlanner(); });
   $('btn-fs').addEventListener('click', () => { highSpeed = false; renderPlanner(); });
   $('btn-preset-live').addEventListener('click', () => { if (liveMask !== null) { mask = liveMask; renderPlanner(); } });
   $('btn-preset-hid').addEventListener('click', () => { mask = 3; renderPlanner(); });
   $('btn-preset-all').addEventListener('click', () => { mask = 0x1ff; renderPlanner(); });
+  $('btn-media-refresh').addEventListener('click', refreshMedia);
+
+  $('cron-input').addEventListener('input', validateCron);
+  $('rb-input').addEventListener('input', inspectRunbook);
+  $('btn-auto-refresh').addEventListener('click', refreshAutomation);
+  $('btn-rb-stop').addEventListener('click', () => postJson('/api/v1/runbooks/stop'));
+
   $('btn-refresh').addEventListener('click', () => { refreshTelemetry(); refreshUsb(); });
+  $('btn-log-refresh').addEventListener('click', refreshLogs);
+  $('btn-ocr-refresh').addEventListener('click', refreshOcr);
+  $('log-filter').addEventListener('input', renderFilteredLog);
+  $('btn-ota-keep').addEventListener('click', async () => { await postJson('/api/v1/system/update/keep'); refreshTelemetry(); });
+  $('btn-ota-rollback').addEventListener('click', () => { if (confirm('Rollback trial firmware?')) postJson('/api/v1/system/update/rollback'); });
 
   $('btn-toggle-stream').addEventListener('click', () => {
     videoPaused = !videoPaused;
     $('btn-toggle-stream').textContent = videoPaused ? 'Resume' : 'Pause';
-    if (videoPaused) {
-      showStageMsg('Stream paused');
-      setPill(decPill, 'Paused', '');
-    } else {
-      showStageMsg('');
-      h264NeedKey = true;
-      if (!videoWs || videoWs.readyState !== WebSocket.OPEN) connectVideoWs();
-      else requestVideoKeyframe();
-    }
+    if (videoPaused) { showStageMsg('Stream paused'); setPill(decPill, 'Paused', ''); }
+    else { showStageMsg(''); h264NeedKey = true; if (!videoWs || videoWs.readyState !== WebSocket.OPEN) connectVideoWs(); else requestVideoKeyframe(); }
   });
   $('btn-keyframe').addEventListener('click', () => {
     videoPaused = false;

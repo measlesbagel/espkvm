@@ -31,7 +31,7 @@ const inst = await WebAssembly.instantiate(mod, {});
 const e = inst.exports;
 if (typeof e.__wasm_call_ctors === 'function') e.__wasm_call_ctors();
 
-assert((e.kvm_ui_abi_version() >>> 0) === 2, 'abi_version');
+assert((e.kvm_ui_abi_version() >>> 0) === 3, 'abi_version');
 assert((e.kvm_ui_usb_fn_count() >>> 0) === 9, 'fn_count');
 assert(e.kvm_ui_usb_in_max() === 7, 'in_max');
 assert(e.kvm_ui_usb_fifo_max_bytes() === 4096, 'fifo_max_bytes');
@@ -141,8 +141,31 @@ const idr = [0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x28, 0, 0, 0, 1, 0x68, 0xce, 0, 0, 1
 memU8().set(idr, vbuf);
 assert(e.kvm_ui_h264_is_keyframe(vbuf, idr.length) === 1, 'h264 idr detected');
 assert((e.kvm_ui_h264_sps_avc1(vbuf, idr.length) >>> 0) === 0x42e028, 'h264 sps avc1');
+
+// Shared firmware validators (cron, chord, ducky, ascii HID, VNC password)
+const writeStr = (s, ptr) => {
+  const b = enc.encode(s);
+  memU8().set(b, ptr);
+  return b.length;
+};
+assert(e.kvm_ui_cron_validate(vbuf, writeStr('*/15 9-17 * * 1-5', vbuf)) === 0, 'cron valid');
+assert(e.kvm_ui_cron_validate(vbuf, writeStr('60 * * * *', vbuf)) === 3, 'cron bad min');
+
+assert(e.kvm_ui_rb_parse_chord(vbuf, writeStr('Ctrl+Alt+Del', vbuf), vfields, 2) === 0, 'chord valid');
+assert(memU8()[vfields] === 0x05 && memU8()[vfields + 1] === 0x4c, 'chord ctrl+alt+del');
+assert(e.kvm_ui_rb_parse_chord(vbuf, writeStr('ctrl+bogus', vbuf), vfields, 2) === 3, 'chord bad key');
+
+assert(e.kvm_ui_rb_is_ducky(vbuf, writeStr('REM hi\nGUI r\n', vbuf)) === 1, 'ducky true');
+assert(e.kvm_ui_rb_is_ducky(vbuf, writeStr('key ctrl+c\n', vbuf)) === 0, 'ducky false');
+
+assert(e.kvm_ui_hid_ascii_usage(65, vfields, 2) === 1 && memU8()[vfields] === 0x04 && memU8()[vfields + 1] === 1, 'ascii A');
+assert(e.kvm_ui_hid_ascii_usage(13, vfields, 2) === 0, 'ascii CR rejected');
+
+assert(e.kvm_ui_vnc_password_valid(vbuf, writeStr('secret12', vbuf)) === 1, 'vnc pass valid');
+assert(e.kvm_ui_vnc_password_valid(vbuf, writeStr('123456789', vbuf)) === 0, 'vnc pass too long');
+
 e.blood_free(vbuf, 64);
 
 e.blood_free(scratch, 64);
 
-console.log(`PASS kvm_console.wasm (${bytes.byteLength} B raw, 1024 USB + /ws HID + /video H.264 cases)`);
+console.log(`PASS kvm_console.wasm (${bytes.byteLength} B raw, 1024 USB + /ws HID + /video H.264 + validators)`);
