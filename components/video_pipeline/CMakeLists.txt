@@ -25,6 +25,7 @@ idf_component_register(
         kvm_bridge
         kvm_config
     PRIV_REQUIRES
+        kvm_blood
         kvm_timing
         kvm_usb_video
         # The capture path never names a bridge driver - it asks kvm_bridge which

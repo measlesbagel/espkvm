@@ -2343,4 +2343,63 @@ pub fn storage_url_decode(src: [u8], mut out: [u8]) -> u32 {
     kvm_core.storage_url_decode(src, mut out)
 }
 
+// --- Video pipeline real-time algorithms (fps_gate, flat, SPS, dirty) ------
+
+@export("kvm_blood_video_fps_gate_take")
+@budget(max_heap_allocs: 0)
+pub fn video_fps_gate_take(
+    next_us: i64,
+    now_us: i64,
+    interval_us: i64,
+    mut out_next: [i64],
+) -> bool {
+    kvm_core.video_fps_gate_take(next_us, now_us, interval_us, mut out_next)
+}
+
+@export("kvm_blood_video_fps_plan_div")
+@budget(max_heap_allocs: 0)
+pub fn video_fps_plan_div(div_in: i32, input_hz: i32, made: i32) -> i32 {
+    kvm_core.video_fps_plan_div(div_in, input_hz, made)
+}
+
+@export("kvm_blood_video_flat_is_flat")
+@budget(max_heap_allocs: 0)
+pub fn video_flat_is_flat(px: [u8], pixels_in: u64, bpp: u8, luma_off: u8) -> u8 {
+    kvm_core.video_flat_is_flat(px, pixels_in, bpp, luma_off)
+}
+
+@export("kvm_blood_video_h264_sps_patch")
+@budget(max_heap_allocs: 0)
+pub fn video_h264_sps_patch(mut buf: [u8], len: u64, full_range: bool) -> u64 {
+    kvm_core.video_h264_sps_patch(mut buf, len, full_range)
+}
+
+@export("kvm_blood_video_dirty_scan")
+@budget(max_heap_allocs: 0)
+pub fn video_dirty_scan(
+    mut st: [u32],
+    mut hash: [u32],
+    mut probe: [u32],
+    mut lo: [u8],
+    mut hi: [u8],
+    px: [u8],
+    stride: u32,
+    bpp: u32,
+) {
+    kvm_core.video_dirty_scan(mut st, mut hash, mut probe, mut lo, mut hi, px, stride, bpp)
+}
+
+@export("kvm_blood_video_dirty_take")
+@budget(max_heap_allocs: 0)
+pub fn video_dirty_take(
+    st: [u32],
+    mut lo: [u8],
+    hi: [u8],
+    slot: i32,
+    mut out_rects: [u16],
+    max_rects: i32,
+) -> i32 {
+    kvm_core.video_dirty_take(st, mut lo, hi, slot, mut out_rects, max_rects)
+}
+
 pub fn main() {}

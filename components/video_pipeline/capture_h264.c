@@ -835,7 +835,7 @@ static esp_err_t h264_open_once(void)
     }
     (void)dirty_reset(&s_dirty, 0, 0);
 #endif
-    if (xTaskCreatePinnedToCore(h264_encode_task, "h264enc", 4096, NULL, 5, &s_enc_task, 1) !=
+    if (xTaskCreatePinnedToCore(h264_encode_task, "h264enc", 8192, NULL, 5, &s_enc_task, 1) !=
         pdPASS) {
         ESP_LOGE(CAPTURE_LOG_TAG, "h264 encode task could not start");
         s_enc_task = NULL;

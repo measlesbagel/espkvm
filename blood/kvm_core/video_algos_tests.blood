@@ -1,0 +1,52 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+namespace kvm_core;
+
+test "video fps gate and divisor planner" {
+    let next: [i64; 1] = [0i64]
+    assert(video_fps_gate_take(0i64, 16667i64, 33333i64, mut next[..]))
+    assert(next[0] == 33333i64)
+    // Early by more than 1/4 interval -> reject
+    assert(!video_fps_gate_take(33333i64, 20000i64, 33333i64, mut next[..]))
+    // Early by less than 1/4 interval -> accept and advance by exact interval
+    assert(video_fps_gate_take(33333i64, 30000i64, 33333i64, mut next[..]))
+    assert(next[0] == 66666i64)
+    // Stall recovery
+    assert(video_fps_gate_take(66666i64, 500000i64, 33333i64, mut next[..]))
+    assert(next[0] == 533333i64)
+
+    assert(video_fps_plan_div(1i32, 50i32, 23i32) == 2i32)
+    assert(video_fps_plan_div(2i32, 50i32, 22i32) == 2i32)
+    assert(video_fps_plan_div(2i32, 50i32, 48i32) == 1i32)
+}
+
+test "video flat detector and h264 sps patcher" {
+    // 600 RGB pixels of BSOD blue
+    let rgb: [u8; 1800] = [0u8; 1800]
+    for i in 0u64..600u64 {
+        rgb[i * 3u64] = 0x00u8
+        rgb[i * 3u64 + 1u64] = 0x78u8
+        rgb[i * 3u64 + 2u64] = 0xd7u8
+    }
+    assert(video_flat_is_flat(rgb[..], 600u64, 3u8, 1u8) == 1u8)
+
+    // Black screen -> flat & dark
+    let blk: [u8; 1800] = [10u8; 1800]
+    assert(video_flat_is_flat(blk[..], 600u64, 3u8, 1u8) == 2u8)
+
+    // Exact Function EV 1080p SPS vector from test_h264_sps.c
+    let au: [u8; 64] = [0u8; 64]
+    let sps: [u8; 22] = [
+        0x67u8, 0x42u8, 0xc0u8, 0x29u8, 0x95u8, 0xa0u8, 0x1eu8, 0x00u8,
+        0x89u8, 0x79u8, 0x61u8, 0x00u8, 0x00u8, 0x03u8, 0x00u8, 0x01u8,
+        0x00u8, 0x00u8, 0x03u8, 0x00u8, 0x3cu8, 0x84u8,
+    ]
+    au[3] = 1u8
+    for i in 0u64..22u64 { au[4u64 + i] = sps[i] }
+    let out_len = video_h264_sps_patch(mut au[..], 26u64, true)
+    assert(out_len == 33u64) // 4 + 29 bytes
+    assert(au[4] == 0x67u8 && au[14] == 0x66u8 && au[15] == 0xe0u8 && au[32] == 0x50u8)
+    // Idempotent second pass
+    assert(video_h264_sps_patch(mut au[..], out_len, true) == out_len)
+}

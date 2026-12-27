@@ -159,6 +159,29 @@ cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" \
    "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_auth_storage_ffi"
 "$out/test_auth_storage_ffi"
 
+cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../video_pipeline" \
+   "$here/../../video_pipeline/test/test_fps_gate.c" \
+   "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_fps_gate"
+"$out/test_fps_gate"
+
+cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../video_pipeline" \
+   "$here/../../video_pipeline/test/test_capture_flat.c" \
+   "$here/../../video_pipeline/capture_flat_scan.c" \
+   "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_capture_flat"
+"$out/test_capture_flat"
+
+cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../video_pipeline" \
+   "$here/../../video_pipeline/test/test_h264_sps.c" \
+   "$here/../../video_pipeline/h264_sps.c" \
+   "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_h264_sps"
+"$out/test_h264_sps"
+
+cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../video_pipeline" \
+   "$here/../../video_pipeline/test/test_capture_dirty.c" \
+   "$here/../../video_pipeline/capture_dirty.c" \
+   "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_capture_dirty"
+"$out/test_capture_dirty"
+
 # Set means meant: a job that names a cJSON must not skip these quietly, nor
 # compile any other cJSON than the one the firmware ships.
 if [ -n "${CJSON_DIR+set}" ]; then
