@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "oidc.h"
+#include "kvm_blood.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,34 +31,7 @@ static bool unique_names(const cJSON *obj)
 
 cJSON *oidc_parse(const char *json, size_t len)
 {
-    if (!json || !len || len > OIDC_RESPONSE_MAX || memchr(json, 0, len)) {
-        return NULL;
-    }
-    /* Bound the parser's recursion before it gets a worker's small stack. */
-    int depth = 0;
-    bool quoted = false;
-    for (size_t i = 0; i < len; ++i) {
-        const char c = json[i];
-        if (quoted && c == '\\') {
-            if (len - i >= 6 && !memcmp(json + i, "\\u0000", 6)) {
-                return NULL;
-            }
-            ++i;
-        } else if (c == '"') {
-            quoted = !quoted;
-        } else if (!quoted && (c == '[' || c == '{')) {
-            if (++depth > 8) {
-                return NULL;
-            }
-        } else if (!quoted && (c == ']' || c == '}')) {
-            if (--depth < 0) {
-                return NULL;
-            }
-        } else if ((unsigned char)c < 32 && (quoted || !strchr("\r\n\t", c))) {
-            return NULL;
-        }
-    }
-    if (depth || quoted) {
+    if (!json || !kvm_blood_oidc_json_preflight((const uint8_t *)json, len)) {
         return NULL;
     }
     cJSON *obj = cJSON_ParseWithLengthOpts(json, len + 1, NULL, true);
@@ -92,53 +66,12 @@ static bool alnum_ascii(char c)
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
 }
 
-/* Accept a DNS name or IPv4 address, optional port and a simple path. URL
- * parsers on the board and in the browser must agree about the authority. */
 static size_t https_origin(const char *url)
 {
-    if (!url || strncmp(url, "https://", 8)) {
+    if (!url) {
         return 0;
     }
-    const char *p = url + 8;
-    for (;;) {
-        const char *start = p;
-        if (!alnum_ascii(*p)) {
-            return 0;
-        }
-        while (alnum_ascii(*p) || *p == '-') {
-            ++p;
-        }
-        if (p - start > 63 || p[-1] == '-') {
-            return 0;
-        }
-        if (*p != '.') {
-            break;
-        }
-        ++p;
-    }
-    if (*p == ':') {
-        ++p;
-        unsigned port = 0;
-        while (*p >= '0' && *p <= '9') {
-            port = 10 * port + (unsigned)(*p++ - '0');
-            if (port > 65535) {
-                return 0;
-            }
-        }
-        if (!port) {
-            return 0;
-        }
-    }
-    const size_t n = p - url;
-    if (*p && *p != '/') {
-        return 0;
-    }
-    for (; *p; ++p) {
-        if (!alnum_ascii(*p) && !strchr("/-._~", *p)) {
-            return 0;
-        }
-    }
-    return n;
+    return kvm_blood_oidc_https_origin_len((const uint8_t *)url, strlen(url));
 }
 
 bool oidc_origin_matches(const oidc_config_t *cfg, const char *host, const char *origin)
@@ -266,44 +199,15 @@ bool oidc_discovery(const oidc_config_t *cfg, const cJSON *json, oidc_endpoints_
            endpoint(cfg, string(json, "jwks_uri"), ep->jwks, sizeof(ep->jwks));
 }
 
-static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
 static void encode32(const uint8_t in[32], char out[OIDC_RANDOM_CHARS + 1])
 {
-    unsigned bits = 0, word = 0;
-    for (int i = 0; i < 32; ++i) {
-        word = (word << 8) | in[i];
-        bits += 8;
-        while (bits >= 6) {
-            bits -= 6;
-            *out++ = alphabet[(word >> bits) & 63];
-        }
-    }
-    *out++ = alphabet[(word << (6 - bits)) & 63];
-    *out = 0;
+    (void)kvm_blood_oidc_b64url_encode32(in, 32, (uint8_t *)out, OIDC_RANDOM_CHARS + 1);
 }
 
 /* Compact JWS uses unpadded base64url. Zero means invalid or empty. */
 static size_t decode(const char *src, size_t len, uint8_t *out, size_t cap)
 {
-    if (len % 4 == 1 || len > OIDC_RESPONSE_MAX || (len * 6) / 8 > cap) {
-        return 0;
-    }
-    unsigned word = 0, bits = 0;
-    size_t n = 0;
-    for (size_t i = 0; i < len; ++i) {
-        const char *v = strchr(alphabet, src[i]);
-        if (!v || !*v) {
-            return 0;
-        }
-        word = (word << 6) | (unsigned)(v - alphabet);
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            out[n++] = (uint8_t)(word >> bits);
-        }
-    }
-    return (word & ((1U << bits) - 1)) ? 0 : n;
+    return kvm_blood_oidc_b64url_decode((const uint8_t *)src, len, out, cap);
 }
 
 bool oidc_begin(oidc_flow_t *flow, int64_t now_us)
@@ -323,15 +227,14 @@ bool oidc_begin(oidc_flow_t *flow, int64_t now_us)
 
 bool oidc_bound(const oidc_flow_t *flow, const char *state, const char *binding, int64_t now_us)
 {
-    if (!state || !binding || now_us >= flow->deadline_us ||
-        strlen(state) != OIDC_RANDOM_CHARS || strlen(binding) != OIDC_RANDOM_CHARS) {
+    if (!flow || !state || !binding) {
         return false;
     }
-    unsigned diff = 0;
-    for (int i = 0; i < OIDC_RANDOM_CHARS; ++i) {
-        diff |= (flow->state[i] ^ state[i]) | (flow->binding[i] ^ binding[i]);
-    }
-    return !diff;
+    return kvm_blood_oidc_bound_ct((const uint8_t *)flow->state, OIDC_RANDOM_CHARS,
+                                   (const uint8_t *)flow->binding, OIDC_RANDOM_CHARS,
+                                   (const uint8_t *)state, strlen(state),
+                                   (const uint8_t *)binding, strlen(binding),
+                                   now_us, flow->deadline_us);
 }
 
 static char *escape(const char *s)
@@ -396,36 +299,9 @@ char *oidc_token_form(const oidc_config_t *cfg, const oidc_flow_t *flow, const c
     return request(cfg, NULL, flow, code);
 }
 
-static int hex_value(char c)
-{
-    return c >= '0' && c <= '9' ? c - '0' :
-           c >= 'a' && c <= 'f' ? c - 'a' + 10 :
-           c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
-}
-
 static bool unescape(char *s)
 {
-    char *p = s;
-    while (*s) {
-        unsigned char c = *s++;
-        if (c == '%') {
-            int hi = hex_value(s[0]);
-            int lo = hi < 0 ? -1 : hex_value(s[1]);
-            if (lo < 0) {
-                return false;
-            }
-            c = (unsigned char)(hi * 16 + lo);
-            s += 2;
-        } else if (c == '+') {
-            c = ' ';
-        }
-        if (c < 32 || c == 127) {
-            return false;
-        }
-        *p++ = c;
-    }
-    *p = 0;
-    return true;
+    return kvm_blood_oidc_url_unescape((uint8_t *)s, strlen(s) + 1) >= 0;
 }
 
 bool oidc_callback_query(char *query, char **code, char **state, char **issuer)
@@ -646,32 +522,12 @@ static bool parse_scopes(const char *scope, uint8_t *bits, bool *has_read)
     if (!scope) {
         return true;
     }
-    const char *p = scope;
-    while (*p) {
-        while (*p == ' ') {
-            ++p;
-        }
-        if (!*p) {
-            break;
-        }
-        const char *start = p;
-        while (*p && *p != ' ') {
-            if ((unsigned char)*p < 0x21 || (unsigned char)*p > 0x7e) {
-                return false;
-            }
-            ++p;
-        }
-        const size_t n = (size_t)(p - start);
-        if (n == sizeof(OIDC_MCP_SCOPE_READ) - 1 && !memcmp(start, OIDC_MCP_SCOPE_READ, n)) {
-            *has_read = true;
-        } else if (n == sizeof(OIDC_MCP_SCOPE_INPUT) - 1 &&
-                   !memcmp(start, OIDC_MCP_SCOPE_INPUT, n)) {
-            *bits |= OIDC_MCP_SCOPE_BIT_INPUT;
-        } else if (n == sizeof(OIDC_MCP_SCOPE_POWER) - 1 &&
-                   !memcmp(start, OIDC_MCP_SCOPE_POWER, n)) {
-            *bits |= OIDC_MCP_SCOPE_BIT_POWER;
-        }
+    uint8_t flags = 0;
+    if (!kvm_blood_oidc_parse_scopes((const uint8_t *)scope, strlen(scope), &flags, 1)) {
+        return false;
     }
+    *bits = flags & (OIDC_MCP_SCOPE_BIT_INPUT | OIDC_MCP_SCOPE_BIT_POWER);
+    *has_read = (flags & 4u) != 0;
     return true;
 }
 

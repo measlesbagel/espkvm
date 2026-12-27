@@ -1,0 +1,43 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Unit tests for pure-Blood FIPS 180-4 SHA-256 and OIDC/MCP security validators.
+namespace kvm_core;
+
+test "FIPS 180-4 SHA-256 known-answer vectors" {
+    let out: [u8; 32] = [0u8; 32]
+    // SHA-256("") = e3b0c442 98fc1c14 ... 7852b855
+    let empty: [u8; 0] = []
+    assert oidc_sha256(empty[..], mut out[..])
+    assert out[0] == 0xe3u8 && out[1] == 0xb0u8 && out[2] == 0xc4u8 && out[3] == 0x42u8
+    assert out[28] == 0x78u8 && out[29] == 0x52u8 && out[30] == 0xb8u8 && out[31] == 0x55u8
+
+    // SHA-256("abc") = ba7816bf 8f01cfea ... f20015ad
+    assert oidc_sha256(std.bytes.of_str("abc").view_of(), mut out[..])
+    assert out[0] == 0xbau8 && out[1] == 0x78u8 && out[2] == 0x16u8 && out[3] == 0xbfu8
+    assert out[28] == 0xf2u8 && out[29] == 0x00u8 && out[30] == 0x15u8 && out[31] == 0xadu8
+}
+
+test "oidc preflight, https origin, canonical base64url, unescape, and MCP scopes" {
+    assert oidc_json_preflight(std.bytes.of_str("{\"sub\":\"u1\"}").view_of())
+    assert !oidc_json_preflight(std.bytes.of_str("{\"a\":\"\\u0000\"}").view_of())
+    assert !oidc_json_preflight(std.bytes.of_str("[[[[[[[[[1]]]]]]]]]").view_of())
+
+    assert oidc_https_origin_len(std.bytes.of_str("https://idp.example.com:8443/realms/kvm").view_of()) == 28u32
+    assert oidc_https_origin_len(std.bytes.of_str("http://idp.example.com").view_of()) == 0u32
+    assert oidc_https_origin_len(std.bytes.of_str("https://bad-.example.com").view_of()) == 0u32
+
+    let raw32: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { raw32[i] = i.to_u8() }
+    let b64: [u8; 44] = [0u8; 44]
+    assert oidc_b64url_encode32(raw32[..], mut b64[..])
+    let dec: [u8; 32] = [0u8; 32]
+    assert oidc_b64url_decode(b64[0u64..43u64], mut dec[..]) == 32u32
+    for i in 0u64..32u64 { assert dec[i] == raw32[i] }
+    // Non-canonical trailing bit in last char rejected
+    b64[42] = 66u8 // 'B' has non-zero trailing bits for 32-byte encode
+    assert oidc_b64url_decode(b64[0u64..43u64], mut dec[..]) == 0u32
+
+    assert oidc_parse_scopes(std.bytes.of_str("kvm:read kvm:input").view_of()) == Option.Some(OIDC_SCOPE_BIT_READ | OIDC_SCOPE_BIT_INPUT)
+    assert oidc_parse_scopes(std.bytes.of_str("kvm:read\tbad").view_of()) == Option.None
+}

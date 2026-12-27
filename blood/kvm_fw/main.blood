@@ -1514,4 +1514,67 @@ pub fn awg_input(
     mt
 }
 
+// --- OIDC / MCP security primitives & FIPS 180-4 SHA-256 -------------------
+
+@export("kvm_blood_oidc_sha256")
+@budget(max_heap_allocs: 0)
+pub fn oidc_sha256(data: [u8], mut out: [u8]) -> bool {
+    kvm_core.oidc_sha256(data, mut out)
+}
+
+@export("kvm_blood_oidc_json_preflight")
+@budget(max_heap_allocs: 0)
+pub fn oidc_json_preflight(json: [u8]) -> bool {
+    kvm_core.oidc_json_preflight(json)
+}
+
+@export("kvm_blood_oidc_https_origin_len")
+@budget(max_heap_allocs: 0)
+pub fn oidc_https_origin_len(url: [u8]) -> u32 {
+    kvm_core.oidc_https_origin_len(url)
+}
+
+@export("kvm_blood_oidc_b64url_encode32")
+@budget(max_heap_allocs: 0)
+pub fn oidc_b64url_encode32(inp: [u8], mut out: [u8]) -> bool {
+    kvm_core.oidc_b64url_encode32(inp, mut out)
+}
+
+@export("kvm_blood_oidc_b64url_decode")
+@budget(max_heap_allocs: 0)
+pub fn oidc_b64url_decode(src: [u8], mut out: [u8]) -> u32 {
+    kvm_core.oidc_b64url_decode(src, mut out)
+}
+
+@export("kvm_blood_oidc_bound_ct")
+@budget(max_heap_allocs: 0)
+pub fn oidc_bound_ct(
+    exp_state: [u8],
+    exp_binding: [u8],
+    got_state: [u8],
+    got_binding: [u8],
+    now_us: i64,
+    deadline_us: i64,
+) -> bool {
+    kvm_core.oidc_bound_ct(exp_state, exp_binding, got_state, got_binding, now_us, deadline_us)
+}
+
+@export("kvm_blood_oidc_url_unescape")
+@budget(max_heap_allocs: 0)
+pub fn oidc_url_unescape(mut buf: [u8]) -> i32 {
+    kvm_core.oidc_url_unescape(mut buf)
+}
+
+@export("kvm_blood_oidc_parse_scopes")
+@budget(max_heap_allocs: 0)
+pub fn oidc_parse_scopes(scope: [u8], mut out_flags: [u8]) -> bool {
+    match kvm_core.oidc_parse_scopes(scope) {
+        Option.Some(f) => {
+            if out_flags.len >= 1u64 { out_flags[0] = f }
+            true
+        }
+        Option.None => false,
+    }
+}
+
 pub fn main() {}

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "oidc.h"
+#include "kvm_blood.h"
 
 #include "mbedtls/asn1write.h"
 #include "psa/crypto.h"
@@ -14,8 +15,7 @@ bool oidc_random(uint8_t *out, size_t len)
 
 bool oidc_sha256(const void *data, size_t len, uint8_t digest[32])
 {
-    size_t n = 0;
-    return psa_hash_compute(PSA_ALG_SHA_256, data, len, digest, 32, &n) == PSA_SUCCESS && n == 32;
+    return kvm_blood_oidc_sha256((const uint8_t *)data, len, digest, 32);
 }
 
 bool oidc_rs256(const uint8_t *n, size_t nlen, const uint8_t *e, size_t elen,

@@ -131,6 +131,12 @@ if [ -f "$cjson/cJSON.c" ] && [ -f "$cjson/cJSON.h" ]; then
        "$here/../pin_conflict.c" "$here/../usb_budget.c" "$rt_c" "$cjson/cJSON.c" \
        "$out/blood/libkvm_blood.a" -lm -o "$out/test_profiles"
     "$out/test_profiles"
+
+    cc -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_web" -I "$cjson" \
+       "$here/../../kvm_web/test/test_oidc.c" "$here/../../kvm_web/oidc.c" \
+       "$here/../../kvm_web/oidc_client.c" "$rt_c" "$cjson/cJSON.c" \
+       "$out/blood/libkvm_blood.a" -lcrypto -lpthread -lm -o "$out/test_oidc"
+    "$out/test_oidc"
 else
     echo "profiles: skipped, no cJSON at $cjson (build the firmware once, or set CJSON_DIR)"
 fi
