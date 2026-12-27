@@ -15,6 +15,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "esp_err.h"
+#include "kvm_blood.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -23,19 +24,51 @@ extern "C" {
 #define KVM_TIMING_INPUTS 256
 #define KVM_TIMING_FRAMES 1024
 
+/* Fast-path check against RT_SLOT_TIMING (slot 4 in blood/kvm_fw/rt.blood) so
+ * hot HID/video/WS paths avoid entering the Blood @export trap wrapper when
+ * timing capture is off. */
+extern uint64_t kvm_rt_slot_get(uint32_t id);
+
 /** An empty log. One that runs is emptied. */
-esp_err_t kvm_timing_start(void);
+static inline esp_err_t kvm_timing_start(void)
+{
+    return (esp_err_t)kvm_blood_timing_start();
+}
+
 /** Stops the log and frees its memory. */
-void kvm_timing_stop(void);
+static inline void kvm_timing_stop(void)
+{
+    kvm_blood_timing_stop();
+}
 
 /** A HID report left on USB at us: fn is the HID function (keyboard,
  *  pointer...), id the report id, b0 the report's first byte. */
-void kvm_timing_input(uint8_t fn, uint8_t id, uint8_t b0, int64_t us);
+static inline void kvm_timing_input(uint8_t fn, uint8_t id, uint8_t b0, int64_t us)
+{
+    if (!kvm_rt_slot_get(4u)) {
+        return;
+    }
+    kvm_blood_timing_input(fn, id, b0, us);
+}
+
 /** A frame was published: src_us when its picture landed (0 if unknown),
  *  at_us when the encoded frame was ready. */
-void kvm_timing_frame(uint32_t seq, int64_t src_us, int64_t at_us);
+static inline void kvm_timing_frame(uint32_t seq, int64_t src_us, int64_t at_us)
+{
+    if (!kvm_rt_slot_get(4u)) {
+        return;
+    }
+    kvm_blood_timing_frame(seq, src_us, at_us);
+}
+
 /** A frame was sent to a viewer. Only the first send of a frame counts. */
-void kvm_timing_sent(uint32_t seq, int64_t us);
+static inline void kvm_timing_sent(uint32_t seq, int64_t us)
+{
+    if (!kvm_rt_slot_get(4u)) {
+        return;
+    }
+    kvm_blood_timing_sent(seq, us);
+}
 
 /**
  * The log as JSON, oldest first, times in microseconds:
@@ -45,7 +78,10 @@ void kvm_timing_sent(uint32_t seq, int64_t us);
  * sent_us is 0 for a frame no viewer got. NULL when there is no memory.
  * The caller frees it with free().
  */
-char *kvm_timing_json(void);
+static inline char *kvm_timing_json(void)
+{
+    return (char *)(uintptr_t)kvm_blood_timing_json();
+}
 
 #ifdef __cplusplus
 }

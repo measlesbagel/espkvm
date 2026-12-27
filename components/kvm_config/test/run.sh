@@ -99,7 +99,6 @@ cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../video_pipeline" \
 
 cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_media" \
    "$here/../../kvm_media/test/test_cache.c" \
-   "$here/../../kvm_media/media_cache.c" \
    "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_media_cache"
 "$out/test_media_cache"
 

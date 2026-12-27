@@ -15,9 +15,15 @@ idf_component_register(
         esp_timer
         esp_http_client
         esp_driver_gpio
+        esp_driver_uart
+        esp_driver_i2c
+        esp_app_format
+        app_update
+        esp_hw_support
         esp-tls
         mbedtls
         lwip
+        mqtt
 )
 
 set(blood_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../blood")

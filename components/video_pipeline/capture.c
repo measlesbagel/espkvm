@@ -415,6 +415,22 @@ bool capture_is_flat_over(uint32_t ms)
     return v.signal && v.flat_ms >= ms;
 }
 
+void capture_status_get_flat(uint32_t *out, size_t len)
+{
+    if (!out || len < 7) {
+        return;
+    }
+    kvm_video_status_t v;
+    capture_status_get(&v);
+    out[0] = v.signal ? 1u : 0u;
+    out[1] = v.hres;
+    out[2] = v.vres;
+    out[3] = v.fps_x100;
+    out[4] = v.kbps;
+    out[5] = v.flat_ms;
+    out[6] = v.skipped_fps_x100;
+}
+
 uint64_t capture_snapshot_jpeg_alloc(uint32_t max_bytes, uint32_t *out_len)
 {
     uint8_t *jpeg = NULL;

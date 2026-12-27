@@ -646,3 +646,30 @@ esp_err_t fw_install_start(const char *version, uint32_t trial_s)
     }
     return ESP_OK;
 }
+
+int32_t fw_latest_version_u8(uint8_t *out, size_t cap)
+{
+    return (int32_t)fw_latest_version((char *)out, cap);
+}
+
+int32_t fw_install_start_u8(const uint8_t *ver, size_t len, uint32_t trial_s)
+{
+    char buf[FW_INSTALL_VERSION_MAX];
+    const size_t n = len < sizeof(buf) - 1 ? len : sizeof(buf) - 1;
+    if (ver && n) {
+        memcpy(buf, ver, n);
+    }
+    buf[n] = '\0';
+    return (int32_t)fw_install_start(buf, trial_s);
+}
+
+void fw_install_status_flat(int32_t *out_st_pct, size_t len)
+{
+    if (!out_st_pct || len < 2) {
+        return;
+    }
+    fw_install_status_t st;
+    fw_install_get_status(&st);
+    out_st_pct[0] = (int32_t)st.state;
+    out_st_pct[1] = (int32_t)st.percent;
+}

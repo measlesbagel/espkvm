@@ -1,0 +1,1650 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Blood-native MQTT bridge and Home Assistant MQTT discovery service.
+/// Replaces `components/kvm_mqtt/kvm_mqtt.c`.
+///
+/// Lock hierarchy (strict DAG, zero AB-BA cycles):
+///   pub_mtx -> esp-mqtt api_lock -> state_mtx
+/// - `mqtt_on_event` (runs on `esp_mqtt_task` while holding `api_lock`) ONLY
+///   acquires `state_mtx` to record connection/work bits and never allocates or
+///   calls `Rt.mqtt_*`.
+/// - `mqtt_worker_task` owns all outbound discovery, state, snapshot, and
+///   command handling.
+/// - Zero heap allocations occur while holding `pub_mtx` or `state_mtx`.
+namespace kvm_fw;
+
+// Task stacks, priorities, and timing constants.
+const MQ_WORKER_STACK_PSRAM: u32 = 16384u32
+const MQ_WORKER_STACK_DRAM: u32 = 12288u32
+const MQ_WORKER_PRIO: i32 = 4i32
+const MQ_FW_STACK_PSRAM: u32 = 12288u32
+const MQ_FW_STACK_DRAM: u32 = 12288u32
+const MQ_FW_PRIO: i32 = 3i32
+
+const MQ_WORKER_TICK_MS: u32 = 250u32
+const MQ_ALERT_TICKS: u32 = 8u32 // 8 * 250 ms = 2000 ms
+const MQ_UPDATE_CHECK_US: i64 = 21_600_000_000i64 // 6 hours
+const MQ_DISCO_JSON_MAX: u64 = 1024u64
+const MQ_RUNBOOK_BUTTONS_MAX: u32 = 16u32
+const MQ_RB_JSON_CAP: u64 = 4096u64
+const MQ_RB_MIN_PSRAM: u64 = 32768u64
+const MQ_RB_NAME_MAX: u64 = 48u64
+const MQ_SNAPSHOT_MAX_BYTES: u32 = 2097152u32
+const MQ_KEEPALIVE_S: i32 = 30i32
+
+// Pending work flags written under `state_mtx` and drained by `mqtt_worker_task`.
+const MQ_WORK_ON_CONNECT: u32 = 1u32
+const MQ_WORK_HA_ONLINE: u32 = 2u32
+const MQ_WORK_NOTIFY: u32 = 4u32
+const MQ_WORK_CMD_WOL: u32 = 8u32
+const MQ_WORK_CMD_USBWAKE: u32 = 16u32
+const MQ_WORK_CMD_RESTART: u32 = 32u32
+const MQ_WORK_CMD_INSTALL: u32 = 64u32
+const MQ_WORK_CMD_SNAPSHOT: u32 = 128u32
+const MQ_WORK_CMD_RUNBOOK: u32 = 256u32
+const MQ_WORK_CMD_JIGGLE_ON: u32 = 512u32
+const MQ_WORK_CMD_JIGGLE_OFF: u32 = 1024u32
+const MQ_WORK_CMD_JIGGLE_S: u32 = 2048u32
+
+// UTF-8 bytes for degree-Celsius ("deg C") while keeping source plain ASCII.
+const MQ_UNIT_DEG_C: [u8; 3] = [0xc2u8, 0xb0u8, 0x43u8]
+
+// PSRAM state block layout anchored at `RT_SLOT_MQTT` (2048 bytes).
+const MQ_HDR_SIZE: u64 = 2048u64
+const MQ_OFF_PUB_MTX: u64 = 0u64
+const MQ_OFF_STATE_MTX: u64 = 8u64
+const MQ_OFF_CLIENT: u64 = 16u64
+const MQ_OFF_LAST_STATE_US: u64 = 24u64
+const MQ_OFF_CHECKED_US: u64 = 32u64
+const MQ_OFF_ENABLED: u64 = 40u64
+const MQ_OFF_CONNECTED: u64 = 44u64
+const MQ_OFF_INTERVAL_S: u64 = 48u64
+const MQ_OFF_WORK_BITS: u64 = 52u64
+const MQ_OFF_FW_TASK_RUNNING: u64 = 56u64
+const MQ_OFF_FW_WANT_INSTALL: u64 = 60u64
+const MQ_OFF_LAST_JIGGLE_S: u64 = 64u64
+const MQ_OFF_CMD_JIGGLE_VAL: u64 = 68u64
+const MQ_OFF_ALERT_SEEN_SEQ: u64 = 72u64
+const MQ_OFF_RB_SEEN_SEQ: u64 = 76u64
+const MQ_OFF_FW_WAS_BUSY: u64 = 80u64
+const MQ_OFF_WORKER_STARTED: u64 = 84u64
+
+const MQ_OFF_NODE: u64 = 96u64
+const MQ_NODE_CAP: u64 = 8u64
+const MQ_OFF_DEVID: u64 = 104u64
+const MQ_DEVID_CAP: u64 = 24u64
+const MQ_OFF_BASE_TOPIC: u64 = 128u64
+const MQ_BASE_CAP: u64 = 80u64
+const MQ_OFF_AVAIL_TOPIC: u64 = 208u64
+const MQ_AVAIL_CAP: u64 = 96u64
+const MQ_OFF_STATE_TOPIC: u64 = 304u64
+const MQ_STATE_CAP: u64 = 96u64
+const MQ_OFF_CMD_PREFIX: u64 = 400u64
+const MQ_CMD_PFX_CAP: u64 = 96u64
+const MQ_OFF_DISCO: u64 = 496u64
+const MQ_DISCO_CAP: u64 = 32u64
+const MQ_OFF_DEV_JSON: u64 = 528u64
+const MQ_DEV_JSON_CAP: u64 = 256u64
+const MQ_OFF_LATEST_VER: u64 = 784u64
+const MQ_LATEST_CAP: u64 = 32u64
+const MQ_OFF_CMD_RB_NAME: u64 = 816u64
+const MQ_CMD_RB_CAP: u64 = 48u64
+
+// ---- Little-endian PSRAM scalar accessors ---------------------------------
+
+priv fn mq_rd_u32(addr: u64) -> u32 needs { Rt } {
+    let b: [u8; 4] = [0u8; 4]
+    Rt.read_bytes(addr, mut b[..])
+    b[0].to_u32()
+        | (b[1].to_u32() << 8u32)
+        | (b[2].to_u32() << 16u32)
+        | (b[3].to_u32() << 24u32)
+}
+
+priv fn mq_wr_u32(addr: u64, val: u32) needs { Rt } {
+    let b: [u8; 4] = [
+        (val & 0xffu32).to_u8(),
+        ((val >> 8u32) & 0xffu32).to_u8(),
+        ((val >> 16u32) & 0xffu32).to_u8(),
+        ((val >> 24u32) & 0xffu32).to_u8(),
+    ]
+    Rt.write_bytes(addr, b[..])
+}
+
+priv fn mq_rd_i32(addr: u64) -> i32 needs { Rt } {
+    mq_rd_u32(addr).to_i32()
+}
+
+priv fn mq_wr_i32(addr: u64, val: i32) needs { Rt } {
+    mq_wr_u32(addr, val.to_u32())
+}
+
+priv fn mq_rd_u64(addr: u64) -> u64 needs { Rt } {
+    let b: [u8; 8] = [0u8; 8]
+    Rt.read_bytes(addr, mut b[..])
+    b[0].to_u64()
+        | (b[1].to_u64() << 8u64)
+        | (b[2].to_u64() << 16u64)
+        | (b[3].to_u64() << 24u64)
+        | (b[4].to_u64() << 32u64)
+        | (b[5].to_u64() << 40u64)
+        | (b[6].to_u64() << 48u64)
+        | (b[7].to_u64() << 56u64)
+}
+
+priv fn mq_wr_u64(addr: u64, val: u64) needs { Rt } {
+    let b: [u8; 8] = [
+        (val & 0xffu64).to_u8(),
+        ((val >> 8u64) & 0xffu64).to_u8(),
+        ((val >> 16u64) & 0xffu64).to_u8(),
+        ((val >> 24u64) & 0xffu64).to_u8(),
+        ((val >> 32u64) & 0xffu64).to_u8(),
+        ((val >> 40u64) & 0xffu64).to_u8(),
+        ((val >> 48u64) & 0xffu64).to_u8(),
+        ((val >> 56u64) & 0xffu64).to_u8(),
+    ]
+    Rt.write_bytes(addr, b[..])
+}
+
+priv fn mq_rd_i64(addr: u64) -> i64 needs { Rt } {
+    mq_rd_u64(addr).to_i64()
+}
+
+priv fn mq_wr_i64(addr: u64, val: i64) needs { Rt } {
+    mq_wr_u64(addr, val.to_u64())
+}
+
+// ---- Stack byte-buffer formatting helpers (zero heap allocs) --------------
+
+priv fn mq_hdr() -> u64 needs { Rt } {
+    Rt.slot_get(RT_SLOT_MQTT)
+}
+
+priv fn mq_cstr_len(s: [u8]) -> u64 {
+    let n: u64 = 0u64
+    while n < s.len && s[n] != 0u8 {
+        n += 1u64
+    }
+    n
+}
+
+priv fn mq_hex_lo(nibble: u8) -> u8 {
+    let v = nibble & 0x0fu8
+    if v < 10u8 { 48u8 + v } else { 97u8 + (v - 10u8) }
+}
+
+priv fn mq_buf_byte(mut dst: [u8], pos: u64, b: u8) -> u64 {
+    if pos + 1u64 < dst.len {
+        dst[pos] = b
+        return pos + 1u64
+    }
+    pos
+}
+
+priv fn mq_buf_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
+    let w = pos
+    if dst.len == 0u64 {
+        return w
+    }
+    let lim = dst.len - 1u64
+    let i: u64 = 0u64
+    while i < src.len && w < lim {
+        dst[w] = src[i]
+        w += 1u64
+        i += 1u64
+    }
+    dst[w] = 0u8
+    w
+}
+
+priv fn mq_buf_str(mut dst: [u8], pos: u64, lit: str) -> u64 {
+    let w = pos
+    if dst.len == 0u64 {
+        return w
+    }
+    let lim = dst.len - 1u64
+    let i: u64 = 0u64
+    while i < lit.len && w < lim {
+        dst[w] = lit.byte(i)
+        w += 1u64
+        i += 1u64
+    }
+    dst[w] = 0u8
+    w
+}
+
+priv fn mq_buf_u64(mut dst: [u8], pos: u64, val: u64) -> u64 {
+    let tmp: [u8; 20] = [0u8; 20]
+    let d: u64 = 0u64
+    if val == 0u64 {
+        tmp[0] = 48u8
+        d = 1u64
+    } else {
+        let cur = val
+        while cur > 0u64 && d < 20u64 {
+            tmp[d] = (48u64 + (cur % 10u64)).to_u8()
+            cur = cur / 10u64
+            d += 1u64
+        }
+    }
+    let w = pos
+    let k = d
+    while k > 0u64 {
+        k -= 1u64
+        w = mq_buf_byte(mut dst, w, tmp[k])
+    }
+    if w < dst.len {
+        dst[w] = 0u8
+    }
+    w
+}
+
+priv fn mq_buf_i32(mut dst: [u8], pos: u64, val: i32) -> u64 {
+    let w = pos
+    if val < 0i32 {
+        w = mq_buf_byte(mut dst, w, 45u8)
+        let mag: u64 = (0i64 - val.to_i64()).to_u64()
+        return mq_buf_u64(mut dst, w, mag)
+    }
+    mq_buf_u64(mut dst, w, val.to_u64())
+}
+
+priv fn mq_push_2d_u32(mut out: std.bytes.Bytes, v: u32) {
+    let c = if v > 99u32 { 99u32 } else { v }
+    out.push_byte((48u32 + (c / 10u32)).to_u8())
+    out.push_byte((48u32 + (c % 10u32)).to_u8())
+}
+
+priv fn mq_read_state_cstr(hdr: u64, off: u64, mut dst: [u8]) -> u64 needs { Rt } {
+    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    Rt.mutex_lock(smtx)
+    let n = Rt.cstr_read(hdr + off, mut dst).to_u64()
+    Rt.mutex_unlock(smtx)
+    n
+}
+
+priv fn mq_is_connected(hdr: u64) -> bool needs { Rt } {
+    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    Rt.mutex_lock(smtx)
+    let c = mq_rd_u32(hdr + MQ_OFF_CONNECTED) != 0u32
+    Rt.mutex_unlock(smtx)
+    c
+}
+
+priv fn mq_setting_nonempty(key: std.ffi.CStr) -> bool needs { Rt, SysDeps } {
+    let ptr = SysDeps.setting_str(key)
+    let probe: [u8; 2] = [0u8; 2]
+    Rt.cstr_read(ptr.raw(), mut probe[..]) > 0u32
+}
+
+priv fn mq_push_json_escaped(mut out: std.bytes.Bytes, src: [u8]) {
+    if src.len == 0u64 {
+        return
+    }
+    let cap = src.len * 2u64 + 4u64
+    let esc = std.bytes.Bytes.zeroed(cap)
+    let n: u32 = 0u32
+    {
+        let dst: [u8] = esc.slice_mut(0u64, cap)
+        n = kvm_core.mqtt_json_escape(src, mut dst)
+    }
+    out.push_bytes(esc.view_range(0u64, n.to_u64()))
+}
+
+priv fn mq_compute_node(hdr: u64) needs { Rt } {
+    let mac: [u8; 6] = [0u8; 6]
+    let _ = Rt.eth_mac(mut mac[..])
+    let node: [u8; 6] = [
+        mq_hex_lo(mac[3] >> 4u8),
+        mq_hex_lo(mac[3]),
+        mq_hex_lo(mac[4] >> 4u8),
+        mq_hex_lo(mac[4]),
+        mq_hex_lo(mac[5] >> 4u8),
+        mq_hex_lo(mac[5]),
+    ]
+    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    Rt.mutex_lock(smtx)
+    Rt.cstr_write(hdr + MQ_OFF_NODE, MQ_NODE_CAP, node[..])
+    Rt.mutex_unlock(smtx)
+}
+
+priv fn mq_pub(hdr: u64, topic: [u8], payload: [u8]) needs { Rt } {
+    let pmtx = mq_rd_u64(hdr + MQ_OFF_PUB_MTX)
+    Rt.mutex_lock(pmtx)
+    let client = mq_rd_u64(hdr + MQ_OFF_CLIENT)
+    if client != 0u64 {
+        let _ = Rt.mqtt_publish(client, topic, payload, 1i32, true)
+    }
+    Rt.mutex_unlock(pmtx)
+}
+
+// ---- System text mappers --------------------------------------------------
+
+priv fn mq_thermal_name(state: i32) -> str {
+    if state == 0i32 { return "normal" }
+    if state == 1i32 { return "hot" }
+    if state == 2i32 { return "critical" }
+    "unknown"
+}
+
+priv fn mq_boot_reason(reason: i32) -> str {
+    if reason == 1i32 { return "power on" }
+    if reason == 2i32 { return "reset pin" }
+    if reason == 3i32 { return "software restart" }
+    if reason == 4i32 { return "panic" }
+    if reason == 5i32 { return "interrupt watchdog" }
+    if reason == 6i32 { return "task watchdog" }
+    if reason == 7i32 { return "watchdog" }
+    if reason == 8i32 { return "deep sleep" }
+    if reason == 9i32 { return "brownout" }
+    if reason == 10i32 { return "SDIO" }
+    "unknown"
+}
+
+priv fn mq_rb_state_name(state: u32) -> str {
+    if state == 1u32 { return "running" }
+    if state == 2u32 { return "done" }
+    if state == 3u32 { return "failed" }
+    if state == 4u32 { return "stopped" }
+    "idle"
+}
+
+priv fn mq_codec_name(pl: i32) -> str {
+    if pl == 2i32 { return "h264" }
+    if pl == 1i32 { return "mjpeg" }
+    "none"
+}
+
+// ---- State JSON builder & publisher ---------------------------------------
+
+priv fn mq_build_state_json() -> std.bytes.Bytes needs { Rt, SysDeps } {
+    let jiggle_s = SysDeps.setting_int(c"jiggle_s")
+    let vflat: [u32; 7] = [0u32; 7]
+    SysDeps.capture_status_flat(mut vflat[..])
+    let sig = vflat[0] != 0u32
+    let hres = vflat[1]
+    let vres = vflat[2]
+    let fps_x100 = vflat[3]
+    let kbps = vflat[4]
+    let flat_ms = vflat[5]
+    let skipped_x100 = vflat[6]
+
+    let t10 = SysDeps.thermal_celsius_dc()
+    let t_abs: u64 = if t10 < 0i32 { (0i64 - t10.to_i64()).to_u64() } else { t10.to_u64() }
+    let th_name = mq_thermal_name(SysDeps.thermal_state())
+    let viewers = SysDeps.video_viewer_count()
+    let codec = mq_codec_name(SysDeps.video_payload())
+    let uptime_s: u64 = {
+        let us = Rt.time_us()
+        if us > 0i64 { (us / 1_000_000i64).to_u64() } else { 0u64 }
+    }
+    let psram_kb = Rt.psram_free_bytes() / 1024u64
+    let internal_kb = Rt.internal_free_bytes() / 1024u64
+    let internal_big_kb = Rt.internal_largest_bytes() / 1024u64
+
+    let slot_buf: [u8; 24] = [0u8; 24]
+    let slot_len = Rt.running_slot(mut slot_buf[..]).to_u64()
+    let ver_buf: [u8; 40] = [0u8; 40]
+    let ver_len = Rt.app_version(mut ver_buf[..]).to_u64()
+    let reason_str = mq_boot_reason(Rt.reset_reason())
+
+    let alert_buf: [u8; 384] = [0u8; 384]
+    let alert_seq: [u32; 1] = [0u32; 1]
+    let alerting = st_alert_get_buf(mut alert_buf[..], mut alert_seq[..])
+    let alert_len = if alerting { mq_cstr_len(alert_buf[..]) } else { 0u64 }
+
+    let rb_u32: [u32; 4] = [0u32; 4]
+    let rb_name: [u8; 48] = [0u8; 48]
+    let rb_line: [u8; 96] = [0u8; 96]
+    let rb_msg: [u8; 96] = [0u8; 96]
+    runbook_get_status_ffi(mut rb_u32[..], mut rb_name[..], mut rb_line[..], mut rb_msg[..])
+    let rb_state = if rb_u32[0] <= 4u32 { rb_u32[0] } else { 0u32 }
+    let rb_text: [u8; 192] = [0u8; 192]
+    let rb_tlen: u64 = 0u64
+    if rb_state != 0u32 {
+        let rn_len = mq_cstr_len(rb_name[..])
+        let rm_len = mq_cstr_len(rb_msg[..])
+        rb_tlen = mq_buf_bytes(mut rb_text[..], rb_tlen, rb_name[0u64..rn_len])
+        rb_tlen = mq_buf_str(mut rb_text[..], rb_tlen, ": step ")
+        rb_tlen = mq_buf_u64(mut rb_text[..], rb_tlen, rb_u32[1].to_u64())
+        rb_tlen = mq_buf_byte(mut rb_text[..], rb_tlen, 47u8)
+        rb_tlen = mq_buf_u64(mut rb_text[..], rb_tlen, rb_u32[2].to_u64())
+        rb_tlen = mq_buf_str(mut rb_text[..], rb_tlen, ", ")
+        rb_tlen = mq_buf_bytes(mut rb_text[..], rb_tlen, rb_msg[0u64..rm_len])
+    }
+
+    let bt_q: [i32; 1] = [0i32; 1]
+    let has_bt = rtc_temp_q_internal(mut bt_q[..])
+
+    let j = std.bytes.Bytes.with_capacity(1024u64)
+    j.push_str("{\"tempC\":")
+    if t10 < 0i32 { j.push_byte(45u8) }
+    j.push_u64(t_abs / 10u64)
+    j.push_byte(46u8)
+    j.push_u64(t_abs % 10u64)
+    j.push_str(",\"thermal\":\"")
+    j.push_str(th_name)
+    j.push_str("\",\"viewers\":")
+    j.push_i64(viewers.to_i64())
+    j.push_str(",\"signal\":\"")
+    j.push_str(if sig { "ON" } else { "OFF" })
+    j.push_str("\",\"resolution\":\"")
+    if sig && hres != 0u32 {
+        j.push_u64(hres.to_u64())
+        j.push_byte(120u8)
+        j.push_u64(vres.to_u64())
+    } else {
+        j.push_str("no signal")
+    }
+    j.push_str("\",\"fps\":")
+    j.push_u64((fps_x100 / 100u32).to_u64())
+    j.push_byte(46u8)
+    mq_push_2d_u32(mut j, fps_x100 % 100u32)
+    j.push_str(",\"codec\":\"")
+    j.push_str(codec)
+    j.push_str("\",\"kbps\":")
+    j.push_u64(kbps.to_u64())
+    j.push_str(",\"usb\":\"")
+    j.push_str(if SysDeps.hid_ready() { "ON" } else { "OFF" })
+    j.push_str("\",\"usbBus\":\"")
+    j.push_str(if SysDeps.hid_bus_alive() { "ON" } else { "OFF" })
+    j.push_str("\",\"uptime\":")
+    j.push_u64(uptime_s)
+    j.push_str(",\"psramKb\":")
+    j.push_u64(psram_kb)
+    j.push_str(",\"screenAlert\":\"")
+    j.push_str(if alerting { "ON" } else { "OFF" })
+    j.push_str("\",\"screenText\":\"")
+    mq_push_json_escaped(mut j, alert_buf[0u64..alert_len])
+    j.push_str("\",\"screenFlat\":\"")
+    j.push_str(if flat_ms >= 30000u32 { "ON" } else { "OFF" })
+    j.push_str("\",\"screenFlatSec\":")
+    j.push_u64((flat_ms / 1000u32).to_u64())
+    j.push_str(",\"internalKb\":")
+    j.push_u64(internal_kb)
+    j.push_str(",\"internalLargestKb\":")
+    j.push_u64(internal_big_kb)
+    j.push_str(",\"skippedFps\":")
+    j.push_u64((skipped_x100 / 100u32).to_u64())
+    j.push_byte(46u8)
+    mq_push_2d_u32(mut j, skipped_x100 % 100u32)
+    j.push_str(",\"slot\":\"")
+    j.push_bytes(slot_buf[0u64..slot_len])
+    j.push_str("\",\"bootReason\":\"")
+    j.push_str(reason_str)
+    j.push_str("\",\"version\":\"")
+    j.push_bytes(ver_buf[0u64..ver_len])
+    j.push_str("\",\"jiggler\":\"")
+    j.push_str(if jiggle_s > 0i32 { "ON" } else { "OFF" })
+    j.push_str("\",\"jigglerSec\":")
+    j.push_i64(jiggle_s.to_i64())
+    j.push_str(",\"jigglerNudges\":")
+    j.push_u64(SysDeps.hid_jiggler_nudges().to_u64())
+    j.push_str(",\"runbook\":\"")
+    j.push_str(mq_rb_state_name(rb_state))
+    j.push_str("\",\"runbookText\":\"")
+    mq_push_json_escaped(mut j, rb_text[0u64..rb_tlen])
+    j.push_str("\",\"boardTempC\":")
+    if has_bt {
+        let q = bt_q[0]
+        if q < 0i32 { j.push_byte(45u8) }
+        let aq: u64 = if q < 0i32 { (0i64 - q.to_i64()).to_u64() } else { q.to_u64() }
+        j.push_u64(aq / 4u64)
+        j.push_byte(46u8)
+        mq_push_2d_u32(mut j, ((aq % 4u64) * 25u64).to_u32())
+    } else {
+        j.push_str("null")
+    }
+    j.push_byte(125u8) // '}'
+    j
+}
+
+priv fn mq_publish_state(hdr: u64) needs { Rt, SysDeps } {
+    if !mq_is_connected(hdr) {
+        return
+    }
+    let body = mq_build_state_json()
+    let topic: [u8; 96] = [0u8; 96]
+    let tlen = mq_read_state_cstr(hdr, MQ_OFF_STATE_TOPIC, mut topic[..])
+    if tlen > 0u64 {
+        mq_pub(hdr, topic[0u64..tlen], body.view_of())
+    }
+}
+
+// ---- Zero-copy snapshot publisher (zero heap allocs while holding JPEG) ---
+
+priv fn mq_publish_snapshot(hdr: u64) needs { Rt, SysDeps } {
+    if !mq_is_connected(hdr) {
+        return
+    }
+    let jpeg_len: u32 = 0u32
+    let ptr = SysDeps.capture_snapshot_jpeg_alloc(MQ_SNAPSHOT_MAX_BYTES, mut jpeg_len)
+    if ptr == 0u64 || jpeg_len == 0u32 {
+        if ptr != 0u64 {
+            Rt.free_mem(ptr)
+        }
+        Rt.log(RT_LOG_INFO, b"mqtt", b"snapshot skipped: no picture to take")
+        return
+    }
+    let topic: [u8; 112] = [0u8; 112]
+    let tlen = mq_read_state_cstr(hdr, MQ_OFF_BASE_TOPIC, mut topic[..])
+    tlen = mq_buf_str(mut topic[..], tlen, "/snapshot")
+
+    let pmtx = mq_rd_u64(hdr + MQ_OFF_PUB_MTX)
+    Rt.mutex_lock(pmtx)
+    let client = mq_rd_u64(hdr + MQ_OFF_CLIENT)
+    if client != 0u64 {
+        let _ = Rt.mqtt_publish_raw(client, topic[0u64..tlen], ptr, jpeg_len, 0i32, false)
+    }
+    Rt.mutex_unlock(pmtx)
+    Rt.free_mem(ptr)
+
+    let lmsg: [u8; 48] = [0u8; 48]
+    let lp = mq_buf_str(mut lmsg[..], 0u64, "snapshot published (")
+    lp = mq_buf_u64(mut lmsg[..], lp, jpeg_len.to_u64())
+    lp = mq_buf_str(mut lmsg[..], lp, " bytes)")
+    Rt.log(RT_LOG_INFO, b"mqtt", lmsg[0u64..lp])
+}
+
+// ---- Home Assistant MQTT Discovery (compact low-stack helpers) ------------
+
+priv struct MqDiscoCfg {
+    comp: str,
+    obj: str,
+    name: str,
+    cmd: str,
+    val_tpl: str,
+    dev_cla: str,
+    icon: str,
+    ent_cat: str,
+}
+
+priv fn mq_disco_build_topic(
+    hdr: u64,
+    comp: str,
+    obj: str,
+    mut out: [u8],
+) -> u64 needs { Rt } {
+    let disco: [u8; 32] = [0u8; 32]
+    let devid: [u8; 24] = [0u8; 24]
+    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    Rt.mutex_lock(smtx)
+    let dlen = Rt.cstr_read(hdr + MQ_OFF_DISCO, mut disco[..]).to_u64()
+    let idlen = Rt.cstr_read(hdr + MQ_OFF_DEVID, mut devid[..]).to_u64()
+    Rt.mutex_unlock(smtx)
+
+    let p = mq_buf_bytes(mut out, 0u64, disco[0u64..dlen])
+    p = mq_buf_byte(mut out, p, 47u8)
+    p = mq_buf_str(mut out, p, comp)
+    p = mq_buf_byte(mut out, p, 47u8)
+    p = mq_buf_bytes(mut out, p, devid[0u64..idlen])
+    p = mq_buf_byte(mut out, p, 47u8)
+    p = mq_buf_str(mut out, p, obj)
+    mq_buf_str(mut out, p, "/config")
+}
+
+priv fn mq_disco_pub(hdr: u64, topic: [u8], payload: [u8], obj: str) needs { Rt } {
+    if payload.len >= MQ_DISCO_JSON_MAX {
+        let lmsg: [u8; 96] = [0u8; 96]
+        let lp = mq_buf_str(mut lmsg[..], 0u64, "discovery config for ")
+        lp = mq_buf_str(mut lmsg[..], lp, obj)
+        lp = mq_buf_str(mut lmsg[..], lp, " did not fit; not published")
+        Rt.log(RT_LOG_WARN, b"mqtt", lmsg[0u64..lp])
+        return
+    }
+    mq_pub(hdr, topic, payload)
+}
+
+priv fn mq_disco_clear(hdr: u64, comp: str, obj: str) needs { Rt } {
+    let topic: [u8; 128] = [0u8; 128]
+    let tlen = mq_disco_build_topic(hdr, comp, obj, mut topic[..])
+    mq_pub(hdr, topic[0u64..tlen], b"")
+}
+
+// Kind codes: 0=sensor, 1=binary_sensor, 2=button, 3=switch, 4=number, 5=camera
+priv fn mq_disco_emit(
+    hdr: u64,
+    kind: u8,
+    cfg: MqDiscoCfg,
+    unit: [u8],
+    min_v: i32,
+    max_v: i32,
+) needs { Rt } {
+    let base: [u8; 80] = [0u8; 80]
+    let devid: [u8; 24] = [0u8; 24]
+    let dev_json: [u8; 256] = [0u8; 256]
+    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    Rt.mutex_lock(smtx)
+    let blen = Rt.cstr_read(hdr + MQ_OFF_BASE_TOPIC, mut base[..]).to_u64()
+    let idlen = Rt.cstr_read(hdr + MQ_OFF_DEVID, mut devid[..]).to_u64()
+    let djlen = Rt.cstr_read(hdr + MQ_OFF_DEV_JSON, mut dev_json[..]).to_u64()
+    Rt.mutex_unlock(smtx)
+
+    let j = std.bytes.Bytes.with_capacity(640u64)
+    j.push_str("{\"~\":\"")
+    j.push_bytes(base[0u64..blen])
+    j.push_str("\",\"name\":\"")
+    j.push_str(cfg.name)
+    if kind == 0u8 || kind == 1u8 {
+        j.push_str("\",\"stat_t\":\"~/state\",\"avty_t\":\"~/availability\",\"val_tpl\":\"")
+        j.push_str(cfg.val_tpl)
+    } else if kind == 2u8 {
+        j.push_str("\",\"cmd_t\":\"~/cmd/")
+        j.push_str(cfg.cmd)
+        j.push_str("\",\"avty_t\":\"~/availability")
+    } else if kind == 3u8 || kind == 4u8 {
+        j.push_str("\",\"stat_t\":\"~/state\",\"cmd_t\":\"~/cmd/")
+        j.push_str(cfg.cmd)
+        j.push_str("\",\"avty_t\":\"~/availability\",\"val_tpl\":\"")
+        j.push_str(cfg.val_tpl)
+    } else {
+        j.push_str("\",\"t\":\"~/snapshot\",\"avty_t\":\"~/availability")
+    }
+    if kind == 4u8 {
+        j.push_str("\",\"min\":")
+        j.push_i64(min_v.to_i64())
+        j.push_str(",\"max\":")
+        j.push_i64(max_v.to_i64())
+        j.push_str(",\"mode\":\"box\",\"uniq_id\":\"")
+    } else {
+        j.push_str("\",\"uniq_id\":\"")
+    }
+    j.push_bytes(devid[0u64..idlen])
+    j.push_byte(95u8) // '_'
+    j.push_str(cfg.obj)
+    j.push_byte(34u8)
+    if cfg.dev_cla.len > 0u64 {
+        j.push_str(",\"dev_cla\":\"")
+        j.push_str(cfg.dev_cla)
+        j.push_byte(34u8)
+    }
+    if unit.len > 0u64 {
+        j.push_str(",\"unit_of_meas\":\"")
+        j.push_bytes(unit)
+        j.push_byte(34u8)
+        if kind == 0u8 {
+            j.push_str(",\"stat_cla\":\"measurement\"")
+        }
+    }
+    if cfg.icon.len > 0u64 {
+        j.push_str(",\"ic\":\"")
+        j.push_str(cfg.icon)
+        j.push_byte(34u8)
+    }
+    if cfg.ent_cat.len > 0u64 {
+        j.push_str(",\"ent_cat\":\"")
+        j.push_str(cfg.ent_cat)
+        j.push_byte(34u8)
+    }
+    j.push_str(",\"dev\":")
+    j.push_bytes(dev_json[0u64..djlen])
+    j.push_byte(125u8)
+
+    let topic: [u8; 128] = [0u8; 128]
+    let tlen = mq_disco_build_topic(hdr, cfg.comp, cfg.obj, mut topic[..])
+    mq_disco_pub(hdr, topic[0u64..tlen], j.view_of(), cfg.obj)
+}
+
+priv fn mq_disco_rb_topic(
+    disco: [u8],
+    devid: [u8],
+    idx: u32,
+    mut out: [u8],
+) -> u64 {
+    let p = mq_buf_bytes(mut out, 0u64, disco)
+    p = mq_buf_str(mut out, p, "/button/")
+    p = mq_buf_bytes(mut out, p, devid)
+    p = mq_buf_str(mut out, p, "/rb")
+    p = mq_buf_u64(mut out, p, idx.to_u64())
+    mq_buf_str(mut out, p, "/config")
+}
+
+priv fn mq_disco_runbooks(hdr: u64) needs { Rt, SysDeps } {
+    let base: [u8; 80] = [0u8; 80]
+    let devid: [u8; 24] = [0u8; 24]
+    let disco: [u8; 32] = [0u8; 32]
+    let dev_json: [u8; 256] = [0u8; 256]
+    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    Rt.mutex_lock(smtx)
+    let blen = Rt.cstr_read(hdr + MQ_OFF_BASE_TOPIC, mut base[..]).to_u64()
+    let idlen = Rt.cstr_read(hdr + MQ_OFF_DEVID, mut devid[..]).to_u64()
+    let dlen = Rt.cstr_read(hdr + MQ_OFF_DISCO, mut disco[..]).to_u64()
+    let djlen = Rt.cstr_read(hdr + MQ_OFF_DEV_JSON, mut dev_json[..]).to_u64()
+    Rt.mutex_unlock(smtx)
+
+    let idx: u32 = 0u32
+    let topic: [u8; 128] = [0u8; 128]
+    if Rt.psram_free_bytes() >= MQ_RB_MIN_PSRAM {
+        let jbuf = std.bytes.Bytes.zeroed(MQ_RB_JSON_CAP)
+        let jlen: u64 = 0u64
+        {
+            let dst: [u8] = jbuf.slice_mut(0u64, MQ_RB_JSON_CAP)
+            jlen = Rt.cstr_read(SysDeps.setting_str(c"runbooks_json").raw(), mut dst).to_u64()
+        }
+        if jlen > 0u64 {
+            let jview = jbuf.view_range(0u64, jlen)
+            let span: [u32; 2] = [0u32; 2]
+            let pos: u64 = 0u64
+            let raw_name: [u8; 64] = [0u8; 64]
+            while kvm_core.json_arr_next_obj(jview, pos, mut span[..]) {
+                let os = span[0].to_u64()
+                let oe = span[1].to_u64()
+                if oe <= os || oe > jlen {
+                    break
+                }
+                pos = oe
+                if idx >= MQ_RUNBOOK_BUTTONS_MAX {
+                    continue
+                }
+                let obj = jview[os..oe]
+                let nlen = kvm_core.json_obj_str(obj, b"name", mut raw_name[..])
+                if nlen <= 0i32 {
+                    continue
+                }
+                let j = std.bytes.Bytes.with_capacity(640u64)
+                j.push_str("{\"~\":\"")
+                j.push_bytes(base[0u64..blen])
+                j.push_str("\",\"name\":\"Runbook: ")
+                mq_push_json_escaped(mut j, raw_name[0u64..nlen.to_u64()])
+                j.push_str("\",\"cmd_t\":\"~/cmd/runbook\",\"pl_prs\":\"")
+                mq_push_json_escaped(mut j, raw_name[0u64..nlen.to_u64()])
+                j.push_str("\",\"avty_t\":\"~/availability\",\"ic\":\"mdi:script-text-play\",\"uniq_id\":\"")
+                j.push_bytes(devid[0u64..idlen])
+                j.push_str("_rb")
+                j.push_u64(idx.to_u64())
+                j.push_str("\",\"dev\":")
+                j.push_bytes(dev_json[0u64..djlen])
+                j.push_byte(125u8)
+
+                let tlen = mq_disco_rb_topic(disco[0u64..dlen], devid[0u64..idlen], idx, mut topic[..])
+                mq_disco_pub(hdr, topic[0u64..tlen], j.view_of(), "runbook")
+                idx += 1u32
+            }
+        }
+    }
+
+    while idx < MQ_RUNBOOK_BUTTONS_MAX {
+        let tlen = mq_disco_rb_topic(disco[0u64..dlen], devid[0u64..idlen], idx, mut topic[..])
+        mq_pub(hdr, topic[0u64..tlen], b"")
+        idx += 1u32
+    }
+}
+
+priv fn mq_disco_publish_entry(hdr: u64, idx: u32) needs { Rt } {
+    if idx == 0u32 {
+        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "temp", name: "Temperature", cmd: "", val_tpl: "{{ value_json.tempC }}", dev_cla: "temperature", icon: "", ent_cat: "" }, MQ_UNIT_DEG_C[..], 0i32, 0i32)
+    } else if idx == 1u32 {
+        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "viewers", name: "Viewers", cmd: "", val_tpl: "{{ value_json.viewers }}", dev_cla: "", icon: "mdi:account-eye", ent_cat: "" }, b"", 0i32, 0i32)
+    } else if idx == 2u32 {
+        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "fps", name: "Frame rate", cmd: "", val_tpl: "{{ value_json.fps }}", dev_cla: "", icon: "mdi:video", ent_cat: "" }, b"fps", 0i32, 0i32)
+    } else if idx == 3u32 {
+        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "res", name: "Resolution", cmd: "", val_tpl: "{{ value_json.resolution }}", dev_cla: "", icon: "mdi:monitor", ent_cat: "" }, b"", 0i32, 0i32)
+    } else if idx == 4u32 {
+        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "codec", name: "Codec", cmd: "", val_tpl: "{{ value_json.codec }}", dev_cla: "", icon: "mdi:video-input-hdmi", ent_cat: "diagnostic" }, b"", 0i32, 0i32)
+    } else if idx == 5u32 {
+        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "kbps", name: "Bitrate", cmd: "", val_tpl: "{{ value_json.kbps }}", dev_cla: "", icon: "", ent_cat: "diagnostic" }, b"kbit/s", 0i32, 0i32)
+    } else if idx == 6u32 {
+        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "uptime", name: "Uptime", cmd: "", val_tpl: "{{ value_json.uptime }}", dev_cla: "duration", icon: "", ent_cat: "diagnostic" }, b"s", 0i32, 0i32)
+    } else if idx == 7u32 {
+        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "psram", name: "Free PSRAM", cmd: "", val_tpl: "{{ value_json.psramKb }}", dev_cla: "", icon: "", ent_cat: "diagnostic" }, b"kB", 0i32, 0i32)
+    } else if idx == 8u32 {
+        mq_disco_emit(hdr, 1u8, MqDiscoCfg { comp: "binary_sensor", obj: "alert", name: "Screen alert", cmd: "", val_tpl: "{{ value_json.screenAlert }}", dev_cla: "problem", icon: "mdi:message-alert", ent_cat: "" }, b"", 0i32, 0i32)
+    } else if idx == 9u32 {
+        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "alerttext", name: "Screen alert text", cmd: "", val_tpl: "{{ value_json.screenText[:255] }}", dev_cla: "", icon: "mdi:text-recognition", ent_cat: "diagnostic" }, b"", 0i32, 0i32)
+    } else if idx == 10u32 {
+        mq_disco_emit(hdr, 1u8, MqDiscoCfg { comp: "binary_sensor", obj: "flat", name: "Screen one colour", cmd: "", val_tpl: "{{ value_json.screenFlat }}", dev_cla: "problem", icon: "mdi:square-rounded", ent_cat: "" }, b"", 0i32, 0i32)
+    } else if idx == 11u32 {
+        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "flatsec", name: "Screen one colour for", cmd: "", val_tpl: "{{ value_json.screenFlatSec }}", dev_cla: "duration", icon: "mdi:timer-outline", ent_cat: "diagnostic" }, b"s", 0i32, 0i32)
+    } else if idx == 12u32 {
+        mq_disco_emit(hdr, 1u8, MqDiscoCfg { comp: "binary_sensor", obj: "signal", name: "HDMI signal", cmd: "", val_tpl: "{{ value_json.signal }}", dev_cla: "", icon: "mdi:hdmi-port", ent_cat: "" }, b"", 0i32, 0i32)
+    } else if idx == 13u32 {
+        mq_disco_emit(hdr, 1u8, MqDiscoCfg { comp: "binary_sensor", obj: "usb", name: "Target USB", cmd: "", val_tpl: "{{ value_json.usb }}", dev_cla: "connectivity", icon: "", ent_cat: "" }, b"", 0i32, 0i32)
+    } else if idx == 14u32 {
+        mq_disco_emit(hdr, 1u8, MqDiscoCfg { comp: "binary_sensor", obj: "usbbus", name: "Target USB port power", cmd: "", val_tpl: "{{ value_json.usbBus }}", dev_cla: "connectivity", icon: "mdi:usb-port", ent_cat: "diagnostic" }, b"", 0i32, 0i32)
+    } else if idx == 15u32 {
+        mq_disco_emit(hdr, 2u8, MqDiscoCfg { comp: "button", obj: "btn_usb_wake", name: "Power on over USB", cmd: "usbwake", val_tpl: "", dev_cla: "", icon: "mdi:usb", ent_cat: "" }, b"", 0i32, 0i32)
+    } else if idx == 16u32 {
+        mq_disco_emit(hdr, 2u8, MqDiscoCfg { comp: "button", obj: "btn_restart", name: "Restart ESP-KVM", cmd: "restart", val_tpl: "", dev_cla: "", icon: "mdi:restart", ent_cat: "diagnostic" }, b"", 0i32, 0i32)
+    } else if idx == 17u32 {
+        mq_disco_emit(hdr, 3u8, MqDiscoCfg { comp: "switch", obj: "jiggler", name: "Mouse jiggler", cmd: "jiggler", val_tpl: "{{ value_json.jiggler }}", dev_cla: "", icon: "mdi:mouse-move-vertical", ent_cat: "" }, b"", 0i32, 0i32)
+    } else if idx == 18u32 {
+        mq_disco_emit(hdr, 4u8, MqDiscoCfg { comp: "number", obj: "jiggler_s", name: "Jiggle every", cmd: "jiggler_s", val_tpl: "{{ value_json.jigglerSec }}", dev_cla: "", icon: "mdi:timer-outline", ent_cat: "config" }, b"s", 0i32, 3600i32)
+    } else if idx == 19u32 {
+        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "nudges", name: "Jiggler nudges", cmd: "", val_tpl: "{{ value_json.jigglerNudges }}", dev_cla: "", icon: "mdi:counter", ent_cat: "diagnostic" }, b"", 0i32, 0i32)
+    } else if idx == 20u32 {
+        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "internal", name: "Free internal RAM", cmd: "", val_tpl: "{{ value_json.internalKb }}", dev_cla: "", icon: "", ent_cat: "diagnostic" }, b"kB", 0i32, 0i32)
+    } else if idx == 21u32 {
+        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "internal_big", name: "Largest internal block", cmd: "", val_tpl: "{{ value_json.internalLargestKb }}", dev_cla: "", icon: "", ent_cat: "diagnostic" }, b"kB", 0i32, 0i32)
+    } else if idx == 22u32 {
+        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "skipped", name: "Skipped frames", cmd: "", val_tpl: "{{ value_json.skippedFps }}", dev_cla: "", icon: "", ent_cat: "diagnostic" }, b"fps", 0i32, 0i32)
+    } else if idx == 23u32 {
+        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "slot", name: "Firmware slot", cmd: "", val_tpl: "{{ value_json.slot }}", dev_cla: "", icon: "mdi:chip", ent_cat: "diagnostic" }, b"", 0i32, 0i32)
+    } else if idx == 24u32 {
+        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "version", name: "Firmware version", cmd: "", val_tpl: "{{ value_json.version }}", dev_cla: "", icon: "mdi:tag-outline", ent_cat: "diagnostic" }, b"", 0i32, 0i32)
+    } else if idx == 25u32 {
+        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "bootreason", name: "Last boot", cmd: "", val_tpl: "{{ value_json.bootReason }}", dev_cla: "", icon: "mdi:restart", ent_cat: "diagnostic" }, b"", 0i32, 0i32)
+    } else if idx == 26u32 {
+        mq_disco_emit(hdr, 5u8, MqDiscoCfg { comp: "camera", obj: "screen", name: "Target screen", cmd: "", val_tpl: "", dev_cla: "", icon: "mdi:monitor-screenshot", ent_cat: "" }, b"", 0i32, 0i32)
+    } else if idx == 27u32 {
+        mq_disco_emit(hdr, 2u8, MqDiscoCfg { comp: "button", obj: "btn_snap", name: "Take a screenshot", cmd: "snapshot", val_tpl: "", dev_cla: "", icon: "mdi:camera", ent_cat: "" }, b"", 0i32, 0i32)
+    }
+}
+
+priv fn mq_disco_publish_fw(hdr: u64) needs { Rt, SysDeps } {
+    if !SysDeps.setting_bool(c"fw_fetch") {
+        mq_disco_clear(hdr, "update", "fw")
+        return
+    }
+    let base: [u8; 80] = [0u8; 80]
+    let devid: [u8; 24] = [0u8; 24]
+    let dev_json: [u8; 256] = [0u8; 256]
+    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    Rt.mutex_lock(smtx)
+    let blen = Rt.cstr_read(hdr + MQ_OFF_BASE_TOPIC, mut base[..]).to_u64()
+    let idlen = Rt.cstr_read(hdr + MQ_OFF_DEVID, mut devid[..]).to_u64()
+    let djlen = Rt.cstr_read(hdr + MQ_OFF_DEV_JSON, mut dev_json[..]).to_u64()
+    Rt.mutex_unlock(smtx)
+
+    let j = std.bytes.Bytes.with_capacity(640u64)
+    j.push_str("{\"~\":\"")
+    j.push_bytes(base[0u64..blen])
+    j.push_str("\",\"name\":\"Firmware\",\"stat_t\":\"~/update\",\"cmd_t\":\"~/cmd/install\",\"pl_inst\":\"install\",\"avty_t\":\"~/availability\",\"dev_cla\":\"firmware\",\"ent_cat\":\"config\",\"tit\":\"ESP-KVM firmware\",\"uniq_id\":\"")
+    j.push_bytes(devid[0u64..idlen])
+    j.push_str("_fw\",\"dev\":")
+    j.push_bytes(dev_json[0u64..djlen])
+    j.push_byte(125u8)
+    let topic: [u8; 128] = [0u8; 128]
+    let tlen = mq_disco_build_topic(hdr, "update", "fw", mut topic[..])
+    mq_disco_pub(hdr, topic[0u64..tlen], j.view_of(), "fw")
+}
+
+priv fn mq_publish_discovery(hdr: u64) needs { Rt, SysDeps } {
+    let idx: u32 = 0u32
+    while idx < 28u32 {
+        mq_disco_publish_entry(hdr, idx)
+        idx += 1u32
+    }
+    if rtc_present() {
+        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "boardtemp", name: "Board temperature", cmd: "", val_tpl: "{{ value_json.boardTempC }}", dev_cla: "temperature", icon: "", ent_cat: "" }, MQ_UNIT_DEG_C[..], 0i32, 0i32)
+    }
+    if SysDeps.cap_available(CAP_WOL) && mq_setting_nonempty(c"pwr_wol_mac") {
+        mq_disco_emit(hdr, 2u8, MqDiscoCfg { comp: "button", obj: "btn_wol", name: "Wake on LAN", cmd: "wol", val_tpl: "", dev_cla: "", icon: "mdi:lan-connect", ent_cat: "" }, b"", 0i32, 0i32)
+    } else {
+        mq_disco_clear(hdr, "button", "btn_wol")
+    }
+    if SysDeps.cap_available(CAP_RUNBOOK) {
+        mq_disco_runbooks(hdr)
+        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "runbook", name: "Runbook", cmd: "", val_tpl: "{{ value_json.runbook }}", dev_cla: "", icon: "mdi:script-text-play", ent_cat: "" }, b"", 0i32, 0i32)
+        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "runbooktext", name: "Runbook progress", cmd: "", val_tpl: "{{ value_json.runbookText[:255] }}", dev_cla: "", icon: "mdi:script-text", ent_cat: "" }, b"", 0i32, 0i32)
+    } else {
+        let disco: [u8; 32] = [0u8; 32]
+        let devid: [u8; 24] = [0u8; 24]
+        let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+        Rt.mutex_lock(smtx)
+        let dlen = Rt.cstr_read(hdr + MQ_OFF_DISCO, mut disco[..]).to_u64()
+        let idlen = Rt.cstr_read(hdr + MQ_OFF_DEVID, mut devid[..]).to_u64()
+        Rt.mutex_unlock(smtx)
+        let topic: [u8; 128] = [0u8; 128]
+        let rbi: u32 = 0u32
+        while rbi < MQ_RUNBOOK_BUTTONS_MAX {
+            let tlen = mq_disco_rb_topic(disco[0u64..dlen], devid[0u64..idlen], rbi, mut topic[..])
+            mq_pub(hdr, topic[0u64..tlen], b"")
+            rbi += 1u32
+        }
+        mq_disco_clear(hdr, "sensor", "runbook")
+        mq_disco_clear(hdr, "sensor", "runbooktext")
+    }
+    mq_disco_publish_fw(hdr)
+}
+
+// ---- Firmware update entity state & check task ----------------------------
+
+priv fn mq_publish_update_json(hdr: u64) needs { Rt, SysDeps } {
+    if !mq_is_connected(hdr) || !SysDeps.setting_bool(c"fw_fetch") {
+        return
+    }
+    let inst_buf: [u8; 40] = [0u8; 40]
+    let inst_len = Rt.app_version(mut inst_buf[..]).to_u64()
+    let inst_slice = inst_buf[0u64..inst_len]
+
+    let saved: [u8; 32] = [0u8; 32]
+    let slen = mq_read_state_cstr(hdr, MQ_OFF_LATEST_VER, mut saved[..])
+    let lat_slice = if slen > 0u64 { saved[0u64..slen] } else { inst_slice }
+
+    let inst_off = kvm_core.mqtt_ha_version_offset(inst_slice).to_u64()
+    let lat_off = kvm_core.mqtt_ha_version_offset(lat_slice).to_u64()
+
+    let st_pct: [i32; 2] = [0i32; 2]
+    SysDeps.fw_install_status_flat(mut st_pct[..])
+    let busy = st_pct[0] == 1i32 || st_pct[0] == 2i32
+
+    let j = std.bytes.Bytes.with_capacity(384u64)
+    j.push_str("{\"installed_version\":\"")
+    j.push_bytes(inst_slice[inst_off..inst_len])
+    j.push_str("\",\"latest_version\":\"")
+    j.push_bytes(lat_slice[lat_off..lat_slice.len])
+    j.push_str("\",\"release_url\":\"https://github.com/espkvm/espkvm/releases/tag/")
+    j.push_bytes(lat_slice)
+    j.push_str("\",\"in_progress\":")
+    j.push_str(if busy { "true" } else { "false" })
+    j.push_str(",\"update_percentage\":")
+    if busy && st_pct[1] >= 0i32 {
+        j.push_i64(st_pct[1].to_i64())
+    } else {
+        j.push_str("null")
+    }
+    j.push_byte(125u8)
+
+    let topic: [u8; 112] = [0u8; 112]
+    let tlen = mq_read_state_cstr(hdr, MQ_OFF_BASE_TOPIC, mut topic[..])
+    tlen = mq_buf_str(mut topic[..], tlen, "/update")
+    mq_pub(hdr, topic[0u64..tlen], j.view_of())
+}
+
+priv fn mq_fw_task_ensure(hdr: u64) needs { Rt, TaskSyms } {
+    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    Rt.mutex_lock(smtx)
+    let running = mq_rd_u32(hdr + MQ_OFF_FW_TASK_RUNNING) != 0u32
+    if !running {
+        mq_wr_u32(hdr + MQ_OFF_FW_TASK_RUNNING, 1u32)
+    }
+    Rt.mutex_unlock(smtx)
+    if running {
+        return
+    }
+    let fn_addr = TaskSyms.mqtt_fw_task().raw()
+    let spawned = Rt.spawn_task(fn_addr, 0u64, b"mqtt_fw", MQ_FW_STACK_PSRAM, MQ_FW_PRIO, true)
+    if !spawned {
+        spawned = Rt.spawn_task(fn_addr, 0u64, b"mqtt_fw", MQ_FW_STACK_DRAM, MQ_FW_PRIO, false)
+    }
+    if !spawned {
+        Rt.mutex_lock(smtx)
+        mq_wr_u32(hdr + MQ_OFF_FW_TASK_RUNNING, 0u32)
+        mq_wr_u32(hdr + MQ_OFF_FW_WANT_INSTALL, 0u32)
+        Rt.mutex_unlock(smtx)
+        Rt.log(RT_LOG_WARN, b"mqtt", b"no memory for the update check")
+    }
+}
+
+priv fn mq_fw_task_kick_install(hdr: u64) needs { Rt, TaskSyms } {
+    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    Rt.mutex_lock(smtx)
+    mq_wr_u32(hdr + MQ_OFF_FW_WANT_INSTALL, 1u32)
+    Rt.mutex_unlock(smtx)
+    mq_fw_task_ensure(hdr)
+}
+
+priv fn mq_publish_update_state_force(hdr: u64) needs { Rt, SysDeps, TaskSyms } {
+    if !mq_is_connected(hdr) || !SysDeps.setting_bool(c"fw_fetch") {
+        return
+    }
+    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    Rt.mutex_lock(smtx)
+    mq_wr_i64(hdr + MQ_OFF_CHECKED_US, Rt.time_us())
+    Rt.mutex_unlock(smtx)
+    mq_fw_task_ensure(hdr)
+    mq_publish_update_json(hdr)
+}
+
+priv fn mq_publish_update_state_periodic(hdr: u64) needs { Rt, SysDeps, TaskSyms } {
+    if !mq_is_connected(hdr) || !SysDeps.setting_bool(c"fw_fetch") {
+        return
+    }
+    let now = Rt.time_us()
+    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    Rt.mutex_lock(smtx)
+    let checked = mq_rd_i64(hdr + MQ_OFF_CHECKED_US)
+    let due = checked == 0i64 || (now - checked) > MQ_UPDATE_CHECK_US
+    if due {
+        mq_wr_i64(hdr + MQ_OFF_CHECKED_US, now)
+    }
+    Rt.mutex_unlock(smtx)
+    if due {
+        mq_fw_task_ensure(hdr)
+    }
+    mq_publish_update_json(hdr)
+}
+
+@c_fn("kvm_blood_mqtt_fw_task")
+pub fn mqtt_fw_task(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps } {
+    let hdr = mq_hdr()
+    if hdr == 0u64 {
+        return
+    }
+    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    let keep_going = true
+    while keep_going {
+        let latest: [u8; 32] = [0u8; 32]
+        let got_ver = SysDeps.fw_latest_version(mut latest[..]) == ESP_OK
+        let lat_len = if got_ver { mq_cstr_len(latest[..]) } else { 0u64 }
+        if got_ver {
+            Rt.mutex_lock(smtx)
+            Rt.cstr_write(hdr + MQ_OFF_LATEST_VER, MQ_LATEST_CAP, latest[0u64..lat_len])
+            Rt.mutex_unlock(smtx)
+        }
+        Rt.mutex_lock(smtx)
+        let want = mq_rd_u32(hdr + MQ_OFF_FW_WANT_INSTALL) != 0u32
+        if want {
+            mq_wr_u32(hdr + MQ_OFF_FW_WANT_INSTALL, 0u32)
+        }
+        Rt.mutex_unlock(smtx)
+        if want {
+            if lat_len > 0u64 {
+                let err = SysDeps.fw_install_start(latest[0u64..lat_len], 0u32)
+                let ename: [u8; 40] = [0u8; 40]
+                let elen = Rt.err_name(err, mut ename[..]).to_u64()
+                let lmsg: [u8; 112] = [0u8; 112]
+                let lp = mq_buf_str(mut lmsg[..], 0u64, "install ")
+                lp = mq_buf_bytes(mut lmsg[..], lp, latest[0u64..lat_len])
+                lp = mq_buf_str(mut lmsg[..], lp, " requested from Home Assistant: ")
+                lp = mq_buf_bytes(mut lmsg[..], lp, ename[0u64..elen])
+                Rt.log(RT_LOG_WARN, b"mqtt", lmsg[0u64..lp])
+            } else {
+                Rt.log(RT_LOG_WARN, b"mqtt", b"install requested but the manifest could not be read")
+            }
+        }
+        mq_publish_update_json(hdr)
+        Rt.mutex_lock(smtx)
+        if mq_rd_u32(hdr + MQ_OFF_FW_WANT_INSTALL) != 0u32 {
+            keep_going = true
+        } else {
+            mq_wr_u32(hdr + MQ_OFF_FW_TASK_RUNNING, 0u32)
+            keep_going = false
+        }
+        Rt.mutex_unlock(smtx)
+    }
+}
+
+// ---- Worker task (connect setup, HA online, notify, commands, alerts) -----
+
+priv fn mq_do_on_connect(hdr: u64) needs { Rt, SysDeps, TaskSyms } {
+    let avail: [u8; 96] = [0u8; 96]
+    let alen = mq_read_state_cstr(hdr, MQ_OFF_AVAIL_TOPIC, mut avail[..])
+    if alen > 0u64 {
+        mq_pub(hdr, avail[0u64..alen], b"online")
+    }
+    mq_publish_discovery(hdr)
+    mq_publish_update_state_force(hdr)
+
+    let sub_cmd: [u8; 104] = [0u8; 104]
+    let sc_len = mq_read_state_cstr(hdr, MQ_OFF_BASE_TOPIC, mut sub_cmd[..])
+    sc_len = mq_buf_str(mut sub_cmd[..], sc_len, "/cmd/+")
+    let ha_status: [u8; 48] = [0u8; 48]
+    let hs_len = mq_read_state_cstr(hdr, MQ_OFF_DISCO, mut ha_status[..])
+    hs_len = mq_buf_str(mut ha_status[..], hs_len, "/status")
+
+    let pmtx = mq_rd_u64(hdr + MQ_OFF_PUB_MTX)
+    Rt.mutex_lock(pmtx)
+    let client = mq_rd_u64(hdr + MQ_OFF_CLIENT)
+    if client != 0u64 {
+        let _ = Rt.mqtt_subscribe(client, sub_cmd[0u64..sc_len], 1i32)
+        let _ = Rt.mqtt_subscribe(client, ha_status[0u64..hs_len], 1i32)
+    }
+    Rt.mutex_unlock(pmtx)
+
+    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    Rt.mutex_lock(smtx)
+    mq_wr_i64(hdr + MQ_OFF_LAST_STATE_US, Rt.time_us())
+    Rt.mutex_unlock(smtx)
+
+    mq_publish_state(hdr)
+    Rt.log(RT_LOG_INFO, b"mqtt", b"connected; discovery and state published")
+}
+
+priv fn mq_drain_work(hdr: u64) needs { Rt, SysDeps, TaskSyms } {
+    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    let rb_name: [u8; 48] = [0u8; 48]
+    let rb_len: u64 = 0u64
+    let jiggle_val: i32 = 0i32
+    Rt.mutex_lock(smtx)
+    let bits = mq_rd_u32(hdr + MQ_OFF_WORK_BITS)
+    if bits != 0u32 {
+        mq_wr_u32(hdr + MQ_OFF_WORK_BITS, 0u32)
+        if (bits & MQ_WORK_CMD_RUNBOOK) != 0u32 {
+            rb_len = Rt.cstr_read(hdr + MQ_OFF_CMD_RB_NAME, mut rb_name[..]).to_u64()
+        }
+        if (bits & MQ_WORK_CMD_JIGGLE_S) != 0u32 {
+            jiggle_val = mq_rd_i32(hdr + MQ_OFF_CMD_JIGGLE_VAL)
+        }
+    }
+    Rt.mutex_unlock(smtx)
+    if bits == 0u32 {
+        return
+    }
+    if (bits & MQ_WORK_ON_CONNECT) != 0u32 {
+        mq_do_on_connect(hdr)
+    }
+    if (bits & MQ_WORK_HA_ONLINE) != 0u32 {
+        let avail: [u8; 96] = [0u8; 96]
+        let alen = mq_read_state_cstr(hdr, MQ_OFF_AVAIL_TOPIC, mut avail[..])
+        if alen > 0u64 {
+            mq_pub(hdr, avail[0u64..alen], b"online")
+        }
+        mq_publish_discovery(hdr)
+        mq_publish_update_state_periodic(hdr)
+        mq_publish_state(hdr)
+    }
+    if (bits & MQ_WORK_NOTIFY) != 0u32 && mq_is_connected(hdr) {
+        mq_publish_discovery(hdr)
+        mq_publish_state(hdr)
+    }
+    if (bits & MQ_WORK_CMD_WOL) != 0u32 {
+        let _ = SysDeps.wol_send(SysDeps.setting_str(c"pwr_wol_mac"))
+    }
+    if (bits & MQ_WORK_CMD_USBWAKE) != 0u32 {
+        let _ = SysDeps.hid_power_on()
+    }
+    if (bits & MQ_WORK_CMD_RESTART) != 0u32 {
+        let avail: [u8; 96] = [0u8; 96]
+        let alen = mq_read_state_cstr(hdr, MQ_OFF_AVAIL_TOPIC, mut avail[..])
+        if alen > 0u64 {
+            mq_pub(hdr, avail[0u64..alen], b"offline")
+        }
+        Rt.sleep_ms(300u32)
+        SysDeps.restart()
+    }
+    if (bits & MQ_WORK_CMD_INSTALL) != 0u32 {
+        mq_fw_task_kick_install(hdr)
+    }
+    if (bits & MQ_WORK_CMD_SNAPSHOT) != 0u32 {
+        mq_publish_snapshot(hdr)
+    }
+    if (bits & MQ_WORK_CMD_RUNBOOK) != 0u32 {
+        let empty_err: [u8; 1] = [0u8; 1]
+        let err = rb_start_internal(rb_name[0u64..rb_len], b"mqtt", mut empty_err[0u64..0u64])
+        if err != ESP_OK {
+            let ename: [u8; 40] = [0u8; 40]
+            let elen = Rt.err_name(err, mut ename[..]).to_u64()
+            let wmsg: [u8; 128] = [0u8; 128]
+            let wp = mq_buf_str(mut wmsg[..], 0u64, "runbook \"")
+            wp = mq_buf_bytes(mut wmsg[..], wp, rb_name[0u64..rb_len])
+            wp = mq_buf_str(mut wmsg[..], wp, "\" from Home Assistant: ")
+            wp = mq_buf_bytes(mut wmsg[..], wp, ename[0u64..elen])
+            Rt.log(RT_LOG_WARN, b"mqtt", wmsg[0u64..wp])
+        }
+        mq_publish_state(hdr)
+    }
+    if (bits & (MQ_WORK_CMD_JIGGLE_ON | MQ_WORK_CMD_JIGGLE_OFF)) != 0u32 {
+        let on = (bits & MQ_WORK_CMD_JIGGLE_ON) != 0u32
+        let last_arr: [i32; 1] = [mq_rd_i32(hdr + MQ_OFF_LAST_JIGGLE_S)]
+        let want = kvm_core.mqtt_jiggler_toggle(
+            on,
+            SysDeps.setting_int(c"jiggle_s"),
+            mut last_arr[..],
+        )
+        mq_wr_i32(hdr + MQ_OFF_LAST_JIGGLE_S, last_arr[0])
+        let _ = SysDeps.setting_set_int(c"jiggle_s", want)
+        mq_publish_state(hdr)
+    }
+    if (bits & MQ_WORK_CMD_JIGGLE_S) != 0u32 {
+        let _ = SysDeps.setting_set_int(c"jiggle_s", jiggle_val)
+        mq_publish_state(hdr)
+    }
+}
+
+priv fn mq_alert_work(hdr: u64) needs { Rt, SysDeps, TaskSyms } {
+    let empty_buf: [u8; 1] = [0u8; 1]
+    let seq_arr: [u32; 1] = [0u32; 1]
+    let alert_active = st_alert_get_buf(mut empty_buf[0u64..0u64], mut seq_arr[..])
+    let seq = seq_arr[0]
+    let rb_seq = runbook_seq_ffi()
+
+    let fw_busy = SysDeps.fw_install_busy()
+    let fw_was_busy = mq_rd_u32(hdr + MQ_OFF_FW_WAS_BUSY) != 0u32
+    if fw_busy || fw_was_busy {
+        mq_wr_u32(hdr + MQ_OFF_FW_WAS_BUSY, if fw_busy { 1u32 } else { 0u32 })
+        mq_publish_update_state_periodic(hdr)
+    }
+
+    let rb_seen = mq_rd_u32(hdr + MQ_OFF_RB_SEEN_SEQ)
+    if rb_seq != rb_seen {
+        mq_wr_u32(hdr + MQ_OFF_RB_SEEN_SEQ, rb_seq)
+        mq_publish_state(hdr)
+    }
+
+    let alert_seen = mq_rd_u32(hdr + MQ_OFF_ALERT_SEEN_SEQ)
+    if seq != alert_seen {
+        mq_wr_u32(hdr + MQ_OFF_ALERT_SEEN_SEQ, seq)
+        mq_publish_state(hdr)
+        if SysDeps.setting_bool(c"mqtt_snap") && alert_active {
+            mq_publish_snapshot(hdr)
+        }
+    }
+}
+
+@c_fn("kvm_blood_mqtt_worker_task")
+pub fn mqtt_worker_task(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps, TaskSyms } {
+    let hdr = mq_hdr()
+    if hdr == 0u64 {
+        return
+    }
+    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    let tick: u32 = 0u32
+    while true {
+        Rt.sleep_ms(MQ_WORKER_TICK_MS)
+        mq_drain_work(hdr)
+        tick += 1u32
+        if tick < MQ_ALERT_TICKS {
+            continue
+        }
+        tick = 0u32
+        mq_alert_work(hdr)
+
+        let now_us = Rt.time_us()
+        Rt.mutex_lock(smtx)
+        let conn = mq_rd_u32(hdr + MQ_OFF_CONNECTED) != 0u32
+        let iv_s = mq_rd_i32(hdr + MQ_OFF_INTERVAL_S)
+        let last_us = mq_rd_i64(hdr + MQ_OFF_LAST_STATE_US)
+        let due = conn
+            && iv_s > 0i32
+            && (last_us == 0i64 || (now_us - last_us) >= (iv_s.to_i64() * 1_000_000i64))
+        if due {
+            mq_wr_i64(hdr + MQ_OFF_LAST_STATE_US, now_us)
+        }
+        Rt.mutex_unlock(smtx)
+        if due {
+            mq_publish_state(hdr)
+            mq_publish_update_state_periodic(hdr)
+        }
+    }
+}
+
+// ---- esp-mqtt event callback (stack-only, state_mtx only, never pub_mtx) --
+
+@export("kvm_blood_mqtt_on_event")
+pub fn mqtt_on_event(ev_id: i32, topic: [u8], data: [u8], flags: u32) needs { Rt } {
+    let hdr = mq_hdr()
+    if hdr == 0u64 {
+        return
+    }
+    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    if smtx == 0u64 {
+        return
+    }
+    if ev_id == 0i32 {
+        Rt.mutex_lock(smtx)
+        if mq_rd_u32(hdr + MQ_OFF_ENABLED) != 0u32 {
+            mq_wr_u32(hdr + MQ_OFF_CONNECTED, 1u32)
+            let w = mq_rd_u32(hdr + MQ_OFF_WORK_BITS) | MQ_WORK_ON_CONNECT
+            mq_wr_u32(hdr + MQ_OFF_WORK_BITS, w)
+        }
+        Rt.mutex_unlock(smtx)
+    } else if ev_id == 1i32 {
+        Rt.mutex_lock(smtx)
+        mq_wr_u32(hdr + MQ_OFF_CONNECTED, 0u32)
+        Rt.mutex_unlock(smtx)
+    } else if ev_id == 2i32 {
+        let retain = (flags & 1u32) != 0u32
+        let whole = (flags & 2u32) != 0u32
+        if !whole || topic.len == 0u64 {
+            return
+        }
+        let disco: [u8; 32] = [0u8; 32]
+        let prefix: [u8; 96] = [0u8; 96]
+        Rt.mutex_lock(smtx)
+        let dlen = Rt.cstr_read(hdr + MQ_OFF_DISCO, mut disco[..]).to_u64()
+        let plen = Rt.cstr_read(hdr + MQ_OFF_CMD_PREFIX, mut prefix[..]).to_u64()
+        Rt.mutex_unlock(smtx)
+
+        if kvm_core.mqtt_is_ha_status(topic, disco[0u64..dlen]) {
+            if !retain && kvm_core.mqtt_payload_eq_nocase(data, b"online") {
+                Rt.mutex_lock(smtx)
+                if mq_rd_u32(hdr + MQ_OFF_ENABLED) != 0u32 {
+                    let w = mq_rd_u32(hdr + MQ_OFF_WORK_BITS) | MQ_WORK_HA_ONLINE
+                    mq_wr_u32(hdr + MQ_OFF_WORK_BITS, w)
+                }
+                Rt.mutex_unlock(smtx)
+            }
+            return
+        }
+        if retain {
+            Rt.log(RT_LOG_WARN, b"mqtt", b"ignored a retained command")
+            return
+        }
+
+        let cmd = kvm_core.mqtt_parse_cmd(topic, prefix[0u64..plen])
+        if cmd == kvm_core.MQTT_CMD_NOT_PREFIX {
+            return
+        }
+        let act_start = if plen < topic.len { plen } else { topic.len }
+        let action = topic[act_start..topic.len]
+        let lmsg: [u8; 64] = [0u8; 64]
+        let lp = mq_buf_str(mut lmsg[..], 0u64, "command: ")
+        lp = mq_buf_bytes(mut lmsg[..], lp, action)
+        Rt.log(RT_LOG_INFO, b"mqtt", lmsg[0u64..lp])
+
+        let bit: u32 = 0u32
+        let jiggle_val: i32 = 0i32
+        if cmd == kvm_core.MQTT_CMD_WOL {
+            bit = MQ_WORK_CMD_WOL
+        } else if cmd == kvm_core.MQTT_CMD_USBWAKE {
+            bit = MQ_WORK_CMD_USBWAKE
+        } else if cmd == kvm_core.MQTT_CMD_RESTART {
+            bit = MQ_WORK_CMD_RESTART
+        } else if cmd == kvm_core.MQTT_CMD_INSTALL {
+            bit = MQ_WORK_CMD_INSTALL
+        } else if cmd == kvm_core.MQTT_CMD_SNAPSHOT {
+            bit = MQ_WORK_CMD_SNAPSHOT
+        } else if cmd == kvm_core.MQTT_CMD_RUNBOOK {
+            bit = MQ_WORK_CMD_RUNBOOK
+        } else if cmd == kvm_core.MQTT_CMD_JIGGLER {
+            bit = if kvm_core.mqtt_payload_eq_nocase(data, b"ON") {
+                MQ_WORK_CMD_JIGGLE_ON
+            } else {
+                MQ_WORK_CMD_JIGGLE_OFF
+            }
+        } else if cmd == kvm_core.MQTT_CMD_JIGGLER_S {
+            bit = MQ_WORK_CMD_JIGGLE_S
+            jiggle_val = kvm_core.mqtt_parse_clamped_i32(data, 0i32, 3600i32)
+        } else {
+            let up = mq_buf_str(mut lmsg[..], 0u64, "unknown command: ")
+            up = mq_buf_bytes(mut lmsg[..], up, action)
+            Rt.log(RT_LOG_WARN, b"mqtt", lmsg[0u64..up])
+            return
+        }
+
+        Rt.mutex_lock(smtx)
+        if bit == MQ_WORK_CMD_RUNBOOK {
+            let max_n = MQ_RB_NAME_MAX - 1u64
+            let rlen = if data.len < max_n { data.len } else { max_n }
+            Rt.cstr_write(hdr + MQ_OFF_CMD_RB_NAME, MQ_CMD_RB_CAP, data[0u64..rlen])
+        } else if bit == MQ_WORK_CMD_JIGGLE_S {
+            mq_wr_i32(hdr + MQ_OFF_CMD_JIGGLE_VAL, jiggle_val)
+        }
+        let clear_mask: u32 = if bit == MQ_WORK_CMD_JIGGLE_ON {
+            MQ_WORK_CMD_JIGGLE_OFF
+        } else if bit == MQ_WORK_CMD_JIGGLE_OFF {
+            MQ_WORK_CMD_JIGGLE_ON
+        } else {
+            0u32
+        }
+        let next_w = (mq_rd_u32(hdr + MQ_OFF_WORK_BITS) & (0xffffffffu32 ^ clear_mask)) | bit
+        mq_wr_u32(hdr + MQ_OFF_WORK_BITS, next_w)
+        Rt.mutex_unlock(smtx)
+    }
+}
+
+// ---- Public C FFI service entry points (zero heap allocs) -----------------
+
+@export("kvm_blood_mqtt_svc_init")
+pub fn mqtt_svc_init() -> i32 needs { Rt, TaskSyms } {
+    let hdr = mq_hdr()
+    if hdr == 0u64 {
+        hdr = Rt.psram_calloc(MQ_HDR_SIZE)
+        if hdr == 0u64 {
+            return ESP_ERR_NO_MEM
+        }
+        let pmtx = Rt.mutex_new()
+        if pmtx == 0u64 {
+            Rt.free_mem(hdr)
+            return ESP_ERR_NO_MEM
+        }
+        let smtx = Rt.mutex_new()
+        if smtx == 0u64 {
+            Rt.mutex_delete(pmtx)
+            Rt.free_mem(hdr)
+            return ESP_ERR_NO_MEM
+        }
+        mq_wr_u64(hdr + MQ_OFF_PUB_MTX, pmtx)
+        mq_wr_u64(hdr + MQ_OFF_STATE_MTX, smtx)
+        Rt.slot_set(RT_SLOT_MQTT, hdr)
+    }
+    if mq_rd_u32(hdr + MQ_OFF_WORKER_STARTED) == 0u32 {
+        let fn_addr = TaskSyms.mqtt_worker_task().raw()
+        let spawned = Rt.spawn_task(
+            fn_addr,
+            0u64,
+            b"mqtt_pub",
+            MQ_WORKER_STACK_PSRAM,
+            MQ_WORKER_PRIO,
+            true,
+        )
+        if !spawned {
+            spawned = Rt.spawn_task(
+                fn_addr,
+                0u64,
+                b"mqtt_pub",
+                MQ_WORKER_STACK_DRAM,
+                MQ_WORKER_PRIO,
+                false,
+            )
+        }
+        if !spawned {
+            return ESP_ERR_NO_MEM
+        }
+        mq_wr_u32(hdr + MQ_OFF_WORKER_STARTED, 1u32)
+    }
+    mq_compute_node(hdr)
+    ESP_OK
+}
+
+priv fn mq_apply_write_topics(hdr: u64, mut avail_out: [u8]) -> u64 needs { Rt, SysDeps } {
+    let node: [u8; 8] = [0u8; 8]
+    let nlen = mq_read_state_cstr(hdr, MQ_OFF_NODE, mut node[..])
+    let devid: [u8; 24] = [0u8; 24]
+    let idlen = mq_buf_str(mut devid[..], 0u64, "espkvm_")
+    idlen = mq_buf_bytes(mut devid[..], idlen, node[0u64..nlen])
+
+    let base_set: [u8; 64] = [0u8; 64]
+    let bslen = Rt.cstr_read(SysDeps.setting_str(c"mqtt_base").raw(), mut base_set[..]).to_u64()
+    let base: [u8; 80] = [0u8; 80]
+    let blen = mq_buf_bytes(mut base[..], 0u64, base_set[0u64..bslen])
+    blen = mq_buf_byte(mut base[..], blen, 47u8)
+    blen = mq_buf_bytes(mut base[..], blen, node[0u64..nlen])
+
+    let alen = mq_buf_bytes(mut avail_out, 0u64, base[0u64..blen])
+    alen = mq_buf_str(mut avail_out, alen, "/availability")
+
+    let st_top: [u8; 96] = [0u8; 96]
+    let stlen = mq_buf_bytes(mut st_top[..], 0u64, base[0u64..blen])
+    stlen = mq_buf_str(mut st_top[..], stlen, "/state")
+
+    let cmd_pfx: [u8; 96] = [0u8; 96]
+    let cplen = mq_buf_bytes(mut cmd_pfx[..], 0u64, base[0u64..blen])
+    cplen = mq_buf_str(mut cmd_pfx[..], cplen, "/cmd/")
+
+    let disco: [u8; 32] = [0u8; 32]
+    let dlen = Rt.cstr_read(SysDeps.setting_str(c"mqtt_disco").raw(), mut disco[..]).to_u64()
+
+    let hostname: [u8; 64] = [0u8; 64]
+    let hlen = Rt.cstr_read(SysDeps.setting_str(c"net_hostname").raw(), mut hostname[..]).to_u64()
+    let ver_buf: [u8; 40] = [0u8; 40]
+    let vlen = Rt.app_version(mut ver_buf[..]).to_u64()
+    let dev_json: [u8; 256] = [0u8; 256]
+    let djlen = mq_buf_str(mut dev_json[..], 0u64, "{\"ids\":[\"")
+    djlen = mq_buf_bytes(mut dev_json[..], djlen, devid[0u64..idlen])
+    djlen = mq_buf_str(mut dev_json[..], djlen, "\"],\"name\":\"ESP-KVM\",\"mdl\":\"ESP32-P4\",\"mf\":\"ESP-KVM\",\"sw\":\"")
+    djlen = mq_buf_bytes(mut dev_json[..], djlen, ver_buf[0u64..vlen])
+    djlen = mq_buf_str(mut dev_json[..], djlen, "\",\"cu\":\"https://")
+    if hlen > 0u64 {
+        djlen = mq_buf_bytes(mut dev_json[..], djlen, hostname[0u64..hlen])
+    } else {
+        djlen = mq_buf_str(mut dev_json[..], djlen, "espkvm")
+    }
+    djlen = mq_buf_str(mut dev_json[..], djlen, ".local/\"}")
+
+    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    Rt.mutex_lock(smtx)
+    Rt.cstr_write(hdr + MQ_OFF_DEVID, MQ_DEVID_CAP, devid[0u64..idlen])
+    Rt.cstr_write(hdr + MQ_OFF_BASE_TOPIC, MQ_BASE_CAP, base[0u64..blen])
+    Rt.cstr_write(hdr + MQ_OFF_AVAIL_TOPIC, MQ_AVAIL_CAP, avail_out[0u64..alen])
+    Rt.cstr_write(hdr + MQ_OFF_STATE_TOPIC, MQ_STATE_CAP, st_top[0u64..stlen])
+    Rt.cstr_write(hdr + MQ_OFF_CMD_PREFIX, MQ_CMD_PFX_CAP, cmd_pfx[0u64..cplen])
+    Rt.cstr_write(hdr + MQ_OFF_DISCO, MQ_DISCO_CAP, disco[0u64..dlen])
+    Rt.cstr_write(hdr + MQ_OFF_DEV_JSON, MQ_DEV_JSON_CAP, dev_json[0u64..djlen])
+    Rt.mutex_unlock(smtx)
+    alen
+}
+
+@export("kvm_blood_mqtt_svc_apply")
+pub fn mqtt_svc_apply() -> i32 needs { Rt, SysDeps } {
+    let hdr = mq_hdr()
+    if hdr == 0u64 || mq_rd_u32(hdr + MQ_OFF_WORKER_STARTED) == 0u32 {
+        return ESP_ERR_INVALID_STATE
+    }
+    let pmtx = mq_rd_u64(hdr + MQ_OFF_PUB_MTX)
+    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    if pmtx == 0u64 || smtx == 0u64 {
+        return ESP_ERR_INVALID_STATE
+    }
+
+    let old_avail: [u8; 96] = [0u8; 96]
+    let old_alen = mq_read_state_cstr(hdr, MQ_OFF_AVAIL_TOPIC, mut old_avail[..])
+    let was_connected = mq_is_connected(hdr)
+    if was_connected && old_alen > 0u64 {
+        mq_pub(hdr, old_avail[0u64..old_alen], b"offline")
+        Rt.sleep_ms(150u32)
+    }
+
+    Rt.mutex_lock(smtx)
+    mq_wr_u32(hdr + MQ_OFF_ENABLED, 0u32)
+    mq_wr_u32(hdr + MQ_OFF_CONNECTED, 0u32)
+    mq_wr_i32(hdr + MQ_OFF_INTERVAL_S, 0i32)
+    mq_wr_u32(hdr + MQ_OFF_WORK_BITS, 0u32)
+    Rt.mutex_unlock(smtx)
+
+    Rt.mutex_lock(pmtx)
+    let old = mq_rd_u64(hdr + MQ_OFF_CLIENT)
+    mq_wr_u64(hdr + MQ_OFF_CLIENT, 0u64)
+    Rt.mutex_unlock(pmtx)
+    if old != 0u64 {
+        Rt.mqtt_stop_destroy(old)
+    }
+
+    // Re-clear after old client's task has fully stopped (closes teardown race).
+    Rt.mutex_lock(smtx)
+    mq_wr_u32(hdr + MQ_OFF_CONNECTED, 0u32)
+    mq_wr_u32(hdr + MQ_OFF_WORK_BITS, 0u32)
+    Rt.mutex_unlock(smtx)
+
+    if !SysDeps.setting_bool(c"mqtt_enable") {
+        Rt.log(RT_LOG_INFO, b"mqtt", b"disabled")
+        return ESP_OK
+    }
+    let host: [u8; 96] = [0u8; 96]
+    let hlen = Rt.cstr_read(SysDeps.setting_str(c"mqtt_host").raw(), mut host[..]).to_u64()
+    if hlen == 0u64 {
+        Rt.log(RT_LOG_WARN, b"mqtt", b"enabled but no broker host set")
+        return ESP_OK
+    }
+
+    let avail_topic: [u8; 96] = [0u8; 96]
+    let alen = mq_apply_write_topics(hdr, mut avail_topic[..])
+
+    let tls = SysDeps.setting_bool(c"mqtt_tls")
+    let verify = tls && SysDeps.setting_bool(c"mqtt_verify")
+    let port = SysDeps.setting_int(c"mqtt_port")
+    let uri: [u8; 128] = [0u8; 128]
+    let ulen = mq_buf_str(mut uri[..], 0u64, if tls { "mqtts://" } else { "mqtt://" })
+    ulen = mq_buf_bytes(mut uri[..], ulen, host[0u64..hlen])
+    ulen = mq_buf_byte(mut uri[..], ulen, 58u8) // ':'
+    ulen = mq_buf_i32(mut uri[..], ulen, port)
+
+    let user: [u8; 65] = [0u8; 65]
+    let usr_len = Rt.cstr_read(SysDeps.setting_str(c"mqtt_user").raw(), mut user[..]).to_u64()
+    let pass: [u8; 129] = [0u8; 129]
+    let pwd_len = Rt.cstr_read(SysDeps.setting_str(c"mqtt_pass").raw(), mut pass[..]).to_u64()
+    let flags: u32 = if verify { 1u32 } else { 0u32 }
+
+    let client = Rt.mqtt_start(
+        uri[0u64..ulen],
+        user[0u64..usr_len],
+        pass[0u64..pwd_len],
+        avail_topic[0u64..alen],
+        flags,
+        MQ_KEEPALIVE_S,
+    )
+    if client == 0u64 {
+        Rt.log(RT_LOG_ERR, b"mqtt", b"client init failed")
+        return ESP_FAIL
+    }
+
+    let interval = SysDeps.setting_int(c"mqtt_interval")
+    if interval < 5i32 {
+        interval = 30i32
+    }
+    Rt.mutex_lock(smtx)
+    mq_wr_u32(hdr + MQ_OFF_ENABLED, 1u32)
+    mq_wr_i32(hdr + MQ_OFF_INTERVAL_S, interval)
+    mq_wr_i64(hdr + MQ_OFF_LAST_STATE_US, Rt.time_us())
+    Rt.mutex_unlock(smtx)
+
+    Rt.mutex_lock(pmtx)
+    mq_wr_u64(hdr + MQ_OFF_CLIENT, client)
+    Rt.mutex_unlock(pmtx)
+
+    let err = Rt.mqtt_begin(client)
+    if err != ESP_OK {
+        Rt.mutex_lock(smtx)
+        mq_wr_u32(hdr + MQ_OFF_ENABLED, 0u32)
+        mq_wr_u32(hdr + MQ_OFF_CONNECTED, 0u32)
+        mq_wr_i32(hdr + MQ_OFF_INTERVAL_S, 0i32)
+        Rt.mutex_unlock(smtx)
+        Rt.mutex_lock(pmtx)
+        if mq_rd_u64(hdr + MQ_OFF_CLIENT) == client {
+            mq_wr_u64(hdr + MQ_OFF_CLIENT, 0u64)
+        }
+        Rt.mutex_unlock(pmtx)
+        Rt.mqtt_stop_destroy(client)
+
+        let ename: [u8; 40] = [0u8; 40]
+        let elen = Rt.err_name(err, mut ename[..]).to_u64()
+        let lmsg: [u8; 72] = [0u8; 72]
+        let lp = mq_buf_str(mut lmsg[..], 0u64, "client start: ")
+        lp = mq_buf_bytes(mut lmsg[..], lp, ename[0u64..elen])
+        Rt.log(RT_LOG_ERR, b"mqtt", lmsg[0u64..lp])
+        return err
+    }
+
+    let cmsg: [u8; 168] = [0u8; 168]
+    let cp = mq_buf_str(mut cmsg[..], 0u64, "connecting to ")
+    cp = mq_buf_bytes(mut cmsg[..], cp, uri[0u64..ulen])
+    cp = mq_buf_str(mut cmsg[..], cp, " (tls=")
+    cp = mq_buf_str(mut cmsg[..], cp, if tls { "1" } else { "0" })
+    cp = mq_buf_str(mut cmsg[..], cp, ", verify=")
+    cp = mq_buf_str(mut cmsg[..], cp, if verify { "1" } else { "0" })
+    cp = mq_buf_byte(mut cmsg[..], cp, 41u8)
+    Rt.log(RT_LOG_INFO, b"mqtt", cmsg[0u64..cp])
+    ESP_OK
+}
+
+@export("kvm_blood_mqtt_svc_notify")
+pub fn mqtt_svc_notify() needs { Rt } {
+    let hdr = mq_hdr()
+    if hdr == 0u64 {
+        return
+    }
+    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    if smtx == 0u64 {
+        return
+    }
+    Rt.mutex_lock(smtx)
+    if mq_rd_u32(hdr + MQ_OFF_CONNECTED) != 0u32 {
+        let w = mq_rd_u32(hdr + MQ_OFF_WORK_BITS) | MQ_WORK_NOTIFY
+        mq_wr_u32(hdr + MQ_OFF_WORK_BITS, w)
+    }
+    Rt.mutex_unlock(smtx)
+}
+
+@export("kvm_blood_mqtt_svc_status")
+pub fn mqtt_svc_status(mut out_flags: [u8]) needs { Rt } {
+    let en: u8 = 0u8
+    let conn: u8 = 0u8
+    let hdr = mq_hdr()
+    if hdr != 0u64 {
+        let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+        if smtx != 0u64 {
+            Rt.mutex_lock(smtx)
+            en = if mq_rd_u32(hdr + MQ_OFF_ENABLED) != 0u32 { 1u8 } else { 0u8 }
+            conn = if mq_rd_u32(hdr + MQ_OFF_CONNECTED) != 0u32 { 1u8 } else { 0u8 }
+            Rt.mutex_unlock(smtx)
+        }
+    }
+    if out_flags.len >= 1u64 {
+        out_flags[0] = en
+    }
+    if out_flags.len >= 2u64 {
+        out_flags[1] = conn
+    }
+}

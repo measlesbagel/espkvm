@@ -993,6 +993,27 @@ void usb_hid_functions(uint32_t *on, uint32_t *left_out)
     }
 }
 
+static void (*volatile s_cdc_rx_u32)(const uint8_t *data, uint32_t len);
+
+static void cdc_rx_u32_bridge(const uint8_t *data, size_t len)
+{
+    void (*cb)(const uint8_t *, uint32_t) = s_cdc_rx_u32;
+    if (cb) {
+        cb(data, (uint32_t)len);
+    }
+}
+
+void kvm_usb_serial_set_rx_u32(void (*cb)(const uint8_t *data, uint32_t len))
+{
+    s_cdc_rx_u32 = cb;
+    usb_hid_serial_set_rx(cb ? cdc_rx_u32_bridge : NULL);
+}
+
+uint32_t kvm_usb_serial_write_u32(const uint8_t *data, size_t len)
+{
+    return (uint32_t)usb_hid_serial_write(data, len);
+}
+
 void usb_hid_serial_set_rx(void (*cb)(const uint8_t *data, size_t len))
 {
     s_cdc_rx = cb;

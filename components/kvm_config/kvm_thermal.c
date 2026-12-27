@@ -34,9 +34,19 @@ float kvm_thermal_celsius(void)
     return s_celsius;
 }
 
+int32_t kvm_thermal_celsius_dc(void)
+{
+    return (int32_t)(s_celsius * 10.0f);
+}
+
 kvm_thermal_state_t kvm_thermal_state(void)
 {
     return s_state;
+}
+
+int32_t kvm_thermal_state_i32(void)
+{
+    return (int32_t)s_state;
 }
 
 const char *kvm_thermal_state_name(kvm_thermal_state_t state)

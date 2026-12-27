@@ -11,13 +11,18 @@
  * at once, so keys and the mouse never wait for a disk or a network.
  *
  * One medium at a time. Inserting another closes the one before.
+ * All runtime state, queueing, caching, and worker logic live in
+ * `blood/kvm_fw/media_mod.blood`.
  */
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "esp_err.h"
+#include "kvm_blood.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -85,39 +90,111 @@ enum {
     KVM_MEDIA_ERR_NO_MEDIUM = -2, /**< nothing inserted, or it left meanwhile */
 };
 
+#ifndef __cplusplus
+_Static_assert(KVM_MEDIA_ERR_IO == -1, "KVM_MEDIA_ERR_IO must match Blood MEDIA_ERR_IO");
+_Static_assert(KVM_MEDIA_ERR_NO_MEDIUM == -2,
+               "KVM_MEDIA_ERR_NO_MEDIUM must match Blood MEDIA_ERR_NO_MEDIUM");
+#endif
+
 /** Called on the media task with the bytes done, or a KVM_MEDIA_ERR_*, and the caller's @p arg. */
 typedef void (*kvm_media_done_t)(int32_t result, void *arg);
 
 /** Start the media task. Safe to call more than once. */
-esp_err_t kvm_media_init(void);
+static inline esp_err_t kvm_media_init(void)
+{
+    return (esp_err_t)kvm_blood_media_init();
+}
 
 /**
  * Insert @p src, closing what was there. The media layer owns the source from
  * here and calls its close() when it leaves. A source smaller than one block
  * is refused with ESP_ERR_INVALID_SIZE and closed.
  */
+#ifdef ESP_PLATFORM
+static inline esp_err_t kvm_media_insert(const kvm_media_source_t *src)
+{
+    if (!src || !src->ops) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    const uint64_t meta_u64[9] = {
+        (uint64_t)(uintptr_t)src->ops,
+        (uint64_t)(uintptr_t)src->ctx,
+        src->size,
+        (uint64_t)(uintptr_t)src->ops->read,
+        (uint64_t)(uintptr_t)src->ops->write,
+        (uint64_t)(uintptr_t)src->ops->close,
+        (uint64_t)(uintptr_t)src->ops->idle,
+        (uint64_t)(uintptr_t)src->ops->cancel,
+        (uint64_t)(uintptr_t)src->ops->kind,
+    };
+    const uint32_t meta_u32[2] = {
+        src->cdrom ? 1u : 0u,
+        src->ops->read_ahead,
+    };
+    const char *nul = (const char *)memchr(src->name, '\0', sizeof(src->name));
+    const size_t nlen = nul ? (size_t)(nul - src->name) : sizeof(src->name);
+    return (esp_err_t)kvm_blood_media_insert(meta_u64, 9u, meta_u32, 2u,
+                                             (const uint8_t *)src->name, nlen);
+}
+#else
+/* Host unit tests (e.g. test_url_media.c) provide mock definitions of insert/eject_ops. */
 esp_err_t kvm_media_insert(const kvm_media_source_t *src);
+#endif
 
 /** Take the medium out. The target sees an empty drive. */
-void kvm_media_eject(void);
+static inline void kvm_media_eject(void)
+{
+    kvm_blood_media_eject();
+}
 
 /**
  * Take the medium out only if it is a source with these @p ops. The owner of a
  * source calls this when what is behind it goes away, a card pulled out for
  * one. Returns once no read of it is running, and its close() was called.
  */
+#ifdef ESP_PLATFORM
+static inline void kvm_media_eject_ops(const kvm_media_ops_t *ops)
+{
+    if (!ops) {
+        return;
+    }
+    kvm_blood_media_eject_ops((uint64_t)(uintptr_t)ops);
+}
+#else
 void kvm_media_eject_ops(const kvm_media_ops_t *ops);
+#endif
 
 /** True while a source with these @p ops is inserted. Never waits for a read. */
-bool kvm_media_is(const kvm_media_ops_t *ops);
+static inline bool kvm_media_is(const kvm_media_ops_t *ops)
+{
+    return kvm_blood_media_is((uint64_t)(uintptr_t)ops);
+}
 
 /** The medium as the target sees it. Never waits for a read, so the USB task
  *  can ask it at any time. */
-void kvm_media_info(kvm_media_t *out);
+static inline void kvm_media_info(kvm_media_t *out)
+{
+    if (!out) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    uint32_t u32_fields[4] = {0u, 0u, 0u, 512u};
+    uint64_t u64_fields[1] = {0u};
+    kvm_blood_media_info(u32_fields, 4u, u64_fields, 1u,
+                         (uint8_t *)out->name, sizeof(out->name));
+    out->present = u32_fields[0] != 0u;
+    out->writable = u32_fields[1] != 0u;
+    out->cdrom = u32_fields[2] != 0u;
+    out->block_size = u32_fields[3] ? u32_fields[3] : 512u;
+    out->block_count = u64_fields[0];
+}
 
 /** Whether the target read or wrote the medium in the last @p ms: the status
     screen turns its disc while it does. */
-bool kvm_media_busy(uint32_t ms);
+static inline bool kvm_media_busy(uint32_t ms)
+{
+    return kvm_blood_media_busy(ms);
+}
 
 /**
  * Read @p len bytes at byte @p off into @p buf, on the media task. @p buf must
@@ -125,11 +202,22 @@ bool kvm_media_busy(uint32_t ms);
  * zeros, so a whole block always comes back.
  * @return ESP_OK when queued, then @p done reports the result.
  */
-esp_err_t kvm_media_read_async(uint64_t off, void *buf, uint32_t len, kvm_media_done_t done, void *arg);
+static inline esp_err_t kvm_media_read_async(uint64_t off, void *buf, uint32_t len,
+                                             kvm_media_done_t done, void *arg)
+{
+    return (esp_err_t)kvm_blood_media_queue(
+        0u, off, (uint64_t)(uintptr_t)buf, len, (uint64_t)(uintptr_t)done,
+        (uint64_t)(uintptr_t)arg);
+}
 
 /** The same for a write. A read-only medium reports KVM_MEDIA_ERR_IO. */
-esp_err_t kvm_media_write_async(uint64_t off, const void *buf, uint32_t len, kvm_media_done_t done,
-                                void *arg);
+static inline esp_err_t kvm_media_write_async(uint64_t off, const void *buf, uint32_t len,
+                                              kvm_media_done_t done, void *arg)
+{
+    return (esp_err_t)kvm_blood_media_queue(
+        1u, off, (uint64_t)(uintptr_t)buf, len, (uint64_t)(uintptr_t)done,
+        (uint64_t)(uintptr_t)arg);
+}
 
 #ifdef __cplusplus
 }

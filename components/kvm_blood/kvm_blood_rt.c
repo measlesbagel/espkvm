@@ -26,18 +26,28 @@
 #include <time.h>
 
 #ifdef ESP_PLATFORM
+#include <sys/time.h>
 #include "driver/gpio.h"
+#include "driver/i2c_master.h"
+#include "driver/uart.h"
+#include "esp_app_desc.h"
 #include "esp_attr.h"
 #include "esp_crt_bundle.h"
+#include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
+#include "esp_mac.h"
+#include "esp_ota_ops.h"
 #include "esp_sntp.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
+#include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "mqtt_client.h"
 #else
 #include <pthread.h>
 #include <unistd.h>
@@ -108,6 +118,131 @@ void kvm_rt_mutex_unlock(uint64_t h)
 #endif
 }
 
+bool kvm_rt_mutex_lock_ms(uint64_t h, uint32_t timeout_ms)
+{
+    if (!h) {
+        return false;
+    }
+#ifdef ESP_PLATFORM
+    return xSemaphoreTake((SemaphoreHandle_t)(uintptr_t)h, pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
+#else
+    (void)timeout_ms;
+    return pthread_mutex_lock((pthread_mutex_t *)(uintptr_t)h) == 0;
+#endif
+}
+
+void kvm_rt_mutex_delete(uint64_t h)
+{
+    if (!h) {
+        return;
+    }
+#ifdef ESP_PLATFORM
+    vSemaphoreDelete((SemaphoreHandle_t)(uintptr_t)h);
+#else
+    pthread_mutex_t *m = (pthread_mutex_t *)(uintptr_t)h;
+    pthread_mutex_destroy(m);
+    free(m);
+#endif
+}
+
+#define KVM_RT_CRIT_COUNT 4u
+#ifdef ESP_PLATFORM
+static portMUX_TYPE s_rt_crits[KVM_RT_CRIT_COUNT] = {
+    portMUX_INITIALIZER_UNLOCKED,
+    portMUX_INITIALIZER_UNLOCKED,
+    portMUX_INITIALIZER_UNLOCKED,
+    portMUX_INITIALIZER_UNLOCKED,
+};
+#else
+static pthread_mutex_t s_rt_crits[KVM_RT_CRIT_COUNT] = {
+    PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER,
+};
+#endif
+
+void kvm_rt_crit_enter(uint32_t id)
+{
+    if (id >= KVM_RT_CRIT_COUNT) {
+        return;
+    }
+#ifdef ESP_PLATFORM
+    taskENTER_CRITICAL(&s_rt_crits[id]);
+#else
+    pthread_mutex_lock(&s_rt_crits[id]);
+#endif
+}
+
+void kvm_rt_crit_exit(uint32_t id)
+{
+    if (id >= KVM_RT_CRIT_COUNT) {
+        return;
+    }
+#ifdef ESP_PLATFORM
+    taskEXIT_CRITICAL(&s_rt_crits[id]);
+#else
+    pthread_mutex_unlock(&s_rt_crits[id]);
+#endif
+}
+
+/* ---- FreeRTOS queues ----------------------------------------------------- */
+
+uint64_t kvm_rt_queue_new(uint32_t len, uint32_t item_bytes)
+{
+#ifdef ESP_PLATFORM
+    return (uint64_t)(uintptr_t)xQueueCreate((UBaseType_t)len, (UBaseType_t)item_bytes);
+#else
+    (void)len;
+    (void)item_bytes;
+    return 0;
+#endif
+}
+
+void kvm_rt_queue_delete(uint64_t q)
+{
+#ifdef ESP_PLATFORM
+    if (q) {
+        vQueueDelete((QueueHandle_t)(uintptr_t)q);
+    }
+#else
+    (void)q;
+#endif
+}
+
+bool kvm_rt_queue_send_nowait(uint64_t q, const uint8_t *item, size_t len)
+{
+#ifdef ESP_PLATFORM
+    if (!q || !item || len == 0) {
+        return false;
+    }
+    return xQueueSend((QueueHandle_t)(uintptr_t)q, item, 0) == pdTRUE;
+#else
+    (void)q;
+    (void)item;
+    (void)len;
+    return false;
+#endif
+}
+
+bool kvm_rt_queue_recv(uint64_t q, uint8_t *out, size_t len, int32_t timeout_ms)
+{
+#ifdef ESP_PLATFORM
+    if (!q || !out || len == 0) {
+        return false;
+    }
+    const TickType_t wait =
+        timeout_ms < 0 ? portMAX_DELAY : pdMS_TO_TICKS((uint32_t)timeout_ms);
+    return xQueueReceive((QueueHandle_t)(uintptr_t)q, out, wait) == pdTRUE;
+#else
+    (void)q;
+    (void)out;
+    (void)len;
+    (void)timeout_ms;
+    return false;
+#endif
+}
+
 /* ---- Memory & raw C buffer helpers --------------------------------------- */
 
 uint64_t kvm_rt_psram_calloc(uint64_t bytes)
@@ -120,6 +255,23 @@ uint64_t kvm_rt_psram_calloc(uint64_t bytes)
                                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 #else
     return (uint64_t)(uintptr_t)calloc(1, (size_t)bytes);
+#endif
+}
+
+uint64_t kvm_rt_psram_aligned_alloc(uint64_t align, uint64_t bytes)
+{
+    if (bytes == 0) {
+        return 0;
+    }
+#ifdef ESP_PLATFORM
+    return (uint64_t)(uintptr_t)heap_caps_aligned_alloc((size_t)align, (size_t)bytes,
+                                                        MALLOC_CAP_SPIRAM);
+#else
+    void *p = NULL;
+    if (posix_memalign(&p, (size_t)align, (size_t)bytes) != 0) {
+        return 0;
+    }
+    return (uint64_t)(uintptr_t)p;
 #endif
 }
 
@@ -136,6 +288,24 @@ uint64_t kvm_rt_psram_free_bytes(void)
     return (uint64_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
 #else
     return 16ULL * 1024ULL * 1024ULL;
+#endif
+}
+
+uint64_t kvm_rt_internal_free_bytes(void)
+{
+#ifdef ESP_PLATFORM
+    return (uint64_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+#else
+    return 256ULL * 1024ULL;
+#endif
+}
+
+uint64_t kvm_rt_internal_largest_bytes(void)
+{
+#ifdef ESP_PLATFORM
+    return (uint64_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+#else
+    return 128ULL * 1024ULL;
 #endif
 }
 
@@ -252,7 +422,11 @@ void kvm_rt_set_tz(const uint8_t *tz, size_t len)
 void kvm_rt_sleep_ms(uint32_t ms)
 {
 #ifdef ESP_PLATFORM
-    vTaskDelay(pdMS_TO_TICKS(ms > 0 ? ms : 1));
+    TickType_t ticks = pdMS_TO_TICKS(ms);
+    if (ticks == 0) {
+        ticks = 1;
+    }
+    vTaskDelay(ticks);
 #else
     (void)ms;
 #endif
@@ -556,6 +730,552 @@ uint32_t kvm_rt_log_read(uint8_t *dst, size_t cap)
     return (uint32_t)kvm_log_read((char *)dst, cap);
 }
 
+/* ---- Clock, system metadata, UART, I2C, Media callbacks, and MQTT -------- */
+
+void kvm_rt_set_unix_sec(int64_t sec)
+{
+#ifdef ESP_PLATFORM
+    const struct timeval tv = {.tv_sec = (time_t)sec, .tv_usec = 0};
+    settimeofday(&tv, NULL);
+#else
+    (void)sec;
+#endif
+}
+
+void kvm_rt_gmtime(int64_t epoch, int32_t *out, size_t len)
+{
+    if (!out || len < 7) {
+        return;
+    }
+    const time_t t = (time_t)epoch;
+    struct tm tm;
+    memset(&tm, 0, sizeof(tm));
+    gmtime_r(&t, &tm);
+    out[0] = tm.tm_year + 1900;
+    out[1] = tm.tm_mon + 1;
+    out[2] = tm.tm_mday;
+    out[3] = tm.tm_hour;
+    out[4] = tm.tm_min;
+    out[5] = tm.tm_sec;
+    out[6] = tm.tm_wday;
+}
+
+static uint32_t rt_copy_str(uint8_t *dst, size_t cap, const char *s)
+{
+    if (!dst || cap == 0) {
+        return 0;
+    }
+    const char *src = s ? s : "";
+    const size_t n = strnlen(src, cap - 1);
+    if (n) {
+        memcpy(dst, src, n);
+    }
+    dst[n] = 0;
+    return (uint32_t)n;
+}
+
+uint32_t kvm_rt_app_version(uint8_t *dst, size_t cap)
+{
+#ifdef ESP_PLATFORM
+    const esp_app_desc_t *app = esp_app_get_description();
+    return rt_copy_str(dst, cap, app ? app->version : "?");
+#else
+    return rt_copy_str(dst, cap, "host");
+#endif
+}
+
+uint32_t kvm_rt_running_slot(uint8_t *dst, size_t cap)
+{
+#ifdef ESP_PLATFORM
+    const esp_partition_t *p = esp_ota_get_running_partition();
+    return rt_copy_str(dst, cap, p ? p->label : "?");
+#else
+    return rt_copy_str(dst, cap, "ota_0");
+#endif
+}
+
+int32_t kvm_rt_reset_reason(void)
+{
+#ifdef ESP_PLATFORM
+    return (int32_t)esp_reset_reason();
+#else
+    return 0;
+#endif
+}
+
+bool kvm_rt_eth_mac(uint8_t *dst, size_t cap)
+{
+    if (!dst || cap < 6) {
+        return false;
+    }
+    memset(dst, 0, 6);
+#ifdef ESP_PLATFORM
+    return esp_read_mac(dst, ESP_MAC_ETH) == ESP_OK;
+#else
+    return true;
+#endif
+}
+
+uint32_t kvm_rt_err_name(int32_t err, uint8_t *dst, size_t cap)
+{
+#ifdef ESP_PLATFORM
+    return rt_copy_str(dst, cap, esp_err_to_name((esp_err_t)err));
+#else
+    char tmp[32];
+    snprintf(tmp, sizeof(tmp), "err %d", (int)err);
+    return rt_copy_str(dst, cap, tmp);
+#endif
+}
+
+int32_t kvm_rt_uart_open(int32_t port, int32_t baud, int32_t tx, int32_t rx, int32_t rx_buf,
+                         int32_t tx_buf)
+{
+#ifdef ESP_PLATFORM
+    const uart_config_t cfg = {
+        .baud_rate = (int)baud,
+        .data_bits = UART_DATA_8_BITS,
+        .parity = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+    esp_err_t err = uart_driver_install((uart_port_t)port, rx_buf, tx_buf, 0, NULL, 0);
+    if (err == ESP_OK) {
+        err = uart_param_config((uart_port_t)port, &cfg);
+    }
+    if (err == ESP_OK) {
+        err = uart_set_pin((uart_port_t)port, tx, rx, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+    }
+    if (err != ESP_OK) {
+        (void)uart_driver_delete((uart_port_t)port);
+        return (int32_t)err;
+    }
+    (void)gpio_pullup_en((gpio_num_t)rx);
+    return 0;
+#else
+    (void)port;
+    (void)baud;
+    (void)tx;
+    (void)rx;
+    (void)rx_buf;
+    (void)tx_buf;
+    return -1;
+#endif
+}
+
+void kvm_rt_uart_close(int32_t port)
+{
+#ifdef ESP_PLATFORM
+    (void)uart_driver_delete((uart_port_t)port);
+#else
+    (void)port;
+#endif
+}
+
+int32_t kvm_rt_uart_read(int32_t port, uint8_t *dst, size_t cap, uint32_t timeout_ms)
+{
+#ifdef ESP_PLATFORM
+    if (!dst || cap == 0) {
+        return 0;
+    }
+    return (int32_t)uart_read_bytes((uart_port_t)port, dst, cap, pdMS_TO_TICKS(timeout_ms));
+#else
+    (void)port;
+    (void)dst;
+    (void)cap;
+    (void)timeout_ms;
+    return 0;
+#endif
+}
+
+int32_t kvm_rt_uart_write(int32_t port, const uint8_t *src, size_t len)
+{
+#ifdef ESP_PLATFORM
+    if (!src || len == 0) {
+        return 0;
+    }
+    return (int32_t)uart_write_bytes((uart_port_t)port, src, len);
+#else
+    (void)port;
+    (void)src;
+    (void)len;
+    return -1;
+#endif
+}
+
+bool kvm_rt_i2c_probe(uint64_t bus, uint8_t addr, int32_t timeout_ms)
+{
+#ifdef ESP_PLATFORM
+    if (!bus) {
+        return false;
+    }
+    return i2c_master_probe((i2c_master_bus_handle_t)(uintptr_t)bus, addr, timeout_ms) == ESP_OK;
+#else
+    (void)bus;
+    (void)addr;
+    (void)timeout_ms;
+    return false;
+#endif
+}
+
+uint64_t kvm_rt_i2c_add_dev(uint64_t bus, uint8_t addr, uint32_t hz)
+{
+#ifdef ESP_PLATFORM
+    if (!bus) {
+        return 0;
+    }
+    const i2c_device_config_t cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = addr,
+        .scl_speed_hz = hz,
+    };
+    i2c_master_dev_handle_t dev = NULL;
+    if (i2c_master_bus_add_device((i2c_master_bus_handle_t)(uintptr_t)bus, &cfg, &dev) != ESP_OK) {
+        return 0;
+    }
+    return (uint64_t)(uintptr_t)dev;
+#else
+    (void)bus;
+    (void)addr;
+    (void)hz;
+    return 0;
+#endif
+}
+
+void kvm_rt_i2c_rm_dev(uint64_t dev)
+{
+#ifdef ESP_PLATFORM
+    if (dev) {
+        (void)i2c_master_bus_rm_device((i2c_master_dev_handle_t)(uintptr_t)dev);
+    }
+#else
+    (void)dev;
+#endif
+}
+
+uint64_t kvm_rt_i2c_get_or_new_bus1(int32_t sda, int32_t scl)
+{
+#ifdef ESP_PLATFORM
+    i2c_master_bus_handle_t bus = NULL;
+    if (i2c_master_get_bus_handle(I2C_NUM_1, &bus) == ESP_OK && bus) {
+        return (uint64_t)(uintptr_t)bus;
+    }
+    const i2c_master_bus_config_t cfg = {
+        .i2c_port = I2C_NUM_1,
+        .sda_io_num = sda,
+        .scl_io_num = scl,
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .glitch_ignore_cnt = 7,
+        .flags = {.enable_internal_pullup = 1},
+    };
+    if (i2c_new_master_bus(&cfg, &bus) != ESP_OK) {
+        return 0;
+    }
+    return (uint64_t)(uintptr_t)bus;
+#else
+    (void)sda;
+    (void)scl;
+    return 0;
+#endif
+}
+
+bool kvm_rt_i2c_txrx(uint64_t dev, uint8_t reg, uint8_t *dst, size_t len)
+{
+#ifdef ESP_PLATFORM
+    if (!dev || (!dst && len > 0)) {
+        return false;
+    }
+    return i2c_master_transmit_receive((i2c_master_dev_handle_t)(uintptr_t)dev, &reg, 1, dst, len,
+                                       100) == ESP_OK;
+#else
+    (void)dev;
+    (void)reg;
+    (void)dst;
+    (void)len;
+    return false;
+#endif
+}
+
+bool kvm_rt_i2c_tx(uint64_t dev, uint8_t reg, const uint8_t *data, size_t len)
+{
+#ifdef ESP_PLATFORM
+    uint8_t buf[16];
+    if (!dev || len >= sizeof(buf) || (!data && len > 0)) {
+        return false;
+    }
+    buf[0] = reg;
+    if (len > 0) {
+        memcpy(buf + 1, data, len);
+    }
+    return i2c_master_transmit((i2c_master_dev_handle_t)(uintptr_t)dev, buf, len + 1, 100) ==
+           ESP_OK;
+#else
+    (void)dev;
+    (void)reg;
+    (void)data;
+    (void)len;
+    return false;
+#endif
+}
+
+/* ---- C function-pointer dispatchers for virtual media sources ------------ */
+
+int32_t kvm_rt_call_media_read(uint64_t fn_addr, uint64_t ctx, uint64_t off, uint64_t buf,
+                               uint32_t len)
+{
+    if (!fn_addr) {
+        return -1;
+    }
+    typedef int32_t (*media_read_fn)(void *, uint64_t, void *, uint32_t);
+    media_read_fn fn = (media_read_fn)(uintptr_t)fn_addr;
+    return fn((void *)(uintptr_t)ctx, off, (void *)(uintptr_t)buf, len);
+}
+
+int32_t kvm_rt_call_media_write(uint64_t fn_addr, uint64_t ctx, uint64_t off, uint64_t buf,
+                                uint32_t len)
+{
+    if (!fn_addr) {
+        return -1;
+    }
+    typedef int32_t (*media_write_fn)(void *, uint64_t, const void *, uint32_t);
+    media_write_fn fn = (media_write_fn)(uintptr_t)fn_addr;
+    return fn((void *)(uintptr_t)ctx, off, (const void *)(uintptr_t)buf, len);
+}
+
+void kvm_rt_call_media_ctx_void(uint64_t fn_addr, uint64_t ctx)
+{
+    if (!fn_addr) {
+        return;
+    }
+    typedef void (*ctx_void_fn)(void *);
+    ctx_void_fn fn = (ctx_void_fn)(uintptr_t)fn_addr;
+    fn((void *)(uintptr_t)ctx);
+}
+
+void kvm_rt_call_void(uint64_t fn_addr)
+{
+    if (!fn_addr) {
+        return;
+    }
+    typedef void (*void_fn)(void);
+    void_fn fn = (void_fn)(uintptr_t)fn_addr;
+    fn();
+}
+
+void kvm_rt_call_media_done(uint64_t fn_addr, int32_t result, uint64_t arg)
+{
+    if (!fn_addr) {
+        return;
+    }
+    typedef void (*done_fn)(int32_t, void *);
+    done_fn fn = (done_fn)(uintptr_t)fn_addr;
+    fn(result, (void *)(uintptr_t)arg);
+}
+
+/* ---- Thin esp-mqtt client bridge for blood/kvm_fw/mqtt_mod.blood --------- */
+
+__attribute__((weak)) void kvm_blood_mqtt_on_event(int32_t ev_id, const uint8_t *topic,
+                                                   size_t topic_len, const uint8_t *data,
+                                                   size_t data_len, uint32_t flags)
+{
+    (void)ev_id;
+    (void)topic;
+    (void)topic_len;
+    (void)data;
+    (void)data_len;
+    (void)flags;
+}
+
+#ifdef ESP_PLATFORM
+static void rt_mqtt_event_cb(void *arg, esp_event_base_t base, int32_t id, void *ev_data)
+{
+    (void)arg;
+    (void)base;
+    esp_mqtt_event_handle_t e = (esp_mqtt_event_handle_t)ev_data;
+    if ((esp_mqtt_event_id_t)id == MQTT_EVENT_CONNECTED) {
+        kvm_blood_mqtt_on_event(0, NULL, 0, NULL, 0, 0);
+    } else if ((esp_mqtt_event_id_t)id == MQTT_EVENT_DISCONNECTED) {
+        kvm_blood_mqtt_on_event(1, NULL, 0, NULL, 0, 0);
+    } else if ((esp_mqtt_event_id_t)id == MQTT_EVENT_DATA && e) {
+        uint32_t flags = 0;
+        if (e->retain) {
+            flags |= 1u;
+        }
+        if (e->current_data_offset == 0 && e->data_len == e->total_data_len) {
+            flags |= 2u;
+        }
+        kvm_blood_mqtt_on_event(2, (const uint8_t *)e->topic,
+                                e->topic && e->topic_len > 0 ? (size_t)e->topic_len : 0u,
+                                (const uint8_t *)e->data,
+                                e->data && e->data_len > 0 ? (size_t)e->data_len : 0u, flags);
+    }
+}
+#endif
+
+uint64_t kvm_rt_mqtt_start(const uint8_t *uri, size_t uri_len, const uint8_t *user,
+                           size_t user_len, const uint8_t *pass, size_t pass_len,
+                           const uint8_t *lwt_topic, size_t lwt_len, uint32_t flags,
+                           int32_t keepalive_s)
+{
+#ifdef ESP_PLATFORM
+    if (!uri || uri_len == 0) {
+        return 0;
+    }
+    char ubuf[128], usr[65], pwd[129], lwt[112];
+    const size_t un = uri_len < sizeof(ubuf) - 1 ? uri_len : sizeof(ubuf) - 1;
+    memcpy(ubuf, uri, un);
+    ubuf[un] = '\0';
+
+    esp_mqtt_client_config_t cfg = {0};
+    cfg.task.stack_size = 12288;
+    cfg.broker.address.uri = ubuf;
+    if (user && user_len > 0) {
+        const size_t n = user_len < sizeof(usr) - 1 ? user_len : sizeof(usr) - 1;
+        memcpy(usr, user, n);
+        usr[n] = '\0';
+        cfg.credentials.username = usr;
+    }
+    if (pass && pass_len > 0) {
+        const size_t n = pass_len < sizeof(pwd) - 1 ? pass_len : sizeof(pwd) - 1;
+        memcpy(pwd, pass, n);
+        pwd[n] = '\0';
+        cfg.credentials.authentication.password = pwd;
+    }
+    if (lwt_topic && lwt_len > 0) {
+        const size_t n = lwt_len < sizeof(lwt) - 1 ? lwt_len : sizeof(lwt) - 1;
+        memcpy(lwt, lwt_topic, n);
+        lwt[n] = '\0';
+        cfg.session.last_will.topic = lwt;
+        cfg.session.last_will.msg = "offline";
+        cfg.session.last_will.qos = 1;
+        cfg.session.last_will.retain = 1;
+    }
+    cfg.session.keepalive = keepalive_s > 0 ? keepalive_s : 30;
+    if ((flags & 1u) != 0u) {
+        cfg.broker.verification.crt_bundle_attach = esp_crt_bundle_attach;
+    }
+
+    esp_mqtt_client_handle_t client = esp_mqtt_client_init(&cfg);
+    if (!client) {
+        return 0;
+    }
+    esp_mqtt_client_register_event(client, ESP_EVENT_ANY_ID, rt_mqtt_event_cb, NULL);
+    return (uint64_t)(uintptr_t)client;
+#else
+    (void)uri;
+    (void)uri_len;
+    (void)user;
+    (void)user_len;
+    (void)pass;
+    (void)pass_len;
+    (void)lwt_topic;
+    (void)lwt_len;
+    (void)flags;
+    (void)keepalive_s;
+    return 0;
+#endif
+}
+
+int32_t kvm_rt_mqtt_begin(uint64_t client)
+{
+#ifdef ESP_PLATFORM
+    if (!client) {
+        return -1;
+    }
+    return (int32_t)esp_mqtt_client_start((esp_mqtt_client_handle_t)(uintptr_t)client);
+#else
+    (void)client;
+    return -1;
+#endif
+}
+
+void kvm_rt_mqtt_stop_destroy(uint64_t client)
+{
+#ifdef ESP_PLATFORM
+    if (!client) {
+        return;
+    }
+    esp_mqtt_client_handle_t c = (esp_mqtt_client_handle_t)(uintptr_t)client;
+    esp_mqtt_client_stop(c);
+    esp_mqtt_client_destroy(c);
+#else
+    (void)client;
+#endif
+}
+
+bool kvm_rt_mqtt_publish(uint64_t client, const uint8_t *topic, size_t topic_len,
+                         const uint8_t *payload, size_t payload_len, int32_t qos, bool retain)
+{
+#ifdef ESP_PLATFORM
+    if (!client || !topic || topic_len == 0) {
+        return false;
+    }
+    char tbuf[160];
+    const size_t tn = topic_len < sizeof(tbuf) - 1 ? topic_len : sizeof(tbuf) - 1;
+    memcpy(tbuf, topic, tn);
+    tbuf[tn] = '\0';
+    const char *p = (payload && payload_len > 0) ? (const char *)payload : NULL;
+    return esp_mqtt_client_publish((esp_mqtt_client_handle_t)(uintptr_t)client, tbuf, p,
+                                   (int)payload_len, (int)qos, retain ? 1 : 0) >= 0;
+#else
+    (void)client;
+    (void)topic;
+    (void)topic_len;
+    (void)payload;
+    (void)payload_len;
+    (void)qos;
+    (void)retain;
+    return false;
+#endif
+}
+
+bool kvm_rt_mqtt_publish_raw(uint64_t client, const uint8_t *topic, size_t topic_len,
+                             uint64_t payload_addr, uint32_t payload_len, int32_t qos, bool retain)
+{
+#ifdef ESP_PLATFORM
+    if (!client || !topic || topic_len == 0) {
+        return false;
+    }
+    char tbuf[160];
+    const size_t tn = topic_len < sizeof(tbuf) - 1 ? topic_len : sizeof(tbuf) - 1;
+    memcpy(tbuf, topic, tn);
+    tbuf[tn] = '\0';
+    const char *p = (payload_addr && payload_len > 0) ? (const char *)(uintptr_t)payload_addr : NULL;
+    return esp_mqtt_client_publish((esp_mqtt_client_handle_t)(uintptr_t)client, tbuf, p,
+                                   (int)payload_len, (int)qos, retain ? 1 : 0) >= 0;
+#else
+    (void)client;
+    (void)topic;
+    (void)topic_len;
+    (void)payload_addr;
+    (void)payload_len;
+    (void)qos;
+    (void)retain;
+    return false;
+#endif
+}
+
+bool kvm_rt_mqtt_subscribe(uint64_t client, const uint8_t *topic, size_t topic_len, int32_t qos)
+{
+#ifdef ESP_PLATFORM
+    if (!client || !topic || topic_len == 0) {
+        return false;
+    }
+    char tbuf[160];
+    const size_t tn = topic_len < sizeof(tbuf) - 1 ? topic_len : sizeof(tbuf) - 1;
+    memcpy(tbuf, topic, tn);
+    tbuf[tn] = '\0';
+    return esp_mqtt_client_subscribe((esp_mqtt_client_handle_t)(uintptr_t)client, tbuf,
+                                     (int)qos) >= 0;
+#else
+    (void)client;
+    (void)topic;
+    (void)topic_len;
+    (void)qos;
+    return false;
+#endif
+}
+
 /* ---- Weak HAL & host-only fallback stubs --------------------------------- */
 
 __attribute__((weak)) bool kvm_blood_hal_i2c_read(uint8_t reg, uint8_t *dst, size_t len)
@@ -634,10 +1354,40 @@ __attribute__((weak)) void kvm_pal_finish_boot(void) {}
 /* Host-test-only weak stubs for ESP-IDF / remaining C subsystem symbols called
  * directly by Blood `extern service`s on firmware builds. */
 __attribute__((weak)) int32_t kvm_setting_int(const char *key) { (void)key; return 0; }
+__attribute__((weak)) int32_t kvm_setting_set_int(const char *key, int32_t val)
+{
+    (void)key;
+    (void)val;
+    return 0;
+}
 __attribute__((weak)) bool kvm_setting_bool(const char *key) { (void)key; return false; }
 __attribute__((weak)) const char *kvm_setting_str(const char *key) { (void)key; return ""; }
 __attribute__((weak)) void kvm_cap_report_ok(uint32_t cap) { (void)cap; }
+__attribute__((weak)) void kvm_cap_report_msg(uint32_t cap, bool available, const uint8_t *msg,
+                                              size_t msg_len)
+{
+    (void)cap;
+    (void)available;
+    (void)msg;
+    (void)msg_len;
+}
+__attribute__((weak)) bool kvm_cap_is_available(uint32_t cap) { (void)cap; return false; }
+__attribute__((weak)) int32_t kvm_thermal_celsius_dc(void) { return 0; }
+__attribute__((weak)) int32_t kvm_thermal_state_i32(void) { return 3; }
 __attribute__((weak)) bool usb_hid_ready(void) { return false; }
+__attribute__((weak)) bool usb_hid_bus_alive(void) { return false; }
+__attribute__((weak)) uint32_t usb_hid_jiggler_nudges(void) { return 0; }
+__attribute__((weak)) bool usb_hid_serial_present(void) { return false; }
+__attribute__((weak)) void kvm_usb_serial_set_rx_u32(void (*cb)(const uint8_t *data, uint32_t len))
+{
+    (void)cb;
+}
+__attribute__((weak)) uint32_t kvm_usb_serial_write_u32(const uint8_t *data, size_t len)
+{
+    (void)data;
+    (void)len;
+    return 0;
+}
 __attribute__((weak)) void usb_hid_keyboard(uint8_t mod, const uint8_t *keys)
 {
     (void)mod;
@@ -655,6 +1405,36 @@ __attribute__((weak)) size_t kvm_log_read(char *out, size_t cap)
     return 0;
 }
 __attribute__((weak)) bool capture_is_flat_over(uint32_t ms) { (void)ms; return false; }
+__attribute__((weak)) void capture_status_get_flat(uint32_t *out, size_t len)
+{
+    for (size_t i = 0; i < len; i++) {
+        out[i] = 0;
+    }
+}
+__attribute__((weak)) int32_t video_frame_viewer_count(void) { return 0; }
+__attribute__((weak)) int32_t video_frame_payload(void) { return 0; }
+__attribute__((weak)) bool fw_install_busy(void) { return false; }
+__attribute__((weak)) int32_t fw_latest_version_u8(uint8_t *out, size_t cap)
+{
+    if (out && cap) {
+        out[0] = 0;
+    }
+    return -1;
+}
+__attribute__((weak)) int32_t fw_install_start_u8(const uint8_t *ver, size_t len, uint32_t trial_s)
+{
+    (void)ver;
+    (void)len;
+    (void)trial_s;
+    return -1;
+}
+__attribute__((weak)) void fw_install_status_flat(int32_t *out_st_pct, size_t len)
+{
+    if (out_st_pct && len >= 2) {
+        out_st_pct[0] = 0;
+        out_st_pct[1] = -1;
+    }
+}
 __attribute__((weak)) uint64_t capture_snapshot_jpeg_alloc(uint32_t max_bytes, uint32_t *out_len)
 {
     (void)max_bytes;

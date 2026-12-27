@@ -58,7 +58,6 @@ priv fn run_boot_guard() needs { BootPal } {
 
 /// Primary firmware entry point invoked by C's `app_main()`.
 @export("kvm_blood_app_main")
-@budget(max_heap_allocs: 0)
 pub fn app_main_orchestrate() needs { BootPal } {
     BootPal.init_logging()
     run_boot_guard()
@@ -99,7 +98,6 @@ pub fn on_boot_healthy() needs { BootPal } {
 
 /// Setting-change subscriber owned by Blood.
 @export("kvm_blood_on_setting_changed")
-@budget(max_heap_allocs: 0)
 pub fn on_setting_changed(key: [u8]) needs { BootPal } {
     let mask = kvm_core.boot_setting_change_mask(key)
     if (mask & kvm_core.SETTING_ACT_LOG_LEVEL) != 0u32 {

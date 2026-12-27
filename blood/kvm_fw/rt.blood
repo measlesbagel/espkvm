@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2026 ESP-KVM contributors
 // SPDX-License-Identifier: Apache-2.0
 
-/// Shared Blood OS/runtime extern services (`Rt` and `SysDeps`) backing
-/// Blood-native ESP-KVM subsystems (screentext, runbook, scheduler, notify, ...).
+/// Shared Blood OS/runtime extern services (`Rt`, `SysDeps`, `TaskSyms`) backing
+/// Blood-native ESP-KVM subsystems (screentext, runbook, scheduler, notify,
+/// timing, serial, rtc, media, mqtt, ...).
 namespace kvm_fw;
 
 // Singleton handle slot IDs in `kvm_rt_slot_get/set` (0..31).
@@ -10,6 +11,15 @@ pub const RT_SLOT_SCREENTEXT: u32 = 0u32
 pub const RT_SLOT_RUNBOOK: u32 = 1u32
 pub const RT_SLOT_SCHED: u32 = 2u32
 pub const RT_SLOT_NOTIFY: u32 = 3u32
+pub const RT_SLOT_TIMING: u32 = 4u32
+pub const RT_SLOT_SERIAL: u32 = 5u32
+pub const RT_SLOT_RTC: u32 = 6u32
+pub const RT_SLOT_MEDIA: u32 = 7u32
+pub const RT_SLOT_MQTT: u32 = 8u32
+
+// Spinlock IDs in `kvm_rt_crit_enter/exit` (0..3).
+pub const RT_CRIT_TIMING: u32 = 0u32
+pub const RT_CRIT_MEDIA: u32 = 1u32
 
 // Log levels matching `kvm_rt_log`.
 pub const RT_LOG_ERR: i32 = 1i32
@@ -17,9 +27,11 @@ pub const RT_LOG_WARN: i32 = 2i32
 pub const RT_LOG_INFO: i32 = 3i32
 
 // Capability IDs matching `components/kvm_config/include/kvm_caps.h`.
+pub const CAP_WOL: u32 = 6u32
 pub const CAP_RUNBOOK: u32 = 15u32
 pub const CAP_SCHED: u32 = 16u32
 pub const CAP_NOTIFY: u32 = 17u32
+pub const CAP_SERIAL: u32 = 19u32
 
 // Common ESP-IDF error codes (`esp_err.h`).
 pub const ESP_OK: i32 = 0i32
@@ -27,8 +39,10 @@ pub const ESP_FAIL: i32 = -1i32
 pub const ESP_ERR_NO_MEM: i32 = 0x101i32
 pub const ESP_ERR_INVALID_ARG: i32 = 0x102i32
 pub const ESP_ERR_INVALID_STATE: i32 = 0x103i32
+pub const ESP_ERR_INVALID_SIZE: i32 = 0x104i32
 pub const ESP_ERR_NOT_FOUND: i32 = 0x105i32
 pub const ESP_ERR_NOT_SUPPORTED: i32 = 0x106i32
+pub const ESP_ERR_TIMEOUT: i32 = 0x107i32
 
 shareable extern service Rt {
     fn slot_get(id: u32) -> u64 = "kvm_rt_slot_get";
@@ -36,11 +50,23 @@ shareable extern service Rt {
 
     fn mutex_new() -> u64 = "kvm_rt_mutex_new";
     fn mutex_lock(h: u64) = "kvm_rt_mutex_lock";
+    fn mutex_lock_ms(h: u64, timeout_ms: u32) -> bool = "kvm_rt_mutex_lock_ms";
     fn mutex_unlock(h: u64) = "kvm_rt_mutex_unlock";
+    fn mutex_delete(h: u64) = "kvm_rt_mutex_delete";
+    fn crit_enter(id: u32) = "kvm_rt_crit_enter";
+    fn crit_exit(id: u32) = "kvm_rt_crit_exit";
+
+    fn queue_new(len: u32, item_bytes: u32) -> u64 = "kvm_rt_queue_new";
+    fn queue_delete(q: u64) = "kvm_rt_queue_delete";
+    fn queue_send_nowait(q: u64, item: [u8]) -> bool = "kvm_rt_queue_send_nowait";
+    fn queue_recv(q: u64, mut out: [u8], timeout_ms: i32) -> bool = "kvm_rt_queue_recv";
 
     fn psram_calloc(bytes: u64) -> u64 = "kvm_rt_psram_calloc";
+    fn psram_aligned_alloc(align: u64, bytes: u64) -> u64 = "kvm_rt_psram_aligned_alloc";
     fn free_mem(ptr: u64) = "kvm_rt_free";
     fn psram_free_bytes() -> u64 = "kvm_rt_psram_free_bytes";
+    fn internal_free_bytes() -> u64 = "kvm_rt_internal_free_bytes";
+    fn internal_largest_bytes() -> u64 = "kvm_rt_internal_largest_bytes";
     fn memcpy_raw(dst: u64, src: u64, len: u64) = "kvm_rt_memcpy";
     fn memset_raw(dst: u64, val: u8, len: u64) = "kvm_rt_memset";
     fn read_bytes(src: u64, mut dst: [u8]) = "kvm_rt_read_bytes";
@@ -50,9 +76,17 @@ shareable extern service Rt {
 
     fn time_us() -> i64 = "kvm_rt_time_us";
     fn unix_sec() -> i64 = "kvm_rt_unix_sec";
+    fn set_unix_sec(sec: i64) = "kvm_rt_set_unix_sec";
     fn localtime(epoch: i64, mut out: [i32]) = "kvm_rt_localtime";
+    fn gmtime(epoch: i64, mut out: [i32]) = "kvm_rt_gmtime";
     fn set_tz(tz: [u8]) = "kvm_rt_set_tz";
     fn sleep_ms(ms: u32) = "kvm_rt_sleep_ms";
+
+    fn app_version(mut dst: [u8]) -> u32 = "kvm_rt_app_version";
+    fn running_slot(mut dst: [u8]) -> u32 = "kvm_rt_running_slot";
+    fn reset_reason() -> i32 = "kvm_rt_reset_reason";
+    fn eth_mac(mut dst: [u8]) -> bool = "kvm_rt_eth_mac";
+    fn err_name(err: i32, mut dst: [u8]) -> u32 = "kvm_rt_err_name";
 
     fn spawn_task(
         fn_addr: u64,
@@ -72,6 +106,52 @@ shareable extern service Rt {
     fn gpio_config_in(pin: i32, active_high: bool) -> bool = "kvm_rt_gpio_config_in";
     fn gpio_get(pin: i32) -> i32 = "kvm_rt_gpio_get";
     fn gpio_reset(pin: i32) = "kvm_rt_gpio_reset";
+
+    fn uart_open(
+        port: i32,
+        baud: i32,
+        tx: i32,
+        rx: i32,
+        rx_buf: i32,
+        tx_buf: i32,
+    ) -> i32 = "kvm_rt_uart_open";
+    fn uart_close(port: i32) = "kvm_rt_uart_close";
+    fn uart_read(port: i32, mut dst: [u8], timeout_ms: u32) -> i32 = "kvm_rt_uart_read";
+    fn uart_write(port: i32, src: [u8]) -> i32 = "kvm_rt_uart_write";
+
+    fn i2c_probe(bus: u64, addr: u8, timeout_ms: i32) -> bool = "kvm_rt_i2c_probe";
+    fn i2c_add_dev(bus: u64, addr: u8, hz: u32) -> u64 = "kvm_rt_i2c_add_dev";
+    fn i2c_rm_dev(dev: u64) = "kvm_rt_i2c_rm_dev";
+    fn i2c_get_or_new_bus1(sda: i32, scl: i32) -> u64 = "kvm_rt_i2c_get_or_new_bus1";
+    fn i2c_txrx(dev: u64, reg: u8, mut dst: [u8]) -> bool = "kvm_rt_i2c_txrx";
+    fn i2c_tx(dev: u64, reg: u8, data: [u8]) -> bool = "kvm_rt_i2c_tx";
+
+    fn call_media_read(fn_addr: u64, ctx: u64, off: u64, buf: u64, len: u32) -> i32 = "kvm_rt_call_media_read";
+    fn call_media_write(fn_addr: u64, ctx: u64, off: u64, buf: u64, len: u32) -> i32 = "kvm_rt_call_media_write";
+    fn call_media_ctx_void(fn_addr: u64, ctx: u64) = "kvm_rt_call_media_ctx_void";
+    fn call_void(fn_addr: u64) = "kvm_rt_call_void";
+    fn call_media_done(fn_addr: u64, result: i32, arg: u64) = "kvm_rt_call_media_done";
+
+    fn mqtt_start(
+        uri: [u8],
+        user: [u8],
+        pass: [u8],
+        lwt_topic: [u8],
+        flags: u32,
+        keepalive_s: i32,
+    ) -> u64 = "kvm_rt_mqtt_start";
+    fn mqtt_begin(client: u64) -> i32 = "kvm_rt_mqtt_begin";
+    fn mqtt_stop_destroy(client: u64) = "kvm_rt_mqtt_stop_destroy";
+    fn mqtt_publish(client: u64, topic: [u8], payload: [u8], qos: i32, retain: bool) -> bool = "kvm_rt_mqtt_publish";
+    fn mqtt_publish_raw(
+        client: u64,
+        topic: [u8],
+        payload_addr: u64,
+        payload_len: u32,
+        qos: i32,
+        retain: bool,
+    ) -> bool = "kvm_rt_mqtt_publish_raw";
+    fn mqtt_subscribe(client: u64, topic: [u8], qos: i32) -> bool = "kvm_rt_mqtt_subscribe";
 
     fn http_request(
         url: [u8],
@@ -96,11 +176,22 @@ shareable extern service Rt {
 
 shareable extern service SysDeps {
     fn setting_int(key: std.ffi.CStr) -> i32 = "kvm_setting_int";
+    fn setting_set_int(key: std.ffi.CStr, val: i32) -> i32 = "kvm_setting_set_int";
     fn setting_bool(key: std.ffi.CStr) -> bool = "kvm_setting_bool";
     fn setting_str(key: std.ffi.CStr) -> std.ffi.Ptr<u8> = "kvm_setting_str";
     fn cap_report_ok(cap: u32) = "kvm_cap_report_ok";
+    fn cap_report_msg(cap: u32, available: bool, msg: [u8]) = "kvm_cap_report_msg";
+    fn cap_available(cap: u32) -> bool = "kvm_cap_is_available";
+
+    fn thermal_celsius_dc() -> i32 = "kvm_thermal_celsius_dc";
+    fn thermal_state() -> i32 = "kvm_thermal_state_i32";
 
     fn hid_ready() -> bool = "usb_hid_ready";
+    fn hid_bus_alive() -> bool = "usb_hid_bus_alive";
+    fn hid_jiggler_nudges() -> u32 = "usb_hid_jiggler_nudges";
+    fn hid_serial_present() -> bool = "usb_hid_serial_present";
+    fn hid_serial_set_rx(cb: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, u32) -> ()>) = "kvm_usb_serial_set_rx_u32";
+    fn hid_serial_write(data: [u8]) -> u32 = "kvm_usb_serial_write_u32";
     fn hid_keyboard(mod_bits: u8, @ptr keys: [u8]) = "usb_hid_keyboard";
     fn hid_release_all() = "usb_hid_release_all";
     fn hid_power_on() -> i32 = "usb_hid_power_on";
@@ -109,7 +200,15 @@ shareable extern service SysDeps {
     fn restart() = "esp_restart";
 
     fn capture_is_flat_over(ms: u32) -> bool = "capture_is_flat_over";
+    fn capture_status_flat(mut out: [u32]) = "capture_status_get_flat";
     fn capture_snapshot_jpeg_alloc(max_bytes: u32, mut out_len: u32) -> u64 = "capture_snapshot_jpeg_alloc";
+    fn video_viewer_count() -> i32 = "video_frame_viewer_count";
+    fn video_payload() -> i32 = "video_frame_payload";
+
+    fn fw_install_busy() -> bool = "fw_install_busy";
+    fn fw_latest_version(mut out: [u8]) -> i32 = "fw_latest_version_u8";
+    fn fw_install_start(ver: [u8], trial_s: u32) -> i32 = "fw_install_start_u8";
+    fn fw_install_status_flat(mut out_st_pct: [i32]) = "fw_install_status_flat";
 }
 
 shareable extern service TaskSyms {
@@ -121,4 +220,16 @@ shareable extern service TaskSyms {
     fn button_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
     @c_symbol("kvm_blood_notify_task")
     fn notify_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_serial_task")
+    fn serial_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_serial_usb_rx")
+    fn serial_usb_rx() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, u32) -> ()>;
+    @c_symbol("kvm_blood_rtc_task")
+    fn rtc_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_media_task")
+    fn media_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_mqtt_worker_task")
+    fn mqtt_worker_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_mqtt_fw_task")
+    fn mqtt_fw_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
 }

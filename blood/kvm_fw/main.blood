@@ -936,49 +936,7 @@ pub fn xid_control_reply(
     kvm_drivers.xid_control_reply(bm_req_type, b_req, w_value, w_length, last_report, mut out)
 }
 
-// --- Home Assistant MQTT & WebDAV upload codecs ----------------------------
-
-@export("kvm_blood_mqtt_json_escape")
-@budget(max_heap_allocs: 0)
-pub fn mqtt_json_escape(src: [u8], mut dst: [u8]) -> u32 {
-    kvm_core.mqtt_json_escape(src, mut dst)
-}
-
-@export("kvm_blood_mqtt_parse_cmd")
-@budget(max_heap_allocs: 0)
-pub fn mqtt_parse_cmd(topic: [u8], prefix: [u8]) -> u8 {
-    kvm_core.mqtt_parse_cmd(topic, prefix)
-}
-
-@export("kvm_blood_mqtt_payload_eq_nocase")
-@budget(max_heap_allocs: 0)
-pub fn mqtt_payload_eq_nocase(data: [u8], want: [u8]) -> bool {
-    kvm_core.mqtt_payload_eq_nocase(data, want)
-}
-
-@export("kvm_blood_mqtt_is_ha_status")
-@budget(max_heap_allocs: 0)
-pub fn mqtt_is_ha_status(topic: [u8], disco_prefix: [u8]) -> bool {
-    kvm_core.mqtt_is_ha_status(topic, disco_prefix)
-}
-
-@export("kvm_blood_mqtt_parse_clamped_i32")
-@budget(max_heap_allocs: 0)
-pub fn mqtt_parse_clamped_i32(data: [u8], min_v: i32, max_v: i32) -> i32 {
-    kvm_core.mqtt_parse_clamped_i32(data, min_v, max_v)
-}
-
-@export("kvm_blood_mqtt_ha_version_offset")
-@budget(max_heap_allocs: 0)
-pub fn mqtt_ha_version_offset(v: [u8]) -> u32 {
-    kvm_core.mqtt_ha_version_offset(v)
-}
-
-@export("kvm_blood_mqtt_jiggler_toggle")
-@budget(max_heap_allocs: 0)
-pub fn mqtt_jiggler_toggle(on: bool, now_s: i32, mut last_s: [i32]) -> i32 {
-    kvm_core.mqtt_jiggler_toggle(on, now_s, mut last_s)
-}
+// --- WebDAV URL segment encoder --------------------------------------------
 
 @export("kvm_blood_dav_enc_segment")
 @budget(max_heap_allocs: 0)
