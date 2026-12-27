@@ -1,20 +1,38 @@
 #!/bin/sh
-# Build and run the settings tests on this machine - no device needed. The
-# pin-conflict rule is a set comparison over small structs, the USB budget
-# plain arithmetic. The profiles run the real settings store and table over a
-# fake NVS (stub/, fake_nvs.c); they need cJSON, which an ESP-IDF build of the
-# firmware has fetched. Without that build they are skipped while CJSON_DIR is
-# unset; once it is set, it must name a directory tools/fetch-cjson.sh filled,
-# or the run fails.
+# Build and run the host tests on this machine - no device needed. The
+# pin-conflict rule, USB budget, profile matcher, and I2C RTC chip drivers
+# live in Blood (`blood/kvm_core/`, `blood/kvm_drivers/`) compiled into one
+# host staticlib (`libkvm_blood.a`).
 set -e
-here=$(dirname "$0")
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../../.." && pwd)
 out=$(mktemp -d)
-cc -std=c11 -Wall -Wextra -O2 -I "$here/.." \
-   "$here/test_pin_conflict.c" "$here/../pin_conflict.c" -o "$out/test_pin_conflict"
+trap 'rm -rf "$out"' EXIT
+
+blood_exe=${BLOOD:-blood}
+mkdir -p "$out/blood"
+# Host tests always compile for the local machine, never through ESP-IDF's esp-clang.
+(cd "$repo/blood" && env -u BLOOD_CC "$blood_exe" test)
+(cd "$repo/blood" && env -u BLOOD_CC "$blood_exe" check .)
+(cd "$repo/blood" && env -u BLOOD_CC "$blood_exe" build kvm_fw --emit staticlib \
+    -o "$out/blood/libkvm_blood.a" --emit-header "$out/blood/kvm_blood.h")
+
+rt_c="$repo/components/kvm_blood/kvm_blood_rt.c"
+
+cc -std=c11 -Wall -Wextra -O2 -I "$here/.." -I "$out/blood" \
+   "$here/test_pin_conflict.c" "$here/../pin_conflict.c" "$rt_c" \
+   "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_pin_conflict"
 "$out/test_pin_conflict"
-cc -std=c11 -Wall -Wextra -O2 -I "$here/../include" \
-   "$here/test_usb_budget.c" "$here/../usb_budget.c" -o "$out/test_usb_budget"
+
+cc -std=c11 -Wall -Wextra -O2 -I "$here/../include" -I "$out/blood" \
+   "$here/test_usb_budget.c" "$here/../usb_budget.c" "$rt_c" \
+   "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_usb_budget"
 "$out/test_usb_budget"
+
+cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" \
+   "$here/test_rtc_ffi.c" "$out/blood/libkvm_blood.a" \
+   -lpthread -lm -o "$out/test_rtc_ffi"
+"$out/test_rtc_ffi"
 
 # Set means meant: a job that names a cJSON must not skip these quietly, nor
 # compile any other cJSON than the one the firmware ships.
@@ -22,7 +40,6 @@ if [ -n "${CJSON_DIR+set}" ]; then
     cjson=$CJSON_DIR
     if [ -z "$cjson" ] || ! "$here/../../../tools/fetch-cjson.sh" --check "$cjson" >/dev/null; then
         echo "profiles: CJSON_DIR='$cjson' is not the firmware's cJSON (tools/fetch-cjson.sh fetches it; unset CJSON_DIR to use a firmware build's)" >&2
-        rm -rf "$out"
         exit 1
     fi
 else
@@ -30,12 +47,12 @@ else
 fi
 if [ -f "$cjson/cJSON.c" ] && [ -f "$cjson/cJSON.h" ]; then
     cc -std=gnu11 -pthread -Wall -Wextra -O2 -I "$here/stub" -I "$here/.." -I "$here/../include" \
-       -I "$here/../../kvm_board/include" -I "$cjson" \
+       -I "$out/blood" -I "$here/../../kvm_board/include" -I "$cjson" \
        "$here/test_profiles.c" "$here/fake_nvs.c" "$here/../kvm_settings.c" \
        "$here/../kvm_settings_table.c" "$here/../kvm_profiles.c" "$here/../profile_match.c" \
-       "$here/../pin_conflict.c" "$here/../usb_budget.c" "$cjson/cJSON.c" -o "$out/test_profiles"
+       "$here/../pin_conflict.c" "$here/../usb_budget.c" "$rt_c" "$cjson/cJSON.c" \
+       "$out/blood/libkvm_blood.a" -lm -o "$out/test_profiles"
     "$out/test_profiles"
 else
     echo "profiles: skipped, no cJSON at $cjson (build the firmware once, or set CJSON_DIR)"
 fi
-rm -rf "$out"

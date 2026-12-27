@@ -1,0 +1,17 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Register-level I2C device bus service.
+/// On hardware, `kvm_fw` implements this over ESP-IDF `i2c_master_transmit[_receive]`.
+/// On Linux, `SimI2c` implements it over an in-memory 256-byte register bank.
+namespace kvm_drivers;
+
+@derive(Copy, Eq)
+pub enum I2cError {
+    Io,
+}
+
+pub service I2cBus {
+    fn read_regs(reg: u8, mut dst: [u8]) fails { I2cError };
+    fn write_regs(reg: u8, data: [u8]) fails { I2cError };
+}

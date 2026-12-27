@@ -15,5 +15,6 @@ idf_component_register(
         kvm_board
     PRIV_REQUIRES
         esp_driver_tsens
+        kvm_blood
         nvs_flash
 )

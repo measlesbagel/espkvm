@@ -1,0 +1,13 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure, zero-heap ESP-KVM domain logic, validators, and state machines.
+Package {
+    name: "kvm_core"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "kvm_shared" }
+    ]
+}

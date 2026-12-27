@@ -1,0 +1,13 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood peripheral chip drivers over typed bus services (zero C/FFI, host-testable).
+Package {
+    name: "kvm_drivers"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "kvm_shared" }
+    ]
+}

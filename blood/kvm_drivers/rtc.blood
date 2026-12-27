@@ -1,0 +1,307 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Battery-backed I2C RTC chip drivers (DS3231, PCF8563/BM8563, PCF85063, PCF8523)
+/// implemented purely over `I2cBus` with zero heap allocations and zero C/FFI.
+namespace kvm_drivers;
+
+@derive(Copy, Eq)
+pub struct UtcDateTime {
+    pub year: i32,
+    pub mon: i32,  // 1..=12
+    pub day: i32,  // 1..=31
+    pub wday: i32, // 0 = Sunday .. 6 = Saturday
+    pub hour: i32, // 0..=23
+    pub min: i32,  // 0..=59
+    pub sec: i32,  // 0..=59
+}
+
+priv const MONTH_DAYS: [i32; 12] = [0i32, 31i32, 59i32, 90i32, 120i32, 151i32, 181i32, 212i32, 243i32, 273i32, 304i32, 334i32]
+
+@budget(max_heap_allocs: 0)
+priv fn bcd_to_i32(v: u8) -> i32 {
+    (v >> 4u8).to_i32() * 10i32 + (v & 0x0fu8).to_i32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn i32_to_bcd(v: i32) -> u8 {
+    let tens: u8 = ((v / 10i32) & 0x0fi32).to_u8()
+    let ones: u8 = ((v % 10i32) & 0x0fi32).to_u8()
+    (tens << 4u8) | ones
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bcd_ok(v: u8) -> bool {
+    (v & 0x0fu8) <= 9u8 && (v >> 4u8) <= 9u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn signed_i8(v: u8) -> i32 {
+    if v >= 128u8 { v.to_i32() - 256i32 } else { v.to_i32() }
+}
+
+/// Convert a UTC date/time to Unix epoch seconds, or `-1` if any field is out of range.
+@budget(max_heap_allocs: 0)
+pub fn unix_from_utc(year: i32, mon: i32, day: i32, hour: i32, min: i32, sec: i32) -> i64 {
+    if sec < 0i32 || sec > 59i32 || min < 0i32 || min > 59i32 || hour < 0i32 || hour > 23i32
+        || day < 1i32 || day > 31i32 || mon < 1i32 || mon > 12i32 || year < 2000i32 || year > 2199i32
+    {
+        return -1i64
+    }
+    let y: i64 = year.to_i64()
+    let d: i64 = (y - 1970i64) * 365i64 + (y - 1969i64) / 4i64 - (y - 1901i64) / 100i64
+        + (y - 1601i64) / 400i64
+        + MONTH_DAYS[(mon - 1i32).to_u64()].to_i64()
+        + (day - 1i32).to_i64()
+    let leap: bool = (year % 4i32 == 0i32 && year % 100i32 != 0i32) || year % 400i32 == 0i32
+    let days: i64 = if mon > 2i32 && leap { d + 1i64 } else { d }
+    days * 86400i64 + hour.to_i64() * 3600i64 + min.to_i64() * 60i64 + sec.to_i64()
+}
+
+/// Convert Unix epoch seconds (`>= 2000-01-01`, `<= 2199-12-31`) to civil UTC components
+/// using Howard Hinnant's civil-from-days formula.
+@budget(max_heap_allocs: 0)
+pub fn utc_from_unix(epoch: i64) -> Option<UtcDateTime> {
+    if epoch < 946684800i64 || epoch > 7258118399i64 { return Option.None }
+    let days: i64 = epoch / 86400i64
+    let rem: i64 = epoch % 86400i64
+    let hour: i32 = (rem / 3600i64).to_i32()
+    let min: i32 = ((rem % 3600i64) / 60i64).to_i32()
+    let sec: i32 = (rem % 60i64).to_i32()
+    // 1970-01-01 was Thursday (wday = 4).
+    let wday: i32 = ((days + 4i64) % 7i64).to_i32()
+
+    let z: i64 = days + 719468i64
+    let era: i64 = z / 146097i64
+    let doe: i64 = z - era * 146097i64
+    let yoe: i64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y0: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let day: i32 = (doy - (153i64 * mp + 2i64) / 5i64 + 1i64).to_i32()
+    let mon: i32 = (if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }).to_i32()
+    let year: i32 = (y0 + (if mon <= 2i32 { 1i64 } else { 0i64 })).to_i32()
+
+    Option.Some(UtcDateTime { year, mon, day, wday, hour, min, sec })
+}
+
+// ---- DS3231 / DS3231M / DS3232 -------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn ds3231_recognise() -> bool needs { I2cBus } {
+    let t: [u8; 2] = [0u8, 0u8]
+    let sec: [u8; 1] = [0u8]
+    try {
+        I2cBus.read_regs(0x11u8, mut t)?
+        I2cBus.read_regs(0x00u8, mut sec)?
+    } catch { I2cError.Io => return false }
+    let c: i32 = signed_i8(t[0])
+    (t[1] & 0x3fu8) == 0u8 && c >= -10i32 && c <= 85i32 && c != 0i32 && (sec[0] & 0x80u8) == 0u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ds3231_read() -> i64 needs { I2cBus } {
+    let st: [u8; 1] = [0u8]
+    let r: [u8; 7] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    try {
+        I2cBus.read_regs(0x0fu8, mut st)?
+        if (st[0] & 0x80u8) != 0u8 { return -1i64 }
+        I2cBus.read_regs(0x00u8, mut r)?
+    } catch { I2cError.Io => return -1i64 }
+    let hour: i32 = if (r[2] & 0x40u8) != 0u8 {
+        (bcd_to_i32(r[2] & 0x1fu8) % 12i32) + (if (r[2] & 0x20u8) != 0u8 { 12i32 } else { 0i32 })
+    } else {
+        bcd_to_i32(r[2] & 0x3fu8)
+    }
+    let century: i32 = if (r[5] & 0x80u8) != 0u8 { 100i32 } else { 0i32 }
+    unix_from_utc(
+        2000i32 + bcd_to_i32(r[6]) + century,
+        bcd_to_i32(r[5] & 0x1fu8),
+        bcd_to_i32(r[4] & 0x3fu8),
+        hour,
+        bcd_to_i32(r[1] & 0x7fu8),
+        bcd_to_i32(r[0] & 0x7fu8),
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ds3231_write(dt: UtcDateTime) -> bool needs { I2cBus } {
+    let cent_bit: u8 = if dt.year >= 2100i32 { 0x80u8 } else { 0u8 }
+    let r: [u8; 7] = [
+        i32_to_bcd(dt.sec),
+        i32_to_bcd(dt.min),
+        i32_to_bcd(dt.hour),
+        (dt.wday + 1i32).to_u8(),
+        i32_to_bcd(dt.day),
+        i32_to_bcd(dt.mon) | cent_bit,
+        i32_to_bcd(dt.year % 100i32),
+    ]
+    let st: [u8; 1] = [0u8]
+    try {
+        I2cBus.write_regs(0x00u8, r)?
+        I2cBus.read_regs(0x0fu8, mut st)?
+        let cleared: [u8; 1] = [st[0] & 0x7fu8]
+        I2cBus.write_regs(0x0fu8, cleared)?
+        true
+    } catch { I2cError.Io => false }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ds3231_temp_quarters() -> Option<i32> needs { I2cBus } {
+    let t: [u8; 2] = [0u8, 0u8]
+    try {
+        I2cBus.read_regs(0x11u8, mut t)?
+    } catch { I2cError.Io => return Option.None }
+    Option.Some(signed_i8(t[0]) * 4i32 + (t[1] >> 6u8).to_i32())
+}
+
+// ---- PCF8563 / BM8563 ----------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn pcf8563_recognise() -> bool needs { I2cBus } {
+    let r: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    try {
+        I2cBus.read_regs(0x00u8, mut r)?
+    } catch { I2cError.Io => return false }
+    if (r[0] & 0x57u8) != 0u8 || (r[1] & 0xe0u8) != 0u8 || (r[13] & 0x7cu8) != 0u8
+        || (r[14] & 0x78u8) != 0u8 || (r[6] & 0xf8u8) != 0u8
+    {
+        return false
+    }
+    // VL set: uninitialized/depleted battery; chip still identifies as PCF8563.
+    if (r[2] & 0x80u8) != 0u8 { return true }
+    let day: i32 = bcd_to_i32(r[5] & 0x3fu8)
+    let mon: i32 = bcd_to_i32(r[7] & 0x1fu8)
+    bcd_ok(r[2] & 0x7fu8) && bcd_ok(r[3] & 0x7fu8) && bcd_ok(r[4] & 0x3fu8) && bcd_ok(r[8])
+        && day >= 1i32 && day <= 31i32 && mon >= 1i32 && mon <= 12i32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pcf_read_at(base_reg: u8) -> i64 needs { I2cBus } {
+    let r: [u8; 7] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    try {
+        I2cBus.read_regs(base_reg, mut r)?
+    } catch { I2cError.Io => return -1i64 }
+    if (r[0] & 0x80u8) != 0u8 { return -1i64 }
+    unix_from_utc(
+        2000i32 + bcd_to_i32(r[6]),
+        bcd_to_i32(r[5] & 0x1fu8),
+        bcd_to_i32(r[3] & 0x3fu8),
+        bcd_to_i32(r[2] & 0x3fu8),
+        bcd_to_i32(r[1] & 0x7fu8),
+        bcd_to_i32(r[0] & 0x7fu8),
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pcf_time_bytes(dt: UtcDateTime) -> [u8; 7] {
+    [
+        i32_to_bcd(dt.sec),
+        i32_to_bcd(dt.min),
+        i32_to_bcd(dt.hour),
+        i32_to_bcd(dt.day),
+        dt.wday.to_u8(),
+        i32_to_bcd(dt.mon),
+        i32_to_bcd(dt.year % 100i32),
+    ]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pcf8563_write(dt: UtcDateTime) -> bool needs { I2cBus } {
+    let ctl: [u8; 2] = [0x00u8, 0x00u8]
+    let r = pcf_time_bytes(dt)
+    try {
+        I2cBus.write_regs(0x00u8, ctl)?
+        I2cBus.write_regs(0x02u8, r)?
+        true
+    } catch { I2cError.Io => false }
+}
+
+// ---- PCF85063 ------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn pcf85063_write(dt: UtcDateTime) -> bool needs { I2cBus } {
+    let c1: [u8; 1] = [0u8]
+    let r = pcf_time_bytes(dt)
+    try {
+        I2cBus.read_regs(0x00u8, mut c1)?
+        let cleared: [u8; 1] = [c1[0] & 0xddu8] // clear STOP (0x20) and 12h (0x02)
+        I2cBus.write_regs(0x00u8, cleared)?
+        I2cBus.write_regs(0x04u8, r)?
+        true
+    } catch { I2cError.Io => false }
+}
+
+// ---- PCF8523 -------------------------------------------------------------
+
+/// Enable standard battery switch-over if the chip is in factory-disabled mode
+/// (`reg[0x02] & 0xE0 == 0xE0`). Returns `true` if the mode was updated.
+@budget(max_heap_allocs: 0)
+priv fn pcf8523_setup() -> bool needs { I2cBus } {
+    let c3: [u8; 1] = [0u8]
+    try {
+        I2cBus.read_regs(0x02u8, mut c3)?
+        if (c3[0] & 0xe0u8) == 0xe0u8 {
+            let on: [u8; 1] = [0x00u8]
+            I2cBus.write_regs(0x02u8, on)?
+            return true
+        }
+        false
+    } catch { I2cError.Io => false }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pcf8523_write(dt: UtcDateTime) -> bool needs { I2cBus } {
+    let c1: [u8; 1] = [0u8]
+    let r = pcf_time_bytes(dt)
+    try {
+        I2cBus.read_regs(0x00u8, mut c1)?
+        let cleared: [u8; 1] = [c1[0] & 0xd7u8] // clear STOP (0x20) and 12h (0x08)
+        I2cBus.write_regs(0x00u8, cleared)?
+        I2cBus.write_regs(0x03u8, r)?
+        true
+    } catch { I2cError.Io => false }
+}
+
+// ---- Unified chip dispatch -----------------------------------------------
+
+/// Whether the device answering on `I2cBus` matches `chip` during Auto probing.
+@budget(max_heap_allocs: 0)
+pub fn rtc_recognise(chip: u8) -> bool needs { I2cBus } {
+    if chip == kvm_shared.RTC_CHIP_DS3231 { ds3231_recognise() }
+    else if chip == kvm_shared.RTC_CHIP_PCF8563 { pcf8563_recognise() }
+    else { false }
+}
+
+/// One-time post-attach chip setup (currently PCF8523 battery switch-over).
+@budget(max_heap_allocs: 0)
+pub fn rtc_setup(chip: u8) -> bool needs { I2cBus } {
+    if chip == kvm_shared.RTC_CHIP_PCF8523 { pcf8523_setup() } else { false }
+}
+
+/// Read UTC Unix seconds from `chip`, or `-1` if oscillator stopped / invalid / I2C error.
+@budget(max_heap_allocs: 0)
+pub fn rtc_read_unix(chip: u8) -> i64 needs { I2cBus } {
+    if chip == kvm_shared.RTC_CHIP_DS3231 { ds3231_read() }
+    else if chip == kvm_shared.RTC_CHIP_PCF8563 { pcf_read_at(0x02u8) }
+    else if chip == kvm_shared.RTC_CHIP_PCF85063 { pcf_read_at(0x04u8) }
+    else if chip == kvm_shared.RTC_CHIP_PCF8523 { pcf_read_at(0x03u8) }
+    else { -1i64 }
+}
+
+/// Write UTC Unix seconds to `chip` and clear its oscillator-stopped / voltage-low flag.
+@budget(max_heap_allocs: 0)
+pub fn rtc_write_unix(chip: u8, epoch: i64) -> bool needs { I2cBus } {
+    let Option.Some(dt) = utc_from_unix(epoch) else { return false }
+    if chip == kvm_shared.RTC_CHIP_DS3231 { ds3231_write(dt) }
+    else if chip == kvm_shared.RTC_CHIP_PCF8563 { pcf8563_write(dt) }
+    else if chip == kvm_shared.RTC_CHIP_PCF85063 { pcf85063_write(dt) }
+    else if chip == kvm_shared.RTC_CHIP_PCF8523 { pcf8523_write(dt) }
+    else { false }
+}
+
+/// Read chip thermometer in quarter-degrees Celsius (DS3231 only).
+@budget(max_heap_allocs: 0)
+pub fn rtc_read_temp_quarters(chip: u8) -> Option<i32> needs { I2cBus } {
+    if chip == kvm_shared.RTC_CHIP_DS3231 { ds3231_temp_quarters() } else { Option.None }
+}

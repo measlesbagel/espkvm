@@ -1,0 +1,10 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Shared ESP-KVM types, constants, and schemas (firmware + future browser console).
+Package {
+    name: "kvm_shared"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

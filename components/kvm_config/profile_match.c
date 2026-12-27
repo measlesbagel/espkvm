@@ -1,59 +1,38 @@
 /*
  * SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
  * SPDX-License-Identifier: Apache-2.0
+ *
+ * Thin C adapter preserving `profile_match.h` while delegating rule scoring to
+ * Blood (`blood/kvm_core/profile_match.blood`).
  */
 #include "profile_match.h"
 
-#include <ctype.h>
-#include <stdbool.h>
+#include "kvm_blood.h"
 
-static bool empty(const char *s)
-{
-    return !s || !s[0];
-}
+#include <string.h>
 
-static bool same(const char *a, const char *b)
+static const uint8_t *str_bytes(const char *s, size_t *len)
 {
-    for (; *a && *b; a++, b++) {
-        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) {
-            return false;
-        }
+    if (!s || !s[0]) {
+        *len = 0;
+        return NULL;
     }
-    return !*a && !*b;
-}
-
-static bool starts_with(const char *s, const char *prefix)
-{
-    for (; *prefix; s++, prefix++) {
-        if (!*s || tolower((unsigned char)*s) != tolower((unsigned char)*prefix)) {
-            return false;
-        }
-    }
-    return true;
+    *len = strlen(s);
+    return (const uint8_t *)s;
 }
 
 int kvm_prof_rule_score(const kvm_prof_rule_t *r, const kvm_prof_seen_t *s)
 {
-    const bool want_name = !empty(r->cec_name);
-    const bool want_vendor = !empty(r->cec_vendor);
-    const bool want_os = !empty(r->usb_os);
-    int score = 0;
-
-    if (want_name || want_vendor) {
-        const bool name_ok = want_name && !empty(s->cec_name) && starts_with(s->cec_name, r->cec_name);
-        const bool vendor_ok = want_vendor && !empty(s->cec_vendor) && same(s->cec_vendor, r->cec_vendor);
-        if (!name_ok && !vendor_ok) {
-            return -1;
-        }
-        score += 2;
-    }
-    if (want_os) {
-        if (empty(s->usb_os) || !same(s->usb_os, r->usb_os)) {
-            return -1;
-        }
-        score += 1;
-    }
-    return score > 0 ? score : -1;
+    size_t rn_len = 0, rv_len = 0, ro_len = 0;
+    size_t sn_len = 0, sv_len = 0, so_len = 0;
+    const uint8_t *rn = str_bytes(r ? r->cec_name : NULL, &rn_len);
+    const uint8_t *rv = str_bytes(r ? r->cec_vendor : NULL, &rv_len);
+    const uint8_t *ro = str_bytes(r ? r->usb_os : NULL, &ro_len);
+    const uint8_t *sn = str_bytes(s ? s->cec_name : NULL, &sn_len);
+    const uint8_t *sv = str_bytes(s ? s->cec_vendor : NULL, &sv_len);
+    const uint8_t *so = str_bytes(s ? s->usb_os : NULL, &so_len);
+    return (int)kvm_blood_prof_rule_score(rn, rn_len, rv, rv_len, ro, ro_len, sn, sn_len, sv,
+                                          sv_len, so, so_len);
 }
 
 int kvm_prof_pick(const kvm_prof_rule_t *rules, size_t n, const kvm_prof_seen_t *s)

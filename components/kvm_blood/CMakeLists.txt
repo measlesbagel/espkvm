@@ -1,0 +1,51 @@
+# SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Builds the consolidated ESP-KVM Blood workspace (`blood/`, package `kvm_fw`)
+# into one static archive (`libkvm_blood.a`) and generated C header (`kvm_blood.h`).
+#
+# Expected environment:
+#   BLOOD            path to the ESP-capable Blood compiler (default: `blood` on PATH)
+#   BLOOD_STD_STORE  path to the matching sealed stdlib store
+#   BLOOD_CC         path to Espressif's clang (`esp-clang/bin/clang`)
+
+idf_component_register(SRCS "kvm_blood_rt.c")
+
+set(blood_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../blood")
+set(blood_out "${CMAKE_CURRENT_BINARY_DIR}/blood")
+
+if(DEFINED ENV{BLOOD} AND NOT "$ENV{BLOOD}" STREQUAL "")
+    set(blood_exe "$ENV{BLOOD}")
+else()
+    find_program(blood_exe blood REQUIRED)
+endif()
+
+file(GLOB blood_sources CONFIGURE_DEPENDS
+    "${blood_dir}/workspace.blood"
+    "${blood_dir}/kvm_shared/*.blood"
+    "${blood_dir}/kvm_core/*.blood"
+    "${blood_dir}/kvm_drivers/*.blood"
+    "${blood_dir}/kvm_fw/*.blood"
+)
+file(MAKE_DIRECTORY "${blood_out}")
+
+add_custom_command(
+    OUTPUT "${blood_out}/libkvm_blood.a" "${blood_out}/kvm_blood.h"
+    COMMAND "${blood_exe}" build kvm_fw --emit staticlib --target ${IDF_TARGET}
+            -o "${blood_out}/libkvm_blood.a" --emit-header "${blood_out}/kvm_blood.h"
+    WORKING_DIRECTORY "${blood_dir}"
+    DEPENDS ${blood_sources} "${blood_exe}"
+    COMMENT "Building Blood staticlib (kvm_fw) for ${IDF_TARGET}"
+    VERBATIM
+)
+
+add_custom_target(blood_kvm_blood DEPENDS "${blood_out}/libkvm_blood.a" "${blood_out}/kvm_blood.h")
+
+add_dependencies(${COMPONENT_LIB} blood_kvm_blood)
+set_source_files_properties("${blood_out}/kvm_blood.h" PROPERTIES GENERATED TRUE)
+target_sources(${COMPONENT_LIB} INTERFACE "${blood_out}/kvm_blood.h")
+
+# `esp_rom` supplies `longjmp` on Xtensa and keeps parity with Blood's ESP-IDF contract.
+add_prebuilt_library(kvm_blood_archive "${blood_out}/libkvm_blood.a" REQUIRES esp_rom)
+target_link_libraries(${COMPONENT_LIB} PUBLIC kvm_blood_archive)
+target_include_directories(${COMPONENT_LIB} PUBLIC "${blood_out}")

@@ -1,0 +1,36 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Unit tests for `kvm_core` case-insensitive CEC/USB profile scoring.
+namespace kvm_core;
+
+priv fn score_str(rn: str, rv: str, ro: str, sn: str, sv: str, so: str) -> i32 {
+    prof_rule_score(
+        std.bytes.of_str(rn).view_of(),
+        std.bytes.of_str(rv).view_of(),
+        std.bytes.of_str(ro).view_of(),
+        std.bytes.of_str(sn).view_of(),
+        std.bytes.of_str(sv).view_of(),
+        std.bytes.of_str(so).view_of(),
+    )
+}
+
+test "profile rule scoring matches CEC prefix/vendor and USB OS case-insensitively" {
+    // Empty rule matches nothing.
+    assert score_str("", "", "", "Steam Deck", "0009bf", "linux") == -1i32
+
+    // CEC name prefix (case-insensitive) -> +2.
+    assert score_str("steam deck", "", "", "Steam Deck OLED", "", "") == 2i32
+    assert score_str("Steam Deck", "", "", "Steam", "", "") == -1i32
+
+    // CEC vendor exact match (case-insensitive) -> +2; OR semantics with name.
+    assert score_str("Switch", "0009BF", "", "Other", "0009bf", "") == 2i32
+    assert score_str("Switch", "0009bf", "", "Switch 2", "ffffff", "") == 2i32
+    assert score_str("Switch", "0009bf", "", "Other", "ffffff", "") == -1i32
+
+    // USB OS exact match -> +1; combined with CEC -> +3.
+    assert score_str("", "", "LINUX", "", "", "linux") == 1i32
+    assert score_str("", "", "linux", "", "", "linux-6") == -1i32
+    assert score_str("Steam", "", "linux", "STEAM DECK", "", "Linux") == 3i32
+    assert score_str("Steam", "", "windows", "STEAM DECK", "", "Linux") == -1i32
+}

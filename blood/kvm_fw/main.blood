@@ -1,0 +1,155 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// C FFI entry points exported by the consolidated ESP-KVM Blood archive (`kvm_blood.h`).
+namespace kvm_fw;
+
+// --- Hardware I2C bus bridge (implemented in C over ESP-IDF i2c_master) ----
+
+extern service HalI2c {
+    fn read_regs(reg: u8, mut dst: [u8]) -> bool = "kvm_blood_hal_i2c_read";
+    fn write_regs(reg: u8, data: [u8]) -> bool = "kvm_blood_hal_i2c_write";
+}
+
+layer EspI2cBus: kvm_drivers.I2cBus needs { HalI2c } {
+    fn read_regs(reg: u8, mut dst: [u8]) fails { kvm_drivers.I2cError } {
+        if !HalI2c.read_regs(reg, mut dst) { fail kvm_drivers.I2cError.Io }
+    }
+
+    fn write_regs(reg: u8, data: [u8]) fails { kvm_drivers.I2cError } {
+        if !HalI2c.write_regs(reg, data) { fail kvm_drivers.I2cError.Io }
+    }
+}
+
+// --- USB endpoint / FIFO budget --------------------------------------------
+
+@export("kvm_blood_usb_fn_in_eps")
+@budget(max_heap_allocs: 0)
+pub fn usb_fn_in_eps(fn_id: u32) -> i32 {
+    kvm_core.usb_fn_in_eps(fn_id)
+}
+
+@export("kvm_blood_usb_fn_out_eps")
+@budget(max_heap_allocs: 0)
+pub fn usb_fn_out_eps(fn_id: u32) -> i32 {
+    kvm_core.usb_fn_out_eps(fn_id)
+}
+
+@export("kvm_blood_usb_budget")
+@budget(max_heap_allocs: 0)
+pub fn usb_budget(fns: u32, high_speed: bool, mut out_fields: [i32]) -> bool {
+    let b = kvm_core.compute_usb_budget(fns, high_speed)
+    if out_fields.len >= 4u64 {
+        out_fields[0] = b.in_used
+        out_fields[1] = b.in_max
+        out_fields[2] = b.fifo_used
+        out_fields[3] = b.fifo_max
+    }
+    b.fits
+}
+
+@export("kvm_blood_usb_fns_from_settings")
+@budget(max_heap_allocs: 0)
+pub fn usb_fns_from_settings(
+    legacy: i32,
+    pad: i32,
+    msc: i32,
+    serial: i32,
+    speaker: i32,
+    video: bool,
+    net: i32,
+    rel: i32,
+) -> u32 {
+    kvm_core.usb_fns_from_settings(legacy, pad, msc, serial, speaker, video, net, rel)
+}
+
+@export("kvm_blood_usb_net_fits")
+@budget(max_heap_allocs: 0)
+pub fn usb_net_fits(legacy: i32, pad: i32) -> bool {
+    kvm_core.usb_net_fits(legacy, pad)
+}
+
+@export("kvm_blood_usb_budget_trim")
+@budget(max_heap_allocs: 0)
+pub fn usb_budget_trim(fns: u32, high_speed: bool, mut dropped: [u32]) -> u32 {
+    let (kept, gone) = kvm_core.usb_budget_trim(fns, high_speed)
+    if dropped.len >= 1u64 {
+        dropped[0] = gone
+    }
+    kept
+}
+
+// --- GPIO pin conflict detection -------------------------------------------
+
+@export("kvm_blood_pin_bus_role")
+@budget(max_heap_allocs: 0)
+pub fn pin_bus_role(key: [u8]) -> u8 {
+    kvm_core.pin_bus_role(key)
+}
+
+@export("kvm_blood_pin_conflict_find")
+@budget(max_heap_allocs: 0)
+pub fn pin_conflict_find(gpios: [i32], flags: [u8], mut out_result: [i32]) -> bool {
+    let r = kvm_core.find_pin_conflict(gpios, flags)
+    if out_result.len >= 3u64 {
+        out_result[0] = r.kind
+        out_result[1] = r.mine_idx
+        out_result[2] = r.theirs_idx
+    }
+    r.kind != kvm_shared.PIN_CONFLICT_NONE
+}
+
+// --- Device profile matching -----------------------------------------------
+
+@export("kvm_blood_prof_rule_score")
+@budget(max_heap_allocs: 0)
+pub fn prof_rule_score(
+    r_cec_name: [u8],
+    r_cec_vendor: [u8],
+    r_usb_os: [u8],
+    s_cec_name: [u8],
+    s_cec_vendor: [u8],
+    s_usb_os: [u8],
+) -> i32 {
+    kvm_core.prof_rule_score(r_cec_name, r_cec_vendor, r_usb_os, s_cec_name, s_cec_vendor, s_usb_os)
+}
+
+// --- I2C RTC chip drivers (DS3231, PCF8563, PCF85063, PCF8523) -------------
+
+@export("kvm_blood_rtc_recognise")
+@budget(max_heap_allocs: 0)
+pub fn rtc_recognise(chip: u8) -> bool {
+    provide { HalI2c, EspI2cBus } { kvm_drivers.rtc_recognise(chip) }
+}
+
+@export("kvm_blood_rtc_setup")
+@budget(max_heap_allocs: 0)
+pub fn rtc_setup(chip: u8) -> bool {
+    provide { HalI2c, EspI2cBus } { kvm_drivers.rtc_setup(chip) }
+}
+
+@export("kvm_blood_rtc_read")
+@budget(max_heap_allocs: 0)
+pub fn rtc_read(chip: u8) -> i64 {
+    provide { HalI2c, EspI2cBus } { kvm_drivers.rtc_read_unix(chip) }
+}
+
+@export("kvm_blood_rtc_write")
+@budget(max_heap_allocs: 0)
+pub fn rtc_write(chip: u8, epoch: i64) -> bool {
+    provide { HalI2c, EspI2cBus } { kvm_drivers.rtc_write_unix(chip, epoch) }
+}
+
+@export("kvm_blood_rtc_temp_q")
+@budget(max_heap_allocs: 0)
+pub fn rtc_temp_q(chip: u8, mut out_q: [i32]) -> bool {
+    match (provide { HalI2c, EspI2cBus } { kvm_drivers.rtc_read_temp_quarters(chip) }) {
+        Option.Some(q) => {
+            if out_q.len >= 1u64 { out_q[0] = q }
+            true
+        }
+        Option.None => false
+    }
+}
+
+pub fn main() {}

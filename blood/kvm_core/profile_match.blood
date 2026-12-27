@@ -1,0 +1,59 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Case-insensitive device profile matching over CEC name/vendor and USB OS hints.
+namespace kvm_core;
+
+@budget(max_heap_allocs: 0)
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ascii_eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0u64..a.len {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) { return false }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ascii_starts_with_ci(s: [u8], prefix: [u8]) -> bool {
+    if prefix.len > s.len { return false }
+    for i in 0u64..prefix.len {
+        if ascii_lower(s[i]) != ascii_lower(prefix[i]) { return false }
+    }
+    true
+}
+
+/// Score how well a profile rule `(r_cec_name, r_cec_vendor, r_usb_os)` fits
+/// what is attached `(s_cec_name, s_cec_vendor, s_usb_os)`:
+/// -1 when it does not match (or the rule is empty), else +2 for CEC match
+/// (name prefix OR vendor exact) plus +1 for USB OS exact match.
+@budget(max_heap_allocs: 0)
+pub fn prof_rule_score(
+    r_cec_name: [u8],
+    r_cec_vendor: [u8],
+    r_usb_os: [u8],
+    s_cec_name: [u8],
+    s_cec_vendor: [u8],
+    s_usb_os: [u8],
+) -> i32 {
+    let want_name: bool = r_cec_name.len > 0u64
+    let want_vendor: bool = r_cec_vendor.len > 0u64
+    let want_os: bool = r_usb_os.len > 0u64
+    let score: i32 = 0i32
+
+    if want_name || want_vendor {
+        let name_ok: bool = want_name && s_cec_name.len > 0u64 && ascii_starts_with_ci(s_cec_name, r_cec_name)
+        let vendor_ok: bool = want_vendor && s_cec_vendor.len > 0u64 && ascii_eq_ci(s_cec_vendor, r_cec_vendor)
+        if !name_ok && !vendor_ok { return -1i32 }
+        score += 2i32
+    }
+    if want_os {
+        if s_usb_os.len == 0u64 || !ascii_eq_ci(s_usb_os, r_usb_os) { return -1i32 }
+        score += 1i32
+    }
+    if score > 0i32 { score } else { -1i32 }
+}

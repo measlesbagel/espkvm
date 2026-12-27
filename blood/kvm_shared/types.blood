@@ -1,0 +1,70 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Shared USB function identifiers, ESP32-P4 DWC2 controller limits, and budget structs.
+/// Bit positions match `kvm_usb_fn_t` in `components/kvm_config/include/usb_budget.h`
+/// and the REST API (`GET /api/v1/usb`).
+namespace kvm_shared;
+
+pub const USB_FN_KEYBOARD: u32 = 0u32
+pub const USB_FN_POINTER: u32 = 1u32
+pub const USB_FN_REL_MOUSE: u32 = 2u32
+pub const USB_FN_PAD: u32 = 3u32
+pub const USB_FN_MSC: u32 = 4u32
+pub const USB_FN_SERIAL: u32 = 5u32
+pub const USB_FN_SPEAKER: u32 = 6u32
+pub const USB_FN_VIDEO: u32 = 7u32
+pub const USB_FN_NET: u32 = 8u32
+pub const USB_FN_COUNT: u32 = 9u32
+
+pub const USB_IN_EPS: i32 = 7i32
+pub const USB_EP_COUNT: i32 = 16i32
+pub const USB_FIFO_WORDS: i32 = 1024i32
+
+@budget(max_heap_allocs: 0)
+pub fn usb_fn_bit(fn_id: u32) -> u32 { 1u32 << fn_id }
+
+@derive(Copy, Eq)
+pub struct UsbBudget {
+    pub in_used: i32,
+    pub in_max: i32,
+    pub fifo_used: i32,
+    pub fifo_max: i32,
+    pub fits: bool,
+}
+
+/// Shared I2C bus role for GPIO pin-conflict exemptions (OLED + RTC sharing bus 2).
+pub const PIN_BUS_NONE: u8 = 0u8
+pub const PIN_BUS_DISP_SDA: u8 = 1u8
+pub const PIN_BUS_RTC_SDA: u8 = 2u8
+pub const PIN_BUS_DISP_SCL: u8 = 3u8
+pub const PIN_BUS_RTC_SCL: u8 = 4u8
+
+/// Bit layout for packed per-claim flags passed across the C/Blood pin-conflict boundary:
+/// - bit 0: `changing` (this request modifies the setting)
+/// - bit 1: `fixed_held` (board hardware reserves this GPIO)
+/// - bits 2..4: `bus_role` (`PIN_BUS_*`)
+pub const PIN_FLAG_CHANGING: u8 = 1u8
+pub const PIN_FLAG_FIXED_HELD: u8 = 2u8
+pub const PIN_FLAG_BUS_SHIFT: u8 = 2u8
+pub const PIN_FLAG_BUS_MASK: u8 = 7u8
+
+pub const PIN_CONFLICT_NONE: i32 = 0i32
+pub const PIN_CONFLICT_FIXED: i32 = 1i32
+pub const PIN_CONFLICT_SETTING: i32 = 2i32
+
+@derive(Copy, Eq)
+pub struct PinConflictResult {
+    pub kind: i32,
+    pub mine_idx: i32,
+    pub theirs_idx: i32,
+}
+
+/// Battery-backed I2C RTC chip identifiers (matching `rtc_chip` setting values).
+pub const RTC_CHIP_DS3231: u8 = 2u8
+pub const RTC_CHIP_PCF8563: u8 = 3u8
+pub const RTC_CHIP_PCF85063: u8 = 4u8
+pub const RTC_CHIP_PCF8523: u8 = 5u8
+
+/// Earliest epoch accepted as a valid system/RTC clock (2025-01-01T00:00:00Z).
+pub const RTC_CLOCK_VALID_EPOCH: i64 = 1735689600i64
