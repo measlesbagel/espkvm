@@ -13,5 +13,5 @@ Package {
         Dep { name: "kvm_core" }
         Dep { name: "kvm_drivers" }
     ]
-    ffi: Ffi { symbols: ["kvm_blood_*"] }
+    ffi: Ffi { symbols: ["kvm_blood_*", "kvm_pal_*"] }
 }

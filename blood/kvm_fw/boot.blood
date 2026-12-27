@@ -1,0 +1,139 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Blood-owned ESP-KVM boot orchestrator and lifecycle controller.
+/// C's `app_main()` is a one-line trampoline calling `kvm_blood_app_main()`;
+/// all boot sequencing, crash-loop boot-guard policy, OTA confirmation timing,
+/// and setting-change dispatch live here over a thin `BootPal` C HAL.
+namespace kvm_fw;
+
+extern service BootPal {
+    fn init_logging() = "kvm_pal_init_logging";
+    fn get_reset_reason() -> i32 = "kvm_pal_get_reset_reason";
+    fn boot_guard_read(mut state: [u32]) = "kvm_pal_boot_guard_read";
+    fn boot_guard_write(magic: u32, tries: u8, swapped: u8) = "kvm_pal_boot_guard_write";
+    fn boot_guard_try_swap_and_restart() -> bool = "kvm_pal_boot_guard_try_swap_and_restart";
+    fn boot_guard_arm_healthy_timer(ms: u32) = "kvm_pal_boot_guard_arm_healthy_timer";
+    fn set_boot_stage(stage: u32) = "kvm_pal_set_boot_stage";
+    fn init_storage_and_settings() -> bool = "kvm_pal_init_storage_and_settings";
+    fn log_level_setting() -> i32 = "kvm_pal_log_level_setting";
+    fn apply_log_level(level: i32) = "kvm_pal_apply_log_level";
+    fn init_platform_hw() -> bool = "kvm_pal_init_platform_hw";
+    fn start_network() -> bool = "kvm_pal_start_network";
+    fn start_web_server() -> bool = "kvm_pal_start_web_server";
+    fn confirm_ota_or_trial() = "kvm_pal_confirm_ota_or_trial";
+    fn start_services() = "kvm_pal_start_services";
+    fn start_usb_hid() -> bool = "kvm_pal_start_usb_hid";
+    fn start_automation_and_capture(usb_ok: bool) = "kvm_pal_start_automation_and_capture";
+    fn apply_media_selection() = "kvm_pal_apply_media_selection";
+    fn apply_serial() = "kvm_pal_apply_serial";
+    fn apply_mqtt() = "kvm_pal_apply_mqtt";
+    fn notify_mqtt() = "kvm_pal_notify_mqtt";
+    fn report_ota_cap() = "kvm_pal_report_ota_cap";
+    fn finish_boot() = "kvm_pal_finish_boot";
+}
+
+priv fn run_boot_guard() needs { BootPal } {
+    let raw: [u32; 3] = [0u32, 0u32, 0u32]
+    let next: [u32; 3] = [0u32, 0u32, 0u32]
+    BootPal.boot_guard_read(mut raw[..])
+    let rst = BootPal.get_reset_reason()
+    let act = kvm_core.boot_guard_step(
+        raw[0],
+        raw[1].to_u8(),
+        raw[2].to_u8(),
+        rst,
+        mut next[..],
+    )
+    BootPal.boot_guard_write(next[0], next[1].to_u8(), next[2].to_u8())
+    if act == kvm_core.BOOT_GUARD_SWAP {
+        BootPal.boot_guard_write(kvm_core.BOOT_GUARD_MAGIC, 0u8, 1u8)
+        if !BootPal.boot_guard_try_swap_and_restart() {
+            // Restore tries count when no alternate partition exists.
+            BootPal.boot_guard_write(next[0], next[1].to_u8(), 0u8)
+        }
+    }
+    BootPal.boot_guard_arm_healthy_timer(kvm_core.BOOT_GUARD_HEALTHY_MS)
+}
+
+/// Primary firmware entry point invoked by C's `app_main()`.
+@export("kvm_blood_app_main")
+@budget(max_heap_allocs: 0)
+pub fn app_main_orchestrate() needs { BootPal } {
+    BootPal.init_logging()
+    run_boot_guard()
+
+    if !BootPal.init_storage_and_settings() {
+        return
+    }
+    BootPal.apply_log_level(kvm_core.boot_log_level_clamp(BootPal.log_level_setting()))
+
+    if !BootPal.init_platform_hw() {
+        return
+    }
+
+    let _net_ok = BootPal.start_network()
+    if BootPal.start_web_server() {
+        BootPal.confirm_ota_or_trial()
+        BootPal.set_boot_stage(kvm_core.BOOT_STAGE_CONFIRMED)
+    }
+
+    BootPal.start_services()
+    let usb_ok = BootPal.start_usb_hid()
+    BootPal.start_automation_and_capture(usb_ok)
+
+    BootPal.apply_media_selection()
+    BootPal.apply_serial()
+    BootPal.report_ota_cap()
+    BootPal.apply_mqtt()
+    BootPal.finish_boot()
+}
+
+/// Called by the 60 s healthy timer to clear the crash-loop boot guard.
+@export("kvm_blood_on_boot_healthy")
+@budget(max_heap_allocs: 0)
+pub fn on_boot_healthy() needs { BootPal } {
+    BootPal.boot_guard_write(kvm_core.BOOT_GUARD_MAGIC, 0u8, 0u8)
+    BootPal.set_boot_stage(kvm_core.BOOT_STAGE_UP)
+}
+
+/// Setting-change subscriber owned by Blood.
+@export("kvm_blood_on_setting_changed")
+@budget(max_heap_allocs: 0)
+pub fn on_setting_changed(key: [u8]) needs { BootPal } {
+    let mask = kvm_core.boot_setting_change_mask(key)
+    if (mask & kvm_core.SETTING_ACT_LOG_LEVEL) != 0u32 {
+        BootPal.apply_log_level(kvm_core.boot_log_level_clamp(BootPal.log_level_setting()))
+    }
+    if (mask & kvm_core.SETTING_ACT_MEDIA) != 0u32 {
+        BootPal.apply_media_selection()
+    }
+    if (mask & kvm_core.SETTING_ACT_SERIAL) != 0u32 {
+        BootPal.apply_serial()
+    }
+    if (mask & kvm_core.SETTING_ACT_MQTT_APPLY) != 0u32 {
+        BootPal.apply_mqtt()
+    }
+    if (mask & kvm_core.SETTING_ACT_MQTT_NOTIFY) != 0u32 {
+        BootPal.notify_mqtt()
+    }
+}
+
+/// Expose URL CD-ROM detection and media reconciliation policy to C PAL.
+@export("kvm_blood_url_is_cdrom")
+@budget(max_heap_allocs: 0)
+pub fn url_is_cdrom(msc_mode: i32, url: [u8]) -> bool {
+    kvm_core.boot_url_is_cdrom(msc_mode, url)
+}
+
+@export("kvm_blood_media_action")
+@budget(max_heap_allocs: 0)
+pub fn media_action(flags: u32, image: [u8]) -> i32 {
+    kvm_core.boot_media_action(flags, image)
+}
+
+@export("kvm_blood_is_crash_reset")
+@budget(max_heap_allocs: 0)
+pub fn is_crash_reset(rst_reason: i32) -> bool {
+    kvm_core.boot_is_crash_reset(rst_reason)
+}

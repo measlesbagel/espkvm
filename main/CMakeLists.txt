@@ -11,6 +11,7 @@ idf_component_register(
         kvm_sched
         kvm_notify
         kvm_config
+        kvm_blood
         kvm_log
         kvm_serial
         kvm_mqtt
