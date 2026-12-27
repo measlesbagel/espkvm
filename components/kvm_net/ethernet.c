@@ -34,21 +34,13 @@
 
 static const char *TAG = "net";
 
+#include "kvm_blood.h"
+
 esp_err_t kvm_wol_send(const char *mac)
 {
-    /* Parse the six MAC octets. sscanf with %hhx keeps this to one line and
-     * rejects anything that is not six colon-separated hex bytes. */
-    uint8_t m[6];
-    if (!mac || sscanf(mac, "%2hhx:%2hhx:%2hhx:%2hhx:%2hhx:%2hhx", &m[0], &m[1], &m[2], &m[3], &m[4],
-                       &m[5]) != 6) {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    /* The magic packet: six 0xFF bytes, then the target MAC sixteen times. */
     uint8_t pkt[6 + 16 * 6];
-    memset(pkt, 0xFF, 6);
-    for (int i = 0; i < 16; i++) {
-        memcpy(pkt + 6 + i * 6, m, 6);
+    if (!mac || !kvm_blood_net_wol_build_packet((const uint8_t *)mac, strlen(mac), pkt, sizeof(pkt))) {
+        return ESP_ERR_INVALID_ARG;
     }
 
     /*

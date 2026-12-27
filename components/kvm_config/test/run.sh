@@ -204,6 +204,11 @@ cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_web" \
    "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_net_health"
 "$out/test_net_health"
 
+cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" \
+   "$here/test_notify_push_hid_ffi.c" \
+   "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_notify_push_hid_ffi"
+"$out/test_notify_push_hid_ffi"
+
 # Set means meant: a job that names a cJSON must not skip these quietly, nor
 # compile any other cJSON than the one the firmware ships.
 if [ -n "${CJSON_DIR+set}" ]; then

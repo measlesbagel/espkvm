@@ -1,0 +1,392 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood notification, Web Push (RFC 8291/8292), USB host OS fingerprinting,
+/// and Wake-on-LAN codecs (zero heap allocations):
+/// - `notify_http_classify` (`components/kvm_notify/kvm_notify.c`)
+/// - `push_b64url_encode`, `push_b64_decode`, `push_derive_ece_keys`,
+///   `push_parse_http_date`, `push_origin_len`, `push_http_verdict` (`web_push.c`)
+/// - `hid_os_fingerprint`, `hid_probe_trace_fmt` (`components/kvm_hid/usb_hid.c`)
+/// - `net_wol_build_packet` (`components/kvm_net/ethernet.c`)
+namespace kvm_core;
+
+// --- Notification HTTP classifier ------------------------------------------
+
+pub const NOTIFY_SEND_OK: u8 = 0u8
+pub const NOTIFY_SEND_RETRY: u8 = 1u8
+pub const NOTIFY_SEND_REFUSED: u8 = 2u8
+
+@budget(max_heap_allocs: 0)
+pub fn notify_http_classify(status: i32) -> u8 {
+    if status >= 200i32 && status < 300i32 { return NOTIFY_SEND_OK }
+    if status >= 400i32 && status < 500i32 && status != 408i32 && status != 429i32 {
+        return NOTIFY_SEND_REFUSED
+    }
+    NOTIFY_SEND_RETRY
+}
+
+// --- Web Push (RFC 8291 / RFC 8292) ----------------------------------------
+
+pub const PUSH_SENT: u8 = 0u8
+pub const PUSH_AGAIN: u8 = 1u8
+pub const PUSH_REFUSED: u8 = 2u8
+pub const PUSH_GONE: u8 = 3u8
+
+@budget(max_heap_allocs: 0)
+priv fn b64url_char(v: u8) -> u8 {
+    let idx = v & 63u8
+    if idx < 26u8 { return 65u8 + idx }
+    if idx < 52u8 { return 97u8 + (idx - 26u8) }
+    if idx < 62u8 { return 48u8 + (idx - 52u8) }
+    if idx == 62u8 { 45u8 } else { 95u8 } // '-' or '_'
+}
+
+/// Unpadded Base64URL encode into NUL-terminated `out`. Returns written length.
+@budget(max_heap_allocs: 0)
+pub fn push_b64url_encode(src: [u8], mut out: [u8]) -> u32 {
+    if out.len == 0u64 { return 0u32 }
+    let o: u64 = 0u64
+    let i: u64 = 0u64
+    while i < src.len {
+        let b0 = src[i].to_u32()
+        let b1 = if i + 1u64 < src.len { src[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if i + 2u64 < src.len { src[i + 2u64].to_u32() } else { 0u32 }
+        let v = (b0 << 16u32) | (b1 << 8u32) | b2
+        let rem = src.len - i
+        let chars: u64 = if rem >= 3u64 { 4u64 } else { rem + 1u64 }
+        for k in 0u64..chars {
+            if o + 1u64 >= out.len {
+                out[o] = 0u8
+                return o.to_u32()
+            }
+            let shift = (18u64 - 6u64 * k).to_u32()
+            out[o] = b64url_char(((v >> shift) & 63u32).to_u8())
+            o += 1u64
+        }
+        i += 3u64
+    }
+    out[o] = 0u8
+    o.to_u32()
+}
+
+/// Decode standard or URL-safe Base64 (with or without '=' padding).
+/// Returns decoded byte count, or -1 on invalid character or overflow.
+@budget(max_heap_allocs: 0)
+pub fn push_b64_decode(src: [u8], mut out: [u8]) -> i32 {
+    let acc: u32 = 0u32
+    let bits: u32 = 0u32
+    let o: u64 = 0u64
+    for i in 0u64..src.len {
+        let c = src[i]
+        if c == 61u8 { break } // '='
+        let v: i32 = if c >= 65u8 && c <= 90u8 {
+            (c - 65u8).to_i32()
+        } else if c >= 97u8 && c <= 122u8 {
+            (c - 97u8 + 26u8).to_i32()
+        } else if c >= 48u8 && c <= 57u8 {
+            (c - 48u8 + 52u8).to_i32()
+        } else if c == 45u8 || c == 43u8 { // '-' or '+'
+            62i32
+        } else if c == 95u8 || c == 47u8 { // '_' or '/'
+            63i32
+        } else {
+            return -1i32
+        }
+        acc = (acc << 6u32) | v.to_u32()
+        bits += 6u32
+        if bits >= 8u32 {
+            bits -= 8u32
+            if o >= out.len { return -1i32 }
+            out[o] = ((acc >> bits) & 0xffu32).to_u8()
+            o += 1u64
+        }
+    }
+    o.to_i32()
+}
+
+/// RFC 8291 ECE key derivation using pure-Blood HMAC-SHA256 & HKDF-Expand-SHA256:
+/// - `auth` (16 B), `shared_secret` (32 B), `ua_pub` (65 B), `as_pub` (65 B), `salt` (16 B)
+/// - writes 16-byte CEK into `out_cek_nonce[0..16]` and 12-byte nonce into `out_cek_nonce[16..28]`.
+@budget(max_heap_allocs: 0)
+pub fn push_derive_ece_keys(
+    auth: [u8],
+    shared_secret: [u8],
+    ua_pub: [u8],
+    as_pub: [u8],
+    salt: [u8],
+    mut out_cek_nonce: [u8],
+) -> bool {
+    if auth.len != 16u64 || shared_secret.len != 32u64 || ua_pub.len != 65u64
+        || as_pub.len != 65u64 || salt.len != 16u64 || out_cek_nonce.len < 28u64
+    {
+        return false
+    }
+    let prk_key: [u8; 32] = [0u8; 32]
+    let ikm: [u8; 32] = [0u8; 32]
+    let info: [u8; 144] = [0u8; 144]
+    // "WebPush: info\0" (14 bytes)
+    let hdr = "WebPush: info"
+    for i in 0u64..13u64 { info[i] = hdr.byte(i) }
+    info[13] = 0u8
+    for i in 0u64..65u64 { info[14u64 + i] = ua_pub[i] }
+    for i in 0u64..65u64 { info[79u64 + i] = as_pub[i] }
+
+    if !auth_hmac_sha256(auth, shared_secret, mut prk_key[..]) { return false }
+    if !auth_hkdf_expand_sha256(prk_key[..], info[..], mut ikm[..]) { return false }
+
+    let prk: [u8; 32] = [0u8; 32]
+    if !auth_hmac_sha256(salt, ikm[..], mut prk[..]) { return false }
+
+    let cek_info: [u8; 28] = [0u8; 28]
+    let cek_s = "Content-Encoding: aes128gcm"
+    for i in 0u64..27u64 { cek_info[i] = cek_s.byte(i) }
+    cek_info[27] = 0u8
+
+    let nonce_info: [u8; 24] = [0u8; 24]
+    let nonce_s = "Content-Encoding: nonce"
+    for i in 0u64..23u64 { nonce_info[i] = nonce_s.byte(i) }
+    nonce_info[23] = 0u8
+
+    let ok1 = auth_hkdf_expand_sha256(prk[..], cek_info[..], mut out_cek_nonce[0u64..16u64])
+    let ok2 = auth_hkdf_expand_sha256(prk[..], nonce_info[..], mut out_cek_nonce[16u64..28u64])
+    for i in 0u64..32u64 {
+        prk_key[i] = 0u8
+        ikm[i] = 0u8
+        prk[i] = 0u8
+    }
+    ok1 && ok2
+}
+
+@budget(max_heap_allocs: 0)
+priv fn push_days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2i64 { y_in - 1i64 } else { y_in }
+    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe = y - era * 400i64
+    let mp = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn parse_u_digits(s: [u8], pos: u64, mut next_pos: [u64]) -> i64 {
+    let p = pos
+    while p < s.len && s[p] == 32u8 { p += 1u64 }
+    let start = p
+    let v: i64 = 0i64
+    while p < s.len && s[p] >= 48u8 && s[p] <= 57u8 {
+        v = v * 10i64 + (s[p] - 48u8).to_i64()
+        p += 1u64
+    }
+    next_pos[0] = p
+    if p == start { -1i64 } else { v }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn parse_month3(s: [u8], pos: u64) -> i64 {
+    if pos + 3u64 > s.len { return 0i64 }
+    let mons = "JanFebMarAprMayJunJulAugSepOctNovDec"
+    let a = s[pos]
+    let b = s[pos + 1u64]
+    let c = s[pos + 2u64]
+    for m in 0u64..12u64 {
+        let base = m * 3u64
+        if a == mons.byte(base) && b == mons.byte(base + 1u64) && c == mons.byte(base + 2u64) {
+            return (m + 1u64).to_i64()
+        }
+    }
+    0i64
+}
+
+/// Parse RFC 9110 IMF-fixdate `"Tue, 04 Nov 2026 21:30:00 GMT"` into Unix epoch seconds (or 0).
+@budget(max_heap_allocs: 0)
+pub fn push_parse_http_date(s: [u8]) -> i64 {
+    let comma: u64 = s.len
+    for i in 0u64..s.len {
+        if s[i] == 44u8 { // ','
+            comma = i
+            break
+        }
+    }
+    if comma >= s.len { return 0i64 }
+    let np: [u64; 1] = [comma + 1u64]
+    let d = parse_u_digits(s, np[0], mut np[..])
+    if d < 1i64 || d > 31i64 { return 0i64 }
+    let p = np[0]
+    while p < s.len && s[p] == 32u8 { p += 1u64 }
+    let mon = parse_month3(s, p)
+    if mon == 0i64 { return 0i64 }
+    p += 3u64
+    let y = parse_u_digits(s, p, mut np[..])
+    if y < 1970i64 || y > 9999i64 { return 0i64 }
+    let hh = parse_u_digits(s, np[0], mut np[..])
+    if hh < 0i64 || hh > 23i64 || np[0] >= s.len || s[np[0]] != 58u8 { return 0i64 }
+    let mm = parse_u_digits(s, np[0] + 1u64, mut np[..])
+    if mm < 0i64 || mm > 59i64 || np[0] >= s.len || s[np[0]] != 58u8 { return 0i64 }
+    let ss = parse_u_digits(s, np[0] + 1u64, mut np[..])
+    if ss < 0i64 || ss > 60i64 { return 0i64 }
+    push_days_from_civil(y, mon, d) * 86400i64 + hh * 3600i64 + mm * 60i64 + ss
+}
+
+/// Return byte length of origin (`scheme://authority`) in `url`.
+@budget(max_heap_allocs: 0)
+pub fn push_origin_len(url: [u8]) -> u32 {
+    let n = url.len
+    if n < 3u64 { return n.to_u32() }
+    let i: u64 = 0u64
+    while i + 2u64 < n {
+        if url[i] == 58u8 && url[i + 1u64] == 47u8 && url[i + 2u64] == 47u8 {
+            let j = i + 3u64
+            while j < n {
+                if url[j] == 47u8 { return j.to_u32() }
+                j += 1u64
+            }
+            return n.to_u32()
+        }
+        i += 1u64
+    }
+    n.to_u32()
+}
+
+@budget(max_heap_allocs: 0)
+pub fn push_http_verdict(status: i32) -> u8 {
+    if status >= 200i32 && status < 300i32 { return PUSH_SENT }
+    if status == 404i32 || status == 410i32 { return PUSH_GONE }
+    if status >= 400i32 && status < 500i32 && status != 408i32 && status != 429i32 {
+        return PUSH_REFUSED
+    }
+    PUSH_AGAIN
+}
+
+// --- USB Host OS Fingerprinting & Probe Trace Formatter --------------------
+
+pub const HID_OS_UNKNOWN: u8 = 0u8
+pub const HID_OS_WINDOWS: u8 = 1u8
+pub const HID_OS_ANDROID: u8 = 2u8
+pub const HID_OS_MACOS: u8 = 3u8
+pub const HID_OS_LINUX: u8 = 4u8
+
+/// Classify the USB host OS from recorded `(kind << 12) | index` descriptor probes.
+@budget(max_heap_allocs: 0)
+pub fn hid_os_fingerprint(probes: [u16]) -> u8 {
+    if probes.len < 6u64 { return HID_OS_UNKNOWN }
+    let reread_dev: u32 = 0u32
+    let seen: [bool; 4] = [false; 4]
+    let has_ee = false
+    let dup = false
+    let langid_first = false
+    let first_string = true
+    let prev: i32 = -1i32
+
+    for i in 0u64..probes.len {
+        let entry = probes[i]
+        if (entry >> 12u16) != 2u16 {
+            prev = -1i32
+            continue
+        }
+        let idx = (entry & 0x0fffu16).to_i32()
+        if first_string {
+            langid_first = idx == 0i32
+            first_string = false
+        }
+        if idx == 0xeei32 { has_ee = true }
+        if idx >= 1i32 && idx <= 3i32 {
+            let ui = idx.to_u64()
+            if seen[ui] && prev == 0i32 { reread_dev += 1u32 }
+            seen[ui] = true
+        }
+        if idx == 0i32 {
+            prev = 0i32
+        } else {
+            if idx == prev { dup = true }
+            prev = idx
+        }
+    }
+    if has_ee { return HID_OS_WINDOWS }
+    if reread_dev >= 2u32 { return HID_OS_ANDROID }
+    if dup && !langid_first { return HID_OS_MACOS }
+    HID_OS_LINUX
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hex_lo_ch(v: u8) -> u8 {
+    let n = v & 0x0fu8
+    if n < 10u8 { 48u8 + n } else { 97u8 + (n - 10u8) }
+}
+
+/// Format recorded USB probes into NUL-terminated `"D C0 S00 S01..."`.
+@budget(max_heap_allocs: 0)
+pub fn hid_probe_trace_fmt(probes: [u16], mut out: [u8]) -> u32 {
+    if out.len == 0u64 { return 0u32 }
+    let o: u64 = 0u64
+    for i in 0u64..probes.len {
+        if o + 8u64 >= out.len { break }
+        if i > 0u64 {
+            out[o] = 32u8 // ' '
+            o += 1u64
+        }
+        let kind = probes[i] >> 12u16
+        let idx = probes[i] & 0x0fffu16
+        if kind == 0u16 {
+            out[o] = 68u8 // 'D'
+            o += 1u64
+        } else if kind == 1u16 {
+            out[o] = 67u8 // 'C'
+            o += 1u64
+            if idx >= 0x100u16 {
+                out[o] = hex_lo_ch(((idx >> 8u16) & 0xfu16).to_u8())
+                o += 1u64
+            }
+            if idx >= 0x10u16 {
+                out[o] = hex_lo_ch(((idx >> 4u16) & 0xfu16).to_u8())
+                o += 1u64
+            }
+            out[o] = hex_lo_ch((idx & 0xfu16).to_u8())
+            o += 1u64
+        } else {
+            out[o] = 83u8 // 'S'
+            o += 1u64
+            if idx >= 0x100u16 {
+                out[o] = hex_lo_ch(((idx >> 8u16) & 0xfu16).to_u8())
+                o += 1u64
+            }
+            out[o] = hex_lo_ch(((idx >> 4u16) & 0xfu16).to_u8())
+            out[o + 1u64] = hex_lo_ch((idx & 0xfu16).to_u8())
+            o += 2u64
+        }
+    }
+    out[o] = 0u8
+    o.to_u32()
+}
+
+// --- Wake-on-LAN MAC parser & 102-byte magic packet builder ----------------
+
+@budget(max_heap_allocs: 0)
+priv fn wol_hex_nibble(c: u8) -> i32 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i32() }
+    if c >= 65u8 && c <= 70u8 { return (c - 65u8 + 10u8).to_i32() }
+    if c >= 97u8 && c <= 102u8 { return (c - 97u8 + 10u8).to_i32() }
+    -1i32
+}
+
+/// Parse `"aa:bb:cc:dd:ee:ff"` (17 bytes, colon-separated) and build the
+/// 102-byte Wake-on-LAN magic packet (`6 x 0xFF` + `16 x MAC`) into `pkt`.
+@budget(max_heap_allocs: 0)
+pub fn net_wol_build_packet(mac_str: [u8], mut pkt: [u8]) -> bool {
+    if pkt.len < 102u64 || mac_str.len < 17u64 { return false }
+    let mac: [u8; 6] = [0u8; 6]
+    for i in 0u64..6u64 {
+        let base = i * 3u64
+        let hi = wol_hex_nibble(mac_str[base])
+        let lo = wol_hex_nibble(mac_str[base + 1u64])
+        if hi < 0i32 || lo < 0i32 { return false }
+        if i < 5u64 && mac_str[base + 2u64] != 58u8 { return false } // ':'
+        mac[i] = ((hi << 4i32) | lo).to_u8()
+    }
+    for i in 0u64..6u64 { pkt[i] = 0xffu8 }
+    for rep in 0u64..16u64 {
+        let dst = 6u64 + rep * 6u64
+        for j in 0u64..6u64 { pkt[dst + j] = mac[j] }
+    }
+    true
+}

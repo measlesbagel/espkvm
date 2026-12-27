@@ -2460,4 +2460,73 @@ pub fn net_health_wd_station_ok(flags: u8) -> bool {
     kvm_core.net_health_wd_station_ok(flags)
 }
 
+// --- Notify, Web Push (RFC 8291/8292), USB HID OS fingerprint & WoL --------
+
+@export("kvm_blood_notify_http_classify")
+@budget(max_heap_allocs: 0)
+pub fn notify_http_classify(status: i32) -> u8 {
+    kvm_core.notify_http_classify(status)
+}
+
+@export("kvm_blood_push_b64url_encode")
+@budget(max_heap_allocs: 0)
+pub fn push_b64url_encode(src: [u8], mut out: [u8]) -> u32 {
+    kvm_core.push_b64url_encode(src, mut out)
+}
+
+@export("kvm_blood_push_b64_decode")
+@budget(max_heap_allocs: 0)
+pub fn push_b64_decode(src: [u8], mut out: [u8]) -> i32 {
+    kvm_core.push_b64_decode(src, mut out)
+}
+
+@export("kvm_blood_push_derive_ece_keys")
+@budget(max_heap_allocs: 0)
+pub fn push_derive_ece_keys(
+    auth: [u8],
+    shared_secret: [u8],
+    ua_pub: [u8],
+    as_pub: [u8],
+    salt: [u8],
+    mut out_cek_nonce: [u8],
+) -> bool {
+    kvm_core.push_derive_ece_keys(auth, shared_secret, ua_pub, as_pub, salt, mut out_cek_nonce)
+}
+
+@export("kvm_blood_push_parse_http_date")
+@budget(max_heap_allocs: 0)
+pub fn push_parse_http_date(s: [u8]) -> i64 {
+    kvm_core.push_parse_http_date(s)
+}
+
+@export("kvm_blood_push_origin_len")
+@budget(max_heap_allocs: 0)
+pub fn push_origin_len(url: [u8]) -> u32 {
+    kvm_core.push_origin_len(url)
+}
+
+@export("kvm_blood_push_http_verdict")
+@budget(max_heap_allocs: 0)
+pub fn push_http_verdict(status: i32) -> u8 {
+    kvm_core.push_http_verdict(status)
+}
+
+@export("kvm_blood_hid_os_fingerprint")
+@budget(max_heap_allocs: 0)
+pub fn hid_os_fingerprint(probes: [u16]) -> u8 {
+    kvm_core.hid_os_fingerprint(probes)
+}
+
+@export("kvm_blood_hid_probe_trace_fmt")
+@budget(max_heap_allocs: 0)
+pub fn hid_probe_trace_fmt(probes: [u16], mut out: [u8]) -> u32 {
+    kvm_core.hid_probe_trace_fmt(probes, mut out)
+}
+
+@export("kvm_blood_net_wol_build_packet")
+@budget(max_heap_allocs: 0)
+pub fn net_wol_build_packet(mac_str: [u8], mut pkt: [u8]) -> bool {
+    kvm_core.net_wol_build_packet(mac_str, mut pkt)
+}
+
 pub fn main() {}

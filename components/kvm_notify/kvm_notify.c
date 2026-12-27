@@ -21,6 +21,7 @@
 #include "kvm_notify.h"
 #include "kvm_regions.h"
 #include "notify_priv.h"
+#include "kvm_blood.h"
 
 #include "capture.h"
 #include "esp_heap_caps.h"
@@ -81,16 +82,14 @@ _Static_assert(KVM_NOTIFY_KINDS < KVM_NOTIFY_ALL, "kinds overlap the everywhere 
 
 send_res_t notify_classify(int status)
 {
-    /* A 2xx is the server taking it, whatever went wrong with the body after:
-       an HTTP/1.0 answer with no length ends in an error, and sending it again
-       only repeated the message for ever. */
-    if (status >= 200 && status < 300) {
+    switch (kvm_blood_notify_http_classify(status)) {
+    case 0:
         return SEND_OK;
-    }
-    if (status >= 400 && status < 500 && status != 408 && status != 429) {
+    case 2:
         return SEND_REFUSED;
+    default:
+        return SEND_RETRY;
     }
-    return SEND_RETRY;
 }
 
 static notify_pending_t *s_pending[PENDING_MAX];
@@ -178,44 +177,26 @@ static void set_result(const char *result)
 
 /* --- small encoders ------------------------------------------------------- */
 
-/* Percent-encode @p src for a URL query value. */
+/* Percent-encode @p src for a URL query value (pure Blood). */
 void notify_url_encode(const char *src, char *dst, size_t cap)
 {
-    static const char hex[] = "0123456789ABCDEF";
-    size_t o = 0;
-    for (const unsigned char *p = (const unsigned char *)src; *p && o + 4 < cap; p++) {
-        const unsigned char c = *p;
-        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-            c == '-' || c == '_' || c == '.' || c == '~') {
-            dst[o++] = (char)c;
-        } else {
-            dst[o++] = '%';
-            dst[o++] = hex[c >> 4];
-            dst[o++] = hex[c & 0xf];
-        }
+    if (!dst || !cap) {
+        return;
     }
-    dst[o] = '\0';
+    static const uint8_t empty = 0;
+    kvm_blood_dav_enc_segment(src ? (const uint8_t *)src : &empty, src ? strlen(src) : 0,
+                              (uint8_t *)dst, cap);
 }
 
-/* JSON-escape @p src into @p dst (no surrounding quotes). */
+/* JSON-escape @p src into @p dst (pure Blood, no surrounding quotes). */
 void notify_json_escape(const char *src, char *dst, size_t cap)
 {
-    size_t o = 0;
-    for (const unsigned char *p = (const unsigned char *)src; *p && o + 7 < cap; p++) {
-        const unsigned char c = *p;
-        if (c == '"' || c == '\\') {
-            dst[o++] = '\\';
-            dst[o++] = (char)c;
-        } else if (c == '\n') {
-            dst[o++] = '\\';
-            dst[o++] = 'n';
-        } else if (c < 0x20) {
-            o += (size_t)snprintf(dst + o, cap - o, "\\u%04x", c);
-        } else {
-            dst[o++] = (char)c;
-        }
+    if (!dst || !cap) {
+        return;
     }
-    dst[o] = '\0';
+    static const uint8_t empty = 0;
+    kvm_blood_mqtt_json_escape(src ? (const uint8_t *)src : &empty, src ? strlen(src) : 0,
+                               (uint8_t *)dst, cap);
 }
 
 /* --- a screen JPEG, copied out of the frame store into PSRAM -------------- */

@@ -45,6 +45,7 @@
 #include "kvm_timing.h"
 #include "usb_budget.h"
 #include "usb_net.h"
+#include "kvm_blood.h"
 
 static const char *TAG = "usb_hid";
 
@@ -760,58 +761,21 @@ void kvm_usb_host_probe(int kind, uint16_t index)
 const char *usb_hid_target_os(void)
 {
     const int n = s_probe_n;
-    if (n < 6) {
-        return "unknown"; /* too little of an enumeration to tell */
+    if (n <= 0) {
+        return "unknown";
     }
-    int reread_dev = 0; /* a device string (1-3) read again, right after a langid */
-    bool seen[4] = {false};
-    bool has_ee = false, dup = false, langid_first = false, first_string = true;
-    int prev = -1;
-    for (int i = 0; i < n; i++) {
-        if ((s_probe[i] >> 12) != 2) { /* string requests only */
-            prev = -1;
-            continue;
-        }
-        const int idx = s_probe[i] & 0x0FFF;
-        if (first_string) {
-            /* Linux asks for the langid (S00) before any string; macOS asks for
-             * it last. This is the tell that separates them when a Linux host also
-             * happens to re-read one string (e.g. udev reading the serial twice). */
-            langid_first = (idx == 0);
-            first_string = false;
-        }
-        if (idx == 0xEE) {
-            has_ee = true;
-        }
-        if (idx >= 1 && idx <= 3) {
-            if (seen[idx] && prev == 0) {
-                reread_dev++;
-            }
-            seen[idx] = true;
-        }
-        if (idx == 0) {
-            prev = 0;
-        } else {
-            if (idx == prev) {
-                dup = true;
-            }
-            prev = idx;
-        }
-    }
-    if (has_ee) {
+    switch (kvm_blood_hid_os_fingerprint(s_probe, (size_t)n)) {
+    case 1:
         return "windows";
-    }
-    if (reread_dev >= 2) {
+    case 2:
         return "android";
-    }
-    /* macOS reads strings twice in a row AND requests the langid last; a lone
-     * repeated string on a host that asked for the langid first is Linux, not
-     * macOS (an ASUS NUC on Ubuntu that re-read its serial three times was being
-     * misidentified as a Mac). */
-    if (dup && !langid_first) {
+    case 3:
         return "macos";
+    case 4:
+        return "linux";
+    default:
+        return "unknown";
     }
-    return "linux";
 }
 
 size_t usb_hid_probe_trace(char *out, size_t len)
@@ -819,24 +783,12 @@ size_t usb_hid_probe_trace(char *out, size_t len)
     if (!out || len == 0) {
         return 0;
     }
-    size_t off = 0;
     const int n = s_probe_n;
-    for (int i = 0; i < n && off + 8 < len; i++) {
-        const int kind = s_probe[i] >> 12;
-        const int idx = s_probe[i] & 0x0FFF;
-        if (i) {
-            out[off++] = ' ';
-        }
-        if (kind == 0) {
-            off += snprintf(out + off, len - off, "D");
-        } else if (kind == 1) {
-            off += snprintf(out + off, len - off, "C%x", idx);
-        } else {
-            off += snprintf(out + off, len - off, "S%02x", idx);
-        }
+    if (n <= 0) {
+        out[0] = '\0';
+        return 0;
     }
-    out[off] = '\0';
-    return off;
+    return (size_t)kvm_blood_hid_probe_trace_fmt(s_probe, (size_t)n, (uint8_t *)out, len);
 }
 
 /*

@@ -1,0 +1,77 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+namespace kvm_core;
+
+test "notify classify and web push helpers" {
+    assert(notify_http_classify(200i32) == NOTIFY_SEND_OK)
+    assert(notify_http_classify(204i32) == NOTIFY_SEND_OK)
+    assert(notify_http_classify(400i32) == NOTIFY_SEND_REFUSED)
+    assert(notify_http_classify(408i32) == NOTIFY_SEND_RETRY)
+    assert(notify_http_classify(429i32) == NOTIFY_SEND_RETRY)
+    assert(notify_http_classify(503i32) == NOTIFY_SEND_RETRY)
+    assert(notify_http_classify(0i32) == NOTIFY_SEND_RETRY)
+
+    // Base64URL round-trip
+    let msg = std.bytes.of_str("ESP-KVM WebPush!")
+    let enc: [u8; 40] = [0u8; 40]
+    let n = push_b64url_encode(msg.view_of(), mut enc[..])
+    assert(n == 22u32)
+    let dec: [u8; 32] = [0u8; 32]
+    let dlen = push_b64_decode(enc[0u64..n.to_u64()], mut dec[..])
+    assert(dlen == 16i32)
+    assert(auth_equal_ct(dec[0u64..16u64], msg.view_of()))
+
+    // RFC 9110 HTTP Date parser: "Tue, 04 Nov 2026 21:30:00 GMT" -> 1793827800
+    let dt = std.bytes.of_str("Tue, 04 Nov 2026 21:30:00 GMT")
+    assert(push_parse_http_date(dt.view_of()) == 1793827800i64)
+
+    // Origin length
+    let ep = std.bytes.of_str("https://fcm.googleapis.com/fcm/send/abc")
+    assert(push_origin_len(ep.view_of()) == 26u32)
+
+    // Push verdict
+    assert(push_http_verdict(201i32) == PUSH_SENT)
+    assert(push_http_verdict(410i32) == PUSH_GONE)
+    assert(push_http_verdict(403i32) == PUSH_REFUSED)
+    assert(push_http_verdict(429i32) == PUSH_AGAIN)
+
+    // RFC 8291 ECE key derivation smoke test (non-zero deterministic output)
+    let auth: [u8; 16] = [1u8; 16]
+    let secret: [u8; 32] = [2u8; 32]
+    let ua_pub: [u8; 65] = [4u8; 65]
+    let as_pub: [u8; 65] = [4u8; 65]
+    let salt: [u8; 16] = [3u8; 16]
+    let out: [u8; 28] = [0u8; 28]
+    assert(push_derive_ece_keys(auth[..], secret[..], ua_pub[..], as_pub[..], salt[..], mut out[..]))
+    assert(!auth_equal_ct(out[0u64..16u64], [0u8; 16][..]))
+}
+
+test "hid os fingerprint, probe trace, and wol magic packet" {
+    // Windows: requests string 0xEE
+    let win: [u16; 6] = [0x0000u16, 0x1000u16, 0x2000u16, 0x2001u16, 0x20eeu16, 0x2002u16]
+    assert(hid_os_fingerprint(win[..]) == HID_OS_WINDOWS)
+
+    // Linux: asks langid (S00) first, even with duplicate serial S03
+    let lin: [u16; 6] = [0x0000u16, 0x1000u16, 0x2000u16, 0x2001u16, 0x2003u16, 0x2003u16]
+    assert(hid_os_fingerprint(lin[..]) == HID_OS_LINUX)
+
+    // macOS: reads strings twice in a row, langid NOT first
+    let mac: [u16; 6] = [0x0000u16, 0x1000u16, 0x2001u16, 0x2001u16, 0x2002u16, 0x2000u16]
+    assert(hid_os_fingerprint(mac[..]) == HID_OS_MACOS)
+
+    // Probe trace format: "D C0 S00 S01 S03 S03"
+    let trace: [u8; 40] = [0u8; 40]
+    let tlen = hid_probe_trace_fmt(lin[..], mut trace[..])
+    assert(tlen == 20u32)
+    assert(trace[0] == 68u8 && trace[2] == 67u8 && trace[3] == 48u8 && trace[5] == 83u8)
+
+    // Wake-on-LAN magic packet
+    let mac_s = std.bytes.of_str("aa:bb:cc:dd:ee:ff")
+    let pkt: [u8; 102] = [0u8; 102]
+    assert(net_wol_build_packet(mac_s.view_of(), mut pkt[..]))
+    assert(pkt[0] == 0xffu8 && pkt[5] == 0xffu8)
+    assert(pkt[6] == 0xaau8 && pkt[11] == 0xffu8 && pkt[96] == 0xaau8 && pkt[101] == 0xffu8)
+    let bad_mac = std.bytes.of_str("zz:bb:cc:dd:ee:ff")
+    assert(!net_wol_build_packet(bad_mac.view_of(), mut pkt[..]))
+}

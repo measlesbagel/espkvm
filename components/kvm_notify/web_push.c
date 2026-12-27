@@ -25,6 +25,7 @@
 #include "kvm_settings.h"
 #include "nvs.h"
 #include "psa/crypto.h"
+#include "kvm_blood.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -61,90 +62,24 @@ static uint8_t s_vapid_pub[65];
 static bool s_vapid_ok;
 static int64_t s_clock_offset; /* wall clock minus uptime, from a Date header */
 
-/* --- base64url ------------------------------------------------------------ */
-
-static const char B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+/* --- base64url (pure Blood) ----------------------------------------------- */
 
 static size_t b64url(const uint8_t *in, size_t len, char *out, size_t cap)
 {
-    size_t o = 0;
-    for (size_t i = 0; i < len; i += 3) {
-        const uint32_t v = (uint32_t)in[i] << 16 | (i + 1 < len ? (uint32_t)in[i + 1] << 8 : 0) |
-                           (i + 2 < len ? in[i + 2] : 0);
-        const int n = len - i >= 3 ? 4 : (int)(len - i) + 1;
-        for (int k = 0; k < n; k++) {
-            if (o + 1 >= cap) {
-                out[o] = '\0';
-                return o;
-            }
-            out[o++] = B64[(v >> (18 - 6 * k)) & 63];
-        }
-    }
-    out[o] = '\0';
-    return o;
+    static const uint8_t empty = 0;
+    return (size_t)kvm_blood_push_b64url_encode(in ? in : &empty, len, (uint8_t *)out, cap);
 }
 
 /* Takes both alphabets and no padding, or padding. Returns the length, or -1. */
 static int b64_decode(const char *in, uint8_t *out, size_t cap)
 {
-    uint32_t acc = 0;
-    int bits = 0;
-    size_t o = 0;
-    for (; *in && *in != '='; in++) {
-        int v;
-        const char c = *in;
-        if (c >= 'A' && c <= 'Z') v = c - 'A';
-        else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
-        else if (c >= '0' && c <= '9') v = c - '0' + 52;
-        else if (c == '-' || c == '+') v = 62;
-        else if (c == '_' || c == '/') v = 63;
-        else return -1;
-        acc = acc << 6 | (uint32_t)v;
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            if (o >= cap) return -1;
-            out[o++] = (uint8_t)(acc >> bits);
-        }
+    if (!in) {
+        return -1;
     }
-    return (int)o;
+    return (int)kvm_blood_push_b64_decode((const uint8_t *)in, strlen(in), out, cap);
 }
 
 /* --- crypto --------------------------------------------------------------- */
-
-static bool hmac(const uint8_t *key, size_t klen, const uint8_t *msg, size_t mlen, uint8_t out[32])
-{
-    psa_key_attributes_t a = PSA_KEY_ATTRIBUTES_INIT;
-    psa_set_key_type(&a, PSA_KEY_TYPE_HMAC);
-    psa_set_key_bits(&a, (size_t)klen * 8);
-    psa_set_key_algorithm(&a, PSA_ALG_HMAC(PSA_ALG_SHA_256));
-    psa_set_key_usage_flags(&a, PSA_KEY_USAGE_SIGN_MESSAGE);
-    mbedtls_svc_key_id_t id;
-    if (psa_import_key(&a, key, klen, &id) != PSA_SUCCESS) {
-        return false;
-    }
-    size_t n = 0;
-    const psa_status_t st = psa_mac_compute(id, PSA_ALG_HMAC(PSA_ALG_SHA_256), msg, mlen, out, 32, &n);
-    psa_destroy_key(id);
-    return st == PSA_SUCCESS && n == 32;
-}
-
-/* HKDF-Expand for one block (up to 32 bytes), which is all this needs. */
-static bool hkdf_expand(const uint8_t prk[32], const uint8_t *info, size_t ilen, uint8_t *out, size_t len)
-{
-    uint8_t buf[160];
-    if (ilen + 1 > sizeof(buf) || len > 32) {
-        return false;
-    }
-    memcpy(buf, info, ilen);
-    buf[ilen] = 1;
-    uint8_t t[32];
-    if (!hmac(prk, 32, buf, ilen + 1, t)) {
-        return false;
-    }
-    memcpy(out, t, len);
-    return true;
-}
 
 static mbedtls_svc_key_id_t vapid_key(void)
 {
@@ -239,22 +174,15 @@ static int seal(const sub_t *s, const char *msg, size_t mlen, uint8_t *out, size
         return -1;
     }
 
-    /* IKM from the shared secret and the browser's auth secret. */
-    uint8_t prk_key[32], ikm[32];
-    uint8_t info[14 + 65 + 65];
-    memcpy(info, "WebPush: info\0", 14);
-    memcpy(info + 14, s->p256dh, 65);
-    memcpy(info + 79, as_pub, 65);
-    if (!hmac(s->auth, 16, secret, 32, prk_key) || !hkdf_expand(prk_key, info, sizeof(info), ikm, 32)) {
+    /* RFC 8291 HKDF-SHA256 CEK + nonce derivation in pure Blood. */
+    uint8_t salt[16], cek_nonce[28];
+    if (psa_generate_random(salt, sizeof(salt)) != PSA_SUCCESS ||
+        !kvm_blood_push_derive_ece_keys(s->auth, 16, secret, 32, s->p256dh, 65, as_pub, 65, salt,
+                                        16, cek_nonce, sizeof(cek_nonce))) {
         return -1;
     }
-    /* Content key and nonce from a fresh salt. */
-    uint8_t salt[16], prk[32], cek[16], nonce[12];
-    if (psa_generate_random(salt, sizeof(salt)) != PSA_SUCCESS || !hmac(salt, 16, ikm, 32, prk) ||
-        !hkdf_expand(prk, (const uint8_t *)"Content-Encoding: aes128gcm\0", 28, cek, 16) ||
-        !hkdf_expand(prk, (const uint8_t *)"Content-Encoding: nonce\0", 24, nonce, 12)) {
-        return -1;
-    }
+    const uint8_t *cek = cek_nonce;
+    const uint8_t *nonce = cek_nonce + 16;
 
     size_t o = 0;
     memcpy(out, salt, 16);
@@ -293,33 +221,13 @@ static int seal(const sub_t *s, const char *msg, size_t mlen, uint8_t *out, size
 
 /* --- the clock ------------------------------------------------------------ */
 
-/* Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm). */
-static int64_t days_from_civil(int y, unsigned m, unsigned d)
-{
-    y -= m <= 2;
-    const int era = (y >= 0 ? y : y - 399) / 400;
-    const unsigned yoe = (unsigned)(y - era * 400);
-    const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
-    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    return (int64_t)era * 146097 + (int64_t)doe - 719468;
-}
-
-/* "Tue, 04 Nov 2026 21:30:00 GMT" -> seconds, or 0. */
+/* "Tue, 04 Nov 2026 21:30:00 GMT" -> seconds, or 0 (pure Blood). */
 static int64_t parse_http_date(const char *s)
 {
-    static const char MON[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
-    char mon[4] = {0};
-    int d, y, hh, mm, ss;
-    const char *comma = strchr(s, ',');
-    if (!comma || sscanf(comma + 1, " %d %3s %d %d:%d:%d", &d, mon, &y, &hh, &mm, &ss) != 6) {
+    if (!s) {
         return 0;
     }
-    const char *p = strstr(MON, mon);
-    if (!p || (p - MON) % 3) {
-        return 0;
-    }
-    const unsigned m = (unsigned)((p - MON) / 3 + 1);
-    return days_from_civil(y, m, (unsigned)d) * 86400 + hh * 3600 + mm * 60 + ss;
+    return kvm_blood_push_parse_http_date((const uint8_t *)s, strlen(s));
 }
 
 static int64_t now_s(void)
@@ -503,9 +411,7 @@ static void unlock(void)
 /* "https://fcm.googleapis.com/fcm/send/..." -> "https://fcm.googleapis.com". */
 static void origin_of(const char *url, char *out, size_t cap)
 {
-    const char *p = strstr(url, "://");
-    p = p ? strchr(p + 3, '/') : NULL;
-    const size_t n = p ? (size_t)(p - url) : strlen(url);
+    const size_t n = (size_t)kvm_blood_push_origin_len((const uint8_t *)url, strlen(url));
     snprintf(out, cap, "%.*s", (int)n, url);
 }
 
@@ -723,16 +629,16 @@ static result_t send_one(const sub_t *s, const char *msg, size_t mlen)
     char host[80];
     origin_of(s->endpoint, host, sizeof(host));
     ESP_LOGI(TAG, "%s: %d", host, status);
-    if (status >= 200 && status < 300) {
+    switch (kvm_blood_push_http_verdict(status)) {
+    case 0:
         return SENT;
-    }
-    if (status == 404 || status == 410) {
-        return GONE; /* the browser unsubscribed or the subscription expired */
-    }
-    if (status >= 400 && status < 500 && status != 408 && status != 429) {
+    case 3:
+        return GONE;
+    case 2:
         return REFUSED;
+    default:
+        return AGAIN;
     }
-    return AGAIN;
 }
 
 bool kvm_push_send(const char *title, const char *body, time_t at, uint32_t *mask)
