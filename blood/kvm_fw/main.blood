@@ -1390,4 +1390,66 @@ pub fn screentext_has(cells: [u16], cols: u16, rows: u16, phrase: [u8]) -> bool 
     kvm_core.screentext_has(cells, cols, rows, phrase)
 }
 
+// --- TOTP (RFC 6238 / HMAC-SHA1 / Base32), fw_version & audio resampler ----
+
+@export("kvm_blood_totp_hmac_sha1")
+@budget(max_heap_allocs: 0)
+pub fn totp_hmac_sha1(key: [u8], msg: [u8], mut out: [u8]) {
+    kvm_core.totp_hmac_sha1(key, msg, mut out)
+}
+
+@export("kvm_blood_totp_code")
+@budget(max_heap_allocs: 0)
+pub fn totp_code(secret: [u8], counter: u64, digits: i32) -> u32 {
+    kvm_core.totp_code(secret, counter, digits)
+}
+
+@export("kvm_blood_totp_check")
+@budget(max_heap_allocs: 0)
+pub fn totp_check(
+    secret: [u8],
+    unix_time: u64,
+    code: u32,
+    last_used: u64,
+    mut out_used: [u64],
+) -> bool {
+    let (ok, used) = kvm_core.totp_check(secret, unix_time, code, last_used)
+    if ok && out_used.len >= 1u64 {
+        out_used[0] = used
+    }
+    ok
+}
+
+@export("kvm_blood_totp_base32")
+@budget(max_heap_allocs: 0)
+pub fn totp_base32(inp: [u8], mut out: [u8]) -> u32 {
+    kvm_core.totp_base32(inp, mut out)
+}
+
+@export("kvm_blood_fw_version_cmp")
+@budget(max_heap_allocs: 0)
+pub fn fw_version_cmp(a: [u8], b: [u8], mut out_cmp: [i32]) -> bool {
+    match kvm_core.fw_version_cmp(a, b) {
+        Option.Some(v) => {
+            if out_cmp.len >= 1u64 { out_cmp[0] = v }
+            true
+        }
+        Option.None => false,
+    }
+}
+
+@export("kvm_blood_audio_resample_block")
+@budget(max_heap_allocs: 0)
+pub fn audio_resample_block(
+    rate: u32,
+    out_rate: u32,
+    in_pcm: [i16],
+    in_frames: u32,
+    mut out_pcm: [i16],
+    max_out_frames: u32,
+    mut state_u32: [u32],
+) -> u32 {
+    kvm_core.audio_resample_block(rate, out_rate, in_pcm, in_frames, mut out_pcm, max_out_frames, mut state_u32)
+}
+
 pub fn main() {}

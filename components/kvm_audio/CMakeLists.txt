@@ -7,6 +7,7 @@ idf_component_register(
         esp_timer
         video_pipeline
         kvm_config
+        kvm_blood
         esp_ringbuf
         esp_tinyusb
 )

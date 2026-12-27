@@ -82,6 +82,16 @@ cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_screentext/inc
                        "$here/../../kvm_screentext/fonts/uefi_hii_8x19.txt" \
                        "$here/../../kvm_screentext/test/linux_console_1080p.txt"
 
+cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_web" \
+   "$here/../../kvm_web/test/test_totp.c" "$here/../../kvm_web/totp.c" \
+   "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_totp"
+"$out/test_totp"
+
+cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_web" \
+   "$here/../../kvm_web/test/test_fw_version.c" "$here/../../kvm_web/fw_version.c" \
+   "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_fw_version"
+"$out/test_fw_version"
+
 cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_atx/include" \
    "$here/../../kvm_atx/test/test_kvmsw_expand.c" "$here/../../kvm_atx/kvmsw_expand.c" \
    "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_kvmsw_expand"
