@@ -27,7 +27,7 @@ priv fn rotr32(x: u32, n: u32) -> u32 {
 
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
-priv fn sha256_compress(mut h: [u32], blk: [u8]) {
+pub fn sha256_compress_block(mut h: [u32], blk: [u8]) {
     let k: [u32; 64] = [
         0x428a_2f98u32, 0x7137_4491u32, 0xb5c0_fbcfu32, 0xe9b5_dba5u32,
         0x3956_c25bu32, 0x59f1_11f1u32, 0x923f_82a4u32, 0xab1c_5ed5u32,
@@ -107,21 +107,21 @@ pub fn oidc_sha256(data: [u8], mut out: [u8]) -> bool {
         blk[fill] = data[i]
         fill += 1u64
         if fill == 64u64 {
-            sha256_compress(mut h[..], blk[..])
+            sha256_compress_block(mut h[..], blk[..])
             fill = 0u64
         }
     }
     blk[fill] = 0x80u8
     fill += 1u64
     if fill == 64u64 {
-        sha256_compress(mut h[..], blk[..])
+        sha256_compress_block(mut h[..], blk[..])
         fill = 0u64
     }
     while fill != 56u64 {
         blk[fill] = 0u8
         fill += 1u64
         if fill == 64u64 {
-            sha256_compress(mut h[..], blk[..])
+            sha256_compress_block(mut h[..], blk[..])
             fill = 0u64
         }
     }
@@ -129,7 +129,7 @@ pub fn oidc_sha256(data: [u8], mut out: [u8]) -> bool {
     for i in 0u64..8u64 {
         blk[56u64 + i] = ((bits >> (56u64 - 8u64 * i)) & 0xffu64).to_u8()
     }
-    sha256_compress(mut h[..], blk[..])
+    sha256_compress_block(mut h[..], blk[..])
     for i in 0u64..8u64 {
         out[i * 4u64] = ((h[i] >> 24u32) & 0xffu32).to_u8()
         out[i * 4u64 + 1u64] = ((h[i] >> 16u32) & 0xffu32).to_u8()

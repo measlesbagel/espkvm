@@ -31,7 +31,7 @@ const inst = await WebAssembly.instantiate(mod, {});
 const e = inst.exports;
 if (typeof e.__wasm_call_ctors === 'function') e.__wasm_call_ctors();
 
-assert((e.kvm_ui_abi_version() >>> 0) === 4, 'abi_version');
+assert((e.kvm_ui_abi_version() >>> 0) === 5, 'abi_version');
 assert((e.kvm_ui_usb_fn_count() >>> 0) === 9, 'fn_count');
 assert(e.kvm_ui_usb_in_max() === 7, 'in_max');
 assert(e.kvm_ui_usb_fifo_max_bytes() === 4096, 'fifo_max_bytes');
@@ -180,8 +180,26 @@ assert(e.kvm_ui_awg_parse_range(vbuf, writeStr('2000-1000', vbuf), vfields, 2) =
 
 assert((e.kvm_ui_totp_code(vbuf, writeStr('12345678901234567890', vbuf), 59n, 6) >>> 0) === 287082, 'totp rfc6238 t=59');
 
+// v5 shared firmware validators (pin conflict, storage filename guard, 2FA recovery normalize)
+assert((e.kvm_ui_pin_bus_role(vbuf, writeStr('disp_sda', vbuf)) & 0xff) === 1, 'pin role disp_sda');
+assert((e.kvm_ui_pin_bus_role(vbuf, writeStr('rtc_sda', vbuf)) & 0xff) === 2, 'pin role rtc_sda');
+assert(e.kvm_ui_storage_image_name_ok(vbuf, writeStr('debian.iso', vbuf)) === 1, 'storage img ok');
+assert(e.kvm_ui_storage_image_name_ok(vbuf, writeStr('../bad.iso', vbuf)) === 0, 'storage img trav rejected');
+assert(e.kvm_ui_auth_rc_normalize(vbuf, writeStr('ab23-cd45', vbuf), vfields, 9) === 1, 'rc normalize ok');
+
+const gpiosPtr = e.blood_alloc(16, 4) >>> 0;
+const flagsPtr = e.blood_alloc(8, 1) >>> 0;
+memI32()[gpiosPtr >> 2] = 7;
+memI32()[(gpiosPtr >> 2) + 1] = 7;
+memU8()[flagsPtr] = 0;     // existing
+memU8()[flagsPtr + 1] = 1; // changing
+assert((e.kvm_ui_pin_conflict(gpiosPtr, 2, flagsPtr, 2, vfields, 2) & 0xff) === 2, 'pin clash detected');
+assert(memI32()[vfields >> 2] === 1 && memI32()[(vfields >> 2) + 1] === 0, 'pin clash indices');
+e.blood_free(gpiosPtr, 16);
+e.blood_free(flagsPtr, 8);
+
 e.blood_free(vbuf, 64);
 
 e.blood_free(scratch, 64);
 
-console.log(`PASS kvm_console.wasm (${bytes.byteLength} B raw, 1024 USB + /ws HID + /video H.264 + validators)`);
+console.log(`PASS kvm_console.wasm (${bytes.byteLength} B raw, 1024 USB + /ws HID + /video H.264 + v5 validators)`);

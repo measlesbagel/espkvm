@@ -268,6 +268,7 @@ CONFIG_ESP_HTTPS_SERVER_CERT_SELECT_HOOK=y
 CONFIG_LCD_DSI_ISR_CACHE_SAFE=y
 CONFIG_CAM_CTLR_MIPI_CSI_ISR_CACHE_SAFE=y
 
-# Blood FFI callbacks run from esp_timer (mouse jiggler) and esp-mqtt.
+# Blood FFI callbacks run from app_main (auth PBKDF2), esp_timer (mouse jiggler) and esp-mqtt.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 CONFIG_ESP_TIMER_TASK_STACK_SIZE=8192
 CONFIG_MQTT_TASK_STACK_SIZE=8192

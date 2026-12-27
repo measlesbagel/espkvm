@@ -155,6 +155,15 @@
     padding: 7px 9px; border-radius: 7px; background: #10151f; border: 1px solid var(--border);
     font: 12px var(--mono);
   }
+  .modal-bg {
+    position: fixed; inset: 0; z-index: 50; background: rgba(5, 7, 10, 0.84);
+    display: flex; align-items: center; justify-content: center; padding: 16px;
+  }
+  .modal-bg[hidden] { display: none; }
+  .modal-card {
+    width: min(390px, 100%); background: var(--panel); border: 1px solid var(--border);
+    border-radius: 12px; overflow: hidden; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+  }
 </style>
 </head>
 <body>
@@ -169,9 +178,40 @@
   <span class="pill" id="vid-pill">Video: --</span>
   <span class="pill" id="sys-pill">Device: --</span>
   <span class="spacer"></span>
+  <span class="pill" id="auth-pill" hidden>User: --</span>
+  <button id="btn-auth-action" type="button" hidden>Sign Out</button>
   <span class="pill" id="parity-pill">Parity: pending</span>
   <a class="btn" href="/">Classic Console (/)</a>
 </header>
+
+<div class="modal-bg" id="auth-modal" hidden>
+  <div class="modal-card">
+    <div class="card-hd">
+      <span>ESP-KVM Sign In (Blood Console)</span>
+      <button id="btn-auth-close" type="button">Close</button>
+    </div>
+    <form class="card-bd" id="auth-form">
+      <div class="set-help">Authenticates directly via /api/v1/auth/login (pure-Blood PBKDF2-HMAC-SHA256 on device).</div>
+      <label class="set-row">
+        <span class="set-hd">Username</span>
+        <input id="auth-user" type="text" autocomplete="username" value="admin" required>
+      </label>
+      <label class="set-row">
+        <span class="set-hd">Password</span>
+        <input id="auth-pass" type="password" autocomplete="current-password" required>
+      </label>
+      <label class="set-row" id="auth-code-wrap" hidden>
+        <span class="set-hd">2FA TOTP / Recovery Code</span>
+        <input id="auth-code" type="text" autocomplete="one-time-code" placeholder="6-digit code or XXXX-XXXX">
+      </label>
+      <div class="note bad" id="auth-err" hidden></div>
+      <div class="row">
+        <button id="btn-auth-submit" type="submit" class="active" style="flex:1;justify-content:center;">Sign In</button>
+        <a id="btn-auth-oidc" class="btn" href="/api/v1/auth/oidc/login" hidden>Sign in with SSO</a>
+      </div>
+    </form>
+  </div>
+</div>
 
 <main>
   <section class="card">
@@ -298,6 +338,14 @@
     <!-- Tab 3: Schema-Driven Settings (Network, Video, USB, Display, VNC, OIDC/MCP, AWG) -->
     <div class="tab-pane" id="tab-settings">
       <div class="sub-hd">
+        <span>Device Profile</span>
+        <button id="btn-prof-refresh" type="button">Refresh</button>
+      </div>
+      <div class="row">
+        <select id="prof-select" style="flex:1;"></select>
+        <button id="btn-prof-select" type="button">Activate</button>
+      </div>
+      <div class="sub-hd">
         <span>Device Settings (Schema-Driven + Blood WASM)</span>
         <div class="row">
           <span class="pill" id="set-dirty-pill">0 unsaved</span>
@@ -307,6 +355,7 @@
       </div>
       <input id="set-search" type="text" placeholder="Filter settings (e.g. oidc, vnc, awg, disp, video, usb)...">
       <div class="sec-pills" id="set-sections"></div>
+      <div class="note" id="pin-conflict-note" hidden></div>
       <div class="note" id="set-note">Open tab to load /api/v1/settings/schema and current values.</div>
       <div class="set-list" id="set-list"></div>
     </div>
@@ -466,6 +515,146 @@ GUI r</textarea>
   let settingsValues = {};
   let settingsDirty = {};
   let activeSection = 'all';
+  let cachedPins = null;
+  let authSession = null;
+
+  function checkPinConflictWasm() {
+    const note = $('pin-conflict-note');
+    if (!wasm || !settingsSchema || !settingsSchema.settings || !wasm.kvm_ui_pin_conflict) {
+      note.hidden = true;
+      return;
+    }
+    const pinDefs = settingsSchema.settings.filter(s => s.pin || (s.key && (s.key.endsWith('_gpio') || s.key.endsWith('_pin') || s.key.endsWith('_sda') || s.key.endsWith('_scl'))));
+    if (!pinDefs.length) { note.hidden = true; return; }
+    const n = Math.min(pinDefs.length, 48);
+    const fixedSet = new Set();
+    if (cachedPins && Array.isArray(cachedPins.fixed)) {
+      for (const f of cachedPins.fixed) if (typeof f.gpio === 'number' && f.gpio >= 0) fixedSet.add(f.gpio);
+    }
+    const gPtr = wasm.blood_alloc(n * 4, 4) >>> 0;
+    const fPtr = wasm.blood_alloc(n, 1) >>> 0;
+    const oPtr = wasm.blood_alloc(8, 4) >>> 0;
+    const u8 = new Uint8Array(wasm.memory.buffer);
+    const i32 = new Int32Array(wasm.memory.buffer);
+    for (let i = 0; i < n; i++) {
+      const k = pinDefs[i].key;
+      const dirty = Object.prototype.hasOwnProperty.call(settingsDirty, k);
+      const val = Number(dirty ? settingsDirty[k] : settingsValues[k]);
+      const gpio = Number.isFinite(val) ? val : -1;
+      i32[(gPtr >> 2) + i] = gpio;
+      const kb = enc.encode(k);
+      const kl = Math.min(kb.length, 240);
+      u8.set(kb.subarray(0, kl), scratch + 64);
+      const role = wasm.kvm_ui_pin_bus_role(scratch + 64, kl) & 0x07;
+      let fl = (role << 2);
+      if (dirty) fl |= 1;
+      if (gpio >= 0 && fixedSet.has(gpio)) fl |= 2;
+      u8[fPtr + i] = fl;
+    }
+    const kind = wasm.kvm_ui_pin_conflict(gPtr, n, fPtr, n, oPtr, 2) & 0xff;
+    const mine = i32[oPtr >> 2];
+    const theirs = i32[(oPtr >> 2) + 1];
+    wasm.blood_free(gPtr, n * 4);
+    wasm.blood_free(fPtr, n);
+    wasm.blood_free(oPtr, 8);
+    if (kind === 1 && mine >= 0 && mine < n) {
+      note.hidden = false;
+      setNote(note, `Pin conflict (Blood WASM): ${pinDefs[mine].key} uses a fixed board peripheral GPIO.`, 'bad');
+    } else if (kind === 2 && mine >= 0 && mine < n && theirs >= 0 && theirs < n) {
+      note.hidden = false;
+      setNote(note, `Pin conflict (Blood WASM): ${pinDefs[mine].key} clashes with ${pinDefs[theirs].key}.`, 'bad');
+    } else {
+      note.hidden = true;
+    }
+  }
+
+  async function refreshProfiles() {
+    try {
+      const data = await fetchJson('/api/v1/profiles');
+      if (data._auth) return;
+      const sel = $('prof-select');
+      sel.textContent = '';
+      const list = Array.isArray(data.profiles) ? data.profiles : [];
+      for (const p of list) {
+        const opt = document.createElement('option');
+        opt.value = String(p.id);
+        opt.textContent = `${p.name || ('Profile ' + p.id)}${p.id === data.active ? ' (active)' : ''}`;
+        if (p.id === data.active) opt.selected = true;
+        sel.append(opt);
+      }
+    } catch (_) {}
+  }
+
+  async function refreshAuthSession() {
+    try {
+      const s = await fetchJson('/api/v1/auth/session');
+      authSession = s;
+      const pill = $('auth-pill');
+      const btn = $('btn-auth-action');
+      if (s.oidc) {
+        $('btn-auth-oidc').hidden = false;
+        $('btn-auth-oidc').textContent = `Sign in with ${s.oidc}`;
+      }
+      if (!s.required) {
+        pill.hidden = true;
+        btn.hidden = true;
+        $('auth-modal').hidden = true;
+        return;
+      }
+      if (s.authenticated) {
+        pill.hidden = false;
+        setPill(pill, `${s.user || 'admin'}${s.viewOnly ? ' (view)' : ''}`, 'ok');
+        btn.hidden = false;
+        btn.textContent = 'Sign Out';
+        $('auth-modal').hidden = true;
+      } else {
+        pill.hidden = false;
+        setPill(pill, 'Signed out', 'warn');
+        btn.hidden = false;
+        btn.textContent = 'Sign In';
+        if (s.twoFactor) $('auth-code-wrap').hidden = false;
+        $('auth-modal').hidden = false;
+      }
+    } catch (_) {}
+  }
+
+  async function submitLogin(ev) {
+    ev.preventDefault();
+    const errBox = $('auth-err');
+    errBox.hidden = true;
+    const payload = {
+      user: $('auth-user').value.trim(),
+      password: $('auth-pass').value,
+      code: $('auth-code').value.trim(),
+      now: Math.floor(Date.now() / 1000)
+    };
+    try {
+      const r = await fetch('/api/v1/auth/login', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', 'X-ESP-KVM': '1' },
+        body: JSON.stringify(payload)
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        if (data.needCode) $('auth-code-wrap').hidden = false;
+        errBox.hidden = false;
+        errBox.textContent = data.error || `HTTP ${r.status}`;
+        return;
+      }
+      $('auth-pass').value = '';
+      $('auth-code').value = '';
+      $('auth-modal').hidden = true;
+      await refreshAuthSession();
+      refreshTelemetry();
+      refreshUsb();
+      if (!ws || ws.readyState !== WebSocket.OPEN) connectWs();
+      if (!videoWs || videoWs.readyState !== WebSocket.OPEN) connectVideoWs();
+    } catch (e) {
+      errBox.hidden = false;
+      errBox.textContent = e.message;
+    }
+  }
 
   const memU8 = () => new Uint8Array(wasm.memory.buffer);
   const memI32 = () => new Int32Array(wasm.memory.buffer);
@@ -1172,6 +1361,7 @@ GUI r</textarea>
         row.classList.toggle('dirty', Object.prototype.hasOwnProperty.call(settingsDirty, s.key));
         updateDirtyBadge();
         applyValidation(v);
+        checkPinConflictWasm();
       };
 
       if (s.type === 'bool') {
@@ -1252,10 +1442,13 @@ GUI r</textarea>
   async function refreshSettings() {
     try {
       setNote($('set-note'), 'Loading /api/v1/settings/schema and current values...', '');
-      const [schema, vals] = await Promise.all([
+      const [schema, vals, pins] = await Promise.all([
         fetchJson('/api/v1/settings/schema'),
-        fetchJson('/api/v1/settings')
+        fetchJson('/api/v1/settings'),
+        fetchJson('/api/v1/pins').catch(() => null)
       ]);
+      cachedPins = pins;
+      refreshProfiles();
       if (schema._auth || vals._auth) {
         setNote($('set-note'), 'Sign in at / first to view or edit settings.', 'warn');
         return;
@@ -1283,6 +1476,7 @@ GUI r</textarea>
       for (const sec of (schema.sections || [])) mkSecBtn(sec.id, sec.title || sec.id);
 
       setNote($('set-note'), `Loaded ${(schema.settings || []).length} settings across ${(schema.sections || []).length} sections.`, 'ok');
+      checkPinConflictWasm();
       renderSettingsList();
     } catch (err) {
       setNote($('set-note'), 'Settings load failed: ' + err.message, 'bad');
@@ -1458,8 +1652,9 @@ GUI r</textarea>
       ]);
       if (vid._auth || sys._auth) {
         setPill(vidPill, 'Auth required', 'warn');
-        setPill(sysPill, 'Sign in via Classic Console (/)', 'warn');
-        showStageMsg('Authentication is enabled. Sign in on Classic Console (/), then return to /next.');
+        setPill(sysPill, 'Sign in required', 'warn');
+        showStageMsg('Authentication is enabled. Sign in using the overlay to unlock /next.');
+        refreshAuthSession();
         return;
       }
       if (vid.signal) setPill(vidPill, `${vid.width}x${vid.height}@${vid.inputHz}Hz | ${vid.fps} fps | ${vid.codec}`, 'ok');
@@ -1554,6 +1749,25 @@ GUI r</textarea>
   $('set-search').addEventListener('input', renderSettingsList);
   $('btn-set-reload').addEventListener('click', refreshSettings);
   $('btn-set-save').addEventListener('click', saveSettings);
+  $('btn-prof-refresh').addEventListener('click', refreshProfiles);
+  $('btn-prof-select').addEventListener('click', async () => {
+    const id = Number($('prof-select').value);
+    if (!Number.isFinite(id)) return;
+    await postJson('/api/v1/profiles/select', { id });
+    refreshProfiles();
+    refreshSettings();
+    refreshUsb();
+  });
+  $('auth-form').addEventListener('submit', submitLogin);
+  $('btn-auth-close').addEventListener('click', () => { $('auth-modal').hidden = true; });
+  $('btn-auth-action').addEventListener('click', async () => {
+    if (authSession && authSession.authenticated) {
+      await postJson('/api/v1/auth/logout');
+      refreshAuthSession();
+    } else {
+      $('auth-modal').hidden = false;
+    }
+  });
   $('btn-ota-upload').addEventListener('click', uploadOtaFirmware);
 
   $('cron-input').addEventListener('input', validateCron);
@@ -1587,6 +1801,7 @@ GUI r</textarea>
   });
 
   loadWasm();
+  refreshAuthSession();
   refreshUsb();
   refreshTelemetry();
   setInterval(refreshTelemetry, 3000);

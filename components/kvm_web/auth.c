@@ -18,7 +18,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs.h"
-#include "psa/crypto.h"
+#include "kvm_blood.h"
 
 #include "cJSON.h"
 #include "esp_heap_caps.h"
@@ -341,71 +341,17 @@ void web_auth_sweep(httpd_handle_t h)
 }
 
 /*
- * PBKDF2-HMAC-SHA256, RFC 8018 section 5.2, written here because mbedTLS 4
- * offers no way to reach one: its own PBKDF2 sits behind a private header, the
- * PSA key derivation for it is not compiled into this build, and the public MD
- * API no longer exposes HMAC. What is left is the hash, so HMAC is assembled
- * on top of it with the padded key blocks computed once.
- *
- * The result is checked against a published vector at start-up; see
- * self_test(). A key derivation that is subtly wrong still returns bytes, and
- * "wrong" here would mean every password is accepted.
+ * PBKDF2-HMAC-SHA256, SHA-256, constant-time compare, cookie parsing, origin
+ * checks, recovery code normalization, lockout backoff and view-only policy
+ * are implemented in pure Blood (blood/kvm_core/auth_crypto.blood).
  */
-#define SHA256_BLOCK 64
-
-typedef struct {
-    uint8_t ipad[SHA256_BLOCK];
-    uint8_t opad[SHA256_BLOCK];
-} hmac_key_t;
-
 static esp_err_t sha256(const uint8_t *a, size_t a_len, const uint8_t *b, size_t b_len,
                         uint8_t out[HASH_LEN])
 {
-    psa_hash_operation_t op = PSA_HASH_OPERATION_INIT;
-    size_t len = 0;
-    psa_status_t ps = psa_hash_setup(&op, PSA_ALG_SHA_256);
-    if (ps == PSA_SUCCESS && a_len) {
-        ps = psa_hash_update(&op, a, a_len);
-    }
-    if (ps == PSA_SUCCESS && b_len) {
-        ps = psa_hash_update(&op, b, b_len);
-    }
-    if (ps == PSA_SUCCESS) {
-        ps = psa_hash_finish(&op, out, HASH_LEN, &len);
-    }
-    if (ps != PSA_SUCCESS) {
-        psa_hash_abort(&op);
-        return ESP_FAIL;
-    }
-    return ESP_OK;
-}
-
-/** Pre-compute the two padded key blocks HMAC uses for every message. */
-static esp_err_t hmac_key_init(hmac_key_t *k, const uint8_t *key, size_t key_len)
-{
-    uint8_t block[SHA256_BLOCK] = {0};
-    if (key_len > SHA256_BLOCK) {
-        if (sha256(key, key_len, NULL, 0, block) != ESP_OK) {
-            return ESP_FAIL;
-        }
-    } else {
-        memcpy(block, key, key_len);
-    }
-    for (size_t i = 0; i < SHA256_BLOCK; i++) {
-        k->ipad[i] = (uint8_t)(block[i] ^ 0x36);
-        k->opad[i] = (uint8_t)(block[i] ^ 0x5c);
-    }
-    return ESP_OK;
-}
-
-static esp_err_t hmac(const hmac_key_t *k, const uint8_t *msg, size_t msg_len,
-                      uint8_t out[HASH_LEN])
-{
-    uint8_t inner[HASH_LEN];
-    if (sha256(k->ipad, SHA256_BLOCK, msg, msg_len, inner) != ESP_OK) {
-        return ESP_FAIL;
-    }
-    return sha256(k->opad, SHA256_BLOCK, inner, HASH_LEN, out);
+    (void)b;
+    (void)b_len;
+    static const uint8_t empty = 0;
+    return kvm_blood_oidc_sha256(a ? a : &empty, a_len, out, HASH_LEN) ? ESP_OK : ESP_FAIL;
 }
 
 esp_err_t kvm_auth_pbkdf2(const char *password, const uint8_t *salt, size_t salt_len,
@@ -414,71 +360,19 @@ esp_err_t kvm_auth_pbkdf2(const char *password, const uint8_t *salt, size_t salt
     if (!password || !salt || !out || out_len == 0 || iterations == 0) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (psa_crypto_init() != PSA_SUCCESS) {
-        return ESP_FAIL;
+    if (salt_len > 64) {
+        return ESP_ERR_INVALID_SIZE;
     }
-
-    hmac_key_t key;
-    if (hmac_key_init(&key, (const uint8_t *)password, strlen(password)) != ESP_OK) {
-        return ESP_FAIL;
-    }
-
-    esp_err_t result = ESP_OK;
-    size_t done = 0;
-    uint32_t block = 1;
-    while (done < out_len && result == ESP_OK) {
-        uint8_t seed[SHA256_BLOCK + 4];
-        if (salt_len > sizeof(seed) - 4) {
-            result = ESP_ERR_INVALID_SIZE;
-            break;
-        }
-        memcpy(seed, salt, salt_len);
-        seed[salt_len + 0] = (uint8_t)(block >> 24);
-        seed[salt_len + 1] = (uint8_t)(block >> 16);
-        seed[salt_len + 2] = (uint8_t)(block >> 8);
-        seed[salt_len + 3] = (uint8_t)block;
-
-        uint8_t u[HASH_LEN];
-        uint8_t acc[HASH_LEN];
-        /* U1 = HMAC(password, salt || INT_32_BE(block)) */
-        if (hmac(&key, seed, salt_len + 4, u) != ESP_OK) {
-            result = ESP_FAIL;
-            break;
-        }
-        memcpy(acc, u, HASH_LEN);
-
-        /* Ui = HMAC(password, Ui-1), accumulated by exclusive-or. */
-        for (uint32_t i = 1; i < iterations; i++) {
-            if (hmac(&key, u, HASH_LEN, u) != ESP_OK) {
-                result = ESP_FAIL;
-                break;
-            }
-            for (size_t b = 0; b < HASH_LEN; b++) {
-                acc[b] ^= u[b];
-            }
-        }
-        if (result != ESP_OK) {
-            break;
-        }
-
-        const size_t take = (out_len - done) < HASH_LEN ? (out_len - done) : HASH_LEN;
-        memcpy(out + done, acc, take);
-        done += take;
-        block++;
-    }
-
-    memset(&key, 0, sizeof(key));
-    return result;
+    return kvm_blood_auth_pbkdf2_sha256((const uint8_t *)password, strlen(password), salt, salt_len,
+                                        iterations, out, out_len)
+               ? ESP_OK
+               : ESP_FAIL;
 }
 
 /** Constant time, so a wrong password cannot be found one byte at a time. */
 static bool equal_ct(const uint8_t *a, const uint8_t *b, size_t len)
 {
-    uint8_t diff = 0;
-    for (size_t i = 0; i < len; i++) {
-        diff |= (uint8_t)(a[i] ^ b[i]);
-    }
-    return diff == 0;
+    return kvm_blood_auth_equal_ct(a, len, b, len);
 }
 
 esp_err_t kvm_auth_vnc_ticket_create(char *out, size_t out_len)
@@ -799,9 +693,7 @@ static bool session_create(bool must_change, bool view_only, const oidc_identity
 {
     uint8_t raw[TOKEN_BYTES];
     esp_fill_random(raw, sizeof(raw));
-    for (int i = 0; i < TOKEN_BYTES; i++) {
-        snprintf(&token[i * 2], 3, "%02x", raw[i]);
-    }
+    kvm_blood_auth_hex_encode(raw, sizeof(raw), (uint8_t *)token, TOKEN_CHARS + 1);
     uint8_t hash[32];
     if (sha256((const uint8_t *)token, TOKEN_CHARS, NULL, 0, hash) != ESP_OK) {
         return false;
@@ -900,22 +792,9 @@ bool auth_cookie(httpd_req_t *req, const char *name, char *out, size_t out_len)
     }
     bool found = false;
     if (httpd_req_get_hdr_value_str(req, "Cookie", header, len + 1) == ESP_OK) {
-        for (char *p = header; p && *p;) {
-            while (*p == ' ' || *p == ';') {
-                p++;
-            }
-            if (strncmp(p, name, key_len) == 0 && p[key_len] == '=') {
-                p += key_len + 1;
-                size_t n = strcspn(p, ";");
-                if (n < out_len) {
-                    memcpy(out, p, n);
-                    out[n] = '\0';
-                    found = true;
-                }
-                break;
-            }
-            p = strchr(p, ';');
-        }
+        found = kvm_blood_auth_cookie_extract((const uint8_t *)header, strlen(header),
+                                              (const uint8_t *)name, key_len, (uint8_t *)out,
+                                              out_len) >= 0;
     }
     free(header);
     return found;
@@ -965,9 +844,7 @@ esp_err_t kvm_auth_token_create(char *out, size_t out_len)
     }
     uint8_t raw[TOKEN_VIEW_BYTES];
     esp_fill_random(raw, sizeof(raw));
-    for (size_t i = 0; i < sizeof(raw); i++) {
-        snprintf(&out[i * 2], 3, "%02x", raw[i]);
-    }
+    kvm_blood_auth_hex_encode(raw, sizeof(raw), (uint8_t *)out, out_len);
 
     uint8_t digest[32];
     esp_err_t err = sha256((const uint8_t *)out, TOKEN_VIEW_BYTES * 2, NULL, 0, digest);
@@ -1069,9 +946,7 @@ esp_err_t kvm_auth_agent_token_create(uint8_t scopes, char *out, size_t out_len)
     }
     uint8_t raw[TOKEN_AGENT_BYTES];
     esp_fill_random(raw, sizeof(raw));
-    for (size_t i = 0; i < sizeof(raw); i++) {
-        snprintf(&out[i * 2], 3, "%02x", raw[i]);
-    }
+    kvm_blood_auth_hex_encode(raw, sizeof(raw), (uint8_t *)out, out_len);
     uint8_t blob[33];
     esp_err_t err = sha256((const uint8_t *)out, KVM_AUTH_AGENT_TOKEN_CHARS, NULL, 0, blob);
     if (err != ESP_OK) {
@@ -1174,12 +1049,8 @@ bool kvm_auth_origin_ok(httpd_req_t *req)
     if (httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) != ESP_OK) {
         return false;
     }
-    const char *slashes = strstr(origin, "://");
-    const char *o = slashes ? slashes + 3 : origin;
-    /* Host carries the port when it is not the default, and so does Origin, so
-       the two compare directly - including the captive portal, where both name
-       whatever host the phone was probing. */
-    return strcmp(o, host) == 0;
+    return kvm_blood_auth_origin_matches_host((const uint8_t *)origin, strlen(origin),
+                                              (const uint8_t *)host, strlen(host));
 }
 
 /*
@@ -1279,55 +1150,26 @@ static bool session_alive_locked(const uint8_t hash[32])
     return false;
 }
 
-/*
- * What a view-only sign-in may reach: reading, never acting. A list of what is
- * allowed rather than of what is not, so an endpoint added later stays closed
- * to it until someone decides otherwise. Left out on purpose: the target's
- * clipboard (ESP-KVM Tools), the crash dump and the device log, and the pin probe,
- * which drives pins although it is a GET.
- */
-static const char *const k_view_get[] = {
-    "/api/capabilities",          "/api/v1/auth/session",      "/api/v1/video/status",
-    "/api/v1/video/frame.jpg",    "/api/v1/system/info",       "/api/v1/system/memory",
-    "/api/v1/system/usbprobe",    "/api/v1/system/install",    "/api/v1/settings",
-    "/api/v1/settings/schema",    "/api/v1/profiles",          "/api/v1/record/status",
-    "/api/v1/captures",           "/api/v1/captures/file",     "/api/v1/captures/search",
-    "/api/v1/screen/text",        "/api/v1/audio",             "/api/v1/audio/clip.wav",
-    "/api/v1/cec",                "/api/v1/storage/images",    "/api/v1/storage/fetch",
-    "/api/v1/regions",            "/api/v1/runbooks/status",   "/api/v1/schedules/status",
-    "/api/v1/notify/status",      "/api/v1/serial",            "/api/v1/serial/log",
-    "/api/v1/netlog",             "/api/v1/netlog/log",        "/api/v1/tools",
-    "/api/v1/tools/info",         "/api/v1/tls",               "/api/v1/pins",
-    "/api/v1/wifi/scan",          "/api/v1/viewers",
-    /* The streams. Input over /ws and typing into /serial are dropped there. */
-    "/ws",                        "/video",                    "/audio",
-    "/serial",                    "/stream",
-};
-
 /* The path of @p uri, without the query, equals @p path. */
 static bool path_is(const char *uri, const char *path)
 {
-    const size_t n = strlen(path);
-    return strncmp(uri, path, n) == 0 && (uri[n] == '\0' || uri[n] == '?');
+    return kvm_blood_auth_path_eq((const uint8_t *)uri, strlen(uri), (const uint8_t *)path,
+                                  strlen(path));
 }
 
 static bool view_allowed(httpd_req_t *req)
 {
+    uint8_t m = 255;
     if (req->method == HTTP_GET) {
-        for (size_t i = 0; i < sizeof(k_view_get) / sizeof(k_view_get[0]); i++) {
-            if (path_is(req->uri, k_view_get[i])) {
-                return true;
-            }
-        }
+        m = 0;
+    } else if (req->method == HTTP_POST) {
+        m = 1;
+    } else if (req->method == HTTP_DELETE) {
+        m = 2;
+    } else {
         return false;
     }
-    /* Signing out, and the WebRTC session that carries the picture. */
-    if (req->method == HTTP_DELETE) {
-        return path_is(req->uri, "/api/v1/video/webrtc"); /* its own session only, checked there */
-    }
-    return req->method == HTTP_POST &&
-           (path_is(req->uri, "/api/v1/auth/logout") || path_is(req->uri, "/api/v1/video/webrtc") ||
-            path_is(req->uri, "/api/v1/video/webrtc/sound"));
+    return kvm_blood_auth_view_allowed(m, (const uint8_t *)req->uri, strlen(req->uri));
 }
 
 /* The request comes from a live view-only sign-in. */
@@ -1517,18 +1359,11 @@ static esp_err_t nvs_put(const char *key, const void *blob, size_t len, const ui
 /* XXXX-XXXX or XXXXXXXX, any case, into the eight characters that are hashed. */
 static bool rc_normalize(const char *in, char out[RC_CHARS + 1])
 {
-    size_t o = 0;
-    for (const char *c = in; *c; c++) {
-        if (*c == '-' || *c == ' ') {
-            continue;
-        }
-        if (o == RC_CHARS) {
-            return false;
-        }
-        out[o++] = (char)((*c >= 'a' && *c <= 'z') ? *c - 32 : *c);
+    if (!in) {
+        return false;
     }
-    out[o] = '\0';
-    return o == RC_CHARS;
+    return kvm_blood_auth_rc_normalize((const uint8_t *)in, strlen(in), (uint8_t *)out,
+                                       RC_CHARS + 1);
 }
 
 /* Is @p code a right TOTP code or an unused recovery code? Uses one up. */
@@ -1757,22 +1592,8 @@ static bool login_listed(const char *list, const char *login)
     if (!list || !login || !login[0]) {
         return false;
     }
-    const size_t n = strlen(login);
-    const char *p = list;
-    while (*p) {
-        while (*p == ',' || *p == ' ') {
-            p++;
-        }
-        const char *e = p;
-        while (*e && *e != ',' && *e != ' ') {
-            e++;
-        }
-        if ((size_t)(e - p) == n && strncasecmp(p, login, n) == 0) {
-            return true;
-        }
-        p = e;
-    }
-    return false;
+    return kvm_blood_auth_login_listed((const uint8_t *)list, strlen(list),
+                                       (const uint8_t *)login, strlen(login));
 }
 
 /*
@@ -1917,12 +1738,8 @@ static esp_err_t auth_session_get(httpd_req_t *req)
 static void note_failure(void)
 {
     lock();
-    const uint32_t n = ++s_failures;
-    if (n > 3) {
-        uint32_t ms = 500u << (n - 4 > 5 ? 5 : n - 4);
-        if (ms > 15000u) {
-            ms = 15000u;
-        }
+    const uint32_t ms = kvm_blood_auth_lockout_ms(++s_failures);
+    if (ms > 0) {
         s_locked_until_us = esp_timer_get_time() + (int64_t)ms * 1000;
     }
     unlock();

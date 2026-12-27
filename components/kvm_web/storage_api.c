@@ -91,6 +91,7 @@
 #include "kvm_proto.h"
 #include "usb_hid.h"
 #include "video_frame.h"
+#include "kvm_blood.h"
 
 static const char *TAG = "web";
 
@@ -107,33 +108,33 @@ static const char *TAG = "web";
  */
 static bool image_name_ok(const char *name)
 {
-    if (!name || !name[0] || strlen(name) > IMAGE_NAME_MAX) {
+    if (!name) {
         return false;
     }
-    for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
-        if (*p < 0x20) {
-            return false;
-        }
-    }
-    /* FAT refuses " * : < > ? | too, and a quote would break the JSON answer. */
-    return !strpbrk(name, "/\\\"*:<>?|") && !strstr(name, "..");
+    return kvm_blood_storage_image_name_ok((const uint8_t *)name, strlen(name));
 }
 
 /* Decode %XX escapes in place; a browser sends a space in a filename as %20.
  * '+' is left literal - in a path it is a real character, not a space. */
 static void url_decode(char *s)
 {
-    char *o = s;
-    for (char *p = s; *p; p++) {
-        if (p[0] == '%' && isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2])) {
-            char hex[3] = {p[1], p[2], 0};
-            *o++ = (char)strtol(hex, NULL, 16);
-            p += 2;
-        } else {
-            *o++ = *p;
-        }
+    if (!s) {
+        return;
     }
-    *o = '\0';
+    const size_t n = strlen(s);
+    char tmp[256];
+    if (n < sizeof(tmp)) {
+        kvm_blood_storage_url_decode((const uint8_t *)s, n, (uint8_t *)tmp, sizeof(tmp));
+        memcpy(s, tmp, strlen(tmp) + 1);
+    } else {
+        char *buf = malloc(n + 1);
+        if (!buf) {
+            return;
+        }
+        kvm_blood_storage_url_decode((const uint8_t *)s, n, (uint8_t *)buf, n + 1);
+        memcpy(s, buf, strlen(buf) + 1);
+        free(buf);
+    }
 }
 
 /* Pull ?name= from the query and decode it. False when absent or unsafe. */

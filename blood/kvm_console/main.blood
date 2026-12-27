@@ -5,7 +5,7 @@
 /// Every computation delegates directly to `kvm_shared` and `kvm_core` - zero JS duplication.
 namespace kvm_console;
 
-pub const ABI_VERSION: u32 = 4u32
+pub const ABI_VERSION: u32 = 5u32
 
 @export("kvm_ui_abi_version")
 @budget(max_heap_allocs: 0)
@@ -315,6 +315,35 @@ pub fn kvm_ui_awg_parse_range(s: [u8], mut out_lh: [u32]) -> bool {
 @budget(max_heap_allocs: 0)
 pub fn kvm_ui_totp_code(secret: [u8], unix_s: u64, digits: i32) -> u32 {
     kvm_core.totp_code(secret, unix_s / 30u64, digits)
+}
+
+@export("kvm_ui_pin_bus_role")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_pin_bus_role(key: [u8]) -> u8 {
+    kvm_core.pin_bus_role(key)
+}
+
+@export("kvm_ui_pin_conflict")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_pin_conflict(gpios: [i32], flags: [u8], mut out_idx: [i32]) -> u8 {
+    let r = kvm_core.find_pin_conflict(gpios, flags)
+    if out_idx.len >= 2u64 {
+        out_idx[0] = r.mine_idx
+        out_idx[1] = r.theirs_idx
+    }
+    r.kind.to_u8()
+}
+
+@export("kvm_ui_storage_image_name_ok")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_storage_image_name_ok(name: [u8]) -> bool {
+    kvm_core.storage_image_name_ok(name)
+}
+
+@export("kvm_ui_auth_rc_normalize")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_auth_rc_normalize(src: [u8], mut out: [u8]) -> bool {
+    kvm_core.auth_rc_normalize(src, mut out)
 }
 
 pub fn main() -> () {}

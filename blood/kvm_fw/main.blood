@@ -2257,4 +2257,90 @@ pub fn dav_http_verdict(status: i32) -> u8 {
     kvm_core.dav_http_verdict(status)
 }
 
+// --- Auth crypto (HMAC/HKDF/PBKDF2-SHA256), HTTP auth guards & storage -----
+
+@export("kvm_blood_auth_hmac_sha256")
+@budget(max_heap_allocs: 0)
+pub fn auth_hmac_sha256(key: [u8], msg: [u8], mut out: [u8]) -> bool {
+    kvm_core.auth_hmac_sha256(key, msg, mut out)
+}
+
+@export("kvm_blood_auth_hkdf_expand_sha256")
+@budget(max_heap_allocs: 0)
+pub fn auth_hkdf_expand_sha256(prk: [u8], info: [u8], mut out: [u8]) -> bool {
+    kvm_core.auth_hkdf_expand_sha256(prk, info, mut out)
+}
+
+@export("kvm_blood_auth_pbkdf2_sha256")
+@budget(max_heap_allocs: 0)
+pub fn auth_pbkdf2_sha256(password: [u8], salt: [u8], iterations: u32, mut out: [u8]) -> bool {
+    kvm_core.auth_pbkdf2_sha256(password, salt, iterations, mut out)
+}
+
+@export("kvm_blood_auth_equal_ct")
+@budget(max_heap_allocs: 0)
+pub fn auth_equal_ct(a: [u8], b: [u8]) -> bool {
+    kvm_core.auth_equal_ct(a, b)
+}
+
+@export("kvm_blood_auth_hex_encode")
+@budget(max_heap_allocs: 0)
+pub fn auth_hex_encode(src: [u8], mut out: [u8]) -> u32 {
+    kvm_core.auth_hex_encode(src, mut out)
+}
+
+@export("kvm_blood_auth_cookie_extract")
+@budget(max_heap_allocs: 0)
+pub fn auth_cookie_extract(header: [u8], name: [u8], mut out: [u8]) -> i32 {
+    kvm_core.auth_cookie_extract(header, name, mut out)
+}
+
+@export("kvm_blood_auth_origin_matches_host")
+@budget(max_heap_allocs: 0)
+pub fn auth_origin_matches_host(origin: [u8], host: [u8]) -> bool {
+    kvm_core.auth_origin_matches_host(origin, host)
+}
+
+@export("kvm_blood_auth_rc_normalize")
+@budget(max_heap_allocs: 0)
+pub fn auth_rc_normalize(src: [u8], mut out: [u8]) -> bool {
+    kvm_core.auth_rc_normalize(src, mut out)
+}
+
+@export("kvm_blood_auth_lockout_ms")
+@budget(max_heap_allocs: 0)
+pub fn auth_lockout_ms(failures: u32) -> u32 {
+    kvm_core.auth_lockout_ms(failures)
+}
+
+@export("kvm_blood_auth_login_listed")
+@budget(max_heap_allocs: 0)
+pub fn auth_login_listed(list: [u8], login: [u8]) -> bool {
+    kvm_core.auth_login_listed(list, login)
+}
+
+@export("kvm_blood_auth_path_eq")
+@budget(max_heap_allocs: 0)
+pub fn auth_path_eq(uri: [u8], path: [u8]) -> bool {
+    kvm_core.auth_path_eq(uri, path)
+}
+
+@export("kvm_blood_auth_view_allowed")
+@budget(max_heap_allocs: 0)
+pub fn auth_view_allowed(method: u8, uri: [u8]) -> bool {
+    kvm_core.auth_view_allowed(method, uri)
+}
+
+@export("kvm_blood_storage_image_name_ok")
+@budget(max_heap_allocs: 0)
+pub fn storage_image_name_ok(name: [u8]) -> bool {
+    kvm_core.storage_image_name_ok(name)
+}
+
+@export("kvm_blood_storage_url_decode")
+@budget(max_heap_allocs: 0)
+pub fn storage_url_decode(src: [u8], mut out: [u8]) -> u32 {
+    kvm_core.storage_url_decode(src, mut out)
+}
+
 pub fn main() {}
