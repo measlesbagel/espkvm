@@ -1,0 +1,290 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Pure-Blood helpers for kvm_web:
+//   - HTTP Content-Range parser, URL filename extractor, and credential-safe
+//     URL redactor for url_media.c
+//   - MCP JSON-RPC 2.0 protocol version negotiation, method classification,
+//     tool lookup, scope authorization, and ASCII case-insensitive substring
+//     search for mcp_rpc.c
+
+namespace kvm_core;
+
+// ---------------------------------------------------------------------------
+// HTTP URL virtual media helpers (url_media.c)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn web_ascii_eq(a: [u8], b: str) -> bool {
+    if a.len != b.len { return false }
+    let i: u64 = 0u64
+    while i < a.len {
+        if a[i] != b.byte(i) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn web_parse_nonneg_i64(s: [u8], start: u64) -> Option<i64> {
+    let i = start
+    while i < s.len && s[i] == 32u8 {
+        i = i + 1u64
+    }
+    if i >= s.len || s[i] < 48u8 || s[i] > 57u8 {
+        return Option.None
+    }
+    let val: u64 = 0u64
+    while i < s.len && s[i] >= 48u8 && s[i] <= 57u8 {
+        let d = (s[i] - 48u8).to_u64()
+        if val > 922337203685477580u64 {
+            return Option.None
+        }
+        let next = val * 10u64 + d
+        if next > 9223372036854775807u64 {
+            return Option.None
+        }
+        val = next
+        i = i + 1u64
+    }
+    Option.Some(val.to_i64())
+}
+
+// Parse an HTTP Content-Range header value such as "bytes 0-0/1048576" or
+// "bytes 0-511/*". Returns (range_first, range_total), with -1 for missing or
+// unknown ("*") fields.
+@budget(max_heap_allocs: 0)
+pub fn url_media_parse_content_range(header: [u8]) -> (i64, i64) {
+    let sp: u64 = header.len
+    let dash: u64 = header.len
+    let slash: u64 = header.len
+    let i: u64 = 0u64
+    while i < header.len {
+        let b = header[i]
+        if b == 32u8 && sp == header.len { sp = i }
+        if b == 45u8 && dash == header.len { dash = i }
+        if b == 47u8 && slash == header.len { slash = i }
+        i = i + 1u64
+    }
+    let first: i64 = if sp < header.len && dash < header.len && dash > sp {
+        match web_parse_nonneg_i64(header, sp + 1u64) {
+            Option.Some(v) => v,
+            Option.None => -1i64,
+        }
+    } else {
+        -1i64
+    }
+    let total: i64 = if slash + 1u64 < header.len && header[slash + 1u64] != 42u8 {
+        match web_parse_nonneg_i64(header, slash + 1u64) {
+            Option.Some(v) => v,
+            Option.None => -1i64,
+        }
+    } else {
+        -1i64
+    }
+    (first, total)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn find_scheme_sep(url: [u8], limit: u64) -> Option<u64> {
+    if limit < 3u64 { return Option.None }
+    let i: u64 = 0u64
+    while i + 2u64 < limit {
+        if url[i] == 58u8 && url[i + 1u64] == 47u8 && url[i + 2u64] == 47u8 {
+            return Option.Some(i)
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn find_first_query_or_frag(url: [u8], start: u64) -> u64 {
+    let i = start
+    while i < url.len {
+        if url[i] == 63u8 || url[i] == 35u8 { return i }
+        i = i + 1u64
+    }
+    url.len
+}
+
+@budget(max_heap_allocs: 0)
+priv fn find_first_authority_end(url: [u8], start: u64) -> u64 {
+    let i = start
+    while i < url.len {
+        let b = url[i]
+        if b == 47u8 || b == 63u8 || b == 35u8 { return i }
+        i = i + 1u64
+    }
+    url.len
+}
+
+// Extract the display filename at the end of a URL's path (or the host when
+// the path ends in '/'), stripping any scheme, credentials, query, and
+// fragment. Writes at most out.len bytes and returns the byte count written.
+@budget(max_heap_allocs: 0)
+pub fn url_media_name_from_url(url: [u8], mut out: [u8]) -> u32 {
+    if out.len == 0u64 { return 0u32 }
+    let p: u64 = match find_scheme_sep(url, url.len) {
+        Option.Some(idx) => idx + 3u64,
+        Option.None => 0u64,
+    }
+    let auth_end = find_first_authority_end(url, p)
+    let j = p
+    while j < auth_end {
+        if url[j] == 64u8 {
+            p = j + 1u64
+            break
+        }
+        j = j + 1u64
+    }
+    let end = find_first_query_or_frag(url, p)
+    let start = end
+    while start > p && url[start - 1u64] != 47u8 {
+        start = start - 1u64
+    }
+    if start == end {
+        start = p
+        end = find_first_authority_end(url, p)
+    }
+    let avail = end - start
+    let n = if avail < out.len { avail } else { out.len }
+    let k: u64 = 0u64
+    while k < n {
+        out[k] = url[start + k]
+        k = k + 1u64
+    }
+    n.to_u32()
+}
+
+// Format a URL safe for logs, Redfish, and the web console: strips query,
+// fragment, and any credentials (everything after "://" up to the last '@')
+// BEFORE truncating to out.len so a password can never leak into a short
+// buffer. Returns the number of bytes written.
+@budget(max_heap_allocs: 0)
+pub fn url_media_shown(url: [u8], mut out: [u8]) -> u32 {
+    if out.len == 0u64 { return 0u32 }
+    let end = find_first_query_or_frag(url, 0u64)
+    let scheme_opt = find_scheme_sep(url, end)
+    let last_at: u64 = end
+    let i: u64 = 0u64
+    while i < end {
+        if url[i] == 64u8 { last_at = i }
+        i = i + 1u64
+    }
+
+    let written: u64 = 0u64
+    match scheme_opt {
+        Option.Some(s_idx) => {
+            if last_at < end && last_at > s_idx {
+                let prefix_end = s_idx + 3u64
+                let p_n = if prefix_end < out.len { prefix_end } else { out.len }
+                let k: u64 = 0u64
+                while k < p_n {
+                    out[written] = url[k]
+                    written = written + 1u64
+                    k = k + 1u64
+                }
+                let rest_start = last_at + 1u64
+                let rest_len = end - rest_start
+                let rem = out.len - written
+                let r_n = if rest_len < rem { rest_len } else { rem }
+                let m: u64 = 0u64
+                while m < r_n {
+                    out[written] = url[rest_start + m]
+                    written = written + 1u64
+                    m = m + 1u64
+                }
+                return written.to_u32()
+            }
+        }
+        Option.None => {}
+    }
+
+    let n = if end < out.len { end } else { out.len }
+    let k: u64 = 0u64
+    while k < n {
+        out[k] = url[k]
+        k = k + 1u64
+    }
+    n.to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// MCP JSON-RPC 2.0 protocol helpers (mcp_rpc.c)
+// ---------------------------------------------------------------------------
+
+// Negotiate MCP protocolVersion against the supported list (newest first):
+//   0 = "2025-06-18" (default / newest)
+//   1 = "2025-03-26"
+//   2 = "2024-11-05"
+@budget(max_heap_allocs: 0)
+pub fn mcp_negotiate_version(want: [u8]) -> u32 {
+    if web_ascii_eq(want, "2025-06-18") { return 0u32 }
+    if web_ascii_eq(want, "2025-03-26") { return 1u32 }
+    if web_ascii_eq(want, "2024-11-05") { return 2u32 }
+    0u32
+}
+
+pub const MCP_METHOD_UNKNOWN: u8 = 0u8
+pub const MCP_METHOD_INITIALIZE: u8 = 1u8
+pub const MCP_METHOD_PING: u8 = 2u8
+pub const MCP_METHOD_TOOLS_LIST: u8 = 3u8
+pub const MCP_METHOD_TOOLS_CALL: u8 = 4u8
+
+@budget(max_heap_allocs: 0)
+pub fn mcp_dispatch_method(method: [u8]) -> u8 {
+    if web_ascii_eq(method, "initialize") { return MCP_METHOD_INITIALIZE }
+    if web_ascii_eq(method, "ping") { return MCP_METHOD_PING }
+    if web_ascii_eq(method, "tools/list") { return MCP_METHOD_TOOLS_LIST }
+    if web_ascii_eq(method, "tools/call") { return MCP_METHOD_TOOLS_CALL }
+    MCP_METHOD_UNKNOWN
+}
+
+// Map an MCP tool name to its index in mcp_tools[] (0..11), or -1 if unknown.
+@budget(max_heap_allocs: 0)
+pub fn mcp_find_tool(name: [u8]) -> i32 {
+    if web_ascii_eq(name, "read_screen") { return 0i32 }
+    if web_ascii_eq(name, "screenshot") { return 1i32 }
+    if web_ascii_eq(name, "wait_for_screen_text") { return 2i32 }
+    if web_ascii_eq(name, "device_status") { return 3i32 }
+    if web_ascii_eq(name, "list_virtual_media") { return 4i32 }
+    if web_ascii_eq(name, "select_virtual_media") { return 5i32 }
+    if web_ascii_eq(name, "press_key") { return 6i32 }
+    if web_ascii_eq(name, "type_text") { return 7i32 }
+    if web_ascii_eq(name, "click") { return 8i32 }
+    if web_ascii_eq(name, "move_pointer") { return 9i32 }
+    if web_ascii_eq(name, "select_profile") { return 10i32 }
+    if web_ascii_eq(name, "power") { return 11i32 }
+    -1i32
+}
+
+// Returns 0 if caller_scopes satisfies all bits required by tool_scope, or
+// the bitmask of missing scopes otherwise.
+@budget(max_heap_allocs: 0)
+pub fn mcp_missing_scope(tool_scope: u8, caller_scopes: u8) -> u8 {
+    tool_scope & (caller_scopes ^ 0xffu8)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn web_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+// ASCII case-insensitive substring search (mirrors mcp_contains_nocase).
+@budget(max_heap_allocs: 0)
+pub fn mcp_contains_nocase(text: [u8], want: [u8]) -> bool {
+    if want.len == 0u64 { return true }
+    if want.len > text.len { return false }
+    let limit = text.len - want.len
+    let pos: u64 = 0u64
+    while pos <= limit {
+        let i: u64 = 0u64
+        while i < want.len && web_ascii_lower(text[pos + i]) == web_ascii_lower(want[i]) {
+            i = i + 1u64
+        }
+        if i == want.len { return true }
+        pos = pos + 1u64
+    }
+    false
+}

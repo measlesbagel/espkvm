@@ -1577,4 +1577,58 @@ pub fn oidc_parse_scopes(scope: [u8], mut out_flags: [u8]) -> bool {
     }
 }
 
+// --- URL virtual media & MCP JSON-RPC 2.0 helpers --------------------------
+
+@export("kvm_blood_url_media_parse_content_range")
+@budget(max_heap_allocs: 0)
+pub fn url_media_parse_content_range(header: [u8], mut out_ft: [i64]) {
+    let (first, total) = kvm_core.url_media_parse_content_range(header)
+    if out_ft.len >= 2u64 {
+        out_ft[0] = first
+        out_ft[1] = total
+    }
+}
+
+@export("kvm_blood_url_media_name_from_url")
+@budget(max_heap_allocs: 0)
+pub fn url_media_name_from_url(url: [u8], mut out: [u8]) -> u32 {
+    kvm_core.url_media_name_from_url(url, mut out)
+}
+
+@export("kvm_blood_url_media_shown")
+@budget(max_heap_allocs: 0)
+pub fn url_media_shown(url: [u8], mut out: [u8]) -> u32 {
+    kvm_core.url_media_shown(url, mut out)
+}
+
+@export("kvm_blood_mcp_negotiate_version")
+@budget(max_heap_allocs: 0)
+pub fn mcp_negotiate_version(want: [u8]) -> u32 {
+    kvm_core.mcp_negotiate_version(want)
+}
+
+@export("kvm_blood_mcp_dispatch_method")
+@budget(max_heap_allocs: 0)
+pub fn mcp_dispatch_method(method: [u8]) -> u8 {
+    kvm_core.mcp_dispatch_method(method)
+}
+
+@export("kvm_blood_mcp_find_tool")
+@budget(max_heap_allocs: 0)
+pub fn mcp_find_tool(name: [u8]) -> i32 {
+    kvm_core.mcp_find_tool(name)
+}
+
+@export("kvm_blood_mcp_missing_scope")
+@budget(max_heap_allocs: 0)
+pub fn mcp_missing_scope(tool_scope: u8, caller_scopes: u8) -> u8 {
+    kvm_core.mcp_missing_scope(tool_scope, caller_scopes)
+}
+
+@export("kvm_blood_mcp_contains_nocase")
+@budget(max_heap_allocs: 0)
+pub fn mcp_contains_nocase(text: [u8], want: [u8]) -> bool {
+    kvm_core.mcp_contains_nocase(text, want)
+}
+
 pub fn main() {}

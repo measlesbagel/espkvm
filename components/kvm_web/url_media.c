@@ -40,6 +40,7 @@
 #include "freertos/task.h"
 
 #include "kvm_media.h"
+#include "kvm_blood.h"
 #include "lwip/sockets.h"
 #include "web_priv.h"
 
@@ -112,12 +113,11 @@ static esp_err_t on_http_event(esp_http_client_event_t *e)
     conn_t *c = e->user_data;
     if (e->event_id == HTTP_EVENT_ON_HEADER && strcasecmp(e->header_key, "Content-Range") == 0) {
         /* "bytes 0-0/1234"; a total of "*" means the server does not know it. */
-        const char *v = e->header_value;
-        const char *dash = strchr(v, '-');
-        const char *slash = strchr(v, '/');
-        const char *sp = strchr(v, ' ');
-        c->range_first = sp && dash ? strtoll(sp + 1, NULL, 10) : -1;
-        c->range_total = slash && slash[1] != '*' ? strtoll(slash + 1, NULL, 10) : -1;
+        const char *v = e->header_value ? e->header_value : "";
+        int64_t ft[2] = {-1, -1};
+        kvm_blood_url_media_parse_content_range((const uint8_t *)v, strlen(v), ft, 2);
+        c->range_first = ft[0];
+        c->range_total = ft[1];
     }
     return ESP_OK;
 }
@@ -312,24 +312,12 @@ static const kvm_media_ops_t s_ops = {
 /* The file name at the end of the URL's path, for the log and the console. */
 static void name_from_url(const char *url, char *out, size_t cap)
 {
-    const char *p = strstr(url, "://");
-    p = p ? p + 3 : url;
-    /* Never a user name or password: this name is logged and shown. */
-    const char *at = strchr(p, '@');
-    if (at && at < p + strcspn(p, "/?#")) {
-        p = at + 1;
+    if (!cap) {
+        return;
     }
-    const char *end = p + strcspn(p, "?#");
-    const char *start = end;
-    while (start > p && start[-1] != '/') {
-        start--;
-    }
-    if (start == end) {
-        start = p; /* no file name: the host */
-        end = p + strcspn(p, "/?#");
-    }
-    const size_t n = (size_t)(end - start) < cap - 1 ? (size_t)(end - start) : cap - 1;
-    memcpy(out, start, n);
+    const char *u = url ? url : "";
+    const uint32_t n = kvm_blood_url_media_name_from_url(
+        (const uint8_t *)u, strlen(u), (uint8_t *)out, cap - 1);
     out[n] = '\0';
 }
 
@@ -625,17 +613,11 @@ void kvm_url_media_status(kvm_url_media_status_t *out)
 
 void kvm_url_media_shown(const char *url, char *out, size_t cap)
 {
-    /* Cut down only after the password is out, so a short @p out never
-     * keeps the start of one. */
-    char full[URL_MAX + 1];
-    snprintf(full, sizeof(full), "%s", url ? url : "");
-    full[strcspn(full, "?#")] = '\0';
-    /* A password may hold a '/' too, so everything up to the last '@' goes:
-     * a path with an '@' in it shows shorter, never a password. */
-    char *at = strrchr(full, '@');
-    char *scheme = strstr(full, "://");
-    if (at && scheme && at > scheme) {
-        memmove(scheme + 3, at + 1, strlen(at + 1) + 1);
+    if (!cap) {
+        return;
     }
-    snprintf(out, cap, "%s", full);
+    const char *u = url ? url : "";
+    const uint32_t n = kvm_blood_url_media_shown(
+        (const uint8_t *)u, strlen(u), (uint8_t *)out, cap - 1);
+    out[n] = '\0';
 }

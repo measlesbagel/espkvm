@@ -7,10 +7,11 @@
  */
 #include "mcp_rpc.h"
 
-#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "kvm_blood.h"
 
 /* Scope bits, as kvm_auth.h has them; repeated so this file needs no ESP-IDF. */
 #define SCOPE_INPUT 0x01
@@ -156,14 +157,11 @@ static char *result_reply(const cJSON *id, cJSON *result)
 static cJSON *initialize_result(const cJSON *params, const char *version)
 {
     const cJSON *want = params ? cJSON_GetObjectItemCaseSensitive(params, "protocolVersion") : NULL;
-    const char *use = k_versions[0];
-    if (cJSON_IsString(want)) {
-        for (size_t i = 0; i < sizeof(k_versions) / sizeof(k_versions[0]); i++) {
-            if (strcmp(want->valuestring, k_versions[i]) == 0) {
-                use = k_versions[i];
-            }
-        }
-    }
+    const uint32_t idx = cJSON_IsString(want)
+                             ? kvm_blood_mcp_negotiate_version(
+                                   (const uint8_t *)want->valuestring, strlen(want->valuestring))
+                             : 0;
+    const char *use = k_versions[idx < (sizeof(k_versions) / sizeof(k_versions[0])) ? idx : 0];
     cJSON *r = cJSON_CreateObject();
     cJSON *caps = cJSON_CreateObject();
     cJSON *tools = cJSON_CreateObject();
@@ -244,26 +242,27 @@ void mcp_take(const char *body, uint8_t scopes, const char *version, mcp_step_t 
     }
     const cJSON *params = cJSON_GetObjectItemCaseSensitive(msg, "params");
     const char *m = method->valuestring;
-    if (strcmp(m, "initialize") == 0) {
+    const uint8_t mkind = kvm_blood_mcp_dispatch_method((const uint8_t *)m, strlen(m));
+    if (mkind == 1) {
         out->reply = result_reply(id, initialize_result(params, version));
-    } else if (strcmp(m, "ping") == 0) {
+    } else if (mkind == 2) {
         out->reply = result_reply(id, cJSON_CreateObject());
-    } else if (strcmp(m, "tools/list") == 0) {
+    } else if (mkind == 3) {
         out->reply = result_reply(id, tools_list(scopes));
-    } else if (strcmp(m, "tools/call") == 0) {
+    } else if (mkind == 4) {
         const cJSON *name = params ? cJSON_GetObjectItemCaseSensitive(params, "name") : NULL;
         const cJSON *args = params ? cJSON_GetObjectItemCaseSensitive(params, "arguments") : NULL;
-        const mcp_tool_t *tool = NULL;
-        for (int i = 0; cJSON_IsString(name) && i < mcp_tool_count; i++) {
-            if (strcmp(mcp_tools[i].name, name->valuestring) == 0) {
-                tool = &mcp_tools[i];
-            }
-        }
+        const int32_t tidx = cJSON_IsString(name)
+                                 ? kvm_blood_mcp_find_tool(
+                                       (const uint8_t *)name->valuestring, strlen(name->valuestring))
+                                 : -1;
+        const mcp_tool_t *tool = (tidx >= 0 && tidx < mcp_tool_count) ? &mcp_tools[tidx] : NULL;
+        const uint8_t missing = tool ? kvm_blood_mcp_missing_scope(tool->scope, scopes) : 0;
         if (!tool) {
             out->reply = error_reply(id, -32602, "unknown tool");
-        } else if ((tool->scope & scopes) != tool->scope) {
+        } else if (missing != 0) {
             /* The same answer as a tool that does not exist: it is not listed for this caller. */
-            out->missing_scope = tool->scope & (uint8_t)~scopes;
+            out->missing_scope = missing;
             out->reply = error_reply(id, -32602, "unknown tool");
         } else if (args && !cJSON_IsObject(args)) {
             out->reply = error_reply(id, -32602, "arguments must be an object");
@@ -338,18 +337,6 @@ bool mcp_contains_nocase(const char *text, const char *want)
     if (!text || !want) {
         return false;
     }
-    const size_t n = strlen(want);
-    if (n == 0) {
-        return true;
-    }
-    for (const char *p = text; *p; p++) {
-        size_t i = 0;
-        while (i < n && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)want[i])) {
-            i++;
-        }
-        if (i == n) {
-            return true;
-        }
-    }
-    return false;
+    return kvm_blood_mcp_contains_nocase(
+        (const uint8_t *)text, strlen(text), (const uint8_t *)want, strlen(want));
 }

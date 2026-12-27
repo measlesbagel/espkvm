@@ -1,0 +1,98 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+namespace kvm_core;
+
+priv fn slice_eq_str(buf: [u8], len: u32, want: str) -> bool {
+    if len.to_u64() != want.len { return false }
+    let i: u64 = 0u64
+    while i < want.len {
+        if buf[i] != want.byte(i) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+test "url_media Content-Range parsing handles known, wildcard, and malformed headers" {
+    let b0 = std.bytes.of_str("bytes 0-0/1048576")
+    let (f0, t0) = url_media_parse_content_range(b0.view_of())
+    assert f0 == 0i64 && t0 == 1048576i64
+
+    let b1 = std.bytes.of_str("bytes 262144-524287/*")
+    let (f1, t1) = url_media_parse_content_range(b1.view_of())
+    assert f1 == 262144i64 && t1 == -1i64
+
+    let b2 = std.bytes.of_str("bytes */1024")
+    let (f2, t2) = url_media_parse_content_range(b2.view_of())
+    assert f2 == -1i64 && t2 == 1024i64
+
+    let b3 = std.bytes.of_str("garbage")
+    let (f3, t3) = url_media_parse_content_range(b3.view_of())
+    assert f3 == -1i64 && t3 == -1i64
+}
+
+test "url_media name_from_url and shown strip credentials, queries, and fragments" {
+    let out: [u8; 64] = [0u8; 64]
+
+    let u0 = std.bytes.of_str("https://bob:secret@nas.lan/iso/debian.iso?tok=1#x")
+    let n0 = url_media_name_from_url(u0.view_of(), mut out[..])
+    assert slice_eq_str(out[..], n0, "debian.iso")
+
+    let u1 = std.bytes.of_str("https://nas.lan/")
+    let n1 = url_media_name_from_url(u1.view_of(), mut out[..])
+    assert slice_eq_str(out[..], n1, "nas.lan")
+
+    let u2 = std.bytes.of_str("https://bob:se/cr@et@nas.lan/a.iso?token=abc#x")
+    let s0 = url_media_shown(u2.view_of(), mut out[..])
+    assert slice_eq_str(out[..], s0, "https://nas.lan/a.iso")
+
+    let short_out: [u8; 16] = [0u8; 16]
+    let u3 = std.bytes.of_str("https://bob:very_long_secret_password_1234567890@nas.lan/a.iso")
+    let s1 = url_media_shown(u3.view_of(), mut short_out[..])
+    assert slice_eq_str(short_out[..], s1, "https://nas.lan/")
+}
+
+test "mcp_rpc version negotiation, dispatch, tool lookup, scopes, and nocase search" {
+    let v0 = std.bytes.of_str("2025-06-18")
+    let v1 = std.bytes.of_str("2025-03-26")
+    let v2 = std.bytes.of_str("2024-11-05")
+    let v3 = std.bytes.of_str("1999-01-01")
+    assert mcp_negotiate_version(v0.view_of()) == 0u32
+    assert mcp_negotiate_version(v1.view_of()) == 1u32
+    assert mcp_negotiate_version(v2.view_of()) == 2u32
+    assert mcp_negotiate_version(v3.view_of()) == 0u32
+
+    let m0 = std.bytes.of_str("initialize")
+    let m1 = std.bytes.of_str("ping")
+    let m2 = std.bytes.of_str("tools/list")
+    let m3 = std.bytes.of_str("tools/call")
+    let m4 = std.bytes.of_str("resources/list")
+    assert mcp_dispatch_method(m0.view_of()) == MCP_METHOD_INITIALIZE
+    assert mcp_dispatch_method(m1.view_of()) == MCP_METHOD_PING
+    assert mcp_dispatch_method(m2.view_of()) == MCP_METHOD_TOOLS_LIST
+    assert mcp_dispatch_method(m3.view_of()) == MCP_METHOD_TOOLS_CALL
+    assert mcp_dispatch_method(m4.view_of()) == MCP_METHOD_UNKNOWN
+
+    let t0 = std.bytes.of_str("read_screen")
+    let t1 = std.bytes.of_str("select_virtual_media")
+    let t2 = std.bytes.of_str("power")
+    let t3 = std.bytes.of_str("nope")
+    assert mcp_find_tool(t0.view_of()) == 0i32
+    assert mcp_find_tool(t1.view_of()) == 5i32
+    assert mcp_find_tool(t2.view_of()) == 11i32
+    assert mcp_find_tool(t3.view_of()) == -1i32
+
+    assert mcp_missing_scope(0u8, 0u8) == 0u8
+    assert mcp_missing_scope(1u8, 0u8) == 1u8
+    assert mcp_missing_scope(2u8, 1u8) == 2u8
+    assert mcp_missing_scope(2u8, 3u8) == 0u8
+
+    let h0 = std.bytes.of_str("Press F2 to enter SETUP")
+    let w0 = std.bytes.of_str("enter setup")
+    let h1 = std.bytes.of_str("Boot menu")
+    let w1 = std.bytes.of_str("setup")
+    let w2 = std.bytes.of_str("")
+    assert mcp_contains_nocase(h0.view_of(), w0.view_of())
+    assert !mcp_contains_nocase(h1.view_of(), w1.view_of())
+    assert mcp_contains_nocase(h1.view_of(), w2.view_of())
+}

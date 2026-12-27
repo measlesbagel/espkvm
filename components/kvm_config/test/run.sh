@@ -137,6 +137,18 @@ if [ -f "$cjson/cJSON.c" ] && [ -f "$cjson/cJSON.h" ]; then
        "$here/../../kvm_web/oidc_client.c" "$rt_c" "$cjson/cJSON.c" \
        "$out/blood/libkvm_blood.a" -lcrypto -lpthread -lm -o "$out/test_oidc"
     "$out/test_oidc"
+
+    cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_web" -I "$cjson" \
+       "$here/../../kvm_web/test/test_mcp_rpc.c" "$here/../../kvm_web/mcp_rpc.c" \
+       "$rt_c" "$cjson/cJSON.c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_mcp_rpc"
+    "$out/test_mcp_rpc"
+
+    cc -std=gnu11 -pthread -Wall -Wextra -O2 -I "$out/blood" \
+       -I "$here/../../kvm_web/test/url_stub" -I "$here/../../kvm_web" \
+       -I "$here/../../kvm_web/include" -I "$here/../../kvm_media/include" \
+       "$here/../../kvm_web/test/test_url_media.c" "$here/../../kvm_web/url_media.c" \
+       "$rt_c" "$out/blood/libkvm_blood.a" -lm -o "$out/test_url_media"
+    "$out/test_url_media"
 else
     echo "profiles: skipped, no cJSON at $cjson (build the firmware once, or set CJSON_DIR)"
 fi
