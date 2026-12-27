@@ -17,6 +17,10 @@
 
 #define TAG "thermal"
 
+_Static_assert(KVM_THERMAL_NORMAL == 0 && KVM_THERMAL_HOT == 1 && KVM_THERMAL_CRITICAL == 2 &&
+                   KVM_THERMAL_UNKNOWN == 3,
+               "kvm_thermal_state_t must match blood/kvm_core/thermal_policy.blood");
+
 #define SENSOR_RANGE_MIN 20
 #define SENSOR_RANGE_MAX 100
 #define SAMPLE_INTERVAL_MS 1000

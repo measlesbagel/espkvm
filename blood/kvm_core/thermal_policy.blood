@@ -6,10 +6,11 @@
 /// `725` = `72.5 C`) so hysteresis comparisons are exact integer arithmetic.
 namespace kvm_core;
 
-pub const THERMAL_UNKNOWN: i32 = 0i32
-pub const THERMAL_NORMAL: i32 = 1i32
-pub const THERMAL_HOT: i32 = 2i32
-pub const THERMAL_CRITICAL: i32 = 3i32
+// Must match `kvm_thermal_state_t` in `components/kvm_config/include/kvm_thermal.h`.
+pub const THERMAL_NORMAL: i32 = 0i32
+pub const THERMAL_HOT: i32 = 1i32
+pub const THERMAL_CRITICAL: i32 = 2i32
+pub const THERMAL_UNKNOWN: i32 = 3i32
 
 const THERMAL_HYSTERESIS_DC: i32 = 40i32 // 4.0 C
 
