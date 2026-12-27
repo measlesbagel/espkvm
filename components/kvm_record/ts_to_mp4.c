@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "kvm_blood.h"
+
 #define TS 188
 #define PID_VIDEO 0x0100
 #define PID_AUDIO 0x0101
@@ -81,25 +83,19 @@ static void reader_free(ts_reader_t *r)
 
 /* An audio packet. 1 = a sound frame is complete, 0 = not yet, -1 = out of memory.
  * Its PES packet has a length, so it is done without waiting for the next one. */
-static int audio_packet(ts_reader_t *r, const uint8_t *p, size_t at)
+static int audio_packet(ts_reader_t *r, const uint8_t *p, const uint64_t meta[6])
 {
-    if (p[1] & 0x40) {
-        const uint8_t *h = p + at;
+    size_t at = (size_t)meta[1];
+    if (meta[0]) {
         r->aopen = false;
-        if (TS - at < 14 || h[0] || h[1] || h[2] != 1 || !(h[7] & 0x80)) {
-            return 0;
-        }
-        const size_t pes_len = ((size_t)h[4] << 8) | h[5];
-        if (pes_len < 3u + h[8]) {
+        if (!meta[5]) {
             return 0;
         }
         r->acur.len = 0;
         r->acur.audio = true;
-        r->acur.pts = ((int64_t)(h[9] & 0x0e) << 29) | ((int64_t)h[10] << 22) |
-                      ((int64_t)(h[11] & 0xfe) << 14) | ((int64_t)h[12] << 7) | (h[13] >> 1);
-        r->awant = pes_len - 3 - h[8];
+        r->acur.pts = (int64_t)meta[2];
+        r->awant = (size_t)meta[4];
         r->aopen = true;
-        at += 9 + h[8];
     }
     if (!r->aopen || at >= TS) {
         return 0;
@@ -149,49 +145,39 @@ static int next_au(ts_reader_t *r)
             return 0;
         }
         const uint8_t *p = r->pkt;
-        const int pid = ((p[1] & 0x1f) << 8) | p[2];
-        if ((pid != PID_VIDEO && pid != PID_AUDIO) || !(p[3] & 0x10)) {
+        uint64_t meta[6] = {0};
+        const uint8_t kind = kvm_blood_mp4_parse_ts_packet(p, TS, meta, 6);
+        if (kind == 0) {
             continue;
         }
-        size_t at = 4;
-        if (p[3] & 0x20) {
-            at = 5 + p[4];
-            if (at >= TS) {
-                continue;
-            }
-        }
-        if (pid == PID_AUDIO) {
+        if (kind == 2) {
             /* ts_mux never puts sound inside a picture, so the picture before
              * it is whole: out it goes first, and the files keep their order. */
-            if ((p[1] & 0x40) && r->open) {
+            if (meta[0] && r->open) {
                 r->open = false;
                 hand_out(r, &r->cur);
                 r->replay = true;
                 return 1;
             }
-            const int a = audio_packet(r, p, at);
+            const int a = audio_packet(r, p, meta);
             if (a) {
                 return a;
             }
             continue;
         }
-        if (!(p[1] & 0x40)) {
+        const size_t at = (size_t)meta[1];
+        if (!meta[0]) {
             if (r->open && !au_append(&r->cur, p + at, TS - at)) {
                 return -1;
             }
             continue;
         }
         /* A PES packet starts: whatever was gathered before it is complete. */
-        const uint8_t *h = p + at;
-        if (TS - at < 14 || h[0] || h[1] || h[2] != 1) {
+        if (!meta[5]) {
             continue;
         }
-        int64_t pts = 0;
-        if (h[7] & 0x80) {
-            pts = ((int64_t)(h[9] & 0x0e) << 29) | ((int64_t)h[10] << 22) |
-                  ((int64_t)(h[11] & 0xfe) << 14) | ((int64_t)h[12] << 7) | (h[13] >> 1);
-        }
-        const size_t payload = at + 9 + h[8];
+        const int64_t pts = meta[3] ? (int64_t)meta[2] : 0;
+        const size_t payload = at;
         const bool had = r->open;
         if (had) {
             hand_out(r, &r->cur);
@@ -215,24 +201,11 @@ typedef void (*nal_fn)(void *user, const uint8_t *nal, size_t len);
 /* Call @p fn for each NAL unit in an Annex-B access unit. */
 static void each_nal(const uint8_t *b, size_t n, nal_fn fn, void *user)
 {
-    size_t i = 0, start = SIZE_MAX;
-    while (i + 3 <= n) {
-        if (b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1) {
-            if (start != SIZE_MAX) {
-                size_t end = i;
-                if (end > start && b[end - 1] == 0) {
-                    end--; /* the leading zero of a four-byte start code */
-                }
-                fn(user, b + start, end - start);
-            }
-            i += 3;
-            start = i;
-        } else {
-            i++;
-        }
-    }
-    if (start != SIZE_MAX && start < n) {
-        fn(user, b + start, n - start);
+    uint32_t from = 0;
+    uint32_t span[4] = {0, 0, 0, 0};
+    while (kvm_blood_mp4_next_nal(b, n, from, span, 4)) {
+        fn(user, b + span[0], span[1]);
+        from = span[2];
     }
 }
 
@@ -395,23 +368,16 @@ typedef struct {
 /* An ADTS frame's header: @p hlen its length, @p a what it holds. */
 static bool adts_parse(const uint8_t *p, size_t n, size_t *hlen, sound_t *a)
 {
-    static const uint32_t rates[13] = {96000, 88200, 64000, 48000, 44100, 32000, 24000,
-                                       22050, 16000, 12000, 11025, 8000, 7350};
-    if (n < 7 || p[0] != 0xff || (p[1] & 0xf6) != 0xf0) {
+    uint32_t meta[5] = {0};
+    if (!kvm_blood_mp4_parse_adts(p, n, meta, 5)) {
         return false;
     }
-    const uint8_t object = (uint8_t)((p[2] >> 6) + 1);
-    const uint8_t rate_index = (p[2] >> 2) & 0x0f;
-    const uint8_t channels = (uint8_t)(((p[2] & 1) << 2) | (p[3] >> 6));
-    *hlen = (p[1] & 1) ? 7 : 9; /* 9 with a CRC */
-    if (rate_index >= 13 || n <= *hlen) {
-        return false;
-    }
+    *hlen = meta[0];
     a->opus = false;
-    a->rate = rates[rate_index];
-    a->channels = channels;
-    a->asc[0] = (uint8_t)((object << 3) | (rate_index >> 1));
-    a->asc[1] = (uint8_t)(((rate_index & 1) << 7) | (channels << 3));
+    a->rate = meta[1];
+    a->channels = (uint8_t)meta[2];
+    a->asc[0] = (uint8_t)meta[3];
+    a->asc[1] = (uint8_t)meta[4];
     return true;
 }
 
@@ -419,29 +385,8 @@ static bool adts_parse(const uint8_t *p, size_t n, size_t *hlen, sound_t *a)
  * as 255s and the rest, then the trims and an extension when flagged). */
 static bool opus_parse(const uint8_t *p, size_t n, size_t *hlen, sound_t *a)
 {
-    if (n < 3 || p[0] != 0x7f || (p[1] & 0xe0) != 0xe0) {
-        return false;
-    }
-    size_t at = 2, size = 0;
-    for (;;) {
-        if (at >= n) {
-            return false;
-        }
-        const uint8_t v = p[at++];
-        size += v;
-        if (v != 255) {
-            break;
-        }
-    }
-    at += (p[1] & 0x10) ? 2 : 0; /* start trim */
-    at += (p[1] & 0x08) ? 2 : 0; /* end trim */
-    if (p[1] & 0x04) {           /* control extension */
-        if (at >= n) {
-            return false;
-        }
-        at += 1 + p[at];
-    }
-    if (size == 0 || at + size != n) {
+    const uint32_t at = kvm_blood_mp4_parse_opus_au(p, n);
+    if (!at) {
         return false;
     }
     *hlen = at;
@@ -572,18 +517,9 @@ static size_t chunks_box(buf_t *o, const samples_t *sm, bool interleaved)
 /* Starts the track @p delay_ms into the movie: an empty edit, then all of it. */
 static void delay_edit(buf_t *o, uint32_t delay_ms, uint32_t duration_ms)
 {
-    const size_t edts = box(o, "edts");
-    const size_t elst = box(o, "elst");
-    full(o, 0, 0);
-    u32(o, 2);
-    u32(o, delay_ms);
-    u32(o, 0xffffffffu); /* media time -1: nothing plays */
-    u32(o, 0x10000);
-    u32(o, duration_ms);
-    u32(o, 0);
-    u32(o, 0x10000);
-    box_end(o, elst);
-    box_end(o, edts);
+    uint8_t raw[48];
+    const uint32_t n = kvm_blood_mp4_write_delay_edit(delay_ms, duration_ms, raw, sizeof(raw));
+    put(o, raw, n);
 }
 
 static size_t audio_trak(buf_t *o, const samples_t *am, const sound_t *snd, uint32_t delay_ms)
@@ -660,36 +596,14 @@ static size_t audio_trak(buf_t *o, const samples_t *am, const sound_t *snd, uint
     u32(o, 0);
     u32(o, snd->rate << 16);
     if (snd->opus) {
-        b = box(o, "dOps"); /* not a full box: its own version byte */
-        u8(o, 0);
-        u8(o, snd->channels);
-        u16(o, OPUS_PRE_SKIP);
-        u32(o, snd->rate);
-        u16(o, 0); /* output gain */
-        u8(o, 0);  /* channel mapping family: mono or stereo */
-        box_end(o, b);
+        uint8_t dops[19];
+        const uint32_t n = kvm_blood_mp4_write_dops(snd->channels, OPUS_PRE_SKIP, snd->rate, dops,
+                                                    sizeof(dops));
+        put(o, dops, n);
     } else {
-        b = box(o, "esds");
-        full(o, 0, 0);
-        u8(o, 0x03); /* ES descriptor */
-        u8(o, 3 + 2 + 13 + 2 + 2 + 3);
-        u16(o, 2);   /* ES id */
-        u8(o, 0);
-        u8(o, 0x04); /* decoder config */
-        u8(o, 13 + 2 + 2);
-        u8(o, 0x40); /* MPEG-4 audio */
-        u8(o, 0x15); /* audio stream */
-        u8(o, 0);    /* buffer size, 24 bits */
-        u16(o, 0x1800);
-        u32(o, 0);   /* bitrates: not given */
-        u32(o, 0);
-        u8(o, 0x05); /* decoder specific: the AudioSpecificConfig */
-        u8(o, 2);
-        put(o, snd->asc, 2);
-        u8(o, 0x06); /* SL config */
-        u8(o, 1);
-        u8(o, 2);
-        box_end(o, b);
+        uint8_t esds[39];
+        const uint32_t n = kvm_blood_mp4_write_esds(snd->asc[0], snd->asc[1], esds, sizeof(esds));
+        put(o, esds, n);
     }
     box_end(o, entry);
     box_end(o, stsd);

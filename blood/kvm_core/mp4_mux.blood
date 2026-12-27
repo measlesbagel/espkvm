@@ -1,0 +1,257 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Pure-Blood MPEG-TS demuxer, Opus/ADTS audio frame parsers, H.264 Annex-B NAL
+// classifier, and ISO-BMFF box encoders (dOps, esds, edts/elst) for ts_to_mp4.c.
+// Zero heap allocations throughout.
+
+namespace kvm_core;
+
+const MP4_TS_LEN: u64 = 188u64
+const MP4_PID_VIDEO: u16 = 0x0100u16
+const MP4_PID_AUDIO: u16 = 0x0101u16
+
+const ADTS_RATES: [u32; 13] = [
+    96000u32, 88200u32, 64000u32, 48000u32, 44100u32, 32000u32, 24000u32,
+    22050u32, 16000u32, 12000u32, 11025u32, 8000u32, 7350u32,
+]
+
+@budget(max_heap_allocs: 0)
+priv fn mp4_wr16(mut b: [u8], off: u64, v: u16) {
+    b[off] = (v >> 8u16).to_u8()
+    b[off + 1u64] = (v & 0xFFu16).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mp4_wr32(mut b: [u8], off: u64, v: u32) {
+    b[off] = (v >> 24u32).to_u8()
+    b[off + 1u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    b[off + 2u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    b[off + 3u64] = (v & 0xFFu32).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mp4_parse_pts(h: [u8], off: u64) -> u64 {
+    (((h[off] & 0x0Eu8).to_u64()) << 29u64)
+        | ((h[off + 1u64].to_u64()) << 22u64)
+        | (((h[off + 2u64] & 0xFEu8).to_u64()) << 14u64)
+        | ((h[off + 3u64].to_u64()) << 7u64)
+        | ((h[off + 4u64] >> 1u8).to_u64())
+}
+
+// Parse one 188-byte MPEG-TS packet for PID_VIDEO / PID_AUDIO demuxing.
+// Returns:
+//   0 = ignore packet (not video/audio, no payload, or bad adaptation/PES header)
+//   1 = video packet
+//   2 = audio packet
+// Populates out_meta[0..6]:
+//   [0] = pusi (1 if payload_unit_start_indicator set, else 0)
+//   [1] = payload_off (byte offset inside pkt after TS + adaptation + PES header when pusi)
+//   [2] = pts (33-bit 90 kHz PTS when has_pts, else 0)
+//   [3] = has_pts (0 or 1)
+//   [4] = audio_want_len (for audio pusi: pes_len - 3 - header_data_len; else 0)
+//   [5] = pes_valid (1 if pusi had a valid PES header, 0 otherwise)
+@budget(max_heap_allocs: 0)
+pub fn mp4_parse_ts_packet(pkt: [u8], mut out_meta: [u64]) -> u8 {
+    if pkt.len < MP4_TS_LEN || out_meta.len < 6u64 || pkt[0] != 0x47u8 { return 0u8 }
+    let pid: u16 = (((pkt[1] & 0x1Fu8).to_u16()) << 8u16) | pkt[2].to_u16()
+    let kind: u8 = if pid == MP4_PID_VIDEO {
+        1u8
+    } else if pid == MP4_PID_AUDIO {
+        2u8
+    } else {
+        return 0u8
+    }
+    if (pkt[3] & 0x10u8) == 0u8 { return 0u8 }
+    let at: u64 = if (pkt[3] & 0x20u8) != 0u8 {
+        let next_at = 5u64 + pkt[4].to_u64()
+        if next_at >= MP4_TS_LEN { return 0u8 }
+        next_at
+    } else {
+        4u64
+    }
+    let pusi = (pkt[1] & 0x40u8) != 0u8
+    out_meta[0] = if pusi { 1u64 } else { 0u64 }
+    out_meta[1] = at
+    out_meta[2] = 0u64
+    out_meta[3] = 0u64
+    out_meta[4] = 0u64
+    out_meta[5] = 0u64
+
+    if pusi {
+        if MP4_TS_LEN - at < 14u64 || pkt[at] != 0u8 || pkt[at + 1u64] != 0u8 || pkt[at + 2u64] != 1u8 {
+            return kind
+        }
+        let h_data_len = pkt[at + 8u64].to_u64()
+        let has_pts = (pkt[at + 7u64] & 0x80u8) != 0u8
+        if kind == 2u8 {
+            if !has_pts { return kind }
+            let pes_len: u64 = (pkt[at + 4u64].to_u64() << 8u64) | pkt[at + 5u64].to_u64()
+            if pes_len < 3u64 + h_data_len { return kind }
+            out_meta[4] = pes_len - 3u64 - h_data_len
+        }
+        if has_pts {
+            out_meta[2] = mp4_parse_pts(pkt, at + 9u64)
+            out_meta[3] = 1u64
+        }
+        out_meta[1] = at + 9u64 + h_data_len
+        out_meta[5] = 1u64
+    }
+    kind
+}
+
+// Parse an MPEG-4 ADTS audio frame header.
+// Populates out_meta = [hlen, rate, channels, asc0, asc1].
+@budget(max_heap_allocs: 0)
+pub fn mp4_parse_adts(p: [u8], mut out_meta: [u32]) -> bool {
+    if out_meta.len < 5u64 || p.len < 7u64 || p[0] != 0xFFu8 || (p[1] & 0xF6u8) != 0xF0u8 {
+        return false
+    }
+    let object = (p[2] >> 6u8) + 1u8
+    let rate_idx = (p[2] >> 2u8) & 0x0Fu8
+    let channels = ((p[2] & 1u8) << 2u8) | (p[3] >> 6u8)
+    let hlen: u64 = if (p[1] & 1u8) != 0u8 { 7u64 } else { 9u64 }
+    if rate_idx >= 13u8 || p.len <= hlen { return false }
+    let asc0 = (object << 3u8) | (rate_idx >> 1u8)
+    let asc1 = ((rate_idx & 1u8) << 7u8) | (channels << 3u8)
+    out_meta[0] = hlen.to_u32()
+    out_meta[1] = ADTS_RATES[rate_idx.to_u64()]
+    out_meta[2] = channels.to_u32()
+    out_meta[3] = asc0.to_u32()
+    out_meta[4] = asc1.to_u32()
+    true
+}
+
+// Parse an MPEG-TS Opus AU control header (0x7F 0xE0 + 255-run size + optional trims/ext).
+// Returns header length (> 0) on valid Opus packet, or 0 if not valid.
+@budget(max_heap_allocs: 0)
+pub fn mp4_parse_opus_au(p: [u8]) -> u32 {
+    if p.len < 3u64 || p[0] != 0x7Fu8 || (p[1] & 0xE0u8) != 0xE0u8 { return 0u32 }
+    let at: u64 = 2u64
+    let sz: u64 = 0u64
+    while true {
+        if at >= p.len { return 0u32 }
+        let v = p[at]
+        at = at + 1u64
+        sz = sz + v.to_u64()
+        if v != 255u8 { break }
+    }
+    if (p[1] & 0x10u8) != 0u8 { at = at + 2u64 }
+    if (p[1] & 0x08u8) != 0u8 { at = at + 2u64 }
+    if (p[1] & 0x04u8) != 0u8 {
+        if at >= p.len { return 0u32 }
+        at = at + 1u64 + p[at].to_u64()
+    }
+    if sz == 0u64 || at + sz != p.len { return 0u32 }
+    at.to_u32()
+}
+
+// Scan the next H.264 Annex-B NAL unit starting at or after `from`.
+// Writes out_span = [nal_start, nal_len, next_from, nal_type].
+@budget(max_heap_allocs: 0)
+pub fn mp4_next_nal(b: [u8], from: u32, mut out_span: [u32]) -> bool {
+    if out_span.len < 4u64 { return false }
+    let i = from.to_u64()
+    let start: u64 = b.len
+    while i + 3u64 <= b.len {
+        if b[i] == 0u8 && b[i + 1u64] == 0u8 && b[i + 2u64] == 1u8 {
+            start = i + 3u64
+            break
+        }
+        i = i + 1u64
+    }
+    if start >= b.len { return false }
+    let j = start
+    let next_from = b.len
+    let end = b.len
+    while j + 3u64 <= b.len {
+        if b[j] == 0u8 && b[j + 1u64] == 0u8 && b[j + 2u64] == 1u8 {
+            next_from = j
+            end = if j > start && b[j - 1u64] == 0u8 { j - 1u64 } else { j }
+            break
+        }
+        j = j + 1u64
+    }
+    out_span[0] = start.to_u32()
+    out_span[1] = (end - start).to_u32()
+    out_span[2] = next_from.to_u32()
+    out_span[3] = if end > start { (b[start] & 0x1Fu8).to_u32() } else { 0u32 }
+    true
+}
+
+// Write the 19-byte ISO-BMFF `dOps` OpusSpecificBox into `out`.
+@budget(max_heap_allocs: 0)
+pub fn mp4_write_dops(channels: u8, pre_skip: u16, rate: u32, mut out: [u8]) -> u32 {
+    if out.len < 19u64 { return 0u32 }
+    mp4_wr32(mut out, 0u64, 19u32)
+    out[4] = 100u8 // 'd'
+    out[5] = 79u8  // 'O'
+    out[6] = 112u8 // 'p'
+    out[7] = 115u8 // 's'
+    out[8] = 0u8   // version
+    out[9] = channels
+    mp4_wr16(mut out, 10u64, pre_skip)
+    mp4_wr32(mut out, 12u64, rate)
+    mp4_wr16(mut out, 16u64, 0u16)
+    out[18] = 0u8
+    19u32
+}
+
+// Write the 39-byte ISO-BMFF `esds` AAC box (including 2-byte AudioSpecificConfig) into `out`.
+@budget(max_heap_allocs: 0)
+pub fn mp4_write_esds(asc0: u8, asc1: u8, mut out: [u8]) -> u32 {
+    if out.len < 39u64 { return 0u32 }
+    mp4_wr32(mut out, 0u64, 39u32)
+    out[4] = 101u8 // 'e'
+    out[5] = 115u8 // 's'
+    out[6] = 100u8 // 'd'
+    out[7] = 115u8 // 's'
+    mp4_wr32(mut out, 8u64, 0u32) // version + flags
+    out[12] = 0x03u8 // ES descriptor
+    out[13] = 25u8   // 3 + 2 + 13 + 2 + 2 + 3
+    mp4_wr16(mut out, 14u64, 2u16) // ES id
+    out[16] = 0u8
+    out[17] = 0x04u8 // DecoderConfigDescriptor
+    out[18] = 17u8   // 13 + 2 + 2
+    out[19] = 0x40u8 // MPEG-4 audio
+    out[20] = 0x15u8 // audio stream
+    out[21] = 0u8
+    mp4_wr16(mut out, 22u64, 0x1800u16)
+    mp4_wr32(mut out, 24u64, 0u32)
+    mp4_wr32(mut out, 28u64, 0u32)
+    out[32] = 0x05u8 // DecoderSpecificInfo
+    out[33] = 2u8
+    out[34] = asc0
+    out[35] = asc1
+    out[36] = 0x06u8 // SLConfigDescriptor
+    out[37] = 1u8
+    out[38] = 2u8
+    39u32
+}
+
+// Write the 48-byte ISO-BMFF `edts` + `elst` delay edit box into `out`.
+@budget(max_heap_allocs: 0)
+pub fn mp4_write_delay_edit(delay_ms: u32, duration_ms: u32, mut out: [u8]) -> u32 {
+    if out.len < 48u64 { return 0u32 }
+    // edts container (8 + 40 = 48)
+    mp4_wr32(mut out, 0u64, 48u32)
+    out[4] = 101u8 // 'e'
+    out[5] = 100u8 // 'd'
+    out[6] = 116u8 // 't'
+    out[7] = 115u8 // 's'
+    // elst full box (16 + 2 * 12 = 40)
+    mp4_wr32(mut out, 8u64, 40u32)
+    out[12] = 101u8 // 'e'
+    out[13] = 108u8 // 'l'
+    out[14] = 115u8 // 's'
+    out[15] = 116u8 // 't'
+    mp4_wr32(mut out, 16u64, 0u32) // version + flags
+    mp4_wr32(mut out, 20u64, 2u32) // entry_count
+    mp4_wr32(mut out, 24u64, delay_ms)
+    mp4_wr32(mut out, 28u64, 0xFFFFFFFFu32) // empty edit (-1)
+    mp4_wr32(mut out, 32u64, 0x00010000u32)
+    mp4_wr32(mut out, 36u64, duration_ms)
+    mp4_wr32(mut out, 40u64, 0u32)
+    mp4_wr32(mut out, 44u64, 0x00010000u32)
+    48u32
+}

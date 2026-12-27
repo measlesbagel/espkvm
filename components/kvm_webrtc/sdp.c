@@ -66,8 +66,8 @@ static int read_pt(const char *v, size_t len, size_t *used)
 {
     uint32_t u = 0;
     const int32_t pt = kvm_blood_webrtc_sdp_read_pt((const uint8_t *)v, len, &u, 1);
-    if (pt >= 0 && used) {
-        *used = u;
+    if (used) {
+        *used = pt >= 0 ? u : 0;
     }
     return pt;
 }

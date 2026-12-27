@@ -2163,4 +2163,48 @@ pub fn webrtc_sdp_h264_profile_rank(plid: [u8]) -> u8 {
     kvm_core.webrtc_sdp_h264_profile_rank(plid)
 }
 
+// --- ISO-BMFF MP4 remuxer & MPEG-TS demuxer helpers ------------------------
+
+@export("kvm_blood_mp4_parse_ts_packet")
+@budget(max_heap_allocs: 0)
+pub fn mp4_parse_ts_packet(pkt: [u8], mut out_meta: [u64]) -> u8 {
+    kvm_core.mp4_parse_ts_packet(pkt, mut out_meta)
+}
+
+@export("kvm_blood_mp4_parse_adts")
+@budget(max_heap_allocs: 0)
+pub fn mp4_parse_adts(p: [u8], mut out_meta: [u32]) -> bool {
+    kvm_core.mp4_parse_adts(p, mut out_meta)
+}
+
+@export("kvm_blood_mp4_parse_opus_au")
+@budget(max_heap_allocs: 0)
+pub fn mp4_parse_opus_au(p: [u8]) -> u32 {
+    kvm_core.mp4_parse_opus_au(p)
+}
+
+@export("kvm_blood_mp4_next_nal")
+@budget(max_heap_allocs: 0)
+pub fn mp4_next_nal(b: [u8], from: u32, mut out_span: [u32]) -> bool {
+    kvm_core.mp4_next_nal(b, from, mut out_span)
+}
+
+@export("kvm_blood_mp4_write_dops")
+@budget(max_heap_allocs: 0)
+pub fn mp4_write_dops(channels: u8, pre_skip: u16, rate: u32, mut out: [u8]) -> u32 {
+    kvm_core.mp4_write_dops(channels, pre_skip, rate, mut out)
+}
+
+@export("kvm_blood_mp4_write_esds")
+@budget(max_heap_allocs: 0)
+pub fn mp4_write_esds(asc0: u8, asc1: u8, mut out: [u8]) -> u32 {
+    kvm_core.mp4_write_esds(asc0, asc1, mut out)
+}
+
+@export("kvm_blood_mp4_write_delay_edit")
+@budget(max_heap_allocs: 0)
+pub fn mp4_write_delay_edit(delay_ms: u32, duration_ms: u32, mut out: [u8]) -> u32 {
+    kvm_core.mp4_write_delay_edit(delay_ms, duration_ms, mut out)
+}
+
 pub fn main() {}
