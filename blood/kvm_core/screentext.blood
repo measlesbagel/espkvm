@@ -219,3 +219,254 @@ pub fn screentext_has(cells: [u16], cols: u16, rows: u16, phrase: [u8]) -> bool 
     }
     false
 }
+
+pub const ST_MIN_COLS: u32 = 80u32
+pub const ST_MAX_COLS: u32 = 240u32
+pub const ST_MIN_ROWS: u32 = 20u32
+pub const ST_MAX_ROWS: u32 = 68u32
+pub const ST_MIN_INK_CELLS: u32 = 20u32
+pub const ST_PROBE_CELLS: u32 = 48u32
+pub const ST_PROBE_MIN_PCT: u32 = 50u32
+pub const ST_ACCEPT_MIN_PCT: u32 = 90u32
+
+@budget(max_heap_allocs: 0)
+priv fn st_read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn st_read_u16_le(buf: [u8], off: u64) -> u16 {
+    (buf[off].to_u32() | (buf[off + 1u64].to_u32() << 8u32)).to_u16()
+}
+
+/// Binary search over a sorted `screentext_glyph_t` table (8-byte LE records:
+/// `[hash: u32, cp: u16, pad: u16]`). Returns 0 when not found.
+@budget(max_heap_allocs: 0)
+pub fn screentext_glyph_lookup(font: [u8], hash: u32) -> u16 {
+    let lo: u64 = 0u64
+    let hi: u64 = font.len / 8u64
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let off = mid * 8u64
+        let h = st_read_u32_le(font, off)
+        if h == hash {
+            return st_read_u16_le(font, off + 4u64)
+        }
+        if h < hash {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    0u16
+}
+
+/// Return true if `(width, height)` fits at least one 8x16, 9x16, 8x19, or 9x19
+/// character grid with `cols in 80..=max_cols` and `rows in 20..=68`.
+@budget(max_heap_allocs: 0)
+pub fn screentext_mode_ok(width: u32, height: u32, max_cols: u16) -> bool {
+    let cell_w: u32 = if width == 720u32 { 9u32 } else { 8u32 }
+    if width == 0u32 || (width % cell_w) != 0u32 { return false }
+    let cols = width / cell_w
+    if cols < ST_MIN_COLS || cols > max_cols.to_u32() { return false }
+    let r16 = height / 16u32
+    if r16 >= ST_MIN_ROWS && r16 <= ST_MAX_ROWS { return true }
+    let r19 = height / 19u32
+    r19 >= ST_MIN_ROWS && r19 <= ST_MAX_ROWS
+}
+
+/// Classify one cell: returns `(codepoint_or_0, flags)` where bit 0 = had_ink, bit 1 = inverted.
+@budget(max_heap_allocs: 0)
+priv fn st_cell_char(
+    pixels: [u8],
+    stride: u32,
+    fmt: u8,
+    font: [u8],
+    px: u32,
+    py: u32,
+    cell_h: u8,
+) -> (u16, u8) {
+    let bits: [u8; 24] = [0u8; 24]
+    if !screentext_cell_bitmap(pixels, stride, fmt, px, py, cell_h, mut bits[..]) {
+        return (32u16, 0u8)
+    }
+    let ch = cell_h.to_u64()
+    let cp = screentext_glyph_lookup(font, screentext_fnv1a(bits[0u64..ch]))
+    if cp != 0u16 {
+        return (cp, 1u8)
+    }
+    for i in 0u64..ch {
+        bits[i] = bits[i] ^ 0xffu8
+    }
+    let cp_inv = screentext_glyph_lookup(font, screentext_fnv1a(bits[0u64..ch]))
+    if cp_inv != 0u16 {
+        return (cp_inv, 3u8)
+    }
+    (0u16, 1u8)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn st_probe_layout(
+    pixels: [u8],
+    stride: u32,
+    fmt: u8,
+    font: [u8],
+    cell_w: u32,
+    cell_h: u8,
+    cols: u32,
+    rows: u32,
+    y0: u32,
+) -> bool {
+    let total = cols * rows
+    let ink: u32 = 0u32
+    let hit: u32 = 0u32
+    let ch32 = cell_h.to_u32()
+    for i in 0u32..ST_PROBE_CELLS {
+        let cell = (i * 337u32) % total
+        let col = cell % cols
+        let row = cell / cols
+        let (cp, fl) = st_cell_char(pixels, stride, fmt, font, col * cell_w, y0 + row * ch32, cell_h)
+        if (fl & 1u8) != 0u8 {
+            ink += 1u32
+            if cp != 0u16 {
+                hit += 1u32
+            }
+        }
+    }
+    ink == 0u32 || (hit * 100u32) >= (ink * ST_PROBE_MIN_PCT)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn st_scan_layout(
+    pixels: [u8],
+    stride: u32,
+    fmt: u8,
+    font: [u8],
+    cell_w: u32,
+    cell_h: u8,
+    cols: u32,
+    rows: u32,
+    y0: u32,
+    mut cells: [u16],
+    mut marks: [u8],
+) -> u8 {
+    let total = (cols * rows).to_u64()
+    let mark_bytes = (total + 7u64) / 8u64
+    if total > cells.len || mark_bytes > marks.len {
+        return 0u8
+    }
+    for i in 0u64..mark_bytes {
+        marks[i] = 0u8
+    }
+    let ink: u32 = 0u32
+    let hit: u32 = 0u32
+    let inv: u32 = 0u32
+    let ch32 = cell_h.to_u32()
+    for r in 0u32..rows {
+        let py = y0 + r * ch32
+        let row_base = (r * cols).to_u64()
+        for c in 0u32..cols {
+            let (cp, fl) = st_cell_char(pixels, stride, fmt, font, c * cell_w, py, cell_h)
+            let idx = row_base + c.to_u64()
+            if (fl & 1u8) != 0u8 {
+                ink += 1u32
+                if cp != 0u16 {
+                    hit += 1u32
+                    if (fl & 2u8) != 0u8 {
+                        inv += 1u32
+                        marks[idx >> 3u64] |= (1u32 << (idx & 7u64).to_u32()).to_u8()
+                    }
+                }
+            }
+            cells[idx] = if cp != 0u16 { cp } else { ST_UNREADABLE }
+        }
+    }
+    screentext_finalize_marks(cells, mut marks, cols.to_u16(), rows.to_u16(), inv, hit)
+    if ink < ST_MIN_INK_CELLS {
+        return 0u8
+    }
+    let conf = (hit * 100u32) / ink
+    if conf < ST_ACCEPT_MIN_PCT {
+        return 0u8
+    }
+    conf.to_u8()
+}
+
+/// Full text-screen scanner: proposes 8x16/9x16 and 8x19/9x19 layouts (both
+/// top-aligned and centred origins), probes 48 cells, and commits the first
+/// layout reaching >= 90% glyph confidence with >= 20 inked cells.
+///
+/// `frame_params`: `[width, height, stride, fmt]` (stride 0 = tightly packed).
+/// `out_meta` (len >= 7): `[cols, rows, cell_w, cell_h, x0, y0, confidence]`.
+@budget(max_heap_allocs: 0)
+pub fn screentext_scan_frame(
+    pixels: [u8],
+    frame_params: [u32],
+    font16: [u8],
+    font19: [u8],
+    mut cells: [u16],
+    mut marks: [u8],
+    mut out_meta: [u16],
+) -> bool {
+    if frame_params.len < 4u64 || out_meta.len < 7u64 {
+        return false
+    }
+    let width = frame_params[0]
+    let height = frame_params[1]
+    let fmt = frame_params[3].to_u8()
+    let bpp: u32 = if fmt == ST_FMT_RGB888 { 3u32 } else { 2u32 }
+    let stride = if frame_params[2] != 0u32 { frame_params[2] } else { width * bpp }
+    if width == 0u32 || height == 0u32 || stride == 0u32 {
+        return false
+    }
+    if stride.to_u64() * height.to_u64() > pixels.len {
+        return false
+    }
+    let cell_w: u32 = if width == 720u32 { 9u32 } else { 8u32 }
+    if (width % cell_w) != 0u32 {
+        return false
+    }
+    let cols = width / cell_w
+    if cols < ST_MIN_COLS || cols > ST_MAX_COLS {
+        return false
+    }
+
+    let heights: [u8; 2] = [16u8, 19u8]
+    for hi in 0u64..2u64 {
+        let cell_h = heights[hi]
+        let font = if cell_h == 16u8 { font16 } else { font19 }
+        if font.len < 8u64 {
+            continue
+        }
+        let ch32 = cell_h.to_u32()
+        let rows = height / ch32
+        if rows < ST_MIN_ROWS || rows > ST_MAX_ROWS {
+            continue
+        }
+        let spare = height - rows * ch32
+        let origins: [u32; 2] = [0u32, spare / 2u32]
+        let n_orig: u64 = if origins[1] == 0u32 { 1u64 } else { 2u64 }
+        for oi in 0u64..n_orig {
+            let y0 = origins[oi]
+            if st_probe_layout(pixels, stride, fmt, font, cell_w, cell_h, cols, rows, y0) {
+                let conf = st_scan_layout(
+                    pixels, stride, fmt, font, cell_w, cell_h, cols, rows, y0, mut cells, mut marks,
+                )
+                if conf != 0u8 {
+                    out_meta[0] = cols.to_u16()
+                    out_meta[1] = rows.to_u16()
+                    out_meta[2] = cell_w.to_u16()
+                    out_meta[3] = cell_h.to_u16()
+                    out_meta[4] = 0u16
+                    out_meta[5] = y0.to_u16()
+                    out_meta[6] = conf.to_u16()
+                    return true
+                }
+            }
+        }
+    }
+    false
+}

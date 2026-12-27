@@ -707,37 +707,26 @@ pub fn rb_parse_u32_range(s: [u8], lo: u32, hi: u32, mut out_val: [u32]) -> bool
 
 // --- Screen text OCR (kvm_screentext) --------------------------------------
 
-@export("kvm_blood_screentext_fnv1a")
+@export("kvm_blood_screentext_mode_ok")
 @budget(max_heap_allocs: 0)
-pub fn screentext_fnv1a(data: [u8]) -> u32 {
-    kvm_core.screentext_fnv1a(data)
+pub fn screentext_mode_ok(width: u32, height: u32, max_cols: u16) -> bool {
+    kvm_core.screentext_mode_ok(width, height, max_cols)
 }
 
-@export("kvm_blood_screentext_cell_bitmap")
+@export("kvm_blood_screentext_scan_frame")
 @budget(max_heap_allocs: 0)
-pub fn screentext_cell_bitmap(
+pub fn screentext_scan_frame(
     pixels: [u8],
-    stride: u32,
-    fmt: u8,
-    px: u32,
-    py: u32,
-    cell_h: u8,
-    mut out: [u8],
-) -> bool {
-    kvm_core.screentext_cell_bitmap(pixels, stride, fmt, px, py, cell_h, mut out)
-}
-
-@export("kvm_blood_screentext_finalize_marks")
-@budget(max_heap_allocs: 0)
-pub fn screentext_finalize_marks(
-    cells: [u16],
+    frame_params: [u32],
+    font16: [u8],
+    font19: [u8],
+    mut cells: [u16],
     mut marks: [u8],
-    cols: u16,
-    rows: u16,
-    inverted_cells: u32,
-    hit: u32,
-) {
-    kvm_core.screentext_finalize_marks(cells, mut marks, cols, rows, inverted_cells, hit)
+    mut out_meta: [u16],
+) -> bool {
+    kvm_core.screentext_scan_frame(
+        pixels, frame_params, font16, font19, mut cells, mut marks, mut out_meta,
+    )
 }
 
 @export("kvm_blood_screentext_to_utf8")
