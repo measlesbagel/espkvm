@@ -1,0 +1,41 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+namespace kvm_core;
+
+test "net guard trial evaluation and watchdog backoff ladder" {
+    let t0: i64 = 100000000i64
+    let dl = t0 + NET_TRIAL_S * 1000000i64
+
+    // Before settle time with no console seen -> wait
+    assert(net_trial_eval(t0 + 5000000i64, t0, dl, 0i64, true) == NET_TRIAL_WAIT)
+    // After settle time with net_ok -> keep by net
+    assert(net_trial_eval(t0 + 16000000i64, t0, dl, 0i64, true) == NET_TRIAL_KEEP_NET)
+    // Console seen after 30 s confirm window -> keep by console
+    assert(net_trial_eval(t0 + 35000000i64, t0, dl, t0 + 31000000i64, false) == NET_TRIAL_KEEP_SEEN)
+    // Deadline passed with no network -> revert
+    assert(net_trial_eval(dl, t0, dl, 0i64, false) == NET_TRIAL_REVERT)
+
+    // Watchdog ladder: 30, 60, 120, 240, 360, 360...
+    assert(net_wd_wait_min(0u32) == 30u32)
+    assert(net_wd_wait_min(1u32) == 60u32)
+    assert(net_wd_wait_min(2u32) == 120u32)
+    assert(net_wd_wait_min(3u32) == 240u32)
+    assert(net_wd_wait_min(4u32) == 360u32)
+    assert(net_wd_wait_min(9u32) == 360u32)
+
+    let st: [i64; 4] = [0i64, t0, 0i64, 0i64]
+    // First outage tick records lost
+    assert(net_wd_step(t0 + 60000000i64, 0u32, mut st[..]) == NET_WD_ACT_LOST)
+    // Still under 30 min -> no restart
+    assert(net_wd_step(t0 + 60000000i64 + 29i64 * 60000000i64, 0u32, mut st[..]) == NET_WD_ACT_NONE)
+    // At 30 min while must_wait (OTA/trial) -> deferred
+    assert(net_wd_step(t0 + 60000000i64 + 30i64 * 60000000i64, NET_WD_FLAG_MUST_WAIT, mut st[..]) == NET_WD_ACT_NONE)
+    // At 30 min when clear -> restart and increment step to 1
+    assert(net_wd_step(t0 + 60000000i64 + 30i64 * 60000000i64, 0u32, mut st[..]) == NET_WD_ACT_RESTART)
+    assert(st[2] == 1i64 && st[3] == 30i64)
+    // Healthy for 30 min resets step back to 0
+    let t_rec = t0 + 4000000000i64
+    assert(net_wd_step(t_rec, NET_WD_FLAG_HEALTHY, mut st[..]) == NET_WD_ACT_NONE)
+    assert(st[2] == 0i64)
+}

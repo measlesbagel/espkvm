@@ -676,7 +676,8 @@ static void publish_discovery(void)
 /* "v.0.52.1" -> "0.52.1"; anything else as it is. */
 static const char *ha_version(const char *v)
 {
-    return strncmp(v, "v.", 2) == 0 ? v + 2 : v;
+    if (!v) return "";
+    return v + kvm_blood_mqtt_ha_version_offset((const uint8_t *)v, strlen(v));
 }
 
 /*
@@ -845,12 +846,8 @@ static void handle_command(esp_mqtt_event_handle_t e)
     }
     case 18: {
         static int32_t s_last_interval;
-        const bool on = payload_is(e, "ON");
-        const int32_t now = kvm_setting_int("jiggle_s");
-        if (!on && now > 0) {
-            s_last_interval = now;
-        }
-        const int32_t want = on ? (s_last_interval > 0 ? s_last_interval : 60) : 0;
+        const int32_t want = kvm_blood_mqtt_jiggler_toggle(
+            payload_is(e, "ON"), kvm_setting_int("jiggle_s"), &s_last_interval, 1);
         (void)kvm_setting_set_int("jiggle_s", want);
         publish_state();
         break;

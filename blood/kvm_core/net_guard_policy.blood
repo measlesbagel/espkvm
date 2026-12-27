@@ -1,0 +1,107 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood Ethernet network-trial and watchdog backoff state machines (zero heap).
+/// Backing `components/kvm_web/net_guard.c`.
+namespace kvm_core;
+
+pub const NET_TRIAL_S: i64 = 600i64
+const NET_CONFIRM_AFTER_S: i64 = 30i64
+const NET_SETTLE_S: i64 = 15i64
+const NET_HEALTHY_RESET_S: i64 = 1800i64
+
+// Network trial actions.
+pub const NET_TRIAL_WAIT: u32 = 0u32
+pub const NET_TRIAL_KEEP_SEEN: u32 = 1u32
+pub const NET_TRIAL_KEEP_NET: u32 = 2u32
+pub const NET_TRIAL_REVERT: u32 = 3u32
+
+// Watchdog actions (bitmask).
+pub const NET_WD_ACT_NONE: u32 = 0u32
+pub const NET_WD_ACT_BACK: u32 = 1u32
+pub const NET_WD_ACT_LOST: u32 = 2u32
+pub const NET_WD_ACT_RESTART: u32 = 4u32
+
+// Watchdog state layout (`st` len >= 4):
+// [0] bad_since_us, [1] good_since_us, [2] step, [3] last_wait_min (output)
+
+// Watchdog flags (avoids multiple boolean flags in public API):
+pub const NET_WD_FLAG_HEALTHY: u32 = 1u32
+pub const NET_WD_FLAG_MUST_WAIT: u32 = 2u32
+
+/// Wait minutes for watchdog step `step` (starts at normal index 3 -> 30, 60, 120, 240, 360 min).
+@budget(max_heap_allocs: 0)
+pub fn net_wd_wait_min(step: u32) -> u32 {
+    let idx = 3u32 + step
+    match idx {
+        0u32 => 2u32
+        1u32 => 5u32
+        2u32 => 15u32
+        3u32 => 30u32
+        4u32 => 60u32
+        5u32 => 120u32
+        6u32 => 240u32
+        _ => 360u32
+    }
+}
+
+/// Evaluate one network-trial tick.
+@budget(max_heap_allocs: 0)
+pub fn net_trial_eval(
+    now_us: i64,
+    effect_us: i64,
+    deadline_us: i64,
+    seen_us: i64,
+    net_ok: bool,
+) -> u32 {
+    if effect_us == 0i64 { return NET_TRIAL_WAIT }
+    let after = effect_us + NET_CONFIRM_AFTER_S * 1000000i64
+    if seen_us != 0i64 && seen_us >= after {
+        return NET_TRIAL_KEEP_SEEN
+    }
+    if now_us - effect_us >= NET_SETTLE_S * 1000000i64 && net_ok {
+        return NET_TRIAL_KEEP_NET
+    }
+    if deadline_us != 0i64 && now_us >= deadline_us {
+        return NET_TRIAL_REVERT
+    }
+    NET_TRIAL_WAIT
+}
+
+/// Evaluate one 60-second Ethernet watchdog tick.
+/// `flags`: bit 0 = `NET_WD_FLAG_HEALTHY`, bit 1 = `NET_WD_FLAG_MUST_WAIT`.
+@budget(max_heap_allocs: 0)
+pub fn net_wd_step(now_us: i64, flags: u32, mut st: [i64]) -> u32 {
+    if st.len < 4u64 { return NET_WD_ACT_NONE }
+    let healthy = (flags & NET_WD_FLAG_HEALTHY) != 0u32
+    let must_wait = (flags & NET_WD_FLAG_MUST_WAIT) != 0u32
+    if healthy {
+        let act = if st[0] != 0i64 {
+            st[1] = now_us
+            NET_WD_ACT_BACK
+        } else {
+            NET_WD_ACT_NONE
+        }
+        st[0] = 0i64
+        if st[2] > 0i64 && now_us - st[1] >= NET_HEALTHY_RESET_S * 1000000i64 {
+            st[2] = 0i64
+        }
+        return act
+    }
+
+    let act: u32 = NET_WD_ACT_NONE
+    if st[0] == 0i64 {
+        st[0] = now_us
+        act |= NET_WD_ACT_LOST
+    }
+    let step_u: u32 = if st[2] < 0i64 { 0u32 } else { st[2].to_u32() }
+    let wait_min = net_wd_wait_min(step_u)
+    let wait_us = wait_min.to_i64() * 60i64 * 1000000i64
+    if now_us - st[0] >= wait_us && !must_wait {
+        st[2] = st[2] + 1i64
+        st[3] = wait_min.to_i64()
+        st[0] = 0i64
+        act |= NET_WD_ACT_RESTART
+    }
+    act
+}

@@ -982,10 +982,42 @@ pub fn mqtt_parse_clamped_i32(data: [u8], min_v: i32, max_v: i32) -> i32 {
     kvm_core.mqtt_parse_clamped_i32(data, min_v, max_v)
 }
 
+@export("kvm_blood_mqtt_ha_version_offset")
+@budget(max_heap_allocs: 0)
+pub fn mqtt_ha_version_offset(v: [u8]) -> u32 {
+    kvm_core.mqtt_ha_version_offset(v)
+}
+
+@export("kvm_blood_mqtt_jiggler_toggle")
+@budget(max_heap_allocs: 0)
+pub fn mqtt_jiggler_toggle(on: bool, now_s: i32, mut last_s: [i32]) -> i32 {
+    kvm_core.mqtt_jiggler_toggle(on, now_s, mut last_s)
+}
+
 @export("kvm_blood_dav_enc_segment")
 @budget(max_heap_allocs: 0)
 pub fn dav_enc_segment(seg: [u8], mut out: [u8]) -> u32 {
     kvm_core.dav_enc_segment(seg, mut out)
+}
+
+// --- Ethernet network-trial & watchdog backoff state machines --------------
+
+@export("kvm_blood_net_trial_eval")
+@budget(max_heap_allocs: 0)
+pub fn net_trial_eval(
+    now_us: i64,
+    effect_us: i64,
+    deadline_us: i64,
+    seen_us: i64,
+    net_ok: bool,
+) -> u32 {
+    kvm_core.net_trial_eval(now_us, effect_us, deadline_us, seen_us, net_ok)
+}
+
+@export("kvm_blood_net_wd_step")
+@budget(max_heap_allocs: 0)
+pub fn net_wd_step(now_us: i64, flags: u32, mut st: [i64]) -> u32 {
+    kvm_core.net_wd_step(now_us, flags, mut st)
 }
 
 // --- Auth crypto (HMAC/HKDF/PBKDF2-SHA256), HTTP auth guards & storage -----

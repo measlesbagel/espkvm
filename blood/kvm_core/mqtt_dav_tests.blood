@@ -3,58 +3,51 @@
 
 namespace kvm_core;
 
-test "MQTT JSON escape, command router, HA status, and clamped integer parser" {
+test "MQTT JSON escape, command router, HA helpers, and URL percent-encoder" {
     let esc_in = std.bytes.of_str("C:\\foo \"bar\"\t\nbaz")
     let esc_out: [u8; 64] = [0u8; 64]
     let n = mqtt_json_escape(esc_in.view_of(), mut esc_out[..])
-    assert n == 20u32 && esc_out[2] == 92u8 && esc_out[3] == 92u8
+    assert(n == 20u32 && esc_out[2] == 92u8 && esc_out[3] == 92u8)
 
     let pfx = std.bytes.of_str("espkvm/a1b2c3/cmd/")
-    let t_pwr = std.bytes.of_str("espkvm/a1b2c3/cmd/power")
+    let t_wol = std.bytes.of_str("espkvm/a1b2c3/cmd/wol")
     let t_jig = std.bytes.of_str("espkvm/a1b2c3/cmd/jiggler_s")
     let t_unk = std.bytes.of_str("espkvm/a1b2c3/cmd/bogus")
     let t_oth = std.bytes.of_str("other/topic")
-    assert mqtt_parse_cmd(t_pwr.view_of(), pfx.view_of()) == MQTT_CMD_POWER
-    assert mqtt_parse_cmd(t_jig.view_of(), pfx.view_of()) == MQTT_CMD_JIGGLER_S
-    assert mqtt_parse_cmd(t_unk.view_of(), pfx.view_of()) == MQTT_CMD_UNKNOWN
-    assert mqtt_parse_cmd(t_oth.view_of(), pfx.view_of()) == MQTT_CMD_NOT_PREFIX
+    assert(mqtt_parse_cmd(t_wol.view_of(), pfx.view_of()) == MQTT_CMD_WOL)
+    assert(mqtt_parse_cmd(t_jig.view_of(), pfx.view_of()) == MQTT_CMD_JIGGLER_S)
+    assert(mqtt_parse_cmd(t_unk.view_of(), pfx.view_of()) == MQTT_CMD_UNKNOWN)
+    assert(mqtt_parse_cmd(t_oth.view_of(), pfx.view_of()) == MQTT_CMD_NOT_PREFIX)
 
     let on_lo = std.bytes.of_str("on")
     let on_hi = std.bytes.of_str("ON")
     let off = std.bytes.of_str("OFF")
-    assert mqtt_payload_eq_nocase(on_lo.view_of(), on_hi.view_of())
-    assert !mqtt_payload_eq_nocase(off.view_of(), on_hi.view_of())
+    assert(mqtt_payload_eq_nocase(on_lo.view_of(), on_hi.view_of()))
+    assert(!mqtt_payload_eq_nocase(off.view_of(), on_hi.view_of()))
 
     let disco = std.bytes.of_str("homeassistant")
     let ha_st = std.bytes.of_str("homeassistant/status")
-    assert mqtt_is_ha_status(ha_st.view_of(), disco.view_of())
-    assert !mqtt_is_ha_status(t_pwr.view_of(), disco.view_of())
+    assert(mqtt_is_ha_status(ha_st.view_of(), disco.view_of()))
+    assert(!mqtt_is_ha_status(t_wol.view_of(), disco.view_of()))
 
     let num0 = std.bytes.of_str("  0")
     let num1 = std.bytes.of_str("120")
     let num2 = std.bytes.of_str("999999")
-    assert mqtt_parse_clamped_i32(num0.view_of(), 1i32, 3600i32) == 1i32
-    assert mqtt_parse_clamped_i32(num1.view_of(), 1i32, 3600i32) == 120i32
-    assert mqtt_parse_clamped_i32(num2.view_of(), 1i32, 3600i32) == 3600i32
-}
+    assert(mqtt_parse_clamped_i32(num0.view_of(), 1i32, 3600i32) == 1i32)
+    assert(mqtt_parse_clamped_i32(num1.view_of(), 1i32, 3600i32) == 120i32)
+    assert(mqtt_parse_clamped_i32(num2.view_of(), 1i32, 3600i32) == 3600i32)
 
-test "WebDAV percent-encoder, device URL builder, and HTTP verdict classifier" {
+    assert(mqtt_ha_version_offset(std.bytes.of_str("v.0.99.4").view_of()) == 2u32)
+    assert(mqtt_ha_version_offset(std.bytes.of_str("0.99.4").view_of()) == 0u32)
+
+    let last: [i32; 1] = [0i32]
+    assert(mqtt_jiggler_toggle(true, 0i32, mut last[..]) == 60i32)
+    assert(mqtt_jiggler_toggle(false, 45i32, mut last[..]) == 0i32)
+    assert(last[0] == 45i32)
+    assert(mqtt_jiggler_toggle(true, 0i32, mut last[..]) == 45i32)
+
     let seg = std.bytes.of_str("clip 01#a.mp4")
     let out: [u8; 64] = [0u8; 64]
-    let n = dav_enc_segment(seg.view_of(), mut out[..])
-    assert n == 17u32 && out[4] == 37u8 && out[5] == 50u8 && out[6] == 48u8 // %20
-
-    let base = std.bytes.of_str("https://nas.lan/dav///")
-    let host = std.bytes.of_str("rack 1")
-    assert dav_build_device_url(base.view_of(), host.view_of(), mut out[..])
-    assert out[19] == 47u8 && out[24] == 37u8 // "/rack%201"
-
-    assert dav_http_verdict(201i32) == DAV_OK
-    assert dav_http_verdict(401i32) == DAV_AUTH
-    assert dav_http_verdict(404i32) == DAV_NO_FOLDER
-    assert dav_http_verdict(507i32) == DAV_NO_SPACE
-    assert dav_http_verdict(413i32) == DAV_TOO_BIG
-    assert dav_http_verdict(-1i32) == DAV_UNREACHABLE
-    assert dav_http_verdict(503i32) == DAV_RETRY_HTTP
-    assert dav_http_verdict(400i32) == DAV_OTHER_HTTP
+    let m = dav_enc_segment(seg.view_of(), mut out[..])
+    assert(m == 17u32 && out[4] == 37u8 && out[5] == 50u8 && out[6] == 48u8)
 }

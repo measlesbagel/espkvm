@@ -1,33 +1,19 @@
 // SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Pure-Blood Home Assistant MQTT command/topic/escape codecs (kvm_mqtt.c)
-// and WebDAV path encoding & HTTP status classification (upload_dav.c).
-// Zero heap allocations throughout.
+// Pure-Blood Home Assistant MQTT command/topic/escape/jiggler codecs
+// (`components/kvm_mqtt/kvm_mqtt.c`) and RFC 3986 path-segment percent-encoder
+// (`components/kvm_notify/kvm_notify.c`). Zero heap allocations throughout.
 
 namespace kvm_core;
 
-// ---------------------------------------------------------------------------
-// Home Assistant MQTT codecs (components/kvm_mqtt/kvm_mqtt.c)
-// ---------------------------------------------------------------------------
-
+// Live Home Assistant MQTT command IDs for the slim ESP32-P4 build.
 pub const MQTT_CMD_UNKNOWN: u8 = 0u8
-pub const MQTT_CMD_POWER: u8 = 1u8
-pub const MQTT_CMD_RESET: u8 = 2u8
-pub const MQTT_CMD_FORCEOFF: u8 = 3u8
-pub const MQTT_CMD_CEC_WAKE: u8 = 4u8
-pub const MQTT_CMD_CEC_STANDBY: u8 = 5u8
 pub const MQTT_CMD_WOL: u8 = 6u8
 pub const MQTT_CMD_USBWAKE: u8 = 7u8
-pub const MQTT_CMD_MACHINE: u8 = 8u8
 pub const MQTT_CMD_RESTART: u8 = 9u8
 pub const MQTT_CMD_INSTALL: u8 = 10u8
 pub const MQTT_CMD_SNAPSHOT: u8 = 11u8
-pub const MQTT_CMD_RECORD: u8 = 12u8
-pub const MQTT_CMD_TIMELAPSE: u8 = 13u8
-pub const MQTT_CMD_TL_EVERY: u8 = 14u8
-pub const MQTT_CMD_CLIP: u8 = 15u8
-pub const MQTT_CMD_SCREENSHOT: u8 = 16u8
 pub const MQTT_CMD_RUNBOOK: u8 = 17u8
 pub const MQTT_CMD_JIGGLER: u8 = 18u8
 pub const MQTT_CMD_JIGGLER_S: u8 = 19u8
@@ -44,8 +30,8 @@ priv fn mq_slice_eq(buf: [u8], off: u64, want: str) -> bool {
     true
 }
 
-// Escape `"` and `\` and replace ASCII control bytes (< 0x20) with spaces.
-// Writes NUL-terminated string into `dst`. Returns bytes written (excluding NUL).
+/// Escape `"` and `\` and replace ASCII control bytes (< 0x20) with spaces.
+/// Writes NUL-terminated string into `dst`. Returns bytes written (excluding NUL).
 @budget(max_heap_allocs: 0)
 pub fn mqtt_json_escape(src: [u8], mut dst: [u8]) -> u32 {
     if dst.len == 0u64 { return 0u32 }
@@ -65,9 +51,7 @@ pub fn mqtt_json_escape(src: [u8], mut dst: [u8]) -> u32 {
     o.to_u32()
 }
 
-// Check if `topic` starts with `prefix` and classify the command suffix.
-// Returns MQTT_CMD_NOT_PREFIX (255) if prefix does not match, MQTT_CMD_UNKNOWN (0)
-// for an unrecognized suffix, or 1..19 for known Home Assistant commands.
+/// Check if `topic` starts with `prefix` and classify the command suffix.
 @budget(max_heap_allocs: 0)
 pub fn mqtt_parse_cmd(topic: [u8], prefix: [u8]) -> u8 {
     if topic.len < prefix.len { return MQTT_CMD_NOT_PREFIX }
@@ -77,29 +61,18 @@ pub fn mqtt_parse_cmd(topic: [u8], prefix: [u8]) -> u8 {
         i = i + 1u64
     }
     let off = prefix.len
-    if mq_slice_eq(topic, off, "power") { return MQTT_CMD_POWER }
-    if mq_slice_eq(topic, off, "reset") { return MQTT_CMD_RESET }
-    if mq_slice_eq(topic, off, "forceoff") { return MQTT_CMD_FORCEOFF }
-    if mq_slice_eq(topic, off, "cec_wake") { return MQTT_CMD_CEC_WAKE }
-    if mq_slice_eq(topic, off, "cec_standby") { return MQTT_CMD_CEC_STANDBY }
     if mq_slice_eq(topic, off, "wol") { return MQTT_CMD_WOL }
     if mq_slice_eq(topic, off, "usbwake") { return MQTT_CMD_USBWAKE }
-    if mq_slice_eq(topic, off, "machine") { return MQTT_CMD_MACHINE }
     if mq_slice_eq(topic, off, "restart") { return MQTT_CMD_RESTART }
     if mq_slice_eq(topic, off, "install") { return MQTT_CMD_INSTALL }
     if mq_slice_eq(topic, off, "snapshot") { return MQTT_CMD_SNAPSHOT }
-    if mq_slice_eq(topic, off, "record") { return MQTT_CMD_RECORD }
-    if mq_slice_eq(topic, off, "timelapse") { return MQTT_CMD_TIMELAPSE }
-    if mq_slice_eq(topic, off, "tl_every") { return MQTT_CMD_TL_EVERY }
-    if mq_slice_eq(topic, off, "clip") { return MQTT_CMD_CLIP }
-    if mq_slice_eq(topic, off, "screenshot") { return MQTT_CMD_SCREENSHOT }
     if mq_slice_eq(topic, off, "runbook") { return MQTT_CMD_RUNBOOK }
     if mq_slice_eq(topic, off, "jiggler") { return MQTT_CMD_JIGGLER }
     if mq_slice_eq(topic, off, "jiggler_s") { return MQTT_CMD_JIGGLER_S }
     MQTT_CMD_UNKNOWN
 }
 
-// ASCII case-insensitive equality against `want` (e.g., "ON", "online").
+/// ASCII case-insensitive equality against `want` (e.g., "ON", "online").
 @budget(max_heap_allocs: 0)
 pub fn mqtt_payload_eq_nocase(data: [u8], want: [u8]) -> bool {
     if data.len != want.len { return false }
@@ -113,7 +86,7 @@ pub fn mqtt_payload_eq_nocase(data: [u8], want: [u8]) -> bool {
     true
 }
 
-// True when `topic` equals `<disco_prefix>/status`.
+/// True when `topic` equals `<disco_prefix>/status`.
 @budget(max_heap_allocs: 0)
 pub fn mqtt_is_ha_status(topic: [u8], disco_prefix: [u8]) -> bool {
     if topic.len != disco_prefix.len + 7u64 { return false }
@@ -125,7 +98,7 @@ pub fn mqtt_is_ha_status(topic: [u8], disco_prefix: [u8]) -> bool {
     mq_slice_eq(topic, disco_prefix.len, "/status")
 }
 
-// Parse optional-whitespace decimal integer from `data` and clamp to [min_v, max_v].
+/// Parse optional-whitespace decimal integer from `data` and clamp to [min_v, max_v].
 @budget(max_heap_allocs: 0)
 pub fn mqtt_parse_clamped_i32(data: [u8], min_v: i32, max_v: i32) -> i32 {
     let i: u64 = 0u64
@@ -154,17 +127,33 @@ pub fn mqtt_parse_clamped_i32(data: [u8], min_v: i32, max_v: i32) -> i32 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// WebDAV URL path encoder & HTTP status classifier (components/kvm_upload)
-// ---------------------------------------------------------------------------
+/// Offset into `v` past a leading `"v."` prefix (Home Assistant expects plain numbers).
+@budget(max_heap_allocs: 0)
+pub fn mqtt_ha_version_offset(v: [u8]) -> u32 {
+    if v.len >= 2u64 && v[0] == 118u8 && v[1] == 46u8 { 2u32 } else { 0u32 }
+}
 
+/// Toggle the mouse jiggler via MQTT switch, remembering the last non-zero interval
+/// in `last_s[0]` and defaulting to `60` seconds when turning on with no prior value.
+@budget(max_heap_allocs: 0)
+pub fn mqtt_jiggler_toggle(on: bool, now_s: i32, mut last_s: [i32]) -> i32 {
+    let remembered = if last_s.len >= 1u64 { last_s[0] } else { 0i32 }
+    if !on {
+        if now_s > 0i32 && last_s.len >= 1u64 {
+            last_s[0] = now_s
+        }
+        return 0i32
+    }
+    if remembered > 0i32 { remembered } else { 60i32 }
+}
+
+// RFC 3986 unreserved percent-encoding of one path segment into NUL-terminated `out`.
 @budget(max_heap_allocs: 0)
 priv fn dav_hex_up(nibble: u8) -> u8 {
     let v = nibble & 0x0Fu8
     if v < 10u8 { 48u8 + v } else { 65u8 + (v - 10u8) }
 }
 
-// RFC 3986 unreserved percent-encoding of one path segment into NUL-terminated `out`.
 @budget(max_heap_allocs: 0)
 pub fn dav_enc_segment(seg: [u8], mut out: [u8]) -> u32 {
     if out.len == 0u64 { return 0u32 }
@@ -189,61 +178,4 @@ pub fn dav_enc_segment(seg: [u8], mut out: [u8]) -> u32 {
     }
     out[o] = 0u8
     o.to_u32()
-}
-
-// Build "<base_no_trailing_slashes>/<encoded_host>" into NUL-terminated `out`.
-// Uses "espkvm" when `host` is empty. Returns true if it fit cleanly.
-@budget(max_heap_allocs: 0)
-pub fn dav_build_device_url(base: [u8], host: [u8], mut out: [u8]) -> bool {
-    let out_len = out.len
-    if out_len < 3u64 { return false }
-    let blen = base.len
-    while blen > 0u64 && base[blen - 1u64] == 47u8 {
-        blen = blen - 1u64
-    }
-    if blen + 2u64 >= out_len { return false }
-    let i: u64 = 0u64
-    while i < blen {
-        out[i] = base[i]
-        i = i + 1u64
-    }
-    out[blen] = 47u8 // '/'
-    let pos = blen + 1u64
-    let written: u64 = if host.len > 0u64 {
-        dav_enc_segment(host, mut out[pos..out_len]).to_u64()
-    } else {
-        let def: [u8; 6] = [101u8, 115u8, 112u8, 107u8, 118u8, 109u8] // "espkvm"
-        dav_enc_segment(def[..], mut out[pos..out_len]).to_u64()
-    }
-    pos + written + 1u64 < out_len
-}
-
-// Classify a WebDAV HTTP status code:
-//   0 = OK (200..299)
-//   1 = auth refused (401/403)
-//   2 = missing folder (404/409)
-//   3 = out of space (507)
-//   4 = payload too large (413)
-//   5 = unreachable (<= 0, retry)
-//   6 = transient error (408/429/5xx!=507, retry)
-//   7 = other permanent HTTP error
-pub const DAV_OK: u8 = 0u8
-pub const DAV_AUTH: u8 = 1u8
-pub const DAV_NO_FOLDER: u8 = 2u8
-pub const DAV_NO_SPACE: u8 = 3u8
-pub const DAV_TOO_BIG: u8 = 4u8
-pub const DAV_UNREACHABLE: u8 = 5u8
-pub const DAV_RETRY_HTTP: u8 = 6u8
-pub const DAV_OTHER_HTTP: u8 = 7u8
-
-@budget(max_heap_allocs: 0)
-pub fn dav_http_verdict(status: i32) -> u8 {
-    if status >= 200i32 && status < 300i32 { return DAV_OK }
-    if status == 401i32 || status == 403i32 { return DAV_AUTH }
-    if status == 404i32 || status == 409i32 { return DAV_NO_FOLDER }
-    if status == 507i32 { return DAV_NO_SPACE }
-    if status == 413i32 { return DAV_TOO_BIG }
-    if status <= 0i32 { return DAV_UNREACHABLE }
-    if status == 408i32 || status == 429i32 || status >= 500i32 { return DAV_RETRY_HTTP }
-    DAV_OTHER_HTTP
 }

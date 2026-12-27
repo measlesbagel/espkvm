@@ -25,6 +25,7 @@
 
 #include "ethernet.h"
 #include "fw_install.h"
+#include "kvm_blood.h"
 #include "kvm_ipv6.h"
 #include "kvm_settings.h"
 #include "net_health.h"
@@ -39,10 +40,7 @@ static const char *TAG = "net_guard";
 #define KEY_REV "rev"
 
 #define TRIAL_S 600
-#define CONFIRM_AFTER_S 30
-#define SETTLE_S 15
 #define SEEN_RECENT_S 600
-#define HEALTHY_RESET_S 1800
 
 static const char *const LINK_KEYS[] = {
     "net_dhcp", "net_ip", "net_mask", "net_gw", "net_dns",
@@ -79,10 +77,6 @@ static RTC_NOINIT_ATTR struct {
     uint32_t magic;
     uint32_t step;
 } s_wd;
-
-static const uint16_t WD_WAIT_MIN[] = {2, 5, 15, 30, 60, 120, 240, 360};
-#define WD_STEPS (sizeof(WD_WAIT_MIN) / sizeof(WD_WAIT_MIN[0]))
-#define WD_FIRST_NORMAL 3
 
 static bool gateway_answers(esp_netif_t *nif)
 {
@@ -333,16 +327,13 @@ static void trial_tick(void)
         return;
     }
     free(snap);
-    const int64_t after = effect + (int64_t)CONFIRM_AFTER_S * 1000000;
-    if (seen_since(after)) {
+    const bool ready_net = (now - effect >= 15LL * 1000000) ? net_ok() : false;
+    const uint32_t act = kvm_blood_net_trial_eval(now, effect, deadline, s_seen_us, ready_net);
+    if (act == 1u) {
         trial_keep("the console was opened");
-        return;
-    }
-    if (now - effect >= (int64_t)SETTLE_S * 1000000 && net_ok()) {
+    } else if (act == 2u) {
         trial_keep("the device is back on the network");
-        return;
-    }
-    if (now >= deadline) {
+    } else if (act == 3u) {
         trial_revert();
     }
 }
@@ -353,11 +344,7 @@ uint32_t kvm_net_guard_trial_left(void)
     portENTER_CRITICAL(&s_lock);
     deadline = s_effect_us ? s_deadline_us : 0;
     portEXIT_CRITICAL(&s_lock);
-    if (!deadline) {
-        return 0;
-    }
-    const int64_t left = deadline - esp_timer_get_time();
-    return left > 0 ? (uint32_t)((left + 999999) / 1000000) : 1;
+    return kvm_blood_ota_trial_left_secs(deadline, esp_timer_get_time());
 }
 
 const char *kvm_net_guard_last_revert(void)
@@ -399,8 +386,8 @@ static bool wd_must_wait(void)
 static void guard_task(void *arg)
 {
     (void)arg;
-    int64_t bad_since = 0;
-    int64_t good_since = esp_timer_get_time();
+    /* [0]=bad_since_us, [1]=good_since_us, [2]=step, [3]=last_wait_min */
+    int64_t wd_st[4] = {0, esp_timer_get_time(), (int64_t)s_wd.step, 0};
     int64_t next_wd = esp_timer_get_time() + 60LL * 1000000;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(5000));
@@ -412,38 +399,25 @@ static void guard_task(void *arg)
         }
         next_wd = now + 60LL * 1000000;
         if (!wd_applies()) {
-            bad_since = 0;
+            wd_st[0] = 0;
             continue;
         }
-        if (wd_healthy()) {
-            if (bad_since) {
-                ESP_LOGI(TAG, "network back after %lld s", (long long)((now - bad_since) / 1000000));
-                good_since = now;
-            }
-            bad_since = 0;
-            if (s_wd.step && now - good_since >= (int64_t)HEALTHY_RESET_S * 1000000) {
-                s_wd.step = 0;
-            }
-            continue;
+        const int64_t prev_bad = wd_st[0];
+        const uint32_t flags = (wd_healthy() ? 1u : 0u) | (wd_must_wait() ? 2u : 0u);
+        const uint32_t act = kvm_blood_net_wd_step(now, flags, wd_st, 4);
+        s_wd.step = (uint32_t)wd_st[2];
+        if (act & 1u) {
+            ESP_LOGI(TAG, "network back after %lld s", (long long)((now - prev_bad) / 1000000));
         }
-        if (!bad_since) {
-            bad_since = now;
+        if (act & 2u) {
             ESP_LOGW(TAG, "no working network");
         }
-        uint32_t i = WD_FIRST_NORMAL + s_wd.step;
-        if (i >= WD_STEPS) {
-            i = WD_STEPS - 1;
+        if (act & 4u) {
+            ESP_LOGE(TAG, "no working network for %u minutes; restarting (restart %u in a row)",
+                     (unsigned)wd_st[3], (unsigned)s_wd.step);
+            kvm_web_restart_soon(1000);
+            next_wd = now + 3600LL * 1000000;
         }
-        const int64_t wait = (int64_t)WD_WAIT_MIN[i] * 60 * 1000000;
-        if (now - bad_since < wait || wd_must_wait()) {
-            continue;
-        }
-        s_wd.step++;
-        ESP_LOGE(TAG, "no working network for %u minutes; restarting (restart %u in a row)",
-                 (unsigned)WD_WAIT_MIN[i], (unsigned)s_wd.step);
-        kvm_web_restart_soon(1000);
-        bad_since = 0;
-        next_wd = now + 3600LL * 1000000;
     }
 }
 
