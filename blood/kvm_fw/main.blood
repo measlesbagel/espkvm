@@ -2402,4 +2402,62 @@ pub fn video_dirty_take(
     kvm_core.video_dirty_take(st, mut lo, hi, slot, mut out_rects, max_rects)
 }
 
+// --- USB Video H.264/JSON, Media LRU Cache, VPN Wake & Net Health ----------
+
+@export("kvm_blood_usbv_h264_access_unit")
+@budget(max_heap_allocs: 0)
+pub fn usbv_h264_access_unit(data: [u8], flags: u32, max_w: u32, max_h: u32) -> bool {
+    kvm_core.usbv_h264_access_unit(data, flags, max_w, max_h)
+}
+
+@export("kvm_blood_usbv_bounded_info_json")
+@budget(max_heap_allocs: 0)
+pub fn usbv_bounded_info_json(bytes: [u8], max_size: u64, max_members: u32) -> bool {
+    kvm_core.usbv_bounded_info_json(bytes, max_size, max_members)
+}
+
+@export("kvm_blood_media_cache_lookup")
+@budget(max_heap_allocs: 0)
+pub fn media_cache_lookup(
+    mut st_u64: [u64],
+    offs: [u64],
+    lens: [u32],
+    mut used: [u64],
+    off: u64,
+    len: u32,
+) -> i32 {
+    kvm_core.media_cache_lookup(mut st_u64, offs, lens, mut used, off, len)
+}
+
+@export("kvm_blood_media_cache_plan_slot")
+@budget(max_heap_allocs: 0)
+pub fn media_cache_plan_slot(
+    mut st_u64: [u64],
+    lens: [u32],
+    used: [u64],
+    off: u64,
+    len: u32,
+    mut out_fill: [u64],
+) -> i32 {
+    kvm_core.media_cache_plan_slot(mut st_u64, lens, used, off, len, mut out_fill)
+}
+
+@export("kvm_blood_net_vpn_wake_order")
+@budget(max_heap_allocs: 0)
+pub fn net_vpn_wake_order(key: [u8], wg_on: bool) -> u8 {
+    kvm_core.net_vpn_wake_order(key, wg_on)
+}
+
+@export("kvm_blood_net_health_probe_plan")
+@budget(max_heap_allocs: 0)
+pub fn net_health_probe_plan(flags: u8) -> u8 {
+    kvm_core.net_health_probe_plan(flags)
+}
+
+@export("kvm_blood_net_health_wd_station_ok")
+@budget(max_heap_allocs: 0)
+pub fn net_health_wd_station_ok(flags: u8) -> bool {
+    kvm_core.net_health_wd_station_ok(flags)
+}
+
 pub fn main() {}

@@ -7,44 +7,14 @@
 #include <string.h>
 
 #include "cJSON.h"
+#include "kvm_blood.h"
 
-/* Bound cJSON's stack depth and node count before passing it host input. */
+/* Bound cJSON's stack depth and node count in pure Blood before passing host input. */
 static bool bounded_info_json(const uint8_t *bytes, size_t size)
 {
-    if (size > INFO_SIZE_MAX || memchr(bytes, 0, size)) {
-        return false;
-    }
-    unsigned depth = 0, members = 0;
-    bool quoted = false;
-    for (size_t i = 0; i < size; i++) {
-        const uint8_t c = bytes[i];
-        if (quoted) {
-            if (c == '\\') {
-                if (size - i >= 6 && memcmp(bytes + i + 1, "u0000", 5) == 0) {
-                    return false;
-                }
-                i++;
-            } else if (c == '"') {
-                quoted = false;
-            }
-        } else if (c == '"') {
-            quoted = true;
-        } else if (c == '[' || c == '{') {
-            if (++depth > 2) {
-                return false;
-            }
-        } else if (c == ']' || c == '}') {
-            if (!depth) {
-                return false;
-            }
-            depth--;
-        } else if (c == ',' || c == ':') {
-            if (++members > DISPLAY_COUNT_MAX + 8) {
-                return false;
-            }
-        }
-    }
-    return !quoted && depth == 0;
+    static const uint8_t empty = 0;
+    return kvm_blood_usbv_bounded_info_json(bytes ? bytes : &empty, size, INFO_SIZE_MAX,
+                                            DISPLAY_COUNT_MAX + 8);
 }
 
 bool usb_video_parse_displays(uint8_t *payload, size_t payload_size, size_t *packed_size)

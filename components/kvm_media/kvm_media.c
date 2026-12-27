@@ -19,7 +19,7 @@ static const char *TAG = "kvm_media";
 /* The USB stack has one command at a time; one more slot for a write that
  * follows a read before its callback ran. */
 #define MEDIA_QUEUE_LEN 2
-#define MEDIA_TASK_STACK 4096
+#define MEDIA_TASK_STACK 8192
 /* As the USB task: a target's read waited there before. */
 #define MEDIA_TASK_PRIO 5
 /* How long without a read before a source hears it is idle. */

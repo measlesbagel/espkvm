@@ -866,7 +866,7 @@ static bool start_receiver(void)
     usb_io_done = xSemaphoreCreateBinary();
     TaskHandle_t task;
     stop_requested = false;
-    if (usb_io_done && xTaskCreate(receive_loop, "usb-video", 6144, NULL, 5, &task) == pdPASS) {
+    if (usb_io_done && xTaskCreate(receive_loop, "usb-video", 8192, NULL, 5, &task) == pdPASS) {
         portENTER_CRITICAL(&control_lock);
         receiver = task;
         portEXIT_CRITICAL(&control_lock);

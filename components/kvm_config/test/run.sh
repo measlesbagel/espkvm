@@ -182,6 +182,28 @@ cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../video_pipeline" \
    "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_capture_dirty"
 "$out/test_capture_dirty"
 
+cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_usb_video" \
+   "$here/../../kvm_usb_video/test/test_usb_video_h264.c" \
+   "$here/../../kvm_usb_video/usb_video_h264.c" \
+   "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_usb_video_h264"
+"$out/test_usb_video_h264"
+
+cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_media" \
+   "$here/../../kvm_media/test/test_cache.c" \
+   "$here/../../kvm_media/media_cache.c" \
+   "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_media_cache"
+"$out/test_media_cache"
+
+cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/stub" -I "$here/../../kvm_net/include" \
+   "$here/../../kvm_net/test/test_vpn_wake.c" \
+   "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_vpn_wake"
+"$out/test_vpn_wake"
+
+cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_web" \
+   "$here/../../kvm_web/test/test_net_health.c" \
+   "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_net_health"
+"$out/test_net_health"
+
 # Set means meant: a job that names a cJSON must not skip these quietly, nor
 # compile any other cJSON than the one the firmware ships.
 if [ -n "${CJSON_DIR+set}" ]; then
@@ -219,6 +241,12 @@ if [ -f "$cjson/cJSON.c" ] && [ -f "$cjson/cJSON.h" ]; then
        "$here/../../kvm_web/test/test_url_media.c" "$here/../../kvm_web/url_media.c" \
        "$rt_c" "$out/blood/libkvm_blood.a" -lm -o "$out/test_url_media"
     "$out/test_url_media"
+
+    cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_usb_video" -I "$cjson" \
+       "$here/../../kvm_usb_video/test/test_usb_video_info.c" \
+       "$here/../../kvm_usb_video/usb_video_info.c" \
+       "$rt_c" "$cjson/cJSON.c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_usb_video_info"
+    "$out/test_usb_video_info"
 else
     echo "profiles: skipped, no cJSON at $cjson (build the firmware once, or set CJSON_DIR)"
 fi

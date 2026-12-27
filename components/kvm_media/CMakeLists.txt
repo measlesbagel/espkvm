@@ -5,4 +5,5 @@ idf_component_register(
     PRIV_REQUIRES
         esp_hw_support
         heap
+        kvm_blood
 )

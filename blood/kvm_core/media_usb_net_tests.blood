@@ -1,0 +1,53 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+namespace kvm_core;
+
+test "usbv h264 access unit and info json" {
+    // VideoToolbox 1920x1200 SPS + PPS + IDR
+    let au: [u8; 27] = [
+        0u8, 0u8, 0u8, 1u8, 0x27u8, 0x64u8, 0x00u8, 0x32u8, 0xacu8, 0x56u8, 0x80u8, 0x78u8, 0x02u8, 0x5eu8, 0x40u8,
+        0u8, 0u8, 0u8, 1u8, 0x68u8, 0xffu8,
+        0u8, 0u8, 0u8, 1u8, 0x65u8, 0xffu8,
+    ]
+    assert(usbv_h264_access_unit(au[..], 3u32, 1920u32, 1200u32))
+    assert(!usbv_h264_access_unit(au[..], 3u32, 1920u32, 1198u32))
+    assert(!usbv_h264_access_unit(au[..], 0u32, 1920u32, 1200u32))
+
+    let j_ok = std.bytes.of_str("{\"displays\":[\"2\",\"1\"]}")
+    let j_nul = std.bytes.of_str("{\"displays\":[\"A\\u0000B\"]}")
+    let j_deep = std.bytes.of_str("{\"displays\":[[\"A\"]]}")
+    assert(usbv_bounded_info_json(j_ok.view_of(), 512u64, 16u32))
+    assert(!usbv_bounded_info_json(j_nul.view_of(), 512u64, 16u32))
+    assert(!usbv_bounded_info_json(j_deep.view_of(), 512u64, 16u32))
+}
+
+test "media cache, vpn wake, and net health" {
+    let st: [u64; 4] = [1048576u64, 0u64, 0u64, 65536u64]
+    let offs: [u64; 2] = [0u64, 0u64]
+    let lens: [u32; 2] = [0u32, 0u32]
+    let used: [u64; 2] = [0u64, 0u64]
+    let fill: [u64; 2] = [0u64, 0u64]
+
+    assert(media_cache_lookup(mut st[..], offs[..], lens[..], mut used[..], 0u64, 4096u32) == -1i32)
+    let slot = media_cache_plan_slot(mut st[..], lens[..], used[..], 0u64, 4096u32, mut fill[..])
+    assert(slot == 0i32 && fill[0] == 0u64 && fill[1] == 65536u64)
+
+    let k_wg = std.bytes.of_str("wg_enable")
+    let k_ts = std.bytes.of_str("ts_enable")
+    let k_star = std.bytes.of_str("*")
+    let k_other = std.bytes.of_str("usb_net")
+    assert(net_vpn_wake_order(k_wg.view_of(), true) == VPN_WAKE_TS_THEN_WG)
+    assert(net_vpn_wake_order(k_ts.view_of(), true) == VPN_WAKE_TS)
+    assert(net_vpn_wake_order(k_ts.view_of(), false) == VPN_WAKE_WG_THEN_TS)
+    assert(net_vpn_wake_order(k_star.view_of(), false) == VPN_WAKE_WG_THEN_TS)
+    assert(net_vpn_wake_order(k_other.view_of(), true) == VPN_WAKE_NONE)
+
+    assert(net_health_probe_plan(1u8 | 2u8) == 1u8)
+    assert(net_health_probe_plan(1u8) == 0u8)
+    assert(net_health_probe_plan(4u8) == 2u8)
+    assert(net_health_probe_plan(0u8) == 3u8)
+    assert(net_health_wd_station_ok(4u8 | 8u8))
+    assert(!net_health_wd_station_ok(8u8))
+    assert(net_health_wd_station_ok(1u8 | 2u8 | 8u8))
+}

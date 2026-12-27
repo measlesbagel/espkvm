@@ -48,11 +48,10 @@ idf_component_register(
     INCLUDE_DIRS "include"
     # esp_netif is public rather than private: kvm_ipv6.h names esp_netif_t, so
     # anything including it needs esp_netif's headers too.
-    REQUIRES esp_netif
+    REQUIRES esp_netif kvm_blood
     PRIV_REQUIRES
         kvm_board
         kvm_config
-        kvm_blood
         kvm_notify
         kvm_storage
         esp_eth
