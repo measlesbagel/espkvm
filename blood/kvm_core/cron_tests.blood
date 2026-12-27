@@ -1,0 +1,54 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Unit and property tests for the pure-Blood 5-field cron parser and matcher.
+namespace kvm_core;
+
+priv fn parse_str(s: str) -> CronParseResult {
+    cron_parse(std.bytes.of_str(s).view_of())
+}
+
+test "cron wildcards, steps, ranges, lists, and Sunday-7 folding" {
+    let r = parse_str("* * * * *")
+    assert r.err_code == CRON_ERR_OK
+    assert cron_match(r.spec, 0i32, 0i32, 1i32, 1i32, 0i32)
+    assert cron_match(r.spec, 37i32, 13i32, 25i32, 12i32, 3i32)
+
+    let r2 = parse_str("*/15 9-17/4 * * 1,3,5")
+    assert r2.err_code == CRON_ERR_OK
+    assert cron_match(r2.spec, 45i32, 13i32, 10i32, 6i32, 3i32)
+    assert !cron_match(r2.spec, 46i32, 13i32, 10i32, 6i32, 3i32)
+    assert !cron_match(r2.spec, 45i32, 10i32, 10i32, 6i32, 3i32)
+    assert !cron_match(r2.spec, 45i32, 13i32, 10i32, 6i32, 2i32)
+
+    let r3 = parse_str("0 0 * * 7")
+    assert r3.err_code == CRON_ERR_OK
+    assert cron_match(r3.spec, 0i32, 0i32, 1i32, 1i32, 0i32)
+}
+
+test "cron classic dom/dow OR rule and field error reporting" {
+    let r = parse_str("0 0 1 * 1")
+    assert r.err_code == CRON_ERR_OK
+    assert cron_match(r.spec, 0i32, 0i32, 1i32, 6i32, 3i32)
+    assert cron_match(r.spec, 0i32, 0i32, 15i32, 6i32, 1i32)
+    assert !cron_match(r.spec, 0i32, 0i32, 15i32, 6i32, 3i32)
+
+    assert parse_str("* * * *").err_code == CRON_ERR_FIELD_COUNT
+    assert parse_str("60 * * * *").err_code == CRON_ERR_FIELD_BASE + 0i32
+    assert parse_str("0 24 * * *").err_code == CRON_ERR_FIELD_BASE + 1i32
+    assert parse_str("0 0 0 * *").err_code == CRON_ERR_FIELD_BASE + 2i32
+    assert parse_str("0 0 * 13 *").err_code == CRON_ERR_FIELD_BASE + 3i32
+    assert parse_str("0 0 * * 8").err_code == CRON_ERR_FIELD_BASE + 4i32
+    assert parse_str("1,,2 * * * *").err_code == CRON_ERR_FIELD_BASE + 0i32
+}
+
+test "wildcard cron matches every valid calendar timestamp" (seed: u64, mut random: std.Tape) {
+    let r = parse_str("* * * * *")
+    assert r.err_code == CRON_ERR_OK
+    let m = random.pick(60u64).to_i32()
+    let h = random.pick(24u64).to_i32()
+    let d = random.pick(31u64).to_i32() + 1i32
+    let mo = random.pick(12u64).to_i32() + 1i32
+    let wd = random.pick(7u64).to_i32()
+    assert cron_match(r.spec, m, h, d, mo, wd)
+}

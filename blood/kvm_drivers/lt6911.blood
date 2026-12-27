@@ -1,0 +1,187 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood Lontium LT6911D HDMI -> MIPI CSI-2 bridge register driver.
+/// Bank-switched 8-bit I2C bus discipline: every access opens bank `0xe0`
+/// register `0xee = 0x01` and closes `0xee = 0x00` before returning so the
+/// bridge's internal MCU firmware is never starved of its register bus.
+namespace kvm_drivers;
+
+priv const LT_REG_BANK: u8 = 0xffu8
+priv const LT_REG_SYS_CTLR: u8 = 0xeeu8
+priv const LT_BANK_SYS: u8 = 0xe0u8
+priv const LT_BANK_ID: u8 = 0xe1u8
+priv const LT_REG_CHIP_ID_H: u8 = 0x00u8
+priv const LT_REG_CHIP_ID_L: u8 = 0x01u8
+priv const LT_REG_STREAM_CTLR: u8 = 0xb0u8
+priv const LT_REG_PIXCLK_MHZ: u8 = 0x80u8
+priv const LT_REG_TIMINGS: u8 = 0x88u8
+
+pub const LT_POLL_LOCKED_US: i64 = 500000i64
+pub const LT_POLL_UNLOCKED_US: i64 = 2000000i64
+pub const LT_QUIET_AFTER_INIT_US: i64 = 2500000i64
+pub const LT_TX_KICK_PERIOD_US: i64 = 5000000i64
+
+@derive(Copy, Eq)
+pub struct Lt6911Reading {
+    pub valid: bool,
+    pub hact: u16,
+    pub vact: u16,
+    pub htotal: u16,
+    pub vtotal: u16,
+    pub clk_byte: u8,
+    pub raw: [u8; 8],
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lt_wr(reg: u8, val: u8) needs { I2cBus } fails { I2cError } {
+    let b: [u8; 1] = [val]
+    I2cBus.write_regs(reg, b)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lt_rd(reg: u8) -> u8 needs { I2cBus } fails { I2cError } {
+    let b: [u8; 1] = [0u8]
+    I2cBus.read_regs(reg, mut b)?
+    b[0]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lt_access_open() needs { I2cBus } fails { I2cError } {
+    lt_wr(LT_REG_BANK, LT_BANK_SYS)?
+    lt_wr(LT_REG_SYS_CTLR, 0x01u8)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lt_access_close() -> bool needs { I2cBus } {
+    try {
+        lt_wr(LT_REG_BANK, LT_BANK_SYS)?
+        lt_wr(LT_REG_SYS_CTLR, 0x00u8)?
+        true
+    } catch {
+        I2cError.Io => false
+    }
+}
+
+/// Decide whether `get_timings` should poll hardware at `now_us`.
+@budget(max_heap_allocs: 0)
+pub fn lt6911_should_poll(had_mode: bool, read_us: i64, quiet_until_us: i64, now_us: i64) -> bool {
+    if now_us < quiet_until_us { return false }
+    let period = if had_mode { LT_POLL_LOCKED_US } else { LT_POLL_UNLOCKED_US }
+    if read_us != 0i64 && (now_us - read_us) < period { return false }
+    true
+}
+
+/// Decode 8 raw timing bytes from bank `0xe0` `0x88..0x8f` plus `clk_byte` (`0x80`).
+@budget(max_heap_allocs: 0)
+pub fn lt6911_decode_timings(clk_byte: u8, raw: [u8; 8]) -> Lt6911Reading {
+    let htotal: u16 = (((raw[0].to_u16() << 8u16) | raw[1].to_u16()) * 2u16)
+    let vtotal: u16 = (raw[2].to_u16() << 8u16) | raw[3].to_u16()
+    let hact: u16 = (((raw[4].to_u16() << 8u16) | raw[5].to_u16()) * 2u16)
+    let vact: u16 = (raw[6].to_u16() << 8u16) | raw[7].to_u16()
+    let valid = hact != 0u16 && vact != 0u16 && hact < htotal && vact < vtotal
+    Lt6911Reading { valid, hact, vact, htotal, vtotal, clk_byte, raw }
+}
+
+/// Read 16-bit chip ID from bank `0xe1` registers `0x00..0x01`.
+@budget(max_heap_allocs: 0)
+pub fn lt6911_read_chip_id() -> u16 needs { I2cBus } fails { I2cError } {
+    lt_access_open()?
+    let res: Option<u16> = try {
+        lt_wr(LT_REG_BANK, LT_BANK_ID)?
+        let hi = lt_rd(LT_REG_CHIP_ID_H)?
+        let lo = lt_rd(LT_REG_CHIP_ID_L)?
+        Option.Some((hi.to_u16() << 8u16) | lo.to_u16())
+    } catch {
+        I2cError.Io => Option.None
+    }
+    let _ = lt_access_close()
+    match res {
+        Option.Some(id) => id,
+        Option.None => fail I2cError.Io,
+    }
+}
+
+/// Enable MIPI TX output (`0xb0 = 0x01`) and return `(before, after)`.
+@budget(max_heap_allocs: 0)
+pub fn lt6911_init_streaming() -> (u8, u8) needs { I2cBus } fails { I2cError } {
+    lt_access_open()?
+    let res: Option<(u8, u8)> = try {
+        let before = lt_rd(LT_REG_STREAM_CTLR)?
+        lt_wr(LT_REG_STREAM_CTLR, 0x01u8)?
+        let after = lt_rd(LT_REG_STREAM_CTLR)?
+        Option.Some((before, after))
+    } catch {
+        I2cError.Io => Option.None
+    }
+    let _ = lt_access_close()
+    match res {
+        Option.Some(pair) => pair,
+        Option.None => fail I2cError.Io,
+    }
+}
+
+/// Read current measured video timings from bank `0xe0`.
+@budget(max_heap_allocs: 0)
+pub fn lt6911_read_timings() -> Lt6911Reading needs { I2cBus } fails { I2cError } {
+    lt_access_open()?
+    let res: Option<Lt6911Reading> = try {
+        let clk = lt_rd(LT_REG_PIXCLK_MHZ)?
+        let raw: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        for i in 0u64..8u64 {
+            raw[i] = lt_rd(LT_REG_TIMINGS + i.to_u8())?
+        }
+        Option.Some(lt6911_decode_timings(clk, raw))
+    } catch {
+        I2cError.Io => Option.None
+    }
+    let _ = lt_access_close()
+    match res {
+        Option.Some(r) => r,
+        Option.None => fail I2cError.Io,
+    }
+}
+
+/// If MIPI TX (`0xb0`) was switched off by the chip firmware, switch it back on
+/// and return `Some(previous_val)`; otherwise return `None`.
+@budget(max_heap_allocs: 0)
+pub fn lt6911_kick_tx() -> Option<u8> needs { I2cBus } fails { I2cError } {
+    lt_access_open()?
+    let res: Option<Option<u8>> = try {
+        let tx = lt_rd(LT_REG_STREAM_CTLR)?
+        if tx != 0x01u8 {
+            lt_wr(LT_REG_STREAM_CTLR, 0x01u8)?
+            Option.Some(Option.Some(tx))
+        } else {
+            let none_u8: Option<u8> = Option.None
+            Option.Some(none_u8)
+        }
+    } catch {
+        I2cError.Io => Option.None
+    }
+    let _ = lt_access_close()
+    match res {
+        Option.Some(v) => v,
+        Option.None => fail I2cError.Io,
+    }
+}
+
+/// Dump bytes starting at bank `0xe0` `0x80` into `out`, returning count read.
+@budget(max_heap_allocs: 0)
+pub fn lt6911_dump_bank_e0(mut out: [u8]) -> u32 needs { I2cBus } fails { I2cError } {
+    lt_access_open()?
+    let count: u32 = 0u32
+    let lim: u64 = if out.len > 128u64 { 128u64 } else { out.len }
+    for i in 0u64..lim {
+        let ok = try {
+            out[i] = lt_rd(LT_REG_PIXCLK_MHZ + i.to_u8())?
+            true
+        } catch {
+            I2cError.Io => false
+        }
+        if !ok { break }
+        count += 1u32
+    }
+    let _ = lt_access_close()
+    count
+}

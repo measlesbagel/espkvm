@@ -40,7 +40,7 @@
 
 static const char *TAG = "sched";
 
-#define TASK_STACK 5120
+#define TASK_STACK 8192
 #define TASK_PRIO 4
 #define TICK_MS 20000
 /* A real time is anything after 2020; before SNTP the clock sits at the epoch. */

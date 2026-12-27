@@ -4,6 +4,8 @@ idf_component_register(
         esp_driver_i2c
         kvm_bridge
         esp_timer
+    PRIV_REQUIRES
+        kvm_blood
 )
 
 # Same as the TC358743: nothing calls this by name, so without the -u the linker

@@ -83,6 +83,21 @@ layer EspDelayUs: kvm_drivers.DelayUs needs { HalDelayUs } {
     }
 }
 
+extern service HalLtI2c {
+    fn read_regs(reg: u8, mut dst: [u8]) -> bool = "kvm_blood_hal_lt_i2c_read";
+    fn write_regs(reg: u8, data: [u8]) -> bool = "kvm_blood_hal_lt_i2c_write";
+}
+
+layer EspLtI2cBus: kvm_drivers.I2cBus needs { HalLtI2c } {
+    fn read_regs(reg: u8, mut dst: [u8]) fails { kvm_drivers.I2cError } {
+        if !HalLtI2c.read_regs(reg, mut dst) { fail kvm_drivers.I2cError.Io }
+    }
+
+    fn write_regs(reg: u8, data: [u8]) fails { kvm_drivers.I2cError } {
+        if !HalLtI2c.write_regs(reg, data) { fail kvm_drivers.I2cError.Io }
+    }
+}
+
 // --- USB endpoint / FIFO budget --------------------------------------------
 
 @export("kvm_blood_usb_fn_in_eps")
@@ -664,6 +679,24 @@ pub fn kvmsw_presses_needed(cur: i32, target: i32, ports: i32) -> i32 {
     kvm_drivers.kvmsw_presses_needed(cur, target, ports)
 }
 
+@export("kvm_blood_tesmart_encode_select")
+@budget(max_heap_allocs: 0)
+pub fn tesmart_encode_select(machine_zero_based: u8, mut out: [u8]) -> u32 {
+    kvm_drivers.tesmart_encode_select(machine_zero_based, mut out)
+}
+
+@export("kvm_blood_tesmart_encode_query")
+@budget(max_heap_allocs: 0)
+pub fn tesmart_encode_query(mut out: [u8]) -> u32 {
+    kvm_drivers.tesmart_encode_query(mut out)
+}
+
+@export("kvm_blood_tesmart_find_reply")
+@budget(max_heap_allocs: 0)
+pub fn tesmart_find_reply(buf: [u8]) -> i32 {
+    kvm_drivers.tesmart_find_reply(buf)
+}
+
 // --- HDMI-CEC protocol decoder & TV responder ------------------------------
 
 @export("kvm_blood_cec_decode_frame")
@@ -949,6 +982,185 @@ pub fn rk628_cec_poll(mut rx: [u8], mut out_len_tx: [i32]) -> bool {
         } catch {
             kvm_drivers.I2cError.Io => false
         }
+    }
+}
+
+// --- Lontium LT6911D HDMI -> MIPI CSI-2 bridge driver ----------------------
+
+@export("kvm_blood_lt6911_should_poll")
+@budget(max_heap_allocs: 0)
+pub fn lt6911_should_poll(had_mode: bool, read_us: i64, quiet_until_us: i64, now_us: i64) -> bool {
+    kvm_drivers.lt6911_should_poll(had_mode, read_us, quiet_until_us, now_us)
+}
+
+@export("kvm_blood_lt6911_read_chip_id")
+@budget(max_heap_allocs: 0)
+pub fn lt6911_read_chip_id(mut out_id: [u16]) -> bool {
+    provide { HalLtI2c, EspLtI2cBus } {
+        try {
+            let id = kvm_drivers.lt6911_read_chip_id()?
+            if out_id.len >= 1u64 { out_id[0] = id }
+            true
+        } catch {
+            kvm_drivers.I2cError.Io => false
+        }
+    }
+}
+
+@export("kvm_blood_lt6911_init_streaming")
+@budget(max_heap_allocs: 0)
+pub fn lt6911_init_streaming(mut out_ba: [u8]) -> bool {
+    provide { HalLtI2c, EspLtI2cBus } {
+        try {
+            let (before, after) = kvm_drivers.lt6911_init_streaming()?
+            if out_ba.len >= 2u64 {
+                out_ba[0] = before
+                out_ba[1] = after
+            }
+            true
+        } catch {
+            kvm_drivers.I2cError.Io => false
+        }
+    }
+}
+
+@export("kvm_blood_lt6911_read_timings")
+@budget(max_heap_allocs: 0)
+pub fn lt6911_read_timings(mut out_u16: [u16], mut out_raw9: [u8]) -> bool {
+    provide { HalLtI2c, EspLtI2cBus } {
+        try {
+            let r = kvm_drivers.lt6911_read_timings()?
+            if out_u16.len >= 5u64 {
+                out_u16[0] = if r.valid { 1u16 } else { 0u16 }
+                out_u16[1] = r.hact
+                out_u16[2] = r.vact
+                out_u16[3] = r.htotal
+                out_u16[4] = r.vtotal
+            }
+            if out_raw9.len >= 9u64 {
+                out_raw9[0] = r.clk_byte
+                for i in 0u64..8u64 { out_raw9[1u64 + i] = r.raw[i] }
+            }
+            true
+        } catch {
+            kvm_drivers.I2cError.Io => false
+        }
+    }
+}
+
+@export("kvm_blood_lt6911_kick_tx")
+@budget(max_heap_allocs: 0)
+pub fn lt6911_kick_tx(mut out_prev: [u8]) -> i32 {
+    provide { HalLtI2c, EspLtI2cBus } {
+        try {
+            match kvm_drivers.lt6911_kick_tx()? {
+                Option.Some(prev) => {
+                    if out_prev.len >= 1u64 { out_prev[0] = prev }
+                    1i32
+                }
+                Option.None => 0i32,
+            }
+        } catch {
+            kvm_drivers.I2cError.Io => -1i32
+        }
+    }
+}
+
+@export("kvm_blood_lt6911_dump_bank_e0")
+@budget(max_heap_allocs: 0)
+pub fn lt6911_dump_bank_e0(mut out: [u8]) -> i32 {
+    provide { HalLtI2c, EspLtI2cBus } {
+        try {
+            kvm_drivers.lt6911_dump_bank_e0(mut out)?.to_i32()
+        } catch {
+            kvm_drivers.I2cError.Io => -1i32
+        }
+    }
+}
+
+// --- Five-field cron scheduler parser & matcher ----------------------------
+
+@export("kvm_blood_cron_parse")
+@budget(max_heap_allocs: 0)
+pub fn cron_parse(spec: [u8], mut out_u64: [u64], mut out_u32: [u32]) -> i32 {
+    let r = kvm_core.cron_parse(spec)
+    if out_u32.len >= 7u64 {
+        out_u32[0] = r.bad_start
+        out_u32[1] = r.bad_len
+        out_u32[2] = r.spec.hour
+        out_u32[3] = r.spec.dom
+        out_u32[4] = r.spec.month.to_u32()
+        out_u32[5] = r.spec.dow.to_u32()
+        out_u32[6] = (if r.spec.dom_any { 1u32 } else { 0u32 })
+            | (if r.spec.dow_any { 2u32 } else { 0u32 })
+    }
+    if out_u64.len >= 1u64 {
+        out_u64[0] = r.spec.minute
+    }
+    r.err_code
+}
+
+@export("kvm_blood_cron_match")
+@budget(max_heap_allocs: 0)
+pub fn cron_match(
+    minute: u64,
+    hour: u32,
+    dom: u32,
+    month: u16,
+    dow: u8,
+    any_flags: u8,
+    tm_min: i32,
+    tm_hour: i32,
+    tm_mday: i32,
+    tm_mon1: i32,
+    tm_wday: i32,
+) -> bool {
+    let c = kvm_core.CronSpec {
+        minute,
+        hour,
+        dom,
+        month,
+        dow,
+        dom_any: (any_flags & 1u8) != 0u8,
+        dow_any: (any_flags & 2u8) != 0u8,
+    }
+    kvm_core.cron_match(c, tm_min, tm_hour, tm_mday, tm_mon1, tm_wday)
+}
+
+// --- Runbook chord/key parser, DuckyScript detector & bounded int parser ---
+
+@export("kvm_blood_rb_parse_chord")
+@budget(max_heap_allocs: 0)
+pub fn rb_parse_chord(chord: [u8], mut out_mc: [u8], mut out_span: [u32]) -> i32 {
+    let r = kvm_core.rb_parse_chord(chord)
+    if out_mc.len >= 2u64 {
+        out_mc[0] = r.mod_bits
+        out_mc[1] = r.code
+    }
+    if out_span.len >= 2u64 {
+        out_span[0] = r.bad_start
+        out_span[1] = r.bad_len
+    }
+    r.err_code
+}
+
+@export("kvm_blood_rb_is_ducky")
+@budget(max_heap_allocs: 0)
+pub fn rb_is_ducky(src: [u8]) -> bool {
+    kvm_core.rb_is_ducky(src)
+}
+
+@export("kvm_blood_rb_parse_u32_range")
+@budget(max_heap_allocs: 0)
+pub fn rb_parse_u32_range(s: [u8], lo: u32, hi: u32, mut out_val: [u32]) -> bool {
+    let slen: u64 = 0u64
+    while slen < s.len && s[slen] != 0u8 { slen += 1u64 }
+    match kvm_core.rb_parse_u32_range(s, 0u64, slen, lo, hi) {
+        Option.Some(v) => {
+            if out_val.len >= 1u64 { out_val[0] = v }
+            true
+        }
+        Option.None => false,
     }
 }
 

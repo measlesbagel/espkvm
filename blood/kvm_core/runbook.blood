@@ -1,0 +1,256 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood runbook chord/key parser, DuckyScript detector, and bounded
+/// integer parser (zero heap allocations). Matches `components/kvm_runbook/runbook_script.c`.
+namespace kvm_core;
+
+pub const RB_MOD_LCTRL: u8 = 0x01u8
+pub const RB_MOD_LSHIFT: u8 = 0x02u8
+pub const RB_MOD_LALT: u8 = 0x04u8
+pub const RB_MOD_LGUI: u8 = 0x08u8
+
+pub const RB_CHORD_OK: i32 = 0i32
+pub const RB_CHORD_TOO_LONG: i32 = 1i32
+pub const RB_CHORD_MULTI_KEY: i32 = 2i32
+pub const RB_CHORD_UNKNOWN_KEY: i32 = 3i32
+pub const RB_CHORD_EMPTY: i32 = 4i32
+
+@derive(Copy, Eq)
+pub struct RbChordResult {
+    pub err_code: i32,
+    pub mod_bits: u8,
+    pub code: u8,
+    pub bad_start: u32,
+    pub bad_len: u32,
+}
+
+@budget(max_heap_allocs: 0)
+priv fn to_lower_ascii(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn span_eq_ci(buf: [u8], start: u64, end: u64, lit: str) -> bool {
+    if (end - start) != lit.len { return false }
+    for i in 0u64..lit.len {
+        if to_lower_ascii(buf[start + i]) != lit.byte(i) { return false }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn span_eq_exact(buf: [u8], start: u64, end: u64, lit: str) -> bool {
+    if (end - start) != lit.len { return false }
+    for i in 0u64..lit.len {
+        if buf[start + i] != lit.byte(i) { return false }
+    }
+    true
+}
+
+/// Parse an unsigned decimal number in `[lo, hi]` from ASCII bytes.
+@budget(max_heap_allocs: 0)
+pub fn rb_parse_u32_range(buf: [u8], start: u64, end: u64, lo: u32, hi: u32) -> Option<u32> {
+    if start >= end { return .None }
+    let acc: u64 = 0u64
+    for i in start..end {
+        let b = buf[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > hi.to_u64() { return .None }
+    }
+    if acc < lo.to_u64() { return .None }
+    .Some(acc.to_u32())
+}
+
+/// Lookup modifier bitmask for a case-insensitive modifier name, or 0 if not a modifier.
+@budget(max_heap_allocs: 0)
+pub fn rb_modifier_bit(buf: [u8], start: u64, end: u64) -> u8 {
+    if span_eq_ci(buf, start, end, "ctrl") || span_eq_ci(buf, start, end, "control") { return RB_MOD_LCTRL }
+    if span_eq_ci(buf, start, end, "shift") { return RB_MOD_LSHIFT }
+    if span_eq_ci(buf, start, end, "alt") || span_eq_ci(buf, start, end, "option") { return RB_MOD_LALT }
+    if span_eq_ci(buf, start, end, "gui")
+        || span_eq_ci(buf, start, end, "win")
+        || span_eq_ci(buf, start, end, "cmd")
+        || span_eq_ci(buf, start, end, "super")
+        || span_eq_ci(buf, start, end, "meta")
+    {
+        return RB_MOD_LGUI
+    }
+    0u8
+}
+
+/// Lookup USB HID usage code for a case-insensitive key name (`a-z`, `0-9`, `f1-f12`, or named key).
+@budget(max_heap_allocs: 0)
+pub fn rb_key_usage(buf: [u8], start: u64, end: u64) -> u8 {
+    let len = end - start
+    if len == 0u64 { return 0u8 }
+    if len == 1u64 {
+        let c = to_lower_ascii(buf[start])
+        if c >= 97u8 && c <= 122u8 { return 0x04u8 + (c - 97u8) }
+        if c >= 49u8 && c <= 57u8 { return 0x1eu8 + (c - 49u8) }
+        if c == 48u8 { return 0x27u8 }
+        return 0u8
+    }
+    if to_lower_ascii(buf[start]) == 102u8 && (len == 2u64 || len == 3u64) {
+        match rb_parse_u32_range(buf, start + 1u64, end, 1u32, 12u32) {
+            Option.Some(f) => return (0x3au32 + (f - 1u32)).to_u8(),
+            Option.None => {}
+        }
+    }
+    if span_eq_ci(buf, start, end, "enter") || span_eq_ci(buf, start, end, "return") { return 0x28u8 }
+    if span_eq_ci(buf, start, end, "esc") || span_eq_ci(buf, start, end, "escape") { return 0x29u8 }
+    if span_eq_ci(buf, start, end, "backspace") { return 0x2au8 }
+    if span_eq_ci(buf, start, end, "tab") { return 0x2bu8 }
+    if span_eq_ci(buf, start, end, "space") { return 0x2cu8 }
+    if span_eq_ci(buf, start, end, "minus") { return 0x2du8 }
+    if span_eq_ci(buf, start, end, "equal") { return 0x2eu8 }
+    if span_eq_ci(buf, start, end, "capslock") { return 0x39u8 }
+    if span_eq_ci(buf, start, end, "printscreen") || span_eq_ci(buf, start, end, "prtsc") || span_eq_ci(buf, start, end, "sysrq") { return 0x46u8 }
+    if span_eq_ci(buf, start, end, "scrolllock") { return 0x47u8 }
+    if span_eq_ci(buf, start, end, "pause") { return 0x48u8 }
+    if span_eq_ci(buf, start, end, "insert") || span_eq_ci(buf, start, end, "ins") { return 0x49u8 }
+    if span_eq_ci(buf, start, end, "home") { return 0x4au8 }
+    if span_eq_ci(buf, start, end, "pageup") || span_eq_ci(buf, start, end, "pgup") { return 0x4bu8 }
+    if span_eq_ci(buf, start, end, "delete") || span_eq_ci(buf, start, end, "del") { return 0x4cu8 }
+    if span_eq_ci(buf, start, end, "end") { return 0x4du8 }
+    if span_eq_ci(buf, start, end, "pagedown") || span_eq_ci(buf, start, end, "pgdn") { return 0x4eu8 }
+    if span_eq_ci(buf, start, end, "right") { return 0x4fu8 }
+    if span_eq_ci(buf, start, end, "left") { return 0x50u8 }
+    if span_eq_ci(buf, start, end, "down") { return 0x51u8 }
+    if span_eq_ci(buf, start, end, "up") { return 0x52u8 }
+    0u8
+}
+
+/// Parse a `+`-separated chord such as `"Ctrl + Alt + Del"` into `(mod_bits, code)`.
+@budget(max_heap_allocs: 0)
+pub fn rb_parse_chord(buf: [u8]) -> RbChordResult {
+    let slen: u64 = 0u64
+    while slen < buf.len && buf[slen] != 0u8 { slen += 1u64 }
+    if slen >= 64u64 {
+        return RbChordResult { err_code: RB_CHORD_TOO_LONG, mod_bits: 0u8, code: 0u8, bad_start: 0u32, bad_len: 0u32 }
+    }
+    let mod_bits: u8 = 0u8
+    let code: u8 = 0u8
+    let pos: u64 = 0u64
+    while pos <= slen {
+        let next = pos
+        while next < slen && buf[next] != 43u8 { next += 1u64 } // '+'
+        let ts = pos
+        let te = next
+        while ts < te && (buf[ts] == 32u8 || buf[ts] == 9u8) { ts += 1u64 }
+        while te > ts && (buf[te - 1u64] == 32u8 || buf[te - 1u64] == 9u8) { te -= 1u64 }
+        if ts < te {
+            let m = rb_modifier_bit(buf, ts, te)
+            if m != 0u8 {
+                mod_bits |= m
+            } else {
+                let k = rb_key_usage(buf, ts, te)
+                if k != 0u8 {
+                    if code != 0u8 {
+                        return RbChordResult { err_code: RB_CHORD_MULTI_KEY, mod_bits: 0u8, code: 0u8, bad_start: 0u32, bad_len: 0u32 }
+                    }
+                    code = k
+                } else {
+                    return RbChordResult {
+                        err_code: RB_CHORD_UNKNOWN_KEY,
+                        mod_bits: 0u8,
+                        code: 0u8,
+                        bad_start: ts.to_u32(),
+                        bad_len: (te - ts).to_u32(),
+                    }
+                }
+            }
+        }
+        if next >= slen { break }
+        pos = next + 1u64
+    }
+    if code == 0u8 && mod_bits == 0u8 {
+        return RbChordResult { err_code: RB_CHORD_EMPTY, mod_bits: 0u8, code: 0u8, bad_start: 0u32, bad_len: 0u32 }
+    }
+    RbChordResult { err_code: RB_CHORD_OK, mod_bits, code, bad_start: 0u32, bad_len: 0u32 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_ducky_word_cmd(buf: [u8], s: u64, e: u64) -> bool {
+    span_eq_exact(buf, s, e, "REM")
+        || span_eq_exact(buf, s, e, "STRING")
+        || span_eq_exact(buf, s, e, "STRINGLN")
+        || span_eq_exact(buf, s, e, "DELAY")
+        || span_eq_exact(buf, s, e, "DEFAULT_DELAY")
+        || span_eq_exact(buf, s, e, "DEFAULTDELAY")
+        || span_eq_exact(buf, s, e, "REPEAT")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_ducky_word_mod(buf: [u8], s: u64, e: u64) -> bool {
+    span_eq_exact(buf, s, e, "CTRL")
+        || span_eq_exact(buf, s, e, "CONTROL")
+        || span_eq_exact(buf, s, e, "SHIFT")
+        || span_eq_exact(buf, s, e, "ALT")
+        || span_eq_exact(buf, s, e, "GUI")
+        || span_eq_exact(buf, s, e, "WINDOWS")
+        || span_eq_exact(buf, s, e, "COMMAND")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_ducky_word_key(buf: [u8], s: u64, e: u64) -> bool {
+    span_eq_exact(buf, s, e, "ENTER")
+        || span_eq_exact(buf, s, e, "ESCAPE")
+        || span_eq_exact(buf, s, e, "ESC")
+        || span_eq_exact(buf, s, e, "TAB")
+        || span_eq_exact(buf, s, e, "SPACE")
+        || span_eq_exact(buf, s, e, "BACKSPACE")
+        || span_eq_exact(buf, s, e, "DELETE")
+        || span_eq_exact(buf, s, e, "DEL")
+        || span_eq_exact(buf, s, e, "INSERT")
+        || span_eq_exact(buf, s, e, "HOME")
+        || span_eq_exact(buf, s, e, "END")
+        || span_eq_exact(buf, s, e, "PAGEUP")
+        || span_eq_exact(buf, s, e, "PAGEDOWN")
+        || span_eq_exact(buf, s, e, "UP")
+        || span_eq_exact(buf, s, e, "UPARROW")
+        || span_eq_exact(buf, s, e, "DOWN")
+        || span_eq_exact(buf, s, e, "DOWNARROW")
+        || span_eq_exact(buf, s, e, "LEFT")
+        || span_eq_exact(buf, s, e, "LEFTARROW")
+        || span_eq_exact(buf, s, e, "RIGHT")
+        || span_eq_exact(buf, s, e, "RIGHTARROW")
+        || span_eq_exact(buf, s, e, "CAPSLOCK")
+        || span_eq_exact(buf, s, e, "SCROLLLOCK")
+        || span_eq_exact(buf, s, e, "PRINTSCREEN")
+        || span_eq_exact(buf, s, e, "PAUSE")
+        || span_eq_exact(buf, s, e, "BREAK")
+}
+
+/// Detect whether a script begins with a DuckyScript uppercase keyword/key.
+@budget(max_heap_allocs: 0)
+pub fn rb_is_ducky(src: [u8]) -> bool {
+    let slen: u64 = 0u64
+    while slen < src.len && src[slen] != 0u8 { slen += 1u64 }
+    let p: u64 = 0u64
+    while p < slen {
+        let nl = p
+        while nl < slen && src[nl] != 10u8 { nl += 1u64 }
+        let ls = p
+        let le = nl
+        while ls < le && (src[ls] == 32u8 || src[ls] == 9u8 || src[ls] == 13u8) { ls += 1u64 }
+        if ls < le {
+            let we = ls
+            while we < le && src[we] != 32u8 && src[we] != 9u8 && src[we] != 13u8 { we += 1u64 }
+            if (we - ls) >= 16u64 { return false }
+            if is_ducky_word_cmd(src, ls, we) || is_ducky_word_mod(src, ls, we) || is_ducky_word_key(src, ls, we) {
+                return true
+            }
+            if src[ls] == 70u8 && ((we - ls) == 2u64 || (we - ls) == 3u64) {
+                match rb_parse_u32_range(src, ls + 1u64, we, 1u32, 12u32) {
+                    Option.Some(_) => return true,
+                    Option.None => return false,
+                }
+            }
+            return false
+        }
+        p = if nl < slen { nl + 1u64 } else { slen }
+    }
+    false
+}

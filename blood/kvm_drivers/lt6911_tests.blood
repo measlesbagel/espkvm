@@ -1,0 +1,132 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Simulated bank-switched I2C tests for the pure-Blood LT6911D driver.
+namespace kvm_drivers;
+
+pub struct SimLtState {
+    pub bank: u8,
+    pub open: bool,
+    pub e0: Vec<u8>,
+    pub e1: Vec<u8>,
+}
+
+pub fn SimLtState.new() -> SimLtState {
+    let e0 = Vec.filled(256u64, 0u8)
+    let e1 = Vec.filled(256u64, 0u8)
+    e1[0] = 0x16u8
+    e1[1] = 0x05u8
+    e0[0x80] = 0x25u8
+    // 1920x1080 (total 2200x1125): htotal/2=1100, vtotal=1125, hact/2=960, vact=1080
+    e0[0x88] = 0x04u8
+    e0[0x89] = 0x4cu8
+    e0[0x8a] = 0x04u8
+    e0[0x8b] = 0x65u8
+    e0[0x8c] = 0x03u8
+    e0[0x8d] = 0xc0u8
+    e0[0x8e] = 0x04u8
+    e0[0x8f] = 0x38u8
+    SimLtState { bank: 0u8, open: false, e0, e1 }
+}
+
+pub service SimLtCtl {
+    fn is_open() -> bool;
+    fn set_e0(reg: u8, val: u8);
+    fn get_e0(reg: u8) -> u8;
+}
+
+pub layer SimLtI2c: I2cBus, SimLtCtl {
+    let state: Shared<Mutex<SimLtState>> = Shared.new_mutex(SimLtState.new())
+
+    fn read_regs(reg: u8, mut dst: [u8]) fails { I2cError } {
+        state.with_mutex { s =>
+            for i in 0u64..dst.len {
+                let r = (reg.to_u64() + i) & 0xffu64
+                if s.bank == 0xe0u8 {
+                    dst[i] = s.e0[r]
+                } else if s.bank == 0xe1u8 {
+                    dst[i] = s.e1[r]
+                } else {
+                    dst[i] = 0u8
+                }
+            }
+        }
+    }
+
+    fn write_regs(reg: u8, data: [u8]) fails { I2cError } {
+        state.with_mutex { mut s =>
+            for i in 0u64..data.len {
+                let r = (reg.to_u64() + i) & 0xffu64
+                if r == 0xffu64 {
+                    s.bank = data[i]
+                } else if s.bank == 0xe0u8 {
+                    s.e0[r] = data[i]
+                    if r == 0xeeu64 {
+                        s.open = data[i] != 0u8
+                    }
+                } else if s.bank == 0xe1u8 {
+                    s.e1[r] = data[i]
+                }
+            }
+        }
+    }
+
+    fn is_open() -> bool {
+        state.with_mutex { s => s.open }
+    }
+
+    fn set_e0(reg: u8, val: u8) {
+        state.with_mutex { mut s => s.e0[reg.to_u64()] = val }
+    }
+
+    fn get_e0(reg: u8) -> u8 {
+        state.with_mutex { s => s.e0[reg.to_u64()] }
+    }
+}
+
+test "lt6911 chip id, init_streaming, timings, kick_tx, and bank-close invariant" {
+    provide { SimLtI2c } {
+        try {
+            let id = lt6911_read_chip_id()?
+            assert id == 0x1605u16
+            assert !SimLtCtl.is_open()
+
+            let (before, after) = lt6911_init_streaming()?
+            assert before == 0x00u8
+            assert after == 0x01u8
+            assert !SimLtCtl.is_open()
+
+            let r = lt6911_read_timings()?
+            assert r.valid
+            assert r.hact == 1920u16
+            assert r.vact == 1080u16
+            assert r.htotal == 2200u16
+            assert r.vtotal == 1125u16
+            assert r.clk_byte == 0x25u8
+            assert !SimLtCtl.is_open()
+
+            assert lt6911_kick_tx()? == Option.None
+            SimLtCtl.set_e0(0xb0u8, 0x00u8)
+            assert lt6911_kick_tx()? == Option.Some(0x00u8)
+            assert SimLtCtl.get_e0(0xb0u8) == 0x01u8
+            assert !SimLtCtl.is_open()
+
+            let dump: [u8; 16] = [0u8; 16]
+            assert lt6911_dump_bank_e0(mut dump[..])? == 16u32
+            assert dump[0] == 0x25u8
+            assert dump[8] == 0x04u8
+            assert !SimLtCtl.is_open()
+        } catch {
+            I2cError.Io => assert false
+        }
+    }
+}
+
+test "lt6911 poll cadence respects quiet window and lock state" {
+    assert !lt6911_should_poll(false, 0i64, 2500000i64, 2499999i64)
+    assert lt6911_should_poll(false, 0i64, 2500000i64, 2500000i64)
+    assert !lt6911_should_poll(false, 3000000i64, 0i64, 4999999i64)
+    assert lt6911_should_poll(false, 3000000i64, 0i64, 5000000i64)
+    assert !lt6911_should_poll(true, 3000000i64, 0i64, 3499999i64)
+    assert lt6911_should_poll(true, 3000000i64, 0i64, 3500000i64)
+}

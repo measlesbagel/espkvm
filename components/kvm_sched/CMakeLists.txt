@@ -10,6 +10,7 @@ idf_component_register(
         esp_netif
         lwip
         kvm_config
+        kvm_blood
         kvm_atx
         kvm_net
         kvm_runbook

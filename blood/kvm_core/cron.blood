@@ -1,0 +1,232 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood five-field cron parser and matcher (zero heap allocations).
+/// Matches `components/kvm_sched/sched_cron.c` and `test_sched_cron.c`.
+namespace kvm_core;
+
+pub const CRON_ERR_OK: i32 = 0i32
+pub const CRON_ERR_TOO_LONG: i32 = 1i32
+pub const CRON_ERR_FIELD_COUNT: i32 = 2i32
+pub const CRON_ERR_FIELD_BASE: i32 = 3i32 // 3=min, 4=hour, 5=dom, 6=month, 7=dow
+
+@derive(Copy, Eq)
+pub struct CronSpec {
+    pub minute: u64,
+    pub hour: u32,
+    pub dom: u32,
+    pub month: u16,
+    pub dow: u8,
+    pub dom_any: bool,
+    pub dow_any: bool,
+}
+
+@derive(Copy, Eq)
+pub struct CronParseResult {
+    pub err_code: i32,
+    pub bad_start: u32,
+    pub bad_len: u32,
+    pub spec: CronSpec,
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn parse_dec_span(buf: [u8], start: u64, end: u64) -> Option<i32> {
+    if start >= end { return .None }
+    let acc: i64 = 0i64
+    for i in start..end {
+        let b = buf[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc * 10i64 + (b - 48u8).to_i64()
+        if acc > 100000i64 { return .None }
+    }
+    .Some(acc.to_i32())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn find_byte(buf: [u8], start: u64, end: u64, needle: u8) -> Option<u64> {
+    for i in start..end {
+        if buf[i] == needle { return .Some(i) }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn parse_cron_item(buf: [u8], start: u64, end: u64, lo: i32, hi: i32) -> Option<u64> {
+    if start >= end { return .None }
+    let step: i32 = 1i32
+    let base_end = end
+    match find_byte(buf, start, end, 47u8) { // '/'
+        Option.Some(sl) => {
+            base_end = sl
+            match parse_dec_span(buf, sl + 1u64, end) {
+                Option.Some(s) => {
+                    if s < 1i32 || s > (hi - lo + 1i32) { return .None }
+                    step = s
+                }
+                Option.None => return .None,
+            }
+        }
+        Option.None => {}
+    }
+
+    let from: i32 = 0i32
+    let to: i32 = 0i32
+    if base_end == start + 1u64 && buf[start] == 42u8 { // '*'
+        from = lo
+        to = hi
+    } else {
+        match find_byte(buf, start, base_end, 45u8) { // '-'
+            Option.Some(dash) => {
+                match (parse_dec_span(buf, start, dash), parse_dec_span(buf, dash + 1u64, base_end)) {
+                    (Option.Some(a), Option.Some(b)) => {
+                        from = a
+                        to = b
+                    }
+                    _ => return .None,
+                }
+            }
+            Option.None => {
+                match parse_dec_span(buf, start, base_end) {
+                    Option.Some(v) => {
+                        from = v
+                        to = v
+                    }
+                    Option.None => return .None,
+                }
+            }
+        }
+    }
+
+    if from < lo || to > hi || from > to { return .None }
+    let mask: u64 = 0u64
+    let v = from
+    while v <= to {
+        mask |= 1u64 << v.to_u64()
+        v += step
+    }
+    .Some(mask)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn parse_cron_field(buf: [u8], start: u64, end: u64, lo: i32, hi: i32) -> Option<u64> {
+    if start >= end || (end - start) >= 80u64 { return .None }
+    let mask: u64 = 0u64
+    let cur = start
+    while true {
+        match find_byte(buf, cur, end, 44u8) { // ','
+            Option.Some(comma) => {
+                match parse_cron_item(buf, cur, comma, lo, hi) {
+                    Option.Some(m) => { mask |= m }
+                    Option.None => return .None,
+                }
+                cur = comma + 1u64
+            }
+            Option.None => {
+                match parse_cron_item(buf, cur, end, lo, hi) {
+                    Option.Some(m) => { mask |= m }
+                    Option.None => return .None,
+                }
+                break
+            }
+        }
+    }
+    if mask == 0u64 { return .None }
+    .Some(mask)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn empty_cron_spec() -> CronSpec {
+    CronSpec {
+        minute: 0u64, hour: 0u32, dom: 0u32, month: 0u16, dow: 0u8,
+        dom_any: false, dow_any: false,
+    }
+}
+
+/// Parse a 5-field cron expression (`minute hour dom month dow`).
+@budget(max_heap_allocs: 0)
+pub fn cron_parse(buf: [u8]) -> CronParseResult {
+    let n = buf.len
+    let slen: u64 = 0u64
+    while slen < n && buf[slen] != 0u8 { slen += 1u64 }
+    if slen >= 128u64 {
+        return CronParseResult { err_code: CRON_ERR_TOO_LONG, bad_start: 0u32, bad_len: 0u32, spec: empty_cron_spec() }
+    }
+
+    let starts: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let ends: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let nf: u64 = 0u64
+    let p: u64 = 0u64
+    while p < slen && nf < 5u64 {
+        while p < slen && is_ws(buf[p]) { p += 1u64 }
+        if p >= slen { break }
+        starts[nf] = p
+        while p < slen && !is_ws(buf[p]) { p += 1u64 }
+        ends[nf] = p
+        nf += 1u64
+    }
+    while p < slen && is_ws(buf[p]) { p += 1u64 }
+    if nf != 5u64 || p < slen {
+        return CronParseResult { err_code: CRON_ERR_FIELD_COUNT, bad_start: 0u32, bad_len: 0u32, spec: empty_cron_spec() }
+    }
+
+    let lo: [i32; 5] = [0i32, 0i32, 1i32, 1i32, 0i32]
+    let hi: [i32; 5] = [59i32, 23i32, 31i32, 12i32, 7i32]
+    let masks: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+    for i in 0u64..5u64 {
+        match parse_cron_field(buf, starts[i], ends[i], lo[i], hi[i]) {
+            Option.Some(m) => { masks[i] = m }
+            Option.None => {
+                return CronParseResult {
+                    err_code: CRON_ERR_FIELD_BASE + i.to_i32(),
+                    bad_start: starts[i].to_u32(),
+                    bad_len: (ends[i] - starts[i]).to_u32(),
+                    spec: empty_cron_spec(),
+                }
+            }
+        }
+    }
+
+    let dow_raw = masks[4]
+    let dow_folded = if (dow_raw & (1u64 << 7u64)) != 0u64 { dow_raw | 1u64 } else { dow_raw }
+    let dom_any = (ends[2] - starts[2]) == 1u64 && buf[starts[2]] == 42u8
+    let dow_any = (ends[4] - starts[4]) == 1u64 && buf[starts[4]] == 42u8
+
+    CronParseResult {
+        err_code: CRON_ERR_OK,
+        bad_start: 0u32,
+        bad_len: 0u32,
+        spec: CronSpec {
+            minute: masks[0],
+            hour: masks[1].to_u32(),
+            dom: masks[2].to_u32(),
+            month: masks[3].to_u16(),
+            dow: (dow_folded & 0x7fu64).to_u8(),
+            dom_any,
+            dow_any,
+        },
+    }
+}
+
+/// Match local time fields (`tm_min` 0..59, `tm_hour` 0..23, `tm_mday` 1..31,
+/// `mon1` 1..12, `tm_wday` 0..6 where 0=Sunday) against a parsed `CronSpec`.
+@budget(max_heap_allocs: 0)
+pub fn cron_match(c: CronSpec, min: i32, hour: i32, mday: i32, mon1: i32, wday: i32) -> bool {
+    if min < 0i32 || min > 59i32 || hour < 0i32 || hour > 23i32 || mday < 1i32 || mday > 31i32 || mon1 < 1i32 || mon1 > 12i32 {
+        return false
+    }
+    if ((c.minute >> min.to_u64()) & 1u64) == 0u64 { return false }
+    if ((c.hour >> hour.to_u32()) & 1u32) == 0u32 { return false }
+    if ((c.month >> mon1.to_u16()) & 1u16) == 0u16 { return false }
+    let wd: u8 = (((wday % 7i32) + 7i32) % 7i32).to_u8()
+    let dom_hit = ((c.dom >> mday.to_u32()) & 1u32) != 0u32
+    let dow_hit = ((c.dow >> wd) & 1u8) != 0u8
+    if !c.dom_any && !c.dow_any {
+        return dom_hit || dow_hit
+    }
+    dom_hit && dow_hit
+}

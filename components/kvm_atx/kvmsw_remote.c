@@ -30,6 +30,7 @@
  */
 #include "kvmsw_remote.h"
 #include "kvmsw_expand.h"
+#include "kvm_blood.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -156,17 +157,18 @@ static bool uart_open(const kvmsw_remote_cfg_t *c)
     return true;
 }
 
-/* Look for a TESmart answer, AA BB 03 .. M EE, in what came back: any such
-   frame, machine in byte 4, as PiKVM reads it too, without looking at byte 3. */
+/* Look for a TESmart answer, AA BB 03 .. M EE, via pure Blood. */
 static bool find_reply(const uint8_t *buf, int got, int *reply)
 {
-    for (int i = 0; i + 6 <= got; i++) {
-        if (buf[i] == 0xAA && buf[i + 1] == 0xBB && buf[i + 2] == 0x03 && buf[i + 5] == 0xEE) {
-            *reply = buf[i + 4];
-            return true;
-        }
+    if (got < 6) {
+        return false;
     }
-    return false;
+    const int32_t m = kvm_blood_tesmart_find_reply(buf, (size_t)got);
+    if (m < 0) {
+        return false;
+    }
+    *reply = m;
+    return true;
 }
 
 /* Send @p cmd. With @p reply, wait for a TESmart answer and put its machine
@@ -240,9 +242,10 @@ static const char *where(const kvmsw_remote_cfg_t *c, char *buf, size_t cap)
 
 static void query(const kvmsw_remote_cfg_t *c)
 {
-    static const uint8_t q[6] = {0xAA, 0xBB, 0x03, 0x10, 0x00, 0xEE};
+    uint8_t q[6];
+    const uint32_t qlen = kvm_blood_tesmart_encode_query(q, sizeof(q));
     int m = -1;
-    const bool ok = exchange(c, q, sizeof(q), &m);
+    const bool ok = exchange(c, q, (int)qlen, &m);
     taskENTER_CRITICAL(&s_mux);
     s_error = !ok;
     if (ok && m >= 0 && m < c->ports) {
@@ -267,9 +270,7 @@ static bool select_machine(const kvmsw_remote_cfg_t *c, int want)
             return false;
         }
     } else {
-        const uint8_t t[6] = {0xAA, 0xBB, 0x03, 0x01, (uint8_t)(want + 1), 0xEE};
-        memcpy(cmd, t, sizeof(t));
-        len = sizeof(t);
+        len = (int)kvm_blood_tesmart_encode_select((uint8_t)want, cmd, sizeof(cmd));
     }
     if (c->keys) {
         cmd[len] = '\0';
@@ -368,7 +369,7 @@ esp_err_t kvmsw_remote_apply(const kvmsw_remote_cfg_t *cfg)
             return ESP_OK;
         }
         s_q = xQueueCreate(4, sizeof(int));
-        if (!s_q || kvm_task_create_quiet(task, "kvmsw", 3072, NULL, 4, NULL) != pdPASS) {
+        if (!s_q || kvm_task_create_quiet(task, "kvmsw", 8192, NULL, 4, NULL) != pdPASS) {
             return ESP_ERR_NO_MEM;
         }
     }

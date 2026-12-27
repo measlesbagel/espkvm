@@ -41,6 +41,7 @@
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "kvm_blood.h"
 #include "kvm_bridge.h"
 
 #if CONFIG_KVM_LT6911
@@ -97,89 +98,52 @@ typedef struct {
     kvm_bridge_timings_t last;  /* what that read returned */
 } lt6911_t;
 
-static esp_err_t reg_write(lt6911_t *d, uint8_t reg, uint8_t val)
+static lt6911_t *s_active_lt;
+
+bool kvm_blood_hal_lt_i2c_read(uint8_t reg, uint8_t *dst, size_t len)
 {
-    const uint8_t buf[2] = {reg, val};
-    return i2c_master_transmit(d->i2c, buf, sizeof(buf), 100);
+    if (!s_active_lt || !dst || len == 0) {
+        return false;
+    }
+    return i2c_master_transmit_receive(s_active_lt->i2c, &reg, 1, dst, len, 100) == ESP_OK;
 }
 
-static esp_err_t reg_read(lt6911_t *d, uint8_t reg, uint8_t *val)
+bool kvm_blood_hal_lt_i2c_write(uint8_t reg, const uint8_t *data, size_t len)
 {
-    return i2c_master_transmit_receive(d->i2c, &reg, 1, val, 1, 100);
+    if (!s_active_lt || len > 16 || (len > 0 && !data)) {
+        return false;
+    }
+    uint8_t buf[17];
+    buf[0] = reg;
+    if (len > 0) {
+        memcpy(buf + 1, data, len);
+    }
+    return i2c_master_transmit(s_active_lt->i2c, buf, len + 1, 100) == ESP_OK;
 }
 
-/* Open the register bus, and hand it back. Bank 0xe0 holds the switch. */
-static esp_err_t access_open(lt6911_t *d)
-{
-    ESP_RETURN_ON_ERROR(reg_write(d, LT6911_REG_BANK, LT6911_BANK_SYS), TAG, "bank");
-    return reg_write(d, LT6911_REG_SYS_CTLR, 0x01);
-}
-
-static void access_close(lt6911_t *d)
-{
-    (void)reg_write(d, LT6911_REG_BANK, LT6911_BANK_SYS);
-    (void)reg_write(d, LT6911_REG_SYS_CTLR, 0x00);
-}
-
-/* The ID is logged, not judged: this firmware has never seen one of these, so a
- * number it does not recognise is a thing to write down rather than a reason to
- * walk away from a chip that plainly answers. */
+/* The ID is logged, not judged: delegated to pure-Blood `lt6911.blood`. */
 static void log_chip_id(lt6911_t *d)
 {
-    uint8_t hi = 0, lo = 0;
-    esp_err_t err = access_open(d);
-    if (err == ESP_OK) {
-        err = reg_write(d, LT6911_REG_BANK, LT6911_BANK_ID);
-    }
-    if (err == ESP_OK) {
-        err = reg_read(d, LT6911_REG_CHIP_ID_H, &hi);
-    }
-    if (err == ESP_OK) {
-        err = reg_read(d, LT6911_REG_CHIP_ID_L, &lo);
-    }
-    access_close(d);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "chip answers at 0x%02x but the ID read failed: %s", LT6911_I2C_ADDR,
-                 esp_err_to_name(err));
+    uint16_t id = 0;
+    s_active_lt = d;
+    const bool ok = kvm_blood_lt6911_read_chip_id(&id, 1);
+    s_active_lt = NULL;
+    if (!ok) {
+        ESP_LOGW(TAG, "chip answers at 0x%02x but the ID read failed", LT6911_I2C_ADDR);
         return;
     }
-    ESP_LOGI(TAG, "chip id 0x%02x%02x", hi, lo);
+    ESP_LOGI(TAG, "chip id 0x%04x (Blood LT6911 driver)", (unsigned)id);
 }
 
-/*
- * Turn the MIPI output on, the way Espressif's driver does.
- *
- * Nothing else here writes to the chip, and this is the one write worth trying
- * blind: the bridge locks to HDMI by itself, so if its output is simply parked
- * this is the switch, and if it is not, the register reads back what it was.
- */
 static esp_err_t init_streaming(void *dev)
 {
     lt6911_t *d = dev;
-    uint8_t before = 0, after = 0;
-    ESP_RETURN_ON_ERROR(access_open(d), TAG, "open");
-    esp_err_t err = reg_read(d, LT6911_REG_STREAM_CTLR, &before);
-    if (err == ESP_OK) {
-        err = reg_write(d, LT6911_REG_STREAM_CTLR, 0x01);
-    }
-    if (err == ESP_OK) {
-        err = reg_read(d, LT6911_REG_STREAM_CTLR, &after);
-    }
-    access_close(d);
-    ESP_RETURN_ON_ERROR(err, TAG, "b0");
-    ESP_LOGI(TAG, "MIPI TX 0x%02x -> 0x%02x", before, after);
-    /*
-     * Give the bridge's own firmware time to take the bus back and re-lock.
-     *
-     * The delay is not enough on its own. Locking takes this chip about two and
-     * a half seconds, and every mode read takes its register bus away for the
-     * length of thirteen I2C transactions - so a poll landing in the middle of
-     * an attempt stops it, and the next poll stops the next one. At start-up
-     * that never showed, because the monitor task is not running yet. Resetting
-     * the chip to recover it is the same situation without the quiet: three
-     * resets in a row each failed to bring a live 1080p15 source back
-     * (hardware, 2026-09-20). So say when the bus is the chip's own.
-     */
+    uint8_t ba[2] = {0, 0};
+    s_active_lt = d;
+    const bool ok = kvm_blood_lt6911_init_streaming(ba, 2);
+    s_active_lt = NULL;
+    ESP_RETURN_ON_FALSE(ok, ESP_FAIL, TAG, "b0");
+    ESP_LOGI(TAG, "MIPI TX 0x%02x -> 0x%02x", ba[0], ba[1]);
     vTaskDelay(pdMS_TO_TICKS(500));
     d->quiet_until_us = esp_timer_get_time() + 2500000;
     d->tell_empty = true;
@@ -188,127 +152,65 @@ static esp_err_t init_streaming(void *dev)
 
 static esp_err_t get_timings(void *dev, kvm_bridge_timings_t *out)
 {
-    (void)dev;
     if (!out) {
         return ESP_ERR_INVALID_ARG;
     }
     lt6911_t *d = dev;
 
-    /*
-     * Reading these registers means taking the chip's own register bus away
-     * from it for the length of nine I2C transactions, and the monitor asks
-     * five times a second. That is fine while a mode is locked and nothing is
-     * changing, and it is exactly the wrong thing to do while the chip is
-     * trying to re-acquire a source: hold the bus off its firmware then, and it
-     * never finishes. A display that blanks and comes back leaves the capture
-     * saying "no signal" for ever, which is how this was found - after five
-     * hours of uptime and a monitor that went to sleep.
-     *
-     * So: re-read twice a second with a mode in hand, and once every two
-     * seconds without one, which is when the chip needs its bus most.
-     */
     const int64_t now_us = esp_timer_get_time();
-    const int64_t period_us = d->had_mode ? 500000 : 2000000;
-    if ((d->read_us && now_us - d->read_us < period_us) || now_us < d->quiet_until_us) {
+    if (!kvm_blood_lt6911_should_poll(d->had_mode, d->read_us, d->quiet_until_us, now_us)) {
         *out = d->last;
         return ESP_OK;
     }
     d->read_us = now_us;
 
     memset(out, 0, sizeof(*out));
-    uint8_t r[8] = {0};
-    uint8_t clk = 0;
-    ESP_RETURN_ON_ERROR(access_open(d), TAG, "open");
-    esp_err_t err = reg_read(d, LT6911_REG_PIXCLK_MHZ, &clk);
-    for (unsigned i = 0; err == ESP_OK && i < sizeof(r); i++) {
-        err = reg_read(d, (uint8_t)(LT6911_REG_TIMINGS + i), &r[i]);
-    }
-    access_close(d);
-    ESP_RETURN_ON_ERROR(err, TAG, "timings");
+    uint16_t f[5] = {0};
+    uint8_t raw9[9] = {0};
+    s_active_lt = d;
+    const bool ok = kvm_blood_lt6911_read_timings(f, 5, raw9, 9);
+    s_active_lt = NULL;
+    ESP_RETURN_ON_FALSE(ok, ESP_FAIL, TAG, "timings");
 
-    const uint16_t htotal = (uint16_t)(((r[0] << 8) | r[1]) * 2u);
-    const uint16_t vtotal = (uint16_t)((r[2] << 8) | r[3]);
-    const uint16_t hact = (uint16_t)(((r[4] << 8) | r[5]) * 2u);
-    const uint16_t vact = (uint16_t)((r[6] << 8) | r[7]);
+    const bool valid = f[0] != 0;
+    const uint16_t hact = f[1];
+    const uint16_t vact = f[2];
+    const uint16_t htotal = f[3];
+    const uint16_t vtotal = f[4];
+    const uint8_t clk = raw9[0];
+    const uint8_t *r = raw9 + 1;
 
-    /*
-     * No ddc5v is reported here, and 0x80 is not a stand-in for it: it reads
-     * 25 05 13 01 whatever the source does (see above). Reading it as "a
-     * source is on the wire" had the firmware reset the bridge at an empty
-     * room. Which register does tell the two apart is not known yet - the dump
-     * below is there to find out.
-     */
-
-    /*
-     * Nothing locked yet, or the source went away. Either way there is no mode,
-     * and saying so beats handing the capture a guess it would tear on.
-     *
-     * Say it once per loss, with what the chip actually returned. A screen that
-     * reads "no signal" hours later is otherwise impossible to tell apart from
-     * a bridge that has stopped answering - and the ring log will have rolled
-     * over by the time anyone looks.
-     */
-    if (!hact || !vact || hact >= htotal || vact >= vtotal) {
-        /*
-         * The chip turns its own MIPI transmitter off when the source leaves,
-         * and nothing turns it back on: this firmware writes that register once,
-         * at start-up, and the capture's recovery path only runs when frames
-         * stop arriving - not when there is honestly no signal. So a screen
-         * that blanks leaves the board dark for good. Found after five hours of
-         * uptime and a monitor that went to sleep; the boot log after it said
-         * "MIPI TX 0x00 -> 0x01", which is the transmitter having been off all
-         * along. Put it back, slowly, while there is nothing else to do.
-         */
+    if (!valid) {
         if (now_us - d->tx_kick_us > 5000000) {
             d->tx_kick_us = now_us;
-            uint8_t tx = 0;
-            if (access_open(d) == ESP_OK) {
-                if (reg_read(d, LT6911_REG_STREAM_CTLR, &tx) == ESP_OK && tx != 0x01) {
-                    (void)reg_write(d, LT6911_REG_STREAM_CTLR, 0x01);
-                    ESP_LOGI(TAG, "MIPI TX was 0x%02x with no signal; switched back on", tx);
-                }
-                access_close(d);
+            uint8_t prev = 0;
+            s_active_lt = d;
+            const int32_t kicked = kvm_blood_lt6911_kick_tx(&prev, 1);
+            s_active_lt = NULL;
+            if (kicked == 1) {
+                ESP_LOGI(TAG, "MIPI TX was 0x%02x with no signal; switched back on", prev);
             }
         }
-        /* Also once after start-up and after each reset, when there has never
-           been a mode: a clock of 0 there means nothing on the wire at all,
-           anything else a source the chip cannot lock to. */
         if (d->had_mode || d->tell_empty) {
             ESP_LOGW(TAG, "%s: 0x80 %02x, timings %02x %02x %02x %02x %02x %02x %02x %02x",
                      d->had_mode ? "no mode from the chip" : "no mode yet",
                      (unsigned)clk, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
             d->had_mode = false;
             d->tell_empty = false;
-            /*
-             * A picture of bank 0xe0 at the moment the mode went, once per
-             * loss. A screen going to sleep and a chip that has wedged look the
-             * same from the outside, and telling them apart needs a register
-             * that differs between the two - which nothing documents. Two of
-             * these dumps, one of each, is what finding it takes.
-             */
             uint8_t d0[32] = {0};
-            if (access_open(d) == ESP_OK) {
-                for (unsigned i = 0; i < sizeof(d0); i++) {
-                    if (reg_read(d, (uint8_t)(0x80 + i), &d0[i]) != ESP_OK) {
-                        break;
-                    }
-                }
-                access_close(d);
+            s_active_lt = d;
+            const int32_t dn = kvm_blood_lt6911_dump_bank_e0(d0, sizeof(d0));
+            uint16_t id = 0;
+            (void)kvm_blood_lt6911_read_chip_id(&id, 1);
+            s_active_lt = NULL;
+            if (dn >= 0) {
                 char hex[sizeof(d0) * 3 + 1];
                 for (unsigned i = 0; i < sizeof(d0); i++) {
                     snprintf(hex + i * 3, 4, "%02x ", d0[i]);
                 }
                 ESP_LOGW(TAG, "bank e0 0x80..0x9f: %s", hex);
             }
-            uint8_t hi = 0, lo = 0;
-            if (access_open(d) == ESP_OK) {
-                if (reg_write(d, LT6911_REG_BANK, LT6911_BANK_ID) == ESP_OK) {
-                    (void)reg_read(d, LT6911_REG_CHIP_ID_H, &hi);
-                    (void)reg_read(d, LT6911_REG_CHIP_ID_L, &lo);
-                }
-                access_close(d);
-            }
-            ESP_LOGW(TAG, "chip still answers with id 0x%02x%02x", hi, lo);
+            ESP_LOGW(TAG, "chip still answers with id 0x%04x", (unsigned)id);
         }
         d->last = *out;
         return ESP_OK;

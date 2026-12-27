@@ -124,3 +124,42 @@ pub fn kvmsw_presses_needed(cur: i32, target: i32, ports: i32) -> i32 {
     let c = ((cur % ports) + ports) % ports
     (target - c + ports) % ports
 }
+
+/// Encode TESmart 6-byte select command (`AA BB 03 01 <ch> EE`, 1-based channel).
+@budget(max_heap_allocs: 0)
+pub fn tesmart_encode_select(machine_zero_based: u8, mut out: [u8]) -> u32 {
+    if out.len < 6u64 { return 0u32 }
+    out[0] = 0xaau8
+    out[1] = 0xbbu8
+    out[2] = 0x03u8
+    out[3] = 0x01u8
+    out[4] = machine_zero_based + 1u8
+    out[5] = 0xeeu8
+    6u32
+}
+
+/// Encode TESmart 6-byte query command (`AA BB 03 10 00 EE`).
+@budget(max_heap_allocs: 0)
+pub fn tesmart_encode_query(mut out: [u8]) -> u32 {
+    if out.len < 6u64 { return 0u32 }
+    out[0] = 0xaau8
+    out[1] = 0xbbu8
+    out[2] = 0x03u8
+    out[3] = 0x10u8
+    out[4] = 0x00u8
+    out[5] = 0xeeu8
+    6u32
+}
+
+/// Scan a TESmart response buffer for `AA BB 03 .. M EE` and return `M` (0..255), or `-1`.
+@budget(max_heap_allocs: 0)
+pub fn tesmart_find_reply(buf: [u8]) -> i32 {
+    if buf.len < 6u64 { return -1i32 }
+    let last = buf.len - 6u64
+    for i in 0u64..(last + 1u64) {
+        if buf[i] == 0xaau8 && buf[i + 1u64] == 0xbbu8 && buf[i + 2u64] == 0x03u8 && buf[i + 5u64] == 0xeeu8 {
+            return buf[i + 4u64].to_i32()
+        }
+    }
+    -1i32
+}

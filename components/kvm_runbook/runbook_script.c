@@ -14,71 +14,6 @@
 #include <string.h>
 #include <strings.h>
 
-#define MOD_LCTRL 0x01
-#define MOD_LSHIFT 0x02
-#define MOD_LALT 0x04
-#define MOD_LGUI 0x08
-
-typedef struct {
-    const char *name;
-    uint8_t value;
-} named_t;
-
-static const named_t k_modifiers[] = {
-    {"ctrl", MOD_LCTRL},  {"control", MOD_LCTRL}, {"shift", MOD_LSHIFT}, {"alt", MOD_LALT},
-    {"option", MOD_LALT}, {"gui", MOD_LGUI},      {"win", MOD_LGUI},     {"cmd", MOD_LGUI},
-    {"super", MOD_LGUI},  {"meta", MOD_LGUI},
-};
-
-static const named_t k_keys[] = {
-    {"enter", 0x28},     {"return", 0x28},     {"esc", 0x29},        {"escape", 0x29},
-    {"backspace", 0x2a}, {"tab", 0x2b},        {"space", 0x2c},      {"minus", 0x2d},
-    {"equal", 0x2e},     {"capslock", 0x39},   {"printscreen", 0x46}, {"prtsc", 0x46},
-    {"sysrq", 0x46},     {"scrolllock", 0x47}, {"pause", 0x48},      {"insert", 0x49},
-    {"ins", 0x49},       {"home", 0x4a},       {"pageup", 0x4b},     {"pgup", 0x4b},
-    {"delete", 0x4c},    {"del", 0x4c},        {"end", 0x4d},        {"pagedown", 0x4e},
-    {"pgdn", 0x4e},      {"right", 0x4f},      {"left", 0x50},       {"down", 0x51},
-    {"up", 0x52},
-};
-
-static bool lookup(const named_t *table, size_t n, const char *name, uint8_t *out)
-{
-    for (size_t i = 0; i < n; i++) {
-        if (strcmp(table[i].name, name) == 0) {
-            *out = table[i].value;
-            return true;
-        }
-    }
-    return false;
-}
-
-/* a-z, 0-9 and f1-f12 by rule; the rest by table. */
-static bool key_usage(const char *name, uint8_t *out)
-{
-    const size_t len = strlen(name);
-    if (len == 1 && name[0] >= 'a' && name[0] <= 'z') {
-        *out = (uint8_t)(0x04 + (name[0] - 'a'));
-        return true;
-    }
-    if (len == 1 && name[0] >= '1' && name[0] <= '9') {
-        *out = (uint8_t)(0x1e + (name[0] - '1'));
-        return true;
-    }
-    if (len == 1 && name[0] == '0') {
-        *out = 0x27;
-        return true;
-    }
-    if (name[0] == 'f' && len >= 2 && len <= 3) {
-        char *end;
-        const long f = strtol(name + 1, &end, 10);
-        if (*end == '\0' && f >= 1 && f <= 12) {
-            *out = (uint8_t)(0x3a + (f - 1));
-            return true;
-        }
-    }
-    return lookup(k_keys, sizeof(k_keys) / sizeof(k_keys[0]), name, out);
-}
-
 static void fail(char *err, size_t cap, uint16_t line, const char *what)
 {
     if (err && cap) {
@@ -86,77 +21,40 @@ static void fail(char *err, size_t cap, uint16_t line, const char *what)
     }
 }
 
-/* "ctrl+alt+f2" -> modifier bits and one usage. The messages match the
-   console's, so the editor and the device disagree about nothing. */
+/* "ctrl+alt+f2" -> modifier bits and one usage (delegated to pure Blood). */
 static bool parse_combo(const char *combo, uint8_t *mod, uint8_t *code, char *err, size_t cap,
                         uint16_t line)
 {
-    *mod = 0;
-    *code = 0;
-    char buf[64];
-    if (strlen(combo) >= sizeof(buf)) {
+    uint8_t mc[2] = {0, 0};
+    uint32_t span[2] = {0, 0};
+    const int32_t rc = kvm_blood_rb_parse_chord((const uint8_t *)combo, strlen(combo), mc, 2, span, 2);
+    *mod = mc[0];
+    *code = mc[1];
+    if (rc == 0) {
+        return true;
+    }
+    if (rc == 1) {
         fail(err, cap, line, "that chord is too long");
-        return false;
-    }
-    strcpy(buf, combo);
-    /* Split on '+' by hand: strtok_r is POSIX, and this file runs on a host too. */
-    char *tok = buf;
-    while (tok) {
-        char *plus = strchr(tok, '+');
-        if (plus) {
-            *plus = '\0';
-        }
-        char *next = plus ? plus + 1 : NULL;
-        while (*tok == ' ' || *tok == '\t') {
-            tok++;
-        }
-        size_t n = strlen(tok);
-        while (n && (tok[n - 1] == ' ' || tok[n - 1] == '\t')) {
-            tok[--n] = '\0';
-        }
-        if (n) {
-            for (size_t i = 0; i < n; i++) {
-                tok[i] = (char)tolower((unsigned char)tok[i]);
-            }
-            uint8_t v;
-            if (lookup(k_modifiers, sizeof(k_modifiers) / sizeof(k_modifiers[0]), tok, &v)) {
-                *mod |= v;
-            } else if (key_usage(tok, &v)) {
-                if (*code) {
-                    fail(err, cap, line, "more than one non-modifier key in the chord");
-                    return false;
-                }
-                *code = v;
-            } else {
-                char what[RB_ERR_MAX];
-                snprintf(what, sizeof(what), "unknown key \"%s\"", tok);
-                fail(err, cap, line, what);
-                return false;
-            }
-        }
-        tok = next;
-    }
-    /* A lone modifier is a real keypress - GUI opens the Start menu - and the
-       report path already sends a modifier with no key. Refuse only an empty
-       chord. */
-    if (!*code && !*mod) {
+    } else if (rc == 2) {
+        fail(err, cap, line, "more than one non-modifier key in the chord");
+    } else if (rc == 3) {
+        char what[RB_ERR_MAX];
+        const int show = span[1] > 60u ? 60 : (int)span[1];
+        snprintf(what, sizeof(what), "unknown key \"%.*s\"", show, combo + span[0]);
+        fail(err, cap, line, what);
+    } else {
         fail(err, cap, line, "no key in the chord");
-        return false;
     }
-    return true;
+    return false;
 }
 
 static bool parse_number(const char *s, long lo, long hi, uint32_t *out)
 {
-    if (!*s) {
+    uint32_t val = 0;
+    if (!kvm_blood_rb_parse_u32_range((const uint8_t *)s, strlen(s), (uint32_t)lo, (uint32_t)hi, &val, 1)) {
         return false;
     }
-    char *end;
-    const long v = strtol(s, &end, 10);
-    if (*end != '\0' || v < lo || v > hi) {
-        return false;
-    }
-    *out = (uint32_t)v;
+    *out = val;
     return true;
 }
 
@@ -445,49 +343,10 @@ static void first_word(const char *line, char *word, size_t word_cap, const char
     *rest = r;
 }
 
-static bool is_ducky_command(const char *w)
-{
-    static const char *const cmds[] = {"REM", "STRING", "STRINGLN", "DELAY",
-                                       "DEFAULT_DELAY", "DEFAULTDELAY", "REPEAT"};
-    for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++) {
-        if (strcmp(cmds[i], w) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
-/* Whether @p src should be read as DuckyScript rather than our own language.
-   True when the first non-blank, non-comment line begins with a DuckyScript
-   keyword - which, being upper case, can never be one of our lower-case verbs. */
+/* Whether @p src should be read as DuckyScript (delegated to pure Blood). */
 static bool is_ducky(const char *src)
 {
-    const char *p = src;
-    while (*p) {
-        const char *nl = strchr(p, '\n');
-        size_t len = nl ? (size_t)(nl - p) : strlen(p);
-        const char *line = p;
-        p = nl ? nl + 1 : p + len;
-        while (len && (*line == ' ' || *line == '\t' || *line == '\r')) {
-            line++;
-            len--;
-        }
-        if (!len) {
-            continue;
-        }
-        char w[16];
-        const char *rest;
-        char one[64];
-        size_t n = len < sizeof(one) - 1 ? len : sizeof(one) - 1;
-        memcpy(one, line, n);
-        one[n] = '\0';
-        first_word(one, w, sizeof(w), &rest);
-        char keybuf[8];
-        return is_ducky_command(w) || ducky_mod(w) != NULL ||
-               map_lookup(k_ducky_keys, sizeof(k_ducky_keys) / sizeof(k_ducky_keys[0]), w) != NULL ||
-               ((w[0] == 'F') && ducky_key(w, keybuf, sizeof(keybuf)));
-    }
-    return false;
+    return kvm_blood_rb_is_ducky((const uint8_t *)src, strlen(src));
 }
 
 /* A growing native-text buffer with an overflow flag, so one length check at

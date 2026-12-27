@@ -49,6 +49,21 @@ cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" \
    -lpthread -lm -o "$out/test_rk628_ffi"
 "$out/test_rk628_ffi"
 
+cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" \
+   "$here/test_lt6911_ffi.c" "$rt_c" "$out/blood/libkvm_blood.a" \
+   -lpthread -lm -o "$out/test_lt6911_ffi"
+"$out/test_lt6911_ffi"
+
+cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_sched/include" \
+   "$here/../../kvm_sched/test/test_sched_cron.c" "$here/../../kvm_sched/sched_cron.c" \
+   "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_sched_cron"
+"$out/test_sched_cron"
+
+cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_runbook/include" \
+   "$here/../../kvm_runbook/test/test_runbook_script.c" "$here/../../kvm_runbook/runbook_script.c" \
+   "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_runbook_script"
+"$out/test_runbook_script"
+
 cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_atx/include" \
    "$here/../../kvm_atx/test/test_kvmsw_expand.c" "$here/../../kvm_atx/kvmsw_expand.c" \
    "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_kvmsw_expand"
