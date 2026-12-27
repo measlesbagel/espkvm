@@ -62,25 +62,9 @@ CONFIG_TINYUSB_CDC_COUNT=1
 CONFIG_TINYUSB_CDC_EP_BUFSIZE=512
 CONFIG_TINYUSB_CDC_RX_BUFSIZE=1024
 CONFIG_TINYUSB_CDC_TX_BUFSIZE=4096
-# The network over the target's cable (usb_net, CONFIG_KVM_ENABLE_USB_NET).
-# Compiled in always, in the descriptor only when the setting is on.
-CONFIG_TINYUSB_NET_MODE_NCM=y
-# Its transfer buffers are paid on every board whether the setting is on or
-# not, so they live in PSRAM (components/esp_tinyusb, KVM_TUSB_NCM_PSRAM, which
-# needs the noinit-in-PSRAM option below; not the BSS one, which would move
-# all of lwIP's statics to PSRAM too). In internal RAM, two each way left
-# the Function EV, with Wi-Fi and Ethernet up and the console open, with a
-# 6.6 KB largest free block, low enough for the console to warn. Two of 2048
-# bytes each way instead of TinyUSB's three of 3200: 2048 is the smallest
-# transfer Linux's NCM driver uses, one frame fits each, and TLS limits the
-# console to about 1.5-2 MB/s before the buffers do.
+# Ethernet-only rev 3.x P4 build (USB NCM dropped).
 CONFIG_SPIRAM_ALLOW_NOINIT_SEG_EXTERNAL_MEMORY=y
-CONFIG_TINYUSB_NCM_OUT_NTB_BUFFS_COUNT=2
-CONFIG_TINYUSB_NCM_IN_NTB_BUFFS_COUNT=2
-CONFIG_TINYUSB_NCM_OUT_NTB_BUFF_MAX_SIZE=2048
-CONFIG_TINYUSB_NCM_IN_NTB_BUFF_MAX_SIZE=2048
-# mDNS answers on the USB link as well as the predefined STA, AP and Ethernet.
-CONFIG_MDNS_MAX_INTERFACES=4
+CONFIG_MDNS_MAX_INTERFACES=3
 
 # ESP32-P4 AP-HEX PSRAM size (e.g. 32 MB) is detected at boot - no separate "32MB" Kconfig.
 CONFIG_SPIRAM=y
@@ -127,21 +111,8 @@ CONFIG_MBEDTLS_X509_CRT_WRITE_C=y
 # come from PSRAM now (below), so all they saved was ~20 KB of PSRAM a socket.
 # CONFIG_MBEDTLS_DYNAMIC_BUFFER is not set
 
-# TLS buffers and contexts come from PSRAM. Internal RAM is ~500 KB and has
-# ~70 KB free once WiFi and Tailscale run; a large HTTPS upload then failed to
-# get a 4 KB TLS buffer and took the WiFi link down with it.
+# TLS buffers and contexts come from PSRAM.
 CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
-
-# WebRTC (components/kvm_webrtc): DTLS 1.2 with the use_srtp extension.
-CONFIG_MBEDTLS_SSL_PROTO_DTLS=y
-CONFIG_MBEDTLS_SSL_DTLS_SRTP=y
-
-# microlink (native Tailscale) calls raw lwIP APIs (udp_*, netif_*, wireguardif_*)
-# from its own tasks. Under the default tcpip-thread model that races the TCP/IP
-# thread and corrupts lwIP (crash in tcp_output once the console serves TLS).
-# Core locking lets those calls be made safely from any task by taking the core
-# lock (microlink wraps them via ml_lwip_lock.h). BSD-socket users are unaffected.
-CONFIG_LWIP_TCPIP_CORE_LOCKING=y
 
 # lwIP buffers in PSRAM. TCP keeps each sent segment until it is acked, and with
 # slow acks (Wi-Fi, a phone over Tailscale) a few console loads at 64 KB each took
@@ -180,75 +151,23 @@ CONFIG_ESP_HTTP_CLIENT_ENABLE_CUSTOM_TRANSPORT=y
 # right after the handshake), so the session cookie can only be checked here.
 CONFIG_HTTPD_WS_PRE_HANDSHAKE_CB_SUPPORT=y
 
-# microlink (native Tailscale) brings up its WireGuard data plane with a raw lwIP
-# netif_add, which stores its own device in netif->state. By default esp_netif
-# also keeps its handle in netif->state, and its global lwIP ext-callback then
-# reads the WireGuard pointer as an esp_netif_t and crashes (esp_netif_internal_
-# dhcpc_cb, a Load access fault) the instant the tunnel netif is added. Enabling a
-# "special" lwIP interface flips LWIP_ESP_NETIF_DATA on, moving esp_netif's handle
-# into netif->client_data so it no longer aliases netif->state; the WireGuard
-# netif's client_data is zero, so the callback sees NULL and bails. We do not
-# create a bridge - this is only here for that side effect.
-CONFIG_ESP_NETIF_BRIDGE_EN=y
-
-# net_mode "auto" runs Ethernet and a WiFi station at once. lwIP keeps one set of
-# DNS servers; this swaps in the default link's own whenever the default changes,
-# or a failover to WiFi would keep asking the Ethernet side's resolver.
-CONFIG_ESP_NETIF_SET_DNS_PER_DEFAULT_NETIF=y
-
-# IPv6. lwIP compiles it in by default but only ever gets a link-local address
-# without SLAAC, which is useless from another subnet. With autoconfiguration on,
-# the device picks up a routable address from the router's advertisements and the
-# console answers on it (esp_http_server already binds a dual-stack socket).
-# RDNSS carries the resolvers in the same advertisement, so DNS keeps working on
-# a link that only offers them over v6. Addressing is still dual-stack: IPv4 is
-# how the tunnels and Wake-on-LAN reach out.
+# IPv6 SLAAC + RDNSS (Ethernet-only).
 CONFIG_LWIP_IPV6_AUTOCONFIG=y
 CONFIG_LWIP_IPV6_RDNSS_MAX_DNS_SERVERS=2
 
-# Native Tailscale (microlink) wraps its Noise layer in ChaCha20-Poly1305 via the
-# PSA API. On WiFi SoCs the supplicant pulls these primitives in transitively; the
-# P4 has no WiFi radio, so enable them explicitly or PSA_ALG_CHACHA20_POLY1305 is
-# unsupported at runtime and the Tailscale handshake fails.
+# ChaCha20-Poly1305 for HTTPS transport.
 CONFIG_MBEDTLS_CHACHA20_C=y
 CONFIG_MBEDTLS_POLY1305_C=y
 CONFIG_MBEDTLS_CHACHAPOLY_C=y
 
-# AES and SHA in software. The hardware drivers take a small block of internal
-# DMA-capable RAM for every hash and every AES call, and with Tailscale and
-# Wi-Fi up that RAM is fragmented: new TLS sessions then failed with
-# "mbedtls_ssl_setup -0x008D" (a 116-byte SHA context had no room). The
-# sessions use ChaCha20-Poly1305 anyway, and SHA only runs in the handshake:
-# on a Function EV the handshake stayed at 232 ms, page downloads at 2.2 MB/s
-# and uploads at 2.7 MB/s with these off. ECC and MPI stay in hardware.
+# AES and SHA in software to avoid fragmenting internal DMA RAM.
 # CONFIG_MBEDTLS_HARDWARE_AES is not set
 # CONFIG_MBEDTLS_HARDWARE_SHA is not set
-
-# microlink would mark an OTA image valid only once Tailscale connects, and roll
-# back after 5 minutes otherwise. The device has its own update trial
-# (kvm_web/ota_trial.c), and Tailscale is optional, so that stays off.
-# CONFIG_ML_OTA_ROLLBACK is not set
-
-# Direct Tailscale UDP best effort, not in the Wi-Fi voice queue: from the C6
-# over esp-hosted those frames did not reach a peer on the same Wi-Fi.
-CONFIG_ML_UDP_TOS=0
-
-# Tailscale peers the device keeps, online or not (microlink's default is 16).
-# A machine that comes online while every slot holds an online peer, or one
-# with a WireGuard session, gets no slot each time the control server sends
-# it, so it cannot reach the console. An offline peer without a session gives
-# up its slot to an online one, so offline machines mostly fill the log. Each
-# slot is about 1.5 KB (the peer, its WireGuard peer and its DISCO probes),
-# allocated from PSRAM: 64 is the most microlink allows.
-CONFIG_ML_MAX_PEERS=64
 
 # See both sides of a target going to sleep: the bus falling quiet and coming
 # back are the first two questions when a keyboard dies after a wake.
 CONFIG_TINYUSB_SUSPEND_CALLBACK=y
 CONFIG_TINYUSB_RESUME_CALLBACK=y
-
-# exFAT needs the volume-label API (ff.c uses it outside a preprocessor test).
-CONFIG_FATFS_USE_LABEL=y
 
 # Accept a chain whose top certificate is cross-signed by a root the bundle has
 # not got (e.g. GTS Root R4 signed by GlobalSign Root CA behind Cloudflare).
@@ -257,15 +176,7 @@ CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_CROSS_SIGNED_VERIFY=y
 # Task list with stacks for GET /api/v1/system/memory.
 CONFIG_FREERTOS_USE_TRACE_FACILITY=y
 
-# Serve the Let's Encrypt certificate to clients that ask for the tailnet name (SNI)
-CONFIG_ESP_HTTPS_SERVER_CERT_SELECT_HOOK=y
-
-# The 7-inch DSI screen keeps its picture while the flash is written (an update):
-# without this the panel's DMA stops with the cache and the screen flashes white.
-# The capture shares that DMA interrupt, and a shared interrupt takes one set of
-# flags, so it is cache safe too. components/video_pipeline/linker.lf has the
-# one function IDF leaves in flash for it.
-CONFIG_LCD_DSI_ISR_CACHE_SAFE=y
+# MIPI CSI capture ISR stays safe across flash writes during OTA.
 CONFIG_CAM_CTLR_MIPI_CSI_ISR_CACHE_SAFE=y
 
 # Blood FFI callbacks run from app_main (auth PBKDF2), esp_timer (mouse jiggler) and esp-mqtt.

@@ -60,13 +60,8 @@
 #include "screentext_store.h"
 #include "ethernet.h"
 #include "kvm_ipv6.h"
-#include "wifi.h"
-#include "coproc.h"
 #include "kvm_rtc.h"
-#include "kvm_atx.h"
 #include "kvm_mqtt.h"
-#include "kvm_ts.h"
-#include "kvm_wg.h"
 #include "kvm_auth.h"
 #include "fw_install.h"
 #include "kvm_notify.h"
@@ -74,18 +69,13 @@
 #include "runbook.h"
 #include "kvm_board_header.h"
 #include "kvm_caps.h"
-#include "kvm_display.h"
 #include "kvm_log.h"
 #include "kvm_settings.h"
 #include "kvm_profiles.h"
-#include "kvm_record.h"
 #include "web_priv.h"
 #include "http_priv.h"
-#include "kvm_storage.h"
 #include "kvm_thermal.h"
 #include "kvm_tls.h"
-#include "kvm_acme.h"
-#include "kvm_tools.h"
 #include "kvm_proto.h"
 #include "usb_hid.h"
 #include "video_frame.h"
@@ -245,20 +235,6 @@ esp_err_t api_notify_status_get(httpd_req_t *req)
     kvm_notify_status_t st;
     kvm_notify_status(&st);
     char res[96 * 2];
-    /* The chat list rides along, so finding chats costs no route of its own. */
-    const size_t chats_cap = 4096;
-    char *chats = heap_caps_malloc(chats_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    const size_t body_cap = sizeof(res) + 256 + chats_cap;
-    char *body = heap_caps_malloc(body_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!chats || !body) {
-        free(chats);
-        free(body);
-        return send_json_error(req, "500 Internal Server Error", "out of memory");
-    }
-    if (!kvm_notify_chats_json(chats, chats_cap)) {
-        strlcpy(chats, "{\"state\":\"idle\",\"error\":\"\",\"bot\":\"\",\"chats\":[]}", chats_cap);
-    }
-    /* last_result may hold a URL or a quote; keep the JSON valid. */
     size_t o = 0;
     for (const char *p = st.last_result; *p && o + 2 < sizeof(res); p++) {
         if (*p == '"' || *p == '\\') {
@@ -271,27 +247,13 @@ esp_err_t api_notify_status_get(httpd_req_t *req)
     if (!kvm_notify_ready_json(ready, sizeof(ready))) {
         strlcpy(ready, "{}", sizeof(ready));
     }
-    snprintf(body, body_cap,
-             "{\"enabled\":%s,\"lastResult\":\"%s\",\"lastAt\":\"%s\",\"pending\":%d,\"ready\":%s,"
-             "\"telegram\":%s}",
-             st.enabled ? "true" : "false", res, st.last_at, st.pending, ready, chats);
-    free(chats);
+    char body[sizeof(res) + sizeof(ready) + 128];
+    snprintf(body, sizeof(body),
+             "{\"enabled\":%s,\"lastResult\":\"%s\",\"lastAt\":\"%s\",\"pending\":%d,\"ready\":%s}",
+             st.enabled ? "true" : "false", res, st.last_at, st.pending, ready);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    const esp_err_t err = httpd_resp_sendstr(req, body);
-    free(body);
-    return err;
-}
-
-esp_err_t api_notify_chats_post(httpd_req_t *req)
-{
-    if (!kvm_auth_check(req)) {
-        return kvm_auth_challenge(req);
-    }
-    (void)kvm_notify_find_chats();
-    httpd_resp_set_status(req, "202 Accepted");
-    httpd_resp_set_type(req, "application/json");
-    return httpd_resp_sendstr(req, "{\"status\":\"queued\"}");
+    return httpd_resp_sendstr(req, body);
 }
 
 esp_err_t api_notify_test_post(httpd_req_t *req)

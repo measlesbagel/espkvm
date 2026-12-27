@@ -61,34 +61,22 @@
 #include "screentext_store.h"
 #include "ethernet.h"
 #include "kvm_ipv6.h"
-#include "wifi.h"
-#include "coproc.h"
 #include "kvm_rtc.h"
-#include "kvm_atx.h"
 #include "kvm_mqtt.h"
-#include "kvm_ts.h"
-#include "kvm_wg.h"
 #include "kvm_auth.h"
-#include "usb_video.h"
 #include "fw_install.h"
 #include "kvm_notify.h"
 #include "kvm_sched.h"
 #include "runbook.h"
 #include "kvm_board_header.h"
 #include "kvm_caps.h"
-#include "kvm_display.h"
-#include "kvm_speaker.h"
 #include "kvm_log.h"
 #include "kvm_settings.h"
 #include "kvm_profiles.h"
-#include "kvm_record.h"
 #include "web_priv.h"
 #include "http_priv.h"
-#include "kvm_storage.h"
 #include "kvm_thermal.h"
 #include "kvm_tls.h"
-#include "kvm_acme.h"
-#include "kvm_tools.h"
 #include "kvm_proto.h"
 #include "kvm_blood.h"
 #include "usb_hid.h"
@@ -538,24 +526,8 @@ void on_hid_leds(uint8_t leds, void *user)
  */
 static void peer_ip(int fd, char *out, size_t cap);
 
-static bool tailnet_gate_ok(int sockfd)
-{
-    /* By the device's own address the connection came in on, not the peer's,
-     * which anyone on a LAN can pick (kvm_ts_only_allows). */
-    if (kvm_ts_only_allows(sockfd)) {
-        return true;
-    }
-    char ip[48];
-    peer_ip(sockfd, ip, sizeof(ip));
-    ESP_LOGW(TAG, "refused %s: the console answers only over Tailscale", ip);
-    return false;
-}
-
 esp_err_t http_sess_open_cb(httpd_handle_t hd, int sockfd)
 {
-    if (sockfd >= 0 && !tailnet_gate_ok(sockfd)) {
-        return ESP_FAIL;
-    }
     /* No Nagle: a pong, an input echo or the tail of a frame otherwise waits
      * for the ACK of what went before, and the viewer delays that ACK - a
      * steady 200-450 ms on every small message. */
@@ -664,7 +636,6 @@ void http_sess_close_cb(httpd_handle_t hd, int sockfd)
     }
     video_remove_client(sockfd);
     serial_api_drop(sockfd);
-    audio_api_drop(sockfd);
     media_ws_drop(sockfd);
     kvm_auth_forget_socket(sockfd);
 }
@@ -702,10 +673,7 @@ esp_err_t ws_input_handler(httpd_req_t *req)
     }
 
     const int my_fd = httpd_req_to_sockfd(req);
-    if (ctrl_client_add(my_fd)) {
-        kvm_display_console_joined();
-        kvm_speaker_console_joined();
-    }
+    (void)ctrl_client_add(my_fd);
     const uint8_t op = pkt.len ? buf[0] : 0;
 
     /* A view-only sign-in watches: it hears the state and the pong, and its
@@ -719,23 +687,6 @@ esp_err_t ws_input_handler(httpd_req_t *req)
         }
         return ESP_OK;
     }
-#if CONFIG_KVM_ENABLE_USB_VIDEO
-    if (op == WS_C2D_USB_VIDEO && pkt.type == HTTPD_WS_TYPE_BINARY &&
-        (pkt.len == 5 || (pkt.len == 7 && buf[5] <= 1))) {
-        const uint32_t revision = (uint32_t)buf[1] | ((uint32_t)buf[2] << 8) |
-                                  ((uint32_t)buf[3] << 16) | ((uint32_t)buf[4] << 24);
-        if (pkt.len == 7) {
-            usb_video_console_set(buf[5], buf[6], revision);
-        }
-        size_t len;
-        uint8_t *status = usb_video_console_state(WS_D2C_USB_VIDEO, pkt.len == 7 ? 0 : revision, &len);
-        if (status) {
-            ws_send_binary(my_fd, status, len);
-            free(status);
-        }
-        return ESP_OK;
-    }
-#endif
     const bool is_input = kvm_blood_ws_c2d_is_input(op);
 
     /*
@@ -911,23 +862,6 @@ void kvm_web_viewers_source(int (*list)(kvm_web_viewer_t *out, int max))
     s_viewers_source = list;
 }
 
-/* Over the tailnet the address names a device and its owner. */
-static void add_tailnet(cJSON *v, const char *ip)
-{
-    kvm_ts_peer_t tp;
-    if (kvm_ts_peer_by_ip(ip, &tp)) {
-        cJSON *t = cJSON_AddObjectToObject(v, "tailnet");
-        cJSON_AddStringToObject(t, "name", tp.name);
-        cJSON_AddStringToObject(t, "user", tp.user);
-        cJSON_AddStringToObject(t, "userName", tp.user_display);
-    }
-}
-
-/*
- * Who has the console open: one entry for each open console tab (its control
- * socket), with its address, whether it is in control, whether it signed in
- * as the viewer, and whether it is the asker's own sign-in.
- */
 esp_err_t api_viewers_get(httpd_req_t *req)
 {
     if (!kvm_auth_check(req)) {
@@ -960,13 +894,8 @@ esp_err_t api_viewers_get(httpd_req_t *req)
         cJSON_AddBoolToObject(v, "control", fds[i] == holder);
         cJSON_AddBoolToObject(v, "viewOnly", known && kvm_auth_session_view_only(theirs));
         cJSON_AddBoolToObject(v, "you", know_mine && known && memcmp(mine, theirs, 32) == 0);
-        if (kvm_ts_fd_on_tailnet(fds[i])) {
-            add_tailnet(v, ip); /* a 100.x address from a LAN names nobody */
-        }
         cJSON_AddItemToArray(list, v);
     }
-    /* The others, a VNC client: kind, whether the link is encrypted, and for
-     * how many seconds it has been on. */
     kvm_web_viewer_t extra[2];
     const int n_extra = s_viewers_source ? s_viewers_source(extra, 2) : 0;
     const int64_t now = esp_timer_get_time();
@@ -979,7 +908,6 @@ esp_err_t api_viewers_get(httpd_req_t *req)
         cJSON_AddBoolToObject(v, "you", false);
         cJSON_AddBoolToObject(v, "encrypted", extra[i].encrypted);
         cJSON_AddNumberToObject(v, "seconds", (double)((now - extra[i].since_us) / 1000000));
-        add_tailnet(v, extra[i].ip);
         cJSON_AddItemToArray(list, v);
     }
     char *body = cJSON_PrintUnformatted(root);

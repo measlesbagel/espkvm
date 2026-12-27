@@ -3,8 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Host C FFI test for pure-Blood auth cryptography (PBKDF2-HMAC-SHA256,
- * HMAC-SHA256, HKDF-Expand-SHA256, SHA-256), HTTP auth guards, and virtual
- * media filename/URL-decode security guards.
+ * constant-time compare, hex encode) and HTTP auth guards.
  */
 #include <assert.h>
 #include <stdbool.h>
@@ -27,15 +26,6 @@ int main(void)
     uint8_t dk[32] = {0};
     assert(kvm_blood_auth_pbkdf2_sha256(S("password"), S("salt"), 4096, dk, sizeof(dk)));
     assert(kvm_blood_auth_equal_ct(dk, 32, want_pbkdf2, 32));
-
-    /* HMAC-SHA256 RFC 4231 test case 2 */
-    uint8_t mac[32] = {0};
-    assert(kvm_blood_auth_hmac_sha256(S("Jefe"), S("what do ya want for nothing?"), mac, 32));
-    assert(mac[0] == 0x5b && mac[1] == 0xdc && mac[31] == 0x43);
-
-    /* HKDF-Expand-SHA256 */
-    uint8_t okm[16] = {0};
-    assert(kvm_blood_auth_hkdf_expand_sha256(mac, 32, S("Content-Encoding: aes128gcm"), okm, 16));
 
     /* Hex encode */
     uint8_t raw[4] = {0xde, 0xad, 0xbe, 0xef};
@@ -63,21 +53,11 @@ int main(void)
     assert(kvm_blood_auth_lockout_ms(4) == 500);
     assert(kvm_blood_auth_lockout_ms(9) == 15000);
 
-    /* Login list & view-only policy */
-    assert(kvm_blood_auth_login_listed(S("alice@x, bob@y"), S("BOB@Y")));
+    /* View-only policy */
     assert(kvm_blood_auth_view_allowed(0, S("/api/v1/video/status?t=1")));
     assert(!kvm_blood_auth_view_allowed(0, S("/api/v1/system/log")));
     assert(kvm_blood_auth_view_allowed(1, S("/api/v1/auth/logout")));
-    assert(kvm_blood_auth_view_allowed(2, S("/api/v1/video/webrtc")));
     assert(kvm_blood_auth_path_eq(S("/api/v1/auth/login?next=1"), S("/api/v1/auth/login")));
-
-    /* Storage image name gate & URL decode */
-    assert(kvm_blood_storage_image_name_ok(S("ubuntu-24.04.iso")));
-    assert(!kvm_blood_storage_image_name_ok(S("../etc/passwd")));
-    assert(!kvm_blood_storage_image_name_ok(S("bad\"name.iso")));
-    char dec[64] = {0};
-    assert(kvm_blood_storage_url_decode(S("a%20b+c%2Fd"), (uint8_t *)dec, sizeof(dec)) == 7);
-    assert(strcmp(dec, "a b+c/d") == 0);
 
     puts("auth_storage ffi: all passed");
     return 0;

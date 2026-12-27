@@ -1,41 +1,8 @@
 // SPDX-FileCopyrightText: 2026 ESP-KVM contributors
 // SPDX-License-Identifier: Apache-2.0
 
-/// Unit tests for Blood HDMI-CEC protocol and SCSI MMC-6 virtual optical drive.
+/// Unit tests for Blood SCSI MMC-6 virtual optical drive.
 namespace kvm_drivers;
-
-test "cec_decode_frame and cec_build_tv_reply handle TV queries and broadcasts" {
-    // REPORT_PHYS_ADDR broadcast from LA 4 (1.0.0.0, Playback Device 4)
-    let f_pa: [u8; 5] = [0x4fu8, CEC_OP_REPORT_PHYS_ADDR, 0x10u8, 0x00u8, 0x04u8]
-    let d_pa = cec_decode_frame(f_pa[..])
-    assert d_pa.valid && d_pa.from == 4u8 && d_pa.to == 15u8
-    assert d_pa.ev_kind == CEC_EV_PHYS_ADDR && d_pa.value0 == 0x1000u32 && d_pa.value1 == 4i32
-    assert d_pa.broadcast_phys_announce
-
-    // Broadcast gets no reply
-    let reply: [u8; 16] = [0u8; 16]
-    assert cec_build_tv_reply(0u8, f_pa[..], mut reply[..]) == 0u8
-
-    // GIVE_OSD_NAME directed to TV (LA 0) from LA 4 -> SET_OSD_NAME "ESP-KVM"
-    let f_osd: [u8; 2] = [0x40u8, CEC_OP_GIVE_OSD_NAME]
-    let n_osd = cec_build_tv_reply(0u8, f_osd[..], mut reply[..])
-    assert n_osd == 9u8 && reply[0] == 0x04u8 && reply[1] == CEC_OP_SET_OSD_NAME && reply[2] == 69u8
-
-    // GIVE_PHYS_ADDR -> broadcast REPORT_PHYS_ADDR 0.0.0.0 type 0
-    let f_gpa: [u8; 2] = [0x40u8, CEC_OP_GIVE_PHYS_ADDR]
-    let n_gpa = cec_build_tv_reply(0u8, f_gpa[..], mut reply[..])
-    assert n_gpa == 5u8 && reply[0] == 0x0fu8 && reply[1] == CEC_OP_REPORT_PHYS_ADDR
-
-    // ABORT -> FEATURE_ABORT with ABORT_REFUSED
-    let f_ab: [u8; 2] = [0x40u8, CEC_OP_ABORT]
-    let n_ab = cec_build_tv_reply(0u8, f_ab[..], mut reply[..])
-    assert n_ab == 4u8 && reply[1] == CEC_OP_FEATURE_ABORT && reply[3] == CEC_ABORT_REFUSED
-
-    // Unknown directed opcode -> FEATURE_ABORT with ABORT_UNRECOGNIZED
-    let f_unk: [u8; 2] = [0x40u8, 0x77u8]
-    let n_unk = cec_build_tv_reply(0u8, f_unk[..], mut reply[..])
-    assert n_unk == 4u8 && reply[1] == CEC_OP_FEATURE_ABORT && reply[2] == 0x77u8 && reply[3] == CEC_ABORT_UNRECOGNIZED
-}
 
 test "mmc_command answers READ TOC, GET CONFIGURATION, and media events" {
     let ev = MmcEvents { seen: false, seen_present: false, seen_id: 0u32, pending: 0u8 }

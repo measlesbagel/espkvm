@@ -22,7 +22,6 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "kvm_display.h"
 #include "kvm_notify.h"
 #include "kvm_settings.h"
 #include "nvs.h"
@@ -65,13 +64,6 @@ static void told_set(const char *v)
     }
 }
 
-/* From the screen: no trial, as whoever tapped it stands at the device, and
-   the bootloader still rolls back an image that does not start. */
-static esp_err_t install_from_screen(const char *version)
-{
-    return fw_install_start(version, 0);
-}
-
 static void check_task(void *arg)
 {
     (void)arg;
@@ -92,7 +84,6 @@ static void check_task(void *arg)
     char told[FW_INSTALL_VERSION_MAX];
     told_get(told, sizeof(told));
     const bool newer = fw_version_cmp(latest, running, &cmp) && cmp > 0;
-    kvm_display_offer_update(newer ? latest : "", install_from_screen);
     if (newer && strcmp(latest, told) != 0 && kvm_notify_routes(KVM_NOTIFY_RELEASE)) {
         char body[320];
         int o = snprintf(body, sizeof(body),
@@ -119,8 +110,7 @@ static void tick(void *arg)
     if (s_running || now < s_next_us) {
         return;
     }
-    if (!kvm_setting_bool("upd_check") ||
-        (!kvm_notify_routes(KVM_NOTIFY_RELEASE) && !(kvm_display_offers_updates() && fw_may_check()))) {
+    if (!kvm_setting_bool("upd_check") || !kvm_notify_routes(KVM_NOTIFY_RELEASE)) {
         return; /* nobody asked: no request goes out */
     }
     s_running = true;

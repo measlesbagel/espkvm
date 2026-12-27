@@ -66,14 +66,6 @@ int main(void)
     assert(kvm_blood_ws_encode_d2c_pong(out, sizeof(out)) == 1 && out[0] == WS_D2C_PONG);
     printf("%-64s ok\n", "C->Blood encode D2C status, control, update, pong");
 
-    /* 6. Video 12-byte header matches C kvm_video_hdr_read() */
-    assert(kvm_blood_video_hdr_write(VIDEO_TYPE_H264, 1920, 1080, 0x12345678u, 4321, out, 12) == 12);
-    kvm_video_hdr_t hdr = {0};
-    assert(kvm_video_hdr_read(out, 12, &hdr));
-    assert(hdr.type == VIDEO_TYPE_H264 && hdr.width == 1920 && hdr.height == 1080);
-    assert(hdr.seq == 0x12345678u && hdr.pts_ms == 4321);
-    printf("%-64s ok\n", "C->Blood /video header interop with kvm_video_hdr_read");
-
     printf("proto ffi: all passed\n");
     return 0;
 }

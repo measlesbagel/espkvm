@@ -28,9 +28,7 @@
 #include "kvm_board_header.h"
 #include "kvm_caps.h"
 #include "kvm_ipv6.h"
-#include "kvm_ts.h"
 #include "kvm_settings.h"
-#include "wifi.h" /* kvm_net_mode_t (net_mode enum) */
 
 static const char *TAG = "net";
 
@@ -283,7 +281,7 @@ void kvm_net_advertise(const char *hostname)
     /* AP (setup hotspot) mode serves the console in the clear regardless of the
      * TLS setting (the captive-portal browser can't clear the self-signed cert),
      * so advertise the port that actually answers there. */
-    const bool ap_mode = (kvm_setting_int("net_mode") == KVM_NET_WIFI_AP);
+    const bool ap_mode = false;
     const bool tls = kvm_setting_bool("sec_https") && !ap_mode;
     const bool ident = kvm_setting_bool("net_mdns_ident");
     mdns_txt_item_t http_txt[] = {
@@ -530,24 +528,5 @@ void kvm_net_name_taken(char *lan, size_t lan_len, char *tailnet, size_t tailnet
     char cur[MDNS_NAME_BUF_LEN] = "";
     if (mdns_hostname_get(cur) == ESP_OK && renamed(host, cur)) {
         strlcpy(lan, cur, lan_len);
-    }
-
-    kvm_ts_status_t ts;
-    kvm_ts_status(&ts);
-    if (!ts.up || !ts.name[0]) {
-        return;
-    }
-    char label[64];
-    strlcpy(label, ts.name, sizeof(label));
-    char *dot = strchr(label, '.');
-    if (dot) {
-        *dot = '\0';
-    }
-    const char *asked = kvm_setting_str("ts_hostname");
-    if (!asked || !asked[0]) {
-        asked = host;
-    }
-    if (renamed(asked, label)) {
-        strlcpy(tailnet, label, tailnet_len);
     }
 }

@@ -10,7 +10,4 @@ idf_component_register(
         kvm_blood
         kvm_hid
         kvm_screentext
-        kvm_record
-        kvm_cec
-        kvm_regions
 )

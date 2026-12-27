@@ -16,6 +16,8 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "esp_err.h"
@@ -58,13 +60,8 @@
 #include "screentext_store.h"
 #include "ethernet.h"
 #include "kvm_ipv6.h"
-#include "wifi.h"
-#include "coproc.h"
 #include "kvm_rtc.h"
-#include "kvm_atx.h"
 #include "kvm_mqtt.h"
-#include "kvm_ts.h"
-#include "kvm_wg.h"
 #include "kvm_auth.h"
 #include "oidc_api.h"
 #include "fw_install.h"
@@ -73,18 +70,13 @@
 #include "runbook.h"
 #include "kvm_board_header.h"
 #include "kvm_caps.h"
-#include "kvm_display.h"
 #include "kvm_log.h"
 #include "kvm_settings.h"
 #include "kvm_profiles.h"
-#include "kvm_record.h"
 #include "web_priv.h"
 #include "http_priv.h"
-#include "kvm_storage.h"
 #include "kvm_thermal.h"
 #include "kvm_tls.h"
-#include "kvm_acme.h"
-#include "kvm_tools.h"
 #include "kvm_proto.h"
 #include "usb_hid.h"
 #include "video_frame.h"
@@ -92,6 +84,19 @@
 
 
 static const char *TAG = "web";
+
+#define CLOCK_SET_EPOCH 1735689600LL
+
+void kvm_web_clock_from_browser(long long t)
+{
+    if ((long long)time(NULL) >= CLOCK_SET_EPOCH || t < CLOCK_SET_EPOCH || t > 4102444800LL) {
+        return;
+    }
+    const struct timeval tv = {.tv_sec = (time_t)t};
+    if (settimeofday(&tv, NULL) == 0) {
+        ESP_LOGI(TAG, "clock set from the console");
+    }
+}
 
 /*
  * Headers every answer carries.
@@ -352,122 +357,13 @@ static esp_err_t icon512_get(httpd_req_t *req)
     return httpd_resp_send(req, icon_512_start, (size_t)(icon_512_end - icon_512_start));
 }
 
-/* True when this request arrived on the rescue hotspot's interface: the softAP is
- * always the device's own 192.168.4.1, so a connection whose local address is that
- * came in over the AP, not the station/Ethernet link. Used to tell captive-portal
- * clients apart from ordinary ones on the shared port-80 server. */
-static bool req_on_ap_iface(httpd_req_t *req)
-{
-    const int fd = httpd_req_to_sockfd(req);
-    if (fd < 0) {
-        return false;
-    }
-    struct sockaddr_storage ss;
-    socklen_t sl = sizeof(ss);
-    if (getsockname(fd, (struct sockaddr *)&ss, &sl) != 0) {
-        return false;
-    }
-    /* The softAP always hands the device 192.168.4.1, so a socket whose local
-     * address is exactly that came in over the AP, not the station/Ethernet link.
-     * Compared numerically (covers the IPv4-mapped ::ffff:192.168.4.1 form too)
-     * rather than by substring, which would also match e.g. 192.168.4.1x. */
-    const uint32_t ap_addr = htonl(0xC0A80401u); /* 192.168.4.1, network byte order */
-    if (ss.ss_family == AF_INET) {
-        return ((struct sockaddr_in *)&ss)->sin_addr.s_addr == ap_addr;
-    }
-    if (ss.ss_family == AF_INET6) {
-        const uint8_t *b = ((struct sockaddr_in6 *)&ss)->sin6_addr.s6_addr;
-        static const uint8_t v4mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
-        uint32_t v4;
-        memcpy(&v4, b + 12, sizeof(v4));
-        return memcmp(b, v4mapped, sizeof(v4mapped)) == 0 && v4 == ap_addr;
-    }
-    return false;
-}
-
-/* The hotel-style landing page the OS "sign in to network" sheet shows when a
- * device joins the hotspot. Served in the clear (the captive mini-browser chokes
- * on the self-signed TLS cert). Its button opens the console: in AP mode the
- * console is served plain over this same origin, so the button is a same-origin
- * link that works right inside the captive sheet; in a TLS setup it points at the
- * https console, which the full browser handles. */
-static esp_err_t captive_landing(httpd_req_t *req)
-{
-    const char *hn = kvm_setting_str("net_hostname");
-    if (!hn || !hn[0]) {
-        hn = CONFIG_KVM_MDNS_HOSTNAME;
-    }
-    /* In AP mode the console is plain HTTP on this port (below); otherwise it is
-     * only reachable over TLS and the button must use https + the cert-matching
-     * hostname. */
-    const bool ap_mode = (kvm_setting_int("net_mode") == KVM_NET_WIFI_AP) ||
-                         kvm_wifi_setup_ap_active();
-    const bool plain = ap_mode || !kvm_setting_bool("sec_https");
-    char console_url[64];
-    if (plain) {
-        /* Same origin. The captive sheet's address is a hijacked probe host, but
-         * every name resolves to us, so "/" lands on the console here. */
-        snprintf(console_url, sizeof(console_url), "/");
-    } else {
-        snprintf(console_url, sizeof(console_url), "https://%s.local/", hn);
-    }
-    char body[1400];
-    int n = snprintf(
-        body, sizeof(body),
-        "<!doctype html><meta charset=utf-8>"
-        "<meta name=viewport content=\"width=device-width,initial-scale=1\">"
-        "<title>ESP-KVM</title>"
-        "<style>body{margin:0;min-height:100vh;display:flex;align-items:center;"
-        "justify-content:center;background:#0b1020;color:#e8ecf5;"
-        "font:16px/1.5 system-ui,sans-serif}.c{text-align:center;padding:24px}"
-        "h1{font-size:22px;margin:.2em 0}p{color:#9aa4bf;margin:.4em 0}"
-        "a.b{display:inline-block;margin-top:18px;padding:12px 22px;border-radius:10px;"
-        "background:#3b82f6;color:#fff;text-decoration:none;font-weight:600}"
-        "a.s{display:block;margin-top:14px;color:#6b7699;font-size:13px}"
-        "p.n{margin-top:18px;font-size:13px;max-width:22em}</style>"
-        "<div class=c>"
-        "<h1>ESP-KVM</h1><p>Setup hotspot active.</p>"
-        "<a class=b href=\"%s\">Open console &rarr;</a>"
-        "<p class=n>This sheet is not a browser and handles the console poorly. "
-        "For anything more than a look, open <b>http://192.168.4.1/</b> in your "
-        "browser - and keep this network when the phone warns it has no "
-        "internet, or it will send the request out the wrong way.</p>"
-        "<a class=s href=\"/cert.pem\">Download CA certificate</a></div>",
-        console_url);
-    if (n <= 0 || n >= (int)sizeof(body)) {
-        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "portal");
-    }
-    /* 200 with unexpected content is what makes iOS/Android/Windows treat the
-     * network as captive and pop the sheet showing this page. */
-    httpd_resp_set_type(req, "text/html");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    return httpd_resp_send(req, body, n);
-}
-
-/* 404 handler for AP mode: the console is served plain on this port, so any path
- * the OS connectivity check probes (which does not match a real route) gets the
- * captive landing, popping the "sign in" sheet. Real routes (/, /api, ...) are
- * registered and never reach here. */
-static esp_err_t captive_404(httpd_req_t *req, httpd_err_code_t err)
-{
-    (void)err;
-    return captive_landing(req);
-}
-
 /*
  * Everything that arrives on port 80 while TLS is on is answered with a
- * redirect and nothing else. No URI handler is registered on that server, so
- * every request lands in the 404 handler - which is exactly the "any request"
- * hook this needs.
+ * redirect and nothing else.
  */
 static esp_err_t redirect_to_https(httpd_req_t *req, httpd_err_code_t err)
 {
     (void)err;
-    /* On the rescue hotspot, don't bounce to HTTPS (the captive sheet can't clear
-     * the self-signed cert warning) - show the landing page instead. */
-    if (req_on_ap_iface(req)) {
-        return captive_landing(req);
-    }
     char host[80] = {0};
     if (httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) != ESP_OK || !host[0]) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "no Host header");
@@ -644,31 +540,7 @@ httpd_handle_t http_server_start(void)
     }
 
     httpd_handle_t h = NULL;
-    /*
-     * In AP (setup hotspot) mode the console is served in the clear, even if TLS
-     * is otherwise enabled: a phone's captive-portal browser cannot get past the
-     * self-signed certificate, so a plain console on 192.168.4.1 is the only thing
-     * that actually works there - the same tradeoff every router's setup page
-     * makes. H.264 (which needs a secure context) is unavailable over the hotspot;
-     * MJPEG and all of settings still work, which is what a rescue/setup link is for.
-     */
-    const bool ap_mode = (kvm_setting_int("net_mode") == KVM_NET_WIFI_AP) ||
-                         kvm_wifi_setup_ap_active();
-    /*
-     * TLS is the default because this device is a way into another machine, and
-     * because the console needs a secure page for WebCodecs - without it the
-     * H.264 decoder does not exist in any browser. It can be switched off for a
-     * trusted network, where the memory a TLS session costs is better spent on
-     * frames.
-     */
-    if (kvm_setting_bool("sec_https") && !ap_mode) {
-        /*
-         * Try the operator's own certificate first (if one is installed); if the
-         * TLS stack refuses it, fall back to the self-signed identity rather than
-         * leave the console unreachable over a bad upload. At most two attempts:
-         * bring-your-own, then self-signed.
-         */
-        kvm_acme_init();
+    if (kvm_setting_bool("sec_https")) {
         bool allow_byo = true;
         for (int attempt = 0; attempt < 2; attempt++) {
             kvm_tls_identity_t id;
@@ -778,11 +650,6 @@ httpd_handle_t http_server_start(void)
         {.uri = "/api/v1/viewers", .method = HTTP_GET, .handler = api_viewers_get},
         {.uri = "/api/v1/system/info", .method = HTTP_GET, .handler = api_system_info_get},
         {.uri = "/api/v1/system/usbprobe", .method = HTTP_GET, .handler = api_system_usbprobe_get},
-        {.uri = "/api/v1/wifi/scan", .method = HTTP_POST, .handler = api_wifi_scan_post},
-        {.uri = "/api/v1/wifi/scan", .method = HTTP_GET, .handler = api_wifi_scan_get},
-        {.uri = "/api/v1/wifi/coproc/update",
-         .method = HTTP_POST,
-         .handler = api_wifi_coproc_update_post},
         {.uri = "/api/v1/system/update", .method = HTTP_POST, .handler = api_system_update_post},
         {.uri = "/api/v1/system/update/keep", .method = HTTP_POST, .handler = api_system_update_keep_post},
         {.uri = "/api/v1/system/update/rollback", .method = HTTP_POST, .handler = api_system_update_rollback_post},
@@ -808,22 +675,13 @@ httpd_handle_t http_server_start(void)
         {.uri = "/mcp", .method = HTTP_POST, .handler = api_mcp_post},
         {.uri = "/mcp", .method = HTTP_GET, .handler = api_mcp_other},
         {.uri = "/mcp", .method = HTTP_DELETE, .handler = api_mcp_other},
-        {.uri = "/api/v1/vnc/session", .method = HTTP_POST, .handler = api_vnc_session_post},
         {.uri = "/api/v1/tls/cert", .method = HTTP_PUT, .handler = api_tls_cert_put},
         {.uri = "/api/v1/tls/cert", .method = HTTP_DELETE, .handler = api_tls_cert_delete},
-        {.uri = "/api/v1/tls/acme", .method = HTTP_POST, .handler = api_tls_acme_post},
         {.uri = "/api/v1/power/wake", .method = HTTP_POST, .handler = api_power_wake_post},
         {.uri = "/api/v1/power/usb", .method = HTTP_POST, .handler = api_power_usb_post},
-        {.uri = "/api/v1/power/click", .method = HTTP_POST, .handler = api_power_click_post},
-        {.uri = "/api/v1/power/hold", .method = HTTP_POST, .handler = api_power_hold_post},
-        {.uri = "/api/v1/power/reset", .method = HTTP_POST, .handler = api_power_reset_post},
-        {.uri = "/api/v1/power/switch", .method = HTTP_POST, .handler = api_power_switch_post},
         {.uri = "/api/v1/settings", .method = HTTP_GET, .handler = api_settings_get},
         {.uri = "/api/v1/settings", .method = HTTP_PUT, .handler = api_settings_put},
         {.uri = "/api/v1/storage/images", .method = HTTP_GET, .handler = api_storage_images_get},
-        {.uri = "/api/v1/storage/upload", .method = HTTP_POST, .handler = api_storage_upload_post},
-        {.uri = "/api/v1/storage/delete", .method = HTTP_POST, .handler = api_storage_delete_post},
-        {.uri = "/api/v1/storage/rescue", .method = HTTP_POST, .handler = api_storage_rescue_post},
         /* Agent / CUA surface: a still frame and HID primitives over plain REST. */
         {.uri = "/api/v1/video/frame.jpg", .method = HTTP_GET, .handler = api_video_frame_get},
         {.uri = "/api/v1/screen/text", .method = HTTP_GET, .handler = api_screen_text_get},
@@ -841,93 +699,24 @@ httpd_handle_t http_server_start(void)
         {.uri = "/api/v1/schedules/run", .method = HTTP_POST, .handler = api_schedules_run_post},
         {.uri = "/api/v1/notify/status", .method = HTTP_GET, .handler = api_notify_status_get},
         {.uri = "/api/v1/notify/test", .method = HTTP_POST, .handler = api_notify_test_post},
-        {.uri = "/api/v1/notify/chats", .method = HTTP_POST, .handler = api_notify_chats_post},
     };
     for (size_t i = 0; i < sizeof(api_uris) / sizeof(api_uris[0]); i++) {
         register_route(h, &api_uris[i]);
-    }
-    size_t n_record = 0;
-    const httpd_uri_t *record_uris = record_api_routes(&n_record);
-    for (size_t i = 0; i < n_record; i++) {
-        register_route(h, &record_uris[i]);
-    }
-    size_t n_cec = 0;
-    const httpd_uri_t *cec_uris = cec_api_routes(&n_cec);
-    for (size_t i = 0; i < n_cec; i++) {
-        register_route(h, &cec_uris[i]);
-    }
-    size_t n_ts = 0;
-    const httpd_uri_t *ts_uris = ts_api_routes(&n_ts);
-    for (size_t i = 0; i < n_ts; i++) {
-        register_route(h, &ts_uris[i]);
-    }
-    size_t n_push = 0;
-    const httpd_uri_t *push_uris = push_api_routes(&n_push);
-    for (size_t i = 0; i < n_push; i++) {
-        register_route(h, &push_uris[i]);
     }
     size_t n_prof = 0;
     const httpd_uri_t *prof_uris = profiles_api_routes(&n_prof);
     for (size_t i = 0; i < n_prof; i++) {
         register_route(h, &prof_uris[i]);
     }
-    size_t n_loc = 0;
-    const httpd_uri_t *loc_uris = locale_api_routes(&n_loc);
-    for (size_t i = 0; i < n_loc; i++) {
-        register_route(h, &loc_uris[i]);
-    }
-    size_t n_rgn = 0;
-    const httpd_uri_t *rgn_uris = regions_api_routes(&n_rgn);
-    for (size_t i = 0; i < n_rgn; i++) {
-        register_route(h, &rgn_uris[i]);
-    }
-    size_t n_fetch = 0;
-    const httpd_uri_t *fetch_uris = url_fetch_routes(&n_fetch);
-    for (size_t i = 0; i < n_fetch; i++) {
-        register_route(h, &fetch_uris[i]);
-    }
-    size_t n_netlog = 0;
-    const httpd_uri_t *netlog_uris = netlog_api_routes(&n_netlog);
-    for (size_t i = 0; i < n_netlog; i++) {
-        register_route(h, &netlog_uris[i]);
-    }
-    size_t n_probe = 0;
-    const httpd_uri_t *probe_uris = pinprobe_api_routes(&n_probe);
-    for (size_t i = 0; i < n_probe; i++) {
-        register_route(h, &probe_uris[i]);
-    }
-    size_t n_webrtc = 0;
-    const httpd_uri_t *webrtc_uris = webrtc_api_routes(&n_webrtc);
-    for (size_t i = 0; i < n_webrtc; i++) {
-        register_route(h, &webrtc_uris[i]);
-    }
     size_t n_serial = 0;
     const httpd_uri_t *serial_uris = serial_api_routes(&n_serial);
     for (size_t i = 0; i < n_serial; i++) {
         register_route(h, &serial_uris[i]);
     }
-    size_t n_tools = 0;
-    const httpd_uri_t *tools_uris = tools_api_routes(&n_tools);
-    for (size_t i = 0; i < n_tools; i++) {
-        register_route(h, &tools_uris[i]);
-    }
     size_t n_usb = 0;
     const httpd_uri_t *usb_uris = usb_api_routes(&n_usb);
     for (size_t i = 0; i < n_usb; i++) {
         register_route(h, &usb_uris[i]);
-    }
-    size_t n_redfish = 0;
-    const httpd_uri_t *redfish_uris = redfish_api_routes(&n_redfish);
-    for (size_t i = 0; i < n_redfish; i++) {
-        register_route(h, &redfish_uris[i]);
-    }
-    if (audio_api_init() != ESP_OK) {
-        ESP_LOGW(TAG, "audio socket: no memory for its pump");
-    }
-    size_t n_audio = 0;
-    const httpd_uri_t *audio_uris = audio_api_routes(&n_audio);
-    for (size_t i = 0; i < n_audio; i++) {
-        register_route(h, &audio_uris[i]);
     }
     if (media_ws_init() != ESP_OK) {
         ESP_LOGW(TAG, "media socket: no memory");
@@ -969,11 +758,5 @@ httpd_handle_t http_server_start(void)
     };
     register_route(h, &u_ws);
 
-    /* AP mode: turn unmatched requests (the OS connectivity probe) into the
-     * captive landing so the "sign in to network" sheet pops on join. The console
-     * itself is on registered routes and is untouched. */
-    if (ap_mode) {
-        httpd_register_err_handler(h, HTTPD_404_NOT_FOUND, captive_404);
-    }
     return h;
 }

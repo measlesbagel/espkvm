@@ -62,13 +62,8 @@
 #include "screentext_store.h"
 #include "ethernet.h"
 #include "kvm_ipv6.h"
-#include "wifi.h"
-#include "coproc.h"
 #include "kvm_rtc.h"
-#include "kvm_atx.h"
 #include "kvm_mqtt.h"
-#include "kvm_ts.h"
-#include "kvm_wg.h"
 #include "kvm_auth.h"
 #include "fw_install.h"
 #include "kvm_notify.h"
@@ -76,22 +71,16 @@
 #include "runbook.h"
 #include "kvm_board_header.h"
 #include "kvm_caps.h"
-#include "kvm_display.h"
 #include "kvm_log.h"
 #include "kvm_settings.h"
 #include "kvm_profiles.h"
-#include "kvm_record.h"
 #include "web_priv.h"
 #include "http_priv.h"
-#include "kvm_storage.h"
 #include "kvm_thermal.h"
 #include "kvm_tls.h"
-#include "kvm_acme.h"
-#include "kvm_tools.h"
 #include "kvm_proto.h"
 #include "kvm_timing.h"
 #include "usb_hid.h"
-#include "usb_net.h"
 #include "video_frame.h"
 
 static const char *TAG = "web";
@@ -298,45 +287,6 @@ esp_err_t api_token_delete(httpd_req_t *req)
     return send_json_owned(req, strdup("{\"status\":\"revoked\"}"));
 }
 
-esp_err_t api_vnc_session_post(httpd_req_t *req)
-{
-    if (!kvm_auth_check(req)) {
-        return kvm_auth_challenge(req);
-    }
-    if (!kvm_setting_bool("vnc_enable")) {
-        return send_json_error(req, "409 Conflict", "the VNC server is disabled");
-    }
-
-    const char *password = kvm_setting_str("vnc_pass");
-    const size_t pass_len = password ? strlen(password) : 0;
-    bool password_ready = pass_len > 0 && pass_len <= 8;
-    for (size_t i = 0; password_ready && i < pass_len; i++) {
-        password_ready = (unsigned char)password[i] >= 0x20 &&
-                         (unsigned char)password[i] <= 0x7e;
-    }
-    if (!password_ready) {
-        return send_json_error(req, "409 Conflict",
-                               "set a 1-8 character printable ASCII VNC password first");
-    }
-
-    char ticket[KVM_AUTH_VNC_TICKET_CHARS + 1];
-    const esp_err_t err = kvm_auth_vnc_ticket_create(ticket, sizeof(ticket));
-    if (err != ESP_OK) {
-        return send_json_error(req, "500 Internal Server Error", "could not create VNC ticket");
-    }
-    char body[128];
-    snprintf(body, sizeof(body),
-             "{\"ticket\":\"%s\",\"port\":%d,\"expiresIn\":%d,\"uses\":1}",
-             ticket, (int)kvm_setting_int("vnc_port"), KVM_AUTH_VNC_TICKET_TTL_SECONDS);
-    memset(ticket, 0, sizeof(ticket));
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    ESP_LOGI(TAG, "short-lived VNC ticket issued");
-    const esp_err_t send_err = httpd_resp_send(req, body, HTTPD_RESP_USE_STRLEN);
-    memset(body, 0, sizeof(body));
-    return send_err;
-}
-
 esp_err_t api_settings_get(httpd_req_t *req)
 {
     if (!kvm_auth_check(req)) {
@@ -421,32 +371,11 @@ esp_err_t api_video_status_get(httpd_req_t *req)
      * - that is what /api/v1/screen/text answers - only that asking is worth it. */
     const bool text_mode = st.signal && screentext_mode_supported(st.hres, st.vres);
 
-    kvm_atx_status_t atx;
-    kvm_atx_status(&atx);
-    kvm_kvmsw_status_t sw;
-    kvm_kvmsw_status(&sw);
-    char kvmsw[96] = "null";
-    if (sw.enabled) {
-        char at[12] = "null"; /* a network switch that has not answered yet */
-        if (sw.port >= 0) {
-            snprintf(at, sizeof(at), "%d", sw.port + 1);
-        }
-        snprintf(kvmsw, sizeof(kvmsw), "{\"machine\":%s,\"machines\":%d,\"busy\":%s,\"error\":%s}",
-                 at, sw.ports, sw.busy ? "true" : "false", sw.error ? "true" : "false");
-    }
-
-    kvm_record_status_t rec;
-    kvm_record_status(&rec);
-    /* Blocked reasons are fixed strings from the firmware: no quoting needed. */
-    const char *rec_blocked = rec.recording ? NULL : kvm_record_blocked();
-    const char *shot_blocked = kvm_record_screenshot_blocked();
-
     char age[12] = "null";
     if (st.frame_age_ms != UINT32_MAX) {
         snprintf(age, sizeof(age), "%u", (unsigned)st.frame_age_ms);
     }
 
-    /* The CSI link as last sampled: does the bridge send at all. */
     char csi[128] = "";
     capture_csi_link_t link;
     uint32_t link_age;
@@ -460,8 +389,7 @@ esp_err_t api_video_status_get(httpd_req_t *req)
     char mem[112];
     (void)web_mem_guard_json(mem, sizeof(mem));
 
-    /* Worst case with every string field full is about 1660. */
-    char body[1900];
+    char body[1600];
     int n = snprintf(body, sizeof(body),
                      "{\"knowsDdc5v\":%s,\"signal\":%s,\"width\":%u,\"height\":%u,\"interlaced\":%s,"
                      "\"inputHz\":%u,\"tooFast\":%s,\"audioHz\":%u,"
@@ -469,35 +397,18 @@ esp_err_t api_video_status_get(httpd_req_t *req)
                      "\"encodeUs\":%u,\"ppaUs\":%u,\"encoderBusyPct\":%u,"
                      "\"modeChanges\":%u,\"sysStatus\":%u,\"viewers\":%d,"
                      "\"wsClients\":%u,\"textClients\":%u,\"imgClients\":%d,\"codec\":\"%s\","
-                     /* How long the picture has been one flat colour: the shape
-                        of a stop screen or a blanked output, neither of which
-                        can be read as text. 0 means it is a picture. */
                      "\"textMode\":%s,\"flatMs\":%u,"
-                     /* Frames the capture delivered since boot, and how long ago
-                        the last one came: a lock with nothing behind it stops
-                        the count even while "signal" stays true. */
                      "\"frames\":%u,\"frameAgeMs\":%s,\"h264Cpu\":%s,"
-                     /* Through the device, ms: landed -> taken, encode (the
-                        two encode figures above), published -> sent, and
-                        landed -> sent with the second's worst. */
                      "\"lagMs\":{\"wait\":%u,\"send\":%u,\"total\":%u,\"totalMax\":%u},"
                      "\"linkPct\":%u,"
-                     /* The recorder rides along: the console polls this anyway. */
-                     "\"record\":{\"on\":%s,\"file\":\"%s\",\"seconds\":%u,\"bytes\":%llu,"
-                     "\"dropped\":%u,\"stopped\":\"%s\",\"blocked\":%s%s%s,"
-                     "\"event\":%s,\"dashcam\":%s,\"dashcamNoMemory\":%s,\"prerollSeconds\":%u,"
-                     "\"timelapse\":%u,\"clipSecondsLeft\":%u,\"clipsConverting\":%u,"
-                     "\"lastClip\":\"%s\"},"
-                     "\"screenshotBlocked\":%s%s%s,"
-                     /* The device may switch profiles by itself: the console
-                        reloads the settings when this moves. */
+                     "\"record\":{\"on\":false,\"file\":\"\",\"seconds\":0,\"bytes\":0,"
+                     "\"dropped\":0,\"stopped\":\"\",\"blocked\":\"recording disabled\","
+                     "\"event\":false,\"dashcam\":false,\"dashcamNoMemory\":false,\"prerollSeconds\":0,"
+                     "\"timelapse\":0,\"clipSecondsLeft\":0,\"clipsConverting\":0,\"lastClip\":\"\"},"
+                     "\"screenshotBlocked\":\"no microSD storage\","
                      "\"profile\":%u,"
-                     /* The target's HDD LED, null when it is not wired. */
-                     "\"hdd\":%s,"
-                     /* The KVM switch, null when there is none. */
-                     "\"kvmSwitch\":%s,"
-                     /* Internal RAM ran low and connections were closed, null
-                        when not: see mem_guard.c. */
+                     "\"hdd\":null,"
+                     "\"kvmSwitch\":null,"
                      "\"memLow\":%s%s}",
                      capture_source_power_known() ? "true" : "false",
                      st.signal ? "true" : "false", (unsigned)st.hres, (unsigned)st.vres,
@@ -515,17 +426,7 @@ esp_err_t api_video_status_get(httpd_req_t *req)
                      st.h264_cpu ? "true" : "false", (unsigned)st.lag_wait_ms,
                      (unsigned)st.lag_send_ms, (unsigned)st.lag_total_ms,
                      (unsigned)st.lag_total_max_ms, (unsigned)st.link_pct,
-                     rec.recording ? "true" : "false", rec.file,
-                     (unsigned)rec.seconds, (unsigned long long)rec.bytes, (unsigned)rec.dropped,
-                     rec.stopped, rec_blocked ? "\"" : "", rec_blocked ? rec_blocked : "null",
-                     rec_blocked ? "\"" : "", rec.event ? "true" : "false",
-                     rec.dashcam ? "true" : "false", rec.dashcam_no_memory ? "true" : "false",
-                     (unsigned)rec.preroll_seconds,
-                     (unsigned)rec.timelapse_every, (unsigned)rec.clip_seconds_left,
-                     (unsigned)rec.clips_converting, rec.last_clip, shot_blocked ? "\"" : "",
-                     shot_blocked ? shot_blocked : "null", shot_blocked ? "\"" : "",
-                     (unsigned)kvm_profiles_active(),
-                     !atx.have_hdd ? "null" : atx.hdd_busy ? "true" : "false", kvmsw, mem, csi);
+                     (unsigned)kvm_profiles_active(), mem, csi);
     if (n <= 0 || n >= (int)sizeof(body)) {
         return send_json_error(req, "500 Internal Server Error", "status too long");
     }
@@ -634,92 +535,25 @@ esp_err_t api_system_info_get(httpd_req_t *req)
     bool net_up = false;
     int net_mbps = 0;
     kvm_eth_link(&net_up, &net_mbps);
-    kvm_wifi_status_t wifi;
-    kvm_wifi_status(&wifi);
-    const char *net_mode = wifi.mode == KVM_NET_WIFI_AP     ? "ap"
-                           : wifi.mode == KVM_NET_WIFI_STA ? "wifi"
-                           : wifi.mode == KVM_NET_AUTO     ? "auto"
-                                                           : "ethernet";
-#if CONFIG_KVM_ETH_ENABLE
-    const bool has_eth = true;
-#else
-    const bool has_eth = false;
-#endif
-    /* The network over the target's USB cable, where this boot offers one: a
-     * link of its own next to the mode, carrying traffic only while nothing
-     * else is up. */
-    usb_net_status_t usb_net;
-    usb_net_status(&usb_net);
-    char usb_net_json[352] = "null";
-    if (usb_net.present) {
-        snprintf(usb_net_json, sizeof(usb_net_json), "{\"up\":%s,\"ip4\":\"%s\",\"dropped\":\"%s\"}",
-                 usb_net.up ? "true" : "false", usb_net.ip4, usb_net.dropped);
-    } else if (kvm_setting_bool("usb_net")) {
-        /* Turned on, but not on the port this boot: the active profile's old
-         * BIOS keyboard or pad-only gamepad took it. Say which profile. */
-        char prof[48];
-        kvm_profiles_active_name(prof, sizeof(prof));
-        char prof_j[6 * 47 + 1];
-        json_esc(prof, prof_j, sizeof(prof_j));
-        snprintf(usb_net_json, sizeof(usb_net_json),
-                 "{\"up\":false,\"ip4\":\"\",\"dropped\":\"\",\"leftOutBy\":\"%s\"}", prof_j);
-    }
-    /* The link carrying traffic now; differs from the mode in "auto", and
-     * while the USB network stands in for a link that is down. The USB link
-     * is asked first: it holds the default route only while the station is
-     * down, which wifi.active does not say in station mode. */
-    const char *net_active = usb_net.active ? "usb"
-                             : !wifi.active ? "ethernet"
-                             : wifi.mode == KVM_NET_WIFI_AP ? "ap"
-                                                            : "wifi";
-    kvm_atx_status_t atx;
-    kvm_atx_status(&atx);
     bool mqtt_on = false, mqtt_conn = false;
     kvm_mqtt_status(&mqtt_on, &mqtt_conn);
-    kvm_ts_status_t ts;
-    kvm_ts_status(&ts);
-    kvm_wg_status_t wg;
-    kvm_wg_status(&wg);
-    /* The error quotes a line of the operator's own (an AmneziaWG option). */
-    char wg_error_j[2 * sizeof(wg.error) + 1];
-    json_esc(wg.error, wg_error_j, sizeof(wg_error_j));
 
-    /*
-     * What the active link is, in the terms an operator needs to reach the device
-     * or write it into a router: the name it answers to, the IPv4 address, the MAC
-     * a DHCP reservation is keyed on, and the autoconfigured IPv6 addresses.
-     *
-     * The browser knows the address it dialled, but that is not the same fact: it
-     * may have arrived over the VPN, over mDNS, or over a v6 address, and none of
-     * those tell you what the device holds on the LAN.
-     */
     const char *hostname = kvm_setting_str("net_hostname");
     if (!hostname || !hostname[0]) {
         hostname = CONFIG_KVM_MDNS_HOSTNAME;
     }
-    /* An SSID is any 32 bytes, and an old hostname was not checked. */
     char hostname_j[6 * 31 + 1];
-    char ssid_j[6 * 32 + 1];
     json_esc(hostname, hostname_j, sizeof(hostname_j));
-    /* Where another device holds the name, what this one got instead. */
     char taken_lan[64], taken_ts[64], taken_lan_j[6 * 63 + 1], taken_ts_j[6 * 63 + 1];
     kvm_net_name_taken(taken_lan, sizeof(taken_lan), taken_ts, sizeof(taken_ts));
     json_esc(taken_lan, taken_lan_j, sizeof(taken_lan_j));
     json_esc(taken_ts, taken_ts_j, sizeof(taken_ts_j));
-    json_esc(wifi.ssid, ssid_j, sizeof(ssid_j));
+
     esp_netif_t *netif = esp_netif_get_default_netif();
     esp_netif_ip_info_t ip4_info;
     char ip4[16] = "";
     if (netif && esp_netif_get_ip_info(netif, &ip4_info) == ESP_OK && ip4_info.ip.addr) {
         snprintf(ip4, sizeof(ip4), IPSTR, IP2STR(&ip4_info.ip));
-    }
-    /* In "auto" the device answers on the standby link's address as well. */
-    char ip4_backup[16] = "";
-    if (wifi.mode == KVM_NET_AUTO && !wifi.active) {
-        esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
-        if (sta && esp_netif_get_ip_info(sta, &ip4_info) == ESP_OK && ip4_info.ip.addr) {
-            snprintf(ip4_backup, sizeof(ip4_backup), IPSTR, IP2STR(&ip4_info.ip));
-        }
     }
     uint8_t mac_raw[6] = {0};
     char mac_str[18] = "";
@@ -728,8 +562,6 @@ esp_err_t api_system_info_get(httpd_req_t *req)
                  mac_raw[2], mac_raw[3], mac_raw[4], mac_raw[5]);
     }
 
-    /* The IPv6 addresses the active link holds, most routable first. Autoconfigured,
-     * so nothing else tells the operator what they turned out to be. */
     char ip6[KVM_IP6_MAX_ADDRS][KVM_IP6_STRLEN];
     const int ip6_count = kvm_ipv6_addrs(ip6, KVM_IP6_MAX_ADDRS);
     char ip6_json[KVM_IP6_MAX_ADDRS * (KVM_IP6_STRLEN + 4) + 4];
@@ -744,31 +576,6 @@ esp_err_t api_system_info_get(httpd_req_t *req)
 
     const unsigned dump_bytes = crash_dump_bytes();
 
-    /*
-     * Internal RAM twice: how much is free, and the longest run of it. The
-     * second is the one that decides whether the H.264 encoder can be built -
-     * it wants ~155 KB in one piece - and a device can have 300 KB free with no
-     * run longer than 130. Nothing else reported it, and it took a log line in
-     * the encoder to find out.
-     */
-    /* The Wi-Fi chip: its own firmware, where this build carries one to install,
-     * and which chip it is, so the console can say when the image is for the
-     * board with the other one. */
-    char coproc_json[352] = "null";
-    kvm_coproc_status_t cp;
-    kvm_coproc_status(&cp);
-    if (cp.bundled || cp.chip[0]) {
-        static const char *const cp_states[] = {"idle", "updating", "done", "failed"};
-        snprintf(coproc_json, sizeof(coproc_json),
-                 "{\"fw\":\"%s\",\"bundled\":\"%s\",\"running\":%s,\"update\":%s,"
-                 "\"state\":\"%s\",\"percent\":%d,\"msg\":\"%s\",\"chip\":\"%s\","
-                 "\"wrongChip\":%s,\"wantImage\":\"%s\"}",
-                 cp.fw, cp.bundled_fw, cp.running ? "true" : "false",
-                 cp.update ? "true" : "false", cp_states[cp.state], cp.percent, cp.msg, cp.chip,
-                 cp.wrong_chip ? "true" : "false", cp.want_image);
-    }
-
-    /* A second thermometer, where a clock chip brings one: the air by the board. */
     char board_temp[16] = "null";
     float bt;
     if (kvm_rtc_temperature(&bt)) {
@@ -778,18 +585,13 @@ esp_err_t api_system_info_get(httpd_req_t *req)
     char install_id[KVM_INSTALL_ID_LEN + 1];
     kvm_install_id(install_id);
 
-    kvm_tools_status_t tools;
-    kvm_tools_status(&tools);
-
-    /* The P4's silicon revision, major * 100 + minor: 301 is v3.1. */
     esp_chip_info_t chip;
     esp_chip_info(&chip);
 
-    /* Settings, keys and certificates all live in NVS; a full one loses writes. */
     nvs_stats_t nvs = {0};
     (void)nvs_get_stats(NULL, &nvs);
 
-    char body[4096];
+    char body[3072];
     int n = snprintf(body, sizeof(body),
                      "{\"project\":\"%s\",\"version\":\"%s\",\"built\":\"%s %s\","
                      "\"boardId\":\"%s\","
@@ -798,27 +600,27 @@ esp_err_t api_system_info_get(httpd_req_t *req)
                      "\"uptimeSeconds\":%llu,\"heapFree\":%u,\"psramFree\":%u,\"psramLargest\":%u,"
                      "\"internalFree\":%u,\"internalLargest\":%u,\"internalMin\":%u,\"dmaFree\":%u,"
                      "\"tempC\":%d.%01u,\"thermal\":\"%s\","
-                     "\"net\":{\"up\":%s,\"mbps\":%d,\"mode\":\"%s\",\"active\":\"%s\","
-                     "\"hasEth\":%s,\"wifiUp\":%s,"
-                     "\"rssi\":%d,\"ssid\":\"%s\",\"apClients\":%d,"
-                     "\"hostname\":\"%s\",\"ip4\":\"%s\",\"ip4Backup\":\"%s\",\"mac\":\"%s\","
-                     "\"ipv6\":%s,\"nameTaken\":{\"lan\":\"%s\",\"tailnet\":\"%s\"},\"usb\":%s},"
-                     "\"atx\":{\"enabled\":%s,\"known\":%s,\"on\":%s},"
+                     "\"net\":{\"up\":%s,\"mbps\":%d,\"mode\":\"ethernet\",\"active\":\"ethernet\","
+                     "\"hasEth\":true,\"wifiUp\":false,"
+                     "\"rssi\":0,\"ssid\":\"\",\"apClients\":0,"
+                     "\"hostname\":\"%s\",\"ip4\":\"%s\",\"ip4Backup\":\"\",\"mac\":\"%s\","
+                     "\"ipv6\":%s,\"nameTaken\":{\"lan\":\"%s\",\"tailnet\":\"%s\"},\"usb\":null},"
+                     "\"atx\":{\"enabled\":false,\"known\":false,\"on\":false},"
                      "\"mqtt\":{\"enabled\":%s,\"connected\":%s},"
-                     "\"wg\":{\"enabled\":%s,\"up\":%s,\"address\":\"%s\",\"publicKey\":\"%s\","
-                     "\"awg\":%s,\"error\":\"%s\"},"
-                     "\"ts\":{\"enabled\":%s,\"up\":%s,\"address\":\"%s\",\"peers\":%d,"
-                     "\"keyExpiry\":%lld,\"keyExpired\":%s},"
+                     "\"wg\":{\"enabled\":false,\"up\":false,\"address\":\"\",\"publicKey\":\"\","
+                     "\"awg\":false,\"error\":\"\"},"
+                     "\"ts\":{\"enabled\":false,\"up\":false,\"address\":\"\",\"peers\":0,"
+                     "\"keyExpiry\":0,\"keyExpired\":false},"
                      "\"jiggler\":{\"everyS\":%d,\"nudges\":%u},\"usbPad\":\"%s\","
-                     "\"tools\":{\"port\":%s,\"connected\":%s},"
-                     "\"coproc\":%s,\"rtc\":%s,\"rtcChip\":\"%s\",\"boardTempC\":%s,"
+                     "\"tools\":{\"port\":false,\"connected\":false},"
+                     "\"coproc\":null,\"rtc\":%s,\"rtcChip\":\"%s\",\"boardTempC\":%s,"
                      "\"crashDumpBytes\":%u,\"installId\":\"%s\",\"chipRev\":%u,"
                      "\"nvs\":{\"used\":%u,\"free\":%u,\"total\":%u}}",
                      app->project_name, app->version, app->date, app->time, kvm_board_id(),
                      app->idf_ver,
                      running ? running->label : "?", next ? "true" : "false", ota_json,
                      (unsigned)kvm_ota_trial_left(), (unsigned)kvm_net_guard_trial_left(),
-                     kvm_net_guard_last_revert(), /* a fixed text, no quotes */
+                     kvm_net_guard_last_revert(),
                      (unsigned long long)(esp_timer_get_time() / 1000000),
                      (unsigned)esp_get_free_heap_size(),
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
@@ -829,21 +631,11 @@ esp_err_t api_system_info_get(httpd_req_t *req)
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL), (int)temp_c,
                      (unsigned)((temp_c < 0 ? -temp_c : temp_c) * 10.0f) % 10u,
                      kvm_thermal_state_name(kvm_thermal_state()),
-                     net_up ? "true" : "false", net_mbps, net_mode, net_active,
-                     has_eth ? "true" : "false",
-                     wifi.up ? "true" : "false", wifi.rssi, ssid_j, wifi.ap_clients, hostname_j,
-                     ip4, ip4_backup, mac_str, ip6_json, taken_lan_j, taken_ts_j, usb_net_json,
-                     atx.enabled ? "true" : "false", atx.have_led ? "true" : "false",
-                     atx.power_on ? "true" : "false", mqtt_on ? "true" : "false",
-                     mqtt_conn ? "true" : "false", wg.enabled ? "true" : "false",
-                     wg.up ? "true" : "false", wg.address, wg.public_key,
-                     wg.awg ? "true" : "false", wg_error_j,
-                     ts.enabled ? "true" : "false", ts.up ? "true" : "false", ts.address,
-                     ts.peers, (long long)ts.key_expiry, ts.key_expired ? "true" : "false",
+                     net_up ? "true" : "false", net_mbps,
+                     hostname_j, ip4, mac_str, ip6_json, taken_lan_j, taken_ts_j,
+                     mqtt_on ? "true" : "false", mqtt_conn ? "true" : "false",
                      (int)kvm_setting_int("jiggle_s"),
                      (unsigned)usb_hid_jiggler_nudges(), usb_hid_pad_kind(),
-                     tools.port ? "true" : "false", tools.connected ? "true" : "false",
-                     coproc_json,
                      kvm_rtc_present() ? "true" : "false", kvm_rtc_name(), board_temp, dump_bytes,
                      install_id, (unsigned)chip.revision, (unsigned)nvs.used_entries,
                      (unsigned)nvs.free_entries, (unsigned)nvs.total_entries);
@@ -853,56 +645,6 @@ esp_err_t api_system_info_get(httpd_req_t *req)
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, body, n);
-}
-
-/* Start a WiFi scan (async - it can take several seconds, so it runs on a
- * worker and the client polls the GET below). */
-esp_err_t api_wifi_scan_post(httpd_req_t *req)
-{
-    if (!kvm_auth_check(req)) {
-        return kvm_auth_challenge(req);
-    }
-    esp_err_t err = kvm_wifi_scan_start();
-    /* ESP_ERR_INVALID_STATE just means one is already running - report scanning. */
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        return send_json_error(req, "409 Conflict", "WiFi scan unavailable on this device");
-    }
-    httpd_resp_set_type(req, "application/json");
-    return httpd_resp_sendstr(req, "{\"status\":\"scanning\"}");
-}
-
-/* Poll the WiFi scan status and results. */
-esp_err_t api_wifi_scan_get(httpd_req_t *req)
-{
-    if (!kvm_auth_check(req)) {
-        return kvm_auth_challenge(req);
-    }
-    char body[1600]; /* up to 24 APs, ~60 bytes each */
-    kvm_wifi_scan_json(body, sizeof(body));
-    httpd_resp_set_type(req, "application/json");
-    return httpd_resp_sendstr(req, body);
-}
-
-/* Install the Wi-Fi chip firmware this build carries (async; progress is in
- * system/info under "coproc"). The device restarts when it is done. */
-esp_err_t api_wifi_coproc_update_post(httpd_req_t *req)
-{
-    if (!kvm_auth_check(req)) {
-        return kvm_auth_challenge(req);
-    }
-    esp_err_t err = kvm_coproc_update_start();
-    if (err == ESP_ERR_NOT_SUPPORTED) {
-        return send_json_error(req, "404 Not Found", "this build carries no Wi-Fi chip firmware");
-    }
-    if (err == ESP_ERR_INVALID_STATE) {
-        return send_json_error(req, "409 Conflict",
-                               "the Wi-Fi chip is not running (switch to Wi-Fi first) or is busy");
-    }
-    if (err != ESP_OK) {
-        return send_json_error(req, "500 Internal Server Error", esp_err_to_name(err));
-    }
-    httpd_resp_set_type(req, "application/json");
-    return httpd_resp_sendstr(req, "{\"status\":\"updating\"}");
 }
 
 /* The current host's USB enumeration trace, for target-OS fingerprinting. */
@@ -1170,83 +912,6 @@ esp_err_t api_power_usb_post(httpd_req_t *req)
     const usb_hid_power_t r = usb_hid_power_on();
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, status[r]);
-}
-
-/*
- * ATX power control. Each action queues a single button pulse on the device and
- * returns at once; the pulse itself (up to a five-second hard-off hold) runs on
- * the ATX worker task, not here, so the response is never held for its length.
- * The console confirms the destructive ones (hard off, reset) before calling.
- */
-static esp_err_t atx_action(httpd_req_t *req, esp_err_t (*action)(void), const char *what)
-{
-    if (!kvm_auth_check(req)) {
-        return kvm_auth_challenge(req);
-    }
-    esp_err_t err = action();
-    if (err == ESP_ERR_INVALID_STATE) {
-        return send_json_error(req, "409 Conflict",
-                               "ATX control is off or its GPIOs are not set (Settings -> Power)");
-    }
-    if (err == ESP_ERR_TIMEOUT) {
-        return send_json_error(req, "429 Too Many Requests", "a power action is already in progress");
-    }
-    if (err != ESP_OK) {
-        return send_json_error(req, "500 Internal Server Error", "could not queue the action");
-    }
-    ESP_LOGW(TAG, "ATX %s requested", what);
-    httpd_resp_set_type(req, "application/json");
-    return httpd_resp_sendstr(req, "{\"status\":\"ok\"}");
-}
-
-esp_err_t api_power_click_post(httpd_req_t *req)
-{
-    return atx_action(req, kvm_atx_power_click, "power click");
-}
-
-esp_err_t api_power_hold_post(httpd_req_t *req)
-{
-    return atx_action(req, kvm_atx_power_hold, "power hold (hard off)");
-}
-
-esp_err_t api_power_reset_post(httpd_req_t *req)
-{
-    return atx_action(req, kvm_atx_reset, "reset");
-}
-
-/*
- * The KVM switch: ?machine=N (from 1) moves it there, no query moves it to the
- * next one. Returns at once, the presses run on the ATX worker.
- */
-esp_err_t api_power_switch_post(httpd_req_t *req)
-{
-    if (!kvm_auth_check(req)) {
-        return kvm_auth_challenge(req);
-    }
-    char query[32] = "", val[8] = "";
-    esp_err_t err;
-    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
-        httpd_query_key_value(query, "machine", val, sizeof(val)) == ESP_OK) {
-        err = kvm_kvmsw_select(atoi(val) - 1);
-    } else {
-        err = kvm_kvmsw_next();
-    }
-    if (err == ESP_ERR_INVALID_STATE) {
-        return send_json_error(req, "409 Conflict",
-                               "no KVM switch is set up (Settings -> Power -> KVM switch)");
-    }
-    if (err == ESP_ERR_INVALID_ARG) {
-        return send_json_error(req, "400 Bad Request", "no such machine on the switch");
-    }
-    if (err != ESP_OK) {
-        return send_json_error(req, "429 Too Many Requests", "the switch is still busy");
-    }
-    kvm_kvmsw_status_t sw;
-    kvm_kvmsw_status(&sw);
-    char out[64];
-    snprintf(out, sizeof(out), "{\"status\":\"ok\",\"ports\":%d}", sw.ports);
-    httpd_resp_set_type(req, "application/json");
-    return httpd_resp_sendstr(req, out);
 }
 
 esp_err_t api_settings_reset_post(httpd_req_t *req)

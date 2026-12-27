@@ -6,7 +6,6 @@ idf_component_register(
         "screentext_api.c"
         "update_api.c"
         "storage_api.c"
-        "card_writer.c"
         "hid_api.c"
         "mcp_api.c"
         "mcp_rpc.c"
@@ -15,7 +14,6 @@ idf_component_register(
         "tls_api.c"
         "video_ws.c"
         "tls_cert.c"
-        "acme.c"
         "auth.c"
         "fw_install.c"
         "fw_watch.c"
@@ -24,52 +22,29 @@ idf_component_register(
         "net_guard.c"
         "net_snap.c"
         "mem_guard.c"
-        "record_api.c"
         "totp.c"
-        "cec_api.c"
         "profiles_api.c"
-        "regions_api.c"
         "serial_api.c"
-        "tools_api.c"
         "usb_api.c"
-        "redfish_api.c"
-        "netlog_api.c"
-        "audio_api.c"
-        "url_fetch.c"
         "url_media.c"
         "media_ws.c"
-        "pinprobe_api.c"
-        "webrtc_api.c"
-        "ts_api.c"
-        "push_api.c"
-        "locale_api.c"
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "."
     REQUIRES
         esp_http_server
         esp_https_server
     PRIV_REQUIRES
-        fatfs
-        wear_levelling
         kvm_proto
         kvm_blood
         kvm_timing
         tcp_transport
-        esp_driver_pcnt
-        esp_driver_ledc
         esp_driver_gpio
         video_pipeline
         kvm_screentext
         kvm_hid
-        kvm_usb_video
+        kvm_media
         kvm_config
-        kvm_regions
-        kvm_storage
-        kvm_record
         kvm_net
-        kvm_atx
-        kvm_display
-        kvm_speaker
         kvm_log
         kvm_mqtt
         espressif__cjson
@@ -77,13 +52,7 @@ idf_component_register(
         kvm_runbook
         kvm_sched
         kvm_notify
-        kvm_upload
-        kvm_cec
         kvm_serial
-        kvm_tools
-        kvm_audio
-        kvm_netlog
-        kvm_webrtc
         kvm_rtc
         app_update
         esp_app_format
@@ -97,7 +66,6 @@ idf_component_register(
         kvm_board
         esp_http_client
         esp-tls
-        esp_driver_gpio
     EMBED_FILES
         "assets/index.html.gz"
         "assets/next.html.gz"

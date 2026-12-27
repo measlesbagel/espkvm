@@ -10,10 +10,6 @@
  * capture side reads those only on request.
  */
 #include "runbook.h"
-#include "kvm_regions.h"
-
-#include "kvm_record.h"
-#include "kvm_cec.h"
 
 #include "cJSON.h"
 #include "esp_heap_caps.h"
@@ -132,52 +128,11 @@ static bool type_text(const char *text)
     return true;
 }
 
-/* 0 = satisfied, -1 = timed out (msg says so), -2 = stopped. */
-/* "wait area Name" / "gone area Name": a screen area instead of a phrase. A
-   moment (a change) is waited for afresh; a state just has to hold. */
-static int wait_area(const rb_step_t *st, const char *name, uint32_t timeout_s, char *msg, size_t cap)
-{
-    const bool want = st->kind == RB_WAIT;
-    const int64_t deadline = esp_timer_get_time() + (int64_t)timeout_s * 1000000;
-    kvm_region_status_t a;
-    if (!kvm_regions_find(name, &a)) {
-        snprintf(msg, cap, "line %u: there is no screen area called \"%s\"", (unsigned)st->line, name);
-        return -1;
-    }
-    const uint32_t from = a.events;
-    kvm_regions_waiting(true); /* looks go on with the console closed */
-    int r;
-    for (;;) {
-        if (s_stop) {
-            r = -2;
-            break;
-        }
-        if (!kvm_regions_find(name, &a)) {
-            snprintf(msg, cap, "line %u: the screen area \"%s\" was removed", (unsigned)st->line, name);
-            r = -1;
-            break;
-        }
-        const bool met = want ? (kvm_regions_is_moment(&a) ? a.events != from : a.active) : !a.active;
-        if (met) {
-            r = 0;
-            break;
-        }
-        if (esp_timer_get_time() > deadline) {
-            snprintf(msg, cap, "line %u: area \"%s\" %s after %u s", (unsigned)st->line, name,
-                     want ? "did not fire" : "is still on", (unsigned)timeout_s);
-            r = -1;
-            break;
-        }
-        vTaskDelay(pdMS_TO_TICKS(POLL_MS));
-    }
-    kvm_regions_waiting(false);
-    return r;
-}
-
 static int wait_phrase(const rb_step_t *st, uint32_t timeout_s, char *msg, size_t cap)
 {
     if (strncasecmp(st->arg, "area ", 5) == 0 && st->arg[5]) {
-        return wait_area(st, st->arg + 5, timeout_s, msg, cap);
+        snprintf(msg, cap, "line %u: screen areas are not enabled in this build", (unsigned)st->line);
+        return -1;
     }
     const bool want = st->kind == RB_WAIT;
     const int64_t deadline = esp_timer_get_time() + (int64_t)timeout_s * 1000000;
@@ -236,61 +191,16 @@ static void run_task(void *arg)
         case RB_TIMEOUT:
             timeout_s = st->value;
             break;
-        case RB_RECORD: {
-            char why[96];
-            if (kvm_record_start(st->value, why, sizeof(why)) != ESP_OK) {
-                /* A runbook meant to leave a recording behind should say it could not. */
-                snprintf(msg, sizeof(msg), "line %u: no recording: %.64s", (unsigned)st->line, why);
-                end = RUNBOOK_FAILED;
-                ok = false;
-            }
-            break;
-        }
-        case RB_TIMELAPSE: {
-            char why[96];
-            if (kvm_record_start_timelapse(st->every, st->value, why, sizeof(why)) != ESP_OK) {
-                snprintf(msg, sizeof(msg), "line %u: no timelapse: %.64s", (unsigned)st->line, why);
-                end = RUNBOOK_FAILED;
-                ok = false;
-            }
-            break;
-        }
+        case RB_RECORD:
+        case RB_TIMELAPSE:
         case RB_RECORD_STOP:
-            kvm_record_stop("stopped by a runbook");
+        case RB_HDMI:
+        case RB_SCREENSHOT:
+            snprintf(msg, sizeof(msg), "line %u: %s is not enabled in this build",
+                     (unsigned)st->line, rb_kind_name(st->kind));
+            end = RUNBOOK_FAILED;
+            ok = false;
             break;
-        case RB_HDMI: {
-            esp_err_t err;
-            uint8_t code = 0;
-            if (strcmp(st->arg, "standby") == 0) {
-                err = kvm_cec_standby(-1);
-            } else if (strcmp(st->arg, "wake") == 0) {
-                err = kvm_cec_wake(-1);
-            } else if (kvm_cec_key_from_name(st->arg + 4, &code)) {
-                err = kvm_cec_key(-1, code);
-            } else {
-                snprintf(msg, sizeof(msg), "line %u: no such remote key \"%.32s\"", (unsigned)st->line,
-                         st->arg + 4);
-                end = RUNBOOK_FAILED;
-                ok = false;
-                break;
-            }
-            if (err != ESP_OK) {
-                snprintf(msg, sizeof(msg), "line %u: HDMI-CEC: %s", (unsigned)st->line,
-                         err == ESP_ERR_NOT_FOUND ? "no device on the line" : "CEC is off or busy");
-                end = RUNBOOK_FAILED;
-                ok = false;
-            }
-            break;
-        }
-        case RB_SCREENSHOT: {
-            char file[64], why[96];
-            if (kvm_record_screenshot(file, sizeof(file), why, sizeof(why)) != ESP_OK) {
-                snprintf(msg, sizeof(msg), "line %u: no screenshot: %.64s", (unsigned)st->line, why);
-                end = RUNBOOK_FAILED;
-                ok = false;
-            }
-            break;
-        }
         case RB_WAIT:
         case RB_GONE: {
             const int r = wait_phrase(st, timeout_s, msg, sizeof(msg));

@@ -22,10 +22,6 @@
 #include <string.h>
 
 #include "device/usbd_pvt.h"
-#include "usb_net_driver.h"
-#if CONFIG_KVM_ENABLE_USB_VIDEO
-#include "usb_video_driver.h"
-#endif
 #include "esp_log.h"
 #include "kvm_blood.h"
 #include "tusb.h"
@@ -197,17 +193,11 @@ void xinput_enable(bool on, bool xid)
 /* TinyUSB asks for extra class drivers once, at stack init. */
 usbd_class_driver_t const *usbd_app_driver_get_cb(uint8_t *count)
 {
-    static usbd_class_driver_t drivers[3];
+    static usbd_class_driver_t drivers[1];
     *count = 0;
     if (s_enabled) {
         drivers[(*count)++] = k_driver;
     }
-#if CONFIG_KVM_ENABLE_USB_NET
-    drivers[(*count)++] = usb_net_driver;
-#endif
-#if CONFIG_KVM_ENABLE_USB_VIDEO
-    drivers[(*count)++] = usb_video_driver;
-#endif
     return *count ? drivers : NULL;
 }
 

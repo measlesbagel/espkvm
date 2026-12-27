@@ -45,7 +45,6 @@
 
 #include "kvm_settings.h"
 #include "ethernet.h" /* KVM_IP4_* */
-#include "wifi.h"     /* KVM_NET_AUTO */
 
 #define TAG "tls"
 
@@ -1152,20 +1151,8 @@ esp_err_t kvm_tls_identity_get(kvm_tls_identity_t *out, bool allow_byo)
     char ip6[KVM_TLS_IP6_MAX] = {0};
     char ip6_ula[KVM_TLS_IP6_MAX] = {0};
     nvs_load_ip6(ip6, sizeof(ip6), ip6_ula, sizeof(ip6_ula));
-    /* The standby WiFi lease, in "auto" only. Kept out of the id unless there is
-     * one, so every other device's stored leaf still matches. */
     char ip_backup[16] = {0};
-    if (kvm_setting_int("net_mode") == KVM_NET_AUTO) {
-        nvs_load_ip4_key(NVS_KEY_IP4_BACKUP, ip_backup, sizeof(ip_backup));
-    }
-    /* The USB lease, while the network over the target's cable is on; kept out
-     * of the id the same way. */
     char ip_usb[16] = {0};
-#if CONFIG_KVM_ENABLE_USB_NET
-    if (kvm_setting_bool("usb_net")) {
-        nvs_load_ip4_key(NVS_KEY_IP4_USB, ip_usb, sizeof(ip_usb));
-    }
-#endif
     char idkey[360];
     snprintf(idkey, sizeof(idkey), "v%d|%s|%s|%s|%s|%s|%s%s%s%s%s", LEAF_VERSION, name,
              ip[0] ? ip : "", ts_ip, ts_fqdn, ip6, ip6_ula, ip_backup[0] ? "|" : "", ip_backup,

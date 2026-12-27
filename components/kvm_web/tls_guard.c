@@ -14,7 +14,6 @@
 
 #include "esp_log.h"
 #include "esp_timer.h"
-#include "kvm_acme.h"
 
 static const char *TAG = "tls";
 
@@ -77,7 +76,7 @@ int web_tls_hello_cb(mbedtls_ssl_context *ssl)
         s_refused = 0;
     }
     s_start_us = now;
-    return kvm_acme_sni_cb(ssl);
+    return 0;
 }
 
 void web_tls_session_cb(esp_https_server_user_cb_arg_t *arg)

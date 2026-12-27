@@ -10,25 +10,12 @@ idf_component_register(
         kvm_runbook
         kvm_sched
         kvm_notify
-        kvm_regions
-        kvm_cec
         kvm_config
         kvm_log
-        kvm_atx
         kvm_serial
-        kvm_tools
-        kvm_audio
-        kvm_netlog
-        kvm_vnc
-        kvm_webrtc
         kvm_mqtt
         nvs_flash
-        kvm_storage
         kvm_media
-        kvm_record
-        kvm_upload
-        kvm_display
-        kvm_speaker
         app_update
         esp_timer
         espcoredump

@@ -12,7 +12,6 @@
 #include "capture_priv.h"
 
 #include <inttypes.h>
-#include "kvm_regions.h"
 #include "screentext_store.h"
 #include "capture.h"
 #include "fps_gate.h"
@@ -33,7 +32,6 @@
 #include "esp_heap_caps.h"
 #include "kvm_bridge.h"
 #include "video_frame.h"
-#include "usb_video.h"
 
 /*
  * Encoding a frame while it is still coming in (rev 3.x, H.264).
@@ -284,22 +282,6 @@ static const capture_codec_t *codec_switch(const capture_codec_t *from, const ca
     return NULL;
 }
 
-/* The screen areas look at the same frame, at the same moment, as the text
-   reader and the flat-colour check: held, in cache, still in capture order.
-   24-bit frames land blue first. */
-static void regions_tick(capture_ctx_t *c, const void *src)
-{
-    const region_frame_t f = {
-        .px = src,
-        .w = (uint16_t)c->hres,
-        .h = (uint16_t)c->vres,
-        .bytes_per_px = (uint8_t)capture_pixfmt_bytes(),
-        .luma_off = capture_pixfmt()->luma_first ? 0u : 1u,
-        .bgr = true,
-    };
-    kvm_regions_scan(&f);
-}
-
 bool capture_read_newest(capture_ctx_t *c, capture_frame_fn_t fn)
 {
     portENTER_CRITICAL(&c->fb_lock);
@@ -318,16 +300,6 @@ bool capture_read_newest(capture_ctx_t *c, capture_frame_fn_t fn)
     c->held_fb_idx = -1;
     portEXIT_CRITICAL(&c->fb_lock);
     return ok;
-}
-
-/* With nobody watching nothing is encoded. An area that reports somewhere
-   still gets its look: hold the newest frame, at the areas' own pace. */
-static void regions_idle(capture_ctx_t *c)
-{
-    if (!c->signal_present || !kvm_regions_due_unwatched()) {
-        return;
-    }
-    (void)capture_read_newest(c, regions_tick);
 }
 
 /*
@@ -374,22 +346,6 @@ void capture_loop_run(capture_ctx_t *c)
 
     while (1) {
         esp_task_wdt_reset();
-#if CONFIG_KVM_ENABLE_USB_VIDEO
-        const bool wants_usb = capture_usb_wanted();
-        const bool has_usb = codec == capture_codec_usb();
-        if (wants_usb != has_usb && esp_timer_get_time() >= switch_retry_us) {
-            codec = codec_switch(codec, wants_usb ? capture_codec_usb() : codec_wanted());
-            force_publish = true;
-            if ((codec == capture_codec_usb()) != wants_usb) {
-                switch_retry_us = esp_timer_get_time() + 2000000;
-            }
-        }
-        if (codec == capture_codec_usb()) {
-            codec->encode(c, NULL, false);
-            usb_video_wait();
-            continue;
-        }
-#endif
         /*
          * No codec is open: every path out of here closed one and could not
          * open another, which on this device means memory. Keep the loop alive
@@ -576,7 +532,6 @@ void capture_loop_run(capture_ctx_t *c)
             /* Nobody to encode for - but a watch set to look for words on the
              * screen exists for exactly this state, so give it the frame. */
             capture_screentext_idle(c);
-            regions_idle(c);
             capture_thumb_idle(c);
             continue;
         }
@@ -617,7 +572,6 @@ void capture_loop_run(capture_ctx_t *c)
             const int64_t lead_us = (int64_t)st.encode_us + (st.input_hz ? 1000000 / st.input_hz : 20000);
             if (now - last_mjpeg_us < 250000 && !video_frame_wanted(lead_us)) {
                 capture_screentext_idle(c);
-                regions_idle(c);
                 capture_thumb_idle(c);
                 continue;
             }
@@ -707,7 +661,6 @@ void capture_loop_run(capture_ctx_t *c)
             ESP_ERROR_CHECK(esp_cache_msync(src, c->frame_bytes, ESP_CACHE_MSYNC_FLAG_DIR_M2C));
             capture_screentext_tick(c, src);
             capture_flat_tick(c, src);
-            regions_tick(c, src);
             capture_thumb_tick(c, src);
         }
 
@@ -762,7 +715,6 @@ void capture_loop_run(capture_ctx_t *c)
                 ESP_ERROR_CHECK(esp_cache_msync(src, c->frame_bytes, ESP_CACHE_MSYNC_FLAG_DIR_M2C));
                 capture_screentext_tick(c, src);
                 capture_flat_tick(c, src);
-                regions_tick(c, src);
                 capture_thumb_tick(c, src);
                 capture_snapshot_tick(c, src);
             }

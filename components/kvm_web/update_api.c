@@ -61,13 +61,8 @@
 #include "screentext_store.h"
 #include "ethernet.h"
 #include "kvm_ipv6.h"
-#include "wifi.h"
-#include "coproc.h"
 #include "kvm_rtc.h"
-#include "kvm_atx.h"
 #include "kvm_mqtt.h"
-#include "kvm_ts.h"
-#include "kvm_wg.h"
 #include "kvm_auth.h"
 #include "fw_install.h"
 #include "kvm_notify.h"
@@ -75,18 +70,13 @@
 #include "runbook.h"
 #include "kvm_board_header.h"
 #include "kvm_caps.h"
-#include "kvm_display.h"
 #include "kvm_log.h"
 #include "kvm_settings.h"
 #include "kvm_profiles.h"
-#include "kvm_record.h"
 #include "web_priv.h"
 #include "http_priv.h"
-#include "kvm_storage.h"
 #include "kvm_thermal.h"
 #include "kvm_tls.h"
-#include "kvm_acme.h"
-#include "kvm_tools.h"
 #include "kvm_proto.h"
 #include "usb_hid.h"
 #include "video_frame.h"
@@ -215,7 +205,6 @@ static esp_err_t api_system_update_post_body(httpd_req_t *req)
      * the duration. The screen is the one place that can answer "is it doing
      * anything?" without a network.
      */
-    kvm_display_notice("UPDATE", "receiving", 0, 30000);
     ws_broadcast_update(UPDATE_RECEIVING, 0);
 
     char chunk[2048];
@@ -232,7 +221,6 @@ static esp_err_t api_system_update_post_body(httpd_req_t *req)
              * device busy enough - live video - to starve the socket. */
             if (++stalls > KVM_RECV_MAX_STALLS) {
                 esp_ota_abort(ota);
-                kvm_display_notice("UPDATE", "upload lost", -1, 10000);
                 ws_broadcast_update(UPDATE_FAILED, 0);
                 ESP_LOGE(TAG, "update stalled after %d of %d bytes", received, req->content_len);
                 return send_json_error(req, "408 Request Timeout", "the upload went quiet");
@@ -242,7 +230,6 @@ static esp_err_t api_system_update_post_body(httpd_req_t *req)
         stalls = 0;
         if (n <= 0) {
             esp_ota_abort(ota);
-            kvm_display_notice("UPDATE", "upload lost", -1, 10000);
             ws_broadcast_update(UPDATE_FAILED, 0);
             ESP_LOGE(TAG, "update aborted after %d of %d bytes (recv %d)", received,
                      req->content_len, n);
@@ -251,7 +238,6 @@ static esp_err_t api_system_update_post_body(httpd_req_t *req)
         err = esp_ota_write(ota, chunk, (size_t)n);
         if (err != ESP_OK) {
             esp_ota_abort(ota);
-            kvm_display_notice("UPDATE", "write failed", -1, 10000);
             ws_broadcast_update(UPDATE_FAILED, 0);
             ESP_LOGE(TAG, "esp_ota_write: %s", esp_err_to_name(err));
             return send_json_error(req, "500 Internal Server Error", esp_err_to_name(err));
@@ -262,28 +248,21 @@ static esp_err_t api_system_update_post_body(httpd_req_t *req)
         const int pct = (int)((int64_t)received * 100 / req->content_len);
         if (pct / 5 != shown) {
             shown = pct / 5;
-            kvm_display_notice("UPDATE", "receiving", pct, 30000);
             ws_broadcast_update(UPDATE_RECEIVING, (uint8_t)pct);
         }
     }
 
-    kvm_display_notice("UPDATE", "verifying", 100, 30000);
     ws_broadcast_update(UPDATE_VERIFYING, 100);
     err = esp_ota_end(ota);
     if (err != ESP_OK) {
-        /* Most often the image is not a valid application: a truncated upload
-         * or the wrong file entirely. */
-        kvm_display_notice("UPDATE", "bad image", -1, 10000);
-            ws_broadcast_update(UPDATE_FAILED, 0);
+        ws_broadcast_update(UPDATE_FAILED, 0);
         ESP_LOGE(TAG, "esp_ota_end: %s", esp_err_to_name(err));
         return send_json_error(req, "400 Bad Request",
                                err == ESP_ERR_OTA_VALIDATE_FAILED ? "not a valid firmware image"
                                                                   : esp_err_to_name(err));
     }
-    /* Before the switch: an update asked to be on trial must not start without one. */
     err = kvm_ota_trial_arm(target, (uint32_t)trial);
     if (err != ESP_OK) {
-        kvm_display_notice("UPDATE", "failed", -1, 10000);
         ws_broadcast_update(UPDATE_FAILED, 0);
         ESP_LOGE(TAG, "kvm_ota_trial_arm: %s", esp_err_to_name(err));
         return send_json_error(req, "500 Internal Server Error", "could not store the trial");
@@ -294,7 +273,6 @@ static esp_err_t api_system_update_post_body(httpd_req_t *req)
         return send_json_error(req, "500 Internal Server Error", esp_err_to_name(err));
     }
 
-    kvm_display_notice("UPDATE", "restarting", 100, 20000);
     ESP_LOGW(TAG, "update written to %s, restarting", target->label);
     /* Arm the reboot before replying, so it fires even if the send below blocks or
      * the connection is already gone (issue #13). */

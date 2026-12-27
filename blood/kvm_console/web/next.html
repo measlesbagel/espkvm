@@ -353,7 +353,7 @@
           <button id="btn-set-save" type="button" class="active" disabled>Save</button>
         </div>
       </div>
-      <input id="set-search" type="text" placeholder="Filter settings (e.g. oidc, vnc, awg, disp, video, usb)...">
+      <input id="set-search" type="text" placeholder="Filter settings (e.g. oidc, mqtt, ntfy, video, usb)...">
       <div class="sec-pills" id="set-sections"></div>
       <div class="note" id="pin-conflict-note" hidden></div>
       <div class="note" id="set-note">Open tab to load /api/v1/settings/schema and current values.</div>
@@ -1276,11 +1276,6 @@ GUI r</textarea>
 
   function validateSettingWasm(key, val) {
     if (!wasm || typeof val !== 'string' || !val) return null;
-    if (key === 'vnc_pass') {
-      const n = writeScratchStr(val, 64);
-      const ok = wasm.kvm_ui_vnc_password_valid(nalPtr, n) !== 0;
-      return { ok, msg: ok ? 'Blood WASM: valid RFB DES password (1-8 ASCII)' : 'Blood WASM: VNC password must be 1-8 ASCII bytes' };
-    }
     if (key === 'oidc_issuer' || key === 'oidc_discovery') {
       const n = writeScratchStr(val, 240);
       const olen = wasm.kvm_ui_oidc_https_origin_len(nalPtr, n) >>> 0;
@@ -1290,22 +1285,10 @@ GUI r</textarea>
     if (key === 'msc_url') {
       return { ok: true, msg: 'Blood WASM shown URL: ' + redactUrlWasm(val) };
     }
-    if (key === 'msc_image' && val !== '@rescue' && wasm.kvm_ui_storage_image_name_ok) {
-      const n = writeScratchStr(val, 80);
-      const ok = wasm.kvm_ui_storage_image_name_ok(nalPtr, n) !== 0;
-      return { ok, msg: ok ? 'Blood WASM: valid microSD image filename' : 'Blood WASM: unsafe filename (no /, .., quotes or control chars)' };
-    }
     if (key === 'net_hostname' && wasm.kvm_ui_hostname_ok) {
       const n = writeScratchStr(val, 64);
       const ok = wasm.kvm_ui_hostname_ok(nalPtr, n) !== 0;
       return { ok, msg: ok ? 'Blood WASM: valid RFC 1123 mDNS hostname' : 'Blood WASM: hostname must use A-Z, 0-9, or - (not at ends)' };
-    }
-    if (/^wg_awg_h[1-4]$/.test(key)) {
-      const n = writeScratchStr(val, 48);
-      const ok = wasm.kvm_ui_awg_parse_range(nalPtr, n, fieldsPtr, 2) !== 0;
-      const f = memI32();
-      const base = fieldsPtr >> 2;
-      return { ok, msg: ok ? `Blood WASM: valid AWG range [${f[base] >>> 0}, ${f[base + 1] >>> 0}]` : 'Blood WASM: invalid u32 or lo-hi range' };
     }
     return null;
   }

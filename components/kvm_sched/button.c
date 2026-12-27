@@ -21,7 +21,6 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/idf_additions.h"
-#include "kvm_menu.h"
 #include "kvm_settings.h"
 #include "sdkconfig.h"
 #include "kvm_task.h"
@@ -72,15 +71,6 @@ typedef struct {
 
 static void fire(int i, const char *key)
 {
-    /* An open menu takes every button: a press moves on, a hold picks. */
-    if (kvm_menu_is_open()) {
-        if (key == k_keys[i].hold) {
-            kvm_menu_pick();
-        } else {
-            kvm_menu_next();
-        }
-        return;
-    }
     const char *action = action_of(key);
     if (action[0]) {
         ESP_LOGI(TAG, "button %d %s: %s", i + 1, key, action);
@@ -162,7 +152,6 @@ static void task(void *arg)
             configure(i, &btn[i]);
             poll(i, &btn[i], now);
         }
-        kvm_menu_tick();
     }
 }
 

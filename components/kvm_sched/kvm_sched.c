@@ -19,14 +19,9 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
-#include "kvm_atx.h"
 #include "usb_hid.h"
-#include "kvm_menu.h"
 #include "kvm_caps.h"
-#include "kvm_display.h"
-#include "kvm_record.h"
 #include "kvm_settings.h"
-#include "kvm_storage.h"
 #include "nvs.h"
 #include "sdkconfig.h"
 #include "runbook.h"
@@ -70,88 +65,6 @@ static void status_last(const char *name, const char *action)
     xSemaphoreGive(s_lock);
 }
 
-/*
- * The button's network actions. net_mode only takes effect on a restart, so
- * each one saves the new mode and restarts. Indexes are s_netmode_choices:
- * 0 ethernet, 1 wifi, 2 ap, 3 auto.
- */
-#define NET_ETH 0
-#define NET_WIFI 1
-#define NET_AP 2
-#define NET_AUTO 3
-
-static int32_t net_prev_load(int32_t fallback)
-{
-    nvs_handle_t h;
-    int32_t v = fallback;
-    if (nvs_open("kvm_sched", NVS_READONLY, &h) == ESP_OK) {
-        (void)nvs_get_i32(h, "net_prev", &v);
-        nvs_close(h);
-    }
-    return (v >= 0 && v <= NET_AUTO && v != NET_AP) ? v : fallback;
-}
-
-static void net_prev_save(int32_t v)
-{
-    nvs_handle_t h;
-    if (nvs_open("kvm_sched", NVS_READWRITE, &h) == ESP_OK) {
-        (void)nvs_set_i32(h, "net_prev", v);
-        (void)nvs_commit(h);
-        nvs_close(h);
-    }
-}
-
-static bool net_switch(const char *name, const char *action)
-{
-    if (!kvm_cap_available(KVM_CAP_WIFI)) {
-        ESP_LOGW(TAG, "%s: %s needs WiFi, and this board has none", name, action);
-        return false;
-    }
-#if CONFIG_KVM_ETH_ENABLE
-    const bool eth = true;
-#else
-    const bool eth = false;
-#endif
-    const int32_t now = kvm_setting_int("net_mode");
-    int32_t next;
-    if (strcmp(action, "hotspot") == 0) {
-        /* To the hotspot, and back to whatever it was before. */
-        if (now == NET_AP) {
-            next = net_prev_load(eth ? NET_ETH : NET_WIFI);
-        } else {
-            net_prev_save(now);
-            next = NET_AP;
-        }
-    } else if (strcmp(action, "netswap") == 0) {
-        if (!eth) {
-            ESP_LOGW(TAG, "%s: no Ethernet on this board to swap with", name);
-            return false;
-        }
-        next = now == NET_ETH ? NET_WIFI : NET_ETH;
-    } else {
-        /* netnext: every mode the board has, in turn. */
-        static const int32_t with_eth[] = {NET_ETH, NET_WIFI, NET_AP, NET_AUTO};
-        static const int32_t without_eth[] = {NET_WIFI, NET_AP};
-        const int32_t *order = eth ? with_eth : without_eth;
-        const int n = eth ? 4 : 2;
-        int at = 0;
-        for (int i = 0; i < n; i++) {
-            if (order[i] == now) {
-                at = i;
-            }
-        }
-        next = order[(at + 1) % n];
-    }
-    if (kvm_setting_set_int("net_mode", next) != ESP_OK) {
-        ESP_LOGW(TAG, "%s: could not save the network mode", name);
-        return false;
-    }
-    ESP_LOGW(TAG, "%s: network mode %d -> %d, restarting", name, (int)now, (int)next);
-    vTaskDelay(pdMS_TO_TICKS(300));
-    esp_restart();
-    return true;
-}
-
 /* Carry out one action. Everything here is quick except a runbook, which starts
    its own task and returns at once. False with a short reason in @p why when it
    could not be done. */
@@ -177,19 +90,6 @@ static bool dispatch(const char *name, const char *action, const char *arg, cons
             snprintf(why, why_len, "no answer yet");
             ok = false;
         }
-    } else if (strcmp(action, "power") == 0) {
-        ok = kvm_atx_power_click() == ESP_OK;
-    } else if (strcmp(action, "reset") == 0) {
-        ok = kvm_atx_reset() == ESP_OK;
-    } else if (strcmp(action, "poweroff") == 0) {
-        ok = kvm_atx_power_hold() == ESP_OK;
-    } else if (strcmp(action, "machine") == 0) {
-        /* The KVM switch: arg is the machine from 1, or empty for the next. */
-        const esp_err_t err = arg && arg[0] ? kvm_kvmsw_select(atoi(arg) - 1) : kvm_kvmsw_next();
-        if (err != ESP_OK) {
-            snprintf(why, why_len, err == ESP_ERR_INVALID_STATE ? "no KVM switch" : "no such machine");
-            ok = false;
-        }
     } else if (strcmp(action, "runbook") == 0) {
         const esp_err_t err = runbook_start(arg ? arg : "", source, NULL, 0);
         if (err != ESP_OK) {
@@ -197,41 +97,13 @@ static bool dispatch(const char *name, const char *action, const char *arg, cons
             snprintf(why, why_len, "runbook did not start");
             ok = false;
         }
-    } else if (strcmp(action, "clip") == 0) {
-        if (!kvm_record_event(source, why, why_len)) {
-            ESP_LOGW(TAG, "%s: no clip saved: %s", name, why);
-            ok = false;
-        }
-    } else if (strcmp(action, "screenshot") == 0) {
-        char file[64] = "";
-        if (kvm_record_screenshot(file, sizeof(file), why, why_len) != ESP_OK) {
-            ESP_LOGW(TAG, "%s: no screenshot: %s", name, why);
-            ok = false;
-        }
-    } else if (strcmp(action, "hotspot") == 0 || strcmp(action, "netnext") == 0 ||
-               strcmp(action, "netswap") == 0) {
-        if (!net_switch(name, action)) {
-            snprintf(why, why_len, "not on this board");
-            return false;
-        }
-    } else if (strcmp(action, "media") == 0) {
-        /* The target's USB drive: arg is a file in the card's root, "@rescue",
-           or empty to take the medium out. The same setting the Media panel
-           sets, so the console shows it at once and it outlives a restart. */
-        ok = kvm_storage_choose_image(arg, why, why_len);
-    } else if (strcmp(action, "menu") == 0) {
-        kvm_menu_open();
-    } else if (strcmp(action, "displaypage") == 0) {
-        kvm_display_next_page();
-    } else if (strcmp(action, "displaytoggle") == 0) {
-        kvm_display_toggle();
     } else if (strcmp(action, "restart") == 0) {
         ESP_LOGW(TAG, "%s: restarting the device on schedule", name);
         vTaskDelay(pdMS_TO_TICKS(200));
         esp_restart();
     } else {
-        ESP_LOGW(TAG, "%s: unknown action \"%s\"", name, action);
-        snprintf(why, why_len, "unknown action");
+        ESP_LOGW(TAG, "%s: unsupported action \"%s\"", name, action);
+        snprintf(why, why_len, "unsupported action");
         return false;
     }
     status_last(name, action);

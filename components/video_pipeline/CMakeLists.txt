@@ -6,13 +6,11 @@ idf_component_register(
         "capture_yuv_swap.c"
         "capture_hw.c"
         "capture_loop.c"
-        "capture_usb.c"
         "capture_mjpeg.c"
         "capture_h264.c"
         "capture_screentext.c"
         "capture_flat.c"
         "capture_flat_scan.c"
-        "capture_dirty.c"
         "capture_snapshot.c"
         "capture_thumb.c"
         "h264_probe.c"
@@ -27,14 +25,9 @@ idf_component_register(
     PRIV_REQUIRES
         kvm_blood
         kvm_timing
-        kvm_usb_video
-        # The capture path never names a bridge driver - it asks kvm_bridge which
-        # one answered - but a driver still has to be in the image to register
-        # itself, so the ones this firmware ships are required here.
         tc358743
         kvm_board
         kvm_screentext
-        kvm_regions
         espressif__esp_h264
         esp_driver_ppa
         esp_driver_gpio

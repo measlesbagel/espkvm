@@ -35,11 +35,9 @@
 #include "ethernet.h"
 #include "http_priv.h"
 #include "http_recv.h"
-#include "kvm_atx.h"
 #include "kvm_auth.h"
 #include "kvm_profiles.h"
 #include "kvm_settings.h"
-#include "kvm_storage.h"
 #include "kvm_thermal.h"
 #include "kvm_url_media.h"
 #include "mcp_rpc.h"
@@ -333,31 +331,9 @@ static esp_err_t tool_pointer(httpd_req_t *req, const cJSON *id, const cJSON *ar
 
 /* ---- virtual media ---------------------------------------------------------- */
 
-typedef struct {
-    char *text;
-    size_t cap, len;
-    int count;
-} media_list_t;
-
-static void add_media_line(const char *name, uint64_t size, void *ctx)
-{
-    media_list_t *l = ctx;
-    if (l->len < l->cap) {
-        const int n = snprintf(l->text + l->len, l->cap - l->len, "\n- %s (%.1f MB)", name,
-                               (double)size / (1024.0 * 1024.0));
-        l->len += n > 0 ? (size_t)n : 0;
-    }
-    l->count++;
-}
-
 static esp_err_t tool_list_media(httpd_req_t *req, const cJSON *id)
 {
-    const size_t cap = 6144;
-    char *text = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM);
-    if (!text) {
-        return send_text(req, id, "Out of memory.", true);
-    }
-    media_list_t l = {.text = text, .cap = cap};
+    char text[512];
     static const char *const k_types[] = {"auto (.iso as a CD-ROM, other files as a disk)",
                                           "CD-ROM", "disk"};
     const int32_t type = kvm_setting_int("msc_mode");
@@ -371,38 +347,19 @@ static esp_err_t tool_list_media(httpd_req_t *req, const cJSON *id)
         kvm_url_media_status_t us;
         kvm_url_media_status(&us);
         snprintf(in_drive, sizeof(in_drive), "the image at %s (%s)", shown, us.state);
-    } else if (strcmp(active, "@rescue") == 0) {
-        snprintf(in_drive, sizeof(in_drive), "the rescue image");
-    } else if (strcmp(active, "@wholesd") == 0) {
-        snprintf(in_drive, sizeof(in_drive), "the whole microSD card");
     } else if (strcmp(active, "@browser") == 0) {
         snprintf(in_drive, sizeof(in_drive), "a file served by a console tab");
     } else {
         snprintf(in_drive, sizeof(in_drive), "%s", active);
     }
-    l.len = (size_t)snprintf(text, cap, "Virtual media: %s. Type: %s.\nIn the drive: %s.",
-                             kvm_setting_bool("msc_enable")
-                                 ? "on"
-                                 : "off (Settings > Storage > Expose virtual media, then a restart)",
-                             type >= 0 && type <= 2 ? k_types[type] : k_types[0], in_drive);
-    kvm_rescue_t rescue;
-    kvm_storage_rescue_status(&rescue);
-    if (rescue.has_image && l.len < cap) {
-        l.len += (size_t)snprintf(text + l.len, cap - l.len, "\nRescue image in flash: yes (image: rescue).");
-    }
-    if (l.len < cap) {
-        l.len += (size_t)snprintf(text + l.len, cap - l.len, "\nOn the microSD card:");
-    }
-    if (kvm_storage_list_images(add_media_line, &l) < 0) {
-        if (l.len < cap) {
-            snprintf(text + l.len, cap - l.len, " no card, or it is handed to the target whole.");
-        }
-    } else if (l.count == 0 && l.len < cap) {
-        snprintf(text + l.len, cap - l.len, " no images.");
-    }
-    const esp_err_t r = send_text(req, id, text, false);
-    free(text);
-    return r;
+    snprintf(text, sizeof(text),
+             "Virtual media: %s. Type: %s.\nIn the drive: %s.\n"
+             "Storage mode: network URL (@url) or browser-served (@browser) only (no microSD).",
+             kvm_setting_bool("msc_enable")
+                 ? "on"
+                 : "off (Settings > Storage > Expose virtual media, then a restart)",
+             type >= 0 && type <= 2 ? k_types[type] : k_types[0], in_drive);
+    return send_text(req, id, text, false);
 }
 
 static esp_err_t tool_select_media(httpd_req_t *req, const cJSON *id, const cJSON *args)
@@ -435,17 +392,12 @@ static esp_err_t tool_select_media(httpd_req_t *req, const cJSON *id, const cJSO
                          "the server answered.",
                          false);
     }
-    const char *pick = strcasecmp(image, "none") == 0     ? ""
-                       : strcasecmp(image, "rescue") == 0 ? "@rescue"
-                                                          : image;
-    char why[64] = "";
-    if (!kvm_storage_choose_image(pick, why, sizeof(why))) {
-        char msg[160];
-        snprintf(msg, sizeof(msg), "Not changed: %s. list_virtual_media shows the images.", why);
-        return send_text(req, id, msg, true);
+    if (strcasecmp(image, "none") == 0 || !image[0]) {
+        (void)kvm_setting_set_str("msc_image", "");
+        ESP_LOGW(TAG, "virtual media: ejected over MCP");
+        return send_text(req, id, "The drive is empty now.", false);
     }
-    ESP_LOGW(TAG, "virtual media: '%s' picked over MCP", pick[0] ? pick : "none");
-    return send_text(req, id, pick[0] ? "In the drive now." : "The drive is empty now.", false);
+    return send_text(req, id, "Only network URL images or 'none' (eject) are supported in this build.", true);
 }
 
 static esp_err_t tool_select_profile(httpd_req_t *req, const cJSON *id, const cJSON *args)
@@ -497,32 +449,17 @@ static esp_err_t tool_power(httpd_req_t *req, const cJSON *id, const cJSON *args
 {
     const cJSON *a = cJSON_GetObjectItemCaseSensitive(args, "action");
     const char *action = cJSON_IsString(a) ? a->valuestring : "";
-    esp_err_t err;
-    if (strcmp(action, "wake") == 0) {
-        const char *mac = kvm_setting_str("pwr_wol_mac");
-        if (!mac || !mac[0]) {
-            return send_text(req, id, "No target MAC address is set for Wake-on-LAN (Settings > Power).", true);
-        }
-        err = kvm_wol_send(mac);
-    } else if (strcmp(action, "click") == 0) {
-        err = kvm_atx_power_click();
-    } else if (strcmp(action, "hold") == 0) {
-        err = kvm_atx_power_hold();
-    } else if (strcmp(action, "reset") == 0) {
-        err = kvm_atx_reset();
-    } else {
-        return send_text(req, id, "action must be click, hold, reset or wake.", true);
+    if (strcmp(action, "wake") != 0) {
+        return send_text(req, id, "Only action 'wake' (Wake-on-LAN) is enabled in this build.", true);
     }
-    if (err == ESP_ERR_INVALID_STATE) {
-        return send_text(req, id, "Power control is off or its pins are not set (Settings > Power).", true);
+    const char *mac = kvm_setting_str("pwr_wol_mac");
+    if (!mac || !mac[0]) {
+        return send_text(req, id, "No target MAC address is set for Wake-on-LAN (Settings > Power).", true);
     }
-    if (err == ESP_ERR_TIMEOUT) {
-        return send_text(req, id, "A power action is already running.", true);
+    if (kvm_wol_send(mac) != ESP_OK) {
+        return send_text(req, id, "The Wake-on-LAN packet could not be sent.", true);
     }
-    if (err != ESP_OK) {
-        return send_text(req, id, "The action could not be sent.", true);
-    }
-    ESP_LOGW(TAG, "power %s over MCP", action);
+    ESP_LOGW(TAG, "power wake over MCP");
     return send_text(req, id, "Sent.", false);
 }
 

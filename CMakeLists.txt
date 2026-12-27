@@ -2,26 +2,13 @@
 # CMakeLists in this exact order for cmake to work correctly
 cmake_minimum_required(VERSION 3.22)
 
-# Native Tailscale (microlink) lives in a submodule; its component and the nested
-# wireguard_lwip it bundles are discovered here. Only kvm_net REQUIRES it, so it
-# is compiled in but stays dormant unless the ts_* settings turn it on.
-# Both are named by their real paths: microlink/components/wireguard_lwip is a
-# symlink, and a copy fetched without git (a release archive, #63) may not keep it.
-set(EXTRA_COMPONENT_DIRS
-    third_party/microlink/components/microlink
-    third_party/microlink/components/microlink/components)
-
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(espkvm)
 
-# Code that is never called is an error in our own components. 0.40.1 shipped a
-# helper that nothing invoked, so the setting it belonged to did nothing at all,
-# and the only sign was a warning that scrolled past in the build log. Applied
-# per component, because third_party/ and the IDF itself are not ours to fix.
 idf_build_get_property(kvm_built_components BUILD_COMPONENTS)
 file(GLOB kvm_component_dirs ${CMAKE_CURRENT_LIST_DIR}/components/*)
 # esp_tinyusb sits in components/ but is vendored, so it is not ours to police.
-set(kvm_vendored_components esp_tinyusb esp_driver_sdmmc sdmmc)
+set(kvm_vendored_components esp_tinyusb)
 set(kvm_own_components main)
 foreach(dir ${kvm_component_dirs})
     if(IS_DIRECTORY ${dir})
@@ -35,7 +22,7 @@ foreach(comp ${kvm_own_components})
     if(comp IN_LIST kvm_built_components)
         idf_component_get_property(lib ${comp} COMPONENT_LIB)
         get_target_property(lib_type ${lib} TYPE)
-        if(NOT lib_type STREQUAL "INTERFACE_LIBRARY") # header-only, e.g. kvm_proto
+        if(NOT lib_type STREQUAL "INTERFACE_LIBRARY")
             target_compile_options(${lib} PRIVATE -Werror=unused-function)
         endif()
     endif()

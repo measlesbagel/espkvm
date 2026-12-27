@@ -325,13 +325,6 @@ typedef struct {
 
 const capture_codec_t *capture_codec_mjpeg(void);
 
-#if CONFIG_KVM_ENABLE_USB_VIDEO
-const capture_codec_t *capture_codec_usb(void);
-bool capture_usb_wanted(void);
-bool capture_usb_running(void);
-void capture_usb_update_status(kvm_video_status_t *status);
-#endif
-
 /** Report the MJPEG capability at start-up (opens and frees the JPEG engine). */
 void capture_mjpeg_probe(void);
 const capture_codec_t *capture_codec_h264(void);

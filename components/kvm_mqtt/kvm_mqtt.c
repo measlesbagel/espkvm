@@ -14,7 +14,6 @@
  * A last-will on <base>/availability flips the device to "offline" if it drops.
  */
 #include "kvm_mqtt.h"
-#include "kvm_regions.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,10 +36,7 @@
 #include "kvm_blood.h"
 #include "screentext_store.h"
 #include "ethernet.h"
-#include "kvm_atx.h"
-#include "kvm_cec.h"
 #include "kvm_caps.h"
-#include "kvm_record.h"
 #include "kvm_settings.h"
 #include "kvm_rtc.h"
 #include "kvm_thermal.h"
@@ -145,8 +141,6 @@ static int build_state(char *b, size_t n)
     const int32_t jiggle_s = kvm_setting_int("jiggle_s");
     kvm_video_status_t v;
     capture_status_get(&v);
-    kvm_atx_status_t a;
-    kvm_atx_status(&a);
     const float t = kvm_thermal_celsius();
     /* The clock chip's thermometer, where one is fitted: null otherwise. */
     char board_temp[16] = "null";
@@ -192,46 +186,22 @@ static int build_state(char *b, size_t n)
     }
     json_escape(rb_json, sizeof(rb_json), rb_text);
 
-    /* HDMI-CEC: who is on the other end of the cable, and whether it is awake.
-       The name comes from the device itself, so it is quoted like the rest. */
-    static char cec_name[24];
-    static char cec_json[sizeof(cec_name) * 2];
-    const char *cec_power = "unknown";
-    if (!kvm_cec_source(cec_name, sizeof(cec_name), &cec_power)) {
-        snprintf(cec_name, sizeof(cec_name), "none");
-    }
-    json_escape(cec_json, sizeof(cec_json), cec_name);
-
-    static kvm_record_status_t rec; /* file names are the recorder's own: no quoting needed */
-    kvm_record_status(&rec);
-
     return snprintf(b, n,
              "{\"tempC\":%s%u.%u,\"thermal\":\"%s\",\"viewers\":%d,\"signal\":\"%s\","
              "\"resolution\":\"%s\",\"fps\":%u.%02u,\"codec\":\"%s\",\"kbps\":%u,"
-             "\"usb\":\"%s\",\"usbBus\":\"%s\",\"power\":\"%s\",\"uptime\":%llu,"
+             "\"usb\":\"%s\",\"usbBus\":\"%s\",\"uptime\":%llu,"
              "\"psramKb\":%u,"
              "\"screenAlert\":\"%s\",\"screenText\":\"%s\","
-             /* The other kind of bad screen: one the reader cannot read at all
-                because it is not characters - a stop screen, a blanked output -
-                which shows up as one flat colour that stays. Half a minute of
-                it is a state rather than a repaint. */
              "\"screenFlat\":\"%s\",\"screenFlatSec\":%u,"
-             /* Diagnostics. Internal memory gets both figures: the encoder asks
-                for one unbroken block, so "free" alone can look healthy while
-                the longest run is too short - which is how H.264 came to refuse
-                to start after a spell on MJPEG. */
              "\"internalKb\":%u,\"internalLargestKb\":%u,\"skippedFps\":%u.%02u,"
              "\"slot\":\"%s\",\"bootReason\":\"%s\",\"version\":\"%s\","
              "\"jiggler\":\"%s\",\"jigglerSec\":%d,\"jigglerNudges\":%u,"
              "\"runbook\":\"%s\",\"runbookText\":\"%s\","
-             /* The recorder: whether it runs, and the file it writes to. */
-             "\"recording\":\"%s\",\"recordingFile\":\"%s\",\"timelapseSec\":%d,"
-             "\"boardTempC\":%s,\"cecSource\":\"%s\",\"cecPower\":\"%s\"}",
+             "\"boardTempC\":%s}",
              t10 < 0 ? "-" : "", t_abs / 10u, t_abs % 10u, kvm_thermal_state_name(kvm_thermal_state()), viewers,
              v.signal ? "ON" : "OFF", res, (unsigned)(v.fps_x100 / 100),
              (unsigned)(v.fps_x100 % 100), codec, (unsigned)v.kbps,
              usb_hid_ready() ? "ON" : "OFF", usb_hid_bus_alive() ? "ON" : "OFF",
-             a.have_led ? (a.power_on ? "ON" : "OFF") : "OFF",
              uptime, psram_kb, alerting ? "ON" : "OFF", alert_json,
              v.flat_ms >= 30000u ? "ON" : "OFF", (unsigned)(v.flat_ms / 1000u),
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
@@ -239,8 +209,7 @@ static int build_state(char *b, size_t n)
              (unsigned)(v.skipped_fps_x100 / 100u), (unsigned)(v.skipped_fps_x100 % 100u),
              running_slot(), boot_reason(), fw_version(), jiggle_s > 0 ? "ON" : "OFF", (int)jiggle_s,
              (unsigned)usb_hid_jiggler_nudges(), k_rb_states[rb.state], rb_json,
-             rec.recording ? "ON" : "OFF", rec.file, (int)kvm_setting_int("rec_tl_every"), board_temp,
-             cec_json, cec_power);
+             board_temp);
 }
 
 /*
@@ -265,10 +234,7 @@ static int build_state(char *b, size_t n)
  * source name, plus the
  * fixed fields. */
 #define STATE_JSON_MAX (SCREENTEXT_ALERT_MAX * 2 + (RUNBOOK_NAME_MAX + RB_ERR_MAX + 32) * 2 + 900)
-static void publish_snapshot(void);      /* defined with the discovery helpers below */
-static void publish_areas(bool force);
-static void publish_area_discovery(void);
-static uint32_t s_area_gen; /* the area set the entities were last announced for */
+static void publish_snapshot(void);
 static void publish_update_state(bool force);
 
 static void publish_state(void)
@@ -305,11 +271,6 @@ static void alert_work(void)
     screentext_alert_get(NULL, 0, &seq);
     /* A runbook moving a step is news too. */
     const uint32_t rb_seq = runbook_seq();
-    /* Screen areas: new entities when they were edited, their state when it moved. */
-    if (s_connected && kvm_regions_generation() != s_area_gen) {
-        publish_area_discovery();
-    }
-    publish_areas(false);
     /* An install started from Home Assistant: show its progress there, and
      * one last message when it ends, so the bar does not hang at a number. */
     static bool s_fw_busy;
@@ -588,95 +549,6 @@ static void publish_snapshot(void)
     free(jpeg);
 }
 
-/* ---- screen areas --------------------------------------------------------- */
-
-/*
- * The areas have a topic of their own, <base>/areas, so eight of them do not
- * crowd the state payload: {"a1":"ON","a1Colour":"red","a1Diff":3, ...}. It is
- * sent when something in it changes, which the fast timer looks at.
- */
-static void publish_areas(bool force)
-{
-    if (!s_connected) {
-        return;
-    }
-    static char last[REGION_MAX * 64 + 4];
-    char body[sizeof(last)];
-    kvm_region_status_t a[REGION_MAX];
-    const int n = kvm_regions_list(a, REGION_MAX);
-    int o = snprintf(body, sizeof(body), "{");
-    for (int i = 0; i < n; i++) {
-        o += snprintf(body + o, sizeof(body) - o, "%s\"a%u\":\"%s\",\"a%uColour\":\"%s\",\"a%uDiff\":%u",
-                      i ? "," : "", a[i].id, a[i].active ? "ON" : "OFF", a[i].id,
-                      region_colour_name(a[i].colour), a[i].id, a[i].diff);
-    }
-    snprintf(body + o, sizeof(body) - o, "}");
-    if (!force && strcmp(body, last) == 0) {
-        return;
-    }
-    strcpy(last, body);
-    char topic[160];
-    snprintf(topic, sizeof(topic), "%s/areas", s_base_topic);
-    xSemaphoreTake(s_mtx, portMAX_DELAY);
-    if (s_client) {
-        esp_mqtt_client_publish(s_client, topic, body, 0, 1, 1);
-    }
-    xSemaphoreGive(s_mtx);
-}
-
-/* One entity of an area. The name is the operator's, so it is escaped. */
-static void disco_area(const char *comp, const char *obj, const char *label, const char *name,
-                       const char *field, const char *icon)
-{
-    char esc[REGION_NAME_MAX * 2];
-    json_escape(esc, sizeof(esc), name);
-    char j[DISCO_JSON_MAX];
-    const int o = snprintf(j, sizeof(j),
-                           "{\"~\":\"%s\",\"name\":\"%s%s\",\"stat_t\":\"~/areas\","
-                           "\"avty_t\":\"~/availability\",\"val_tpl\":\"{{ value_json.%s }}\","
-                           "\"uniq_id\":\"%s_%s\",\"ic\":\"%s\",\"dev\":%s}",
-                           s_base_topic, label, esc, field, s_devid, obj, icon, s_dev_json);
-    char topic[128];
-    snprintf(topic, sizeof(topic), "%s/%s/%s/%s/config", s_disco, comp, s_devid, obj);
-    if (disco_fits(o, obj)) {
-        pub(topic, j, 1);
-    }
-}
-
-/* A binary sensor per area, and its colour where it watches one. Slots not in
-   use are taken away, or a deleted area would linger in Home Assistant. */
-static void publish_area_discovery(void)
-{
-    s_area_gen = kvm_regions_generation();
-    kvm_region_status_t a[REGION_MAX];
-    const int n = kvm_regions_list(a, REGION_MAX);
-    for (unsigned id = 1; id <= REGION_MAX; id++) {
-        const kvm_region_status_t *x = NULL;
-        for (int i = 0; i < n; i++) {
-            if (a[i].id == id) {
-                x = &a[i];
-            }
-        }
-        char obj[16], obj_c[16], field[16];
-        snprintf(obj, sizeof(obj), "area%u", id);
-        snprintf(obj_c, sizeof(obj_c), "area%uc", id);
-        if (!x) {
-            disco_clear("binary_sensor", obj);
-            disco_clear("sensor", obj_c);
-            continue;
-        }
-        snprintf(field, sizeof(field), "a%u", id);
-        disco_area("binary_sensor", obj, "Area: ", x->name, field, "mdi:selection-search");
-        if (x->mode == REGION_COLOUR) {
-            snprintf(field, sizeof(field), "a%uColour", id);
-            disco_area("sensor", obj_c, "Area colour: ", x->name, field, "mdi:palette");
-        } else {
-            disco_clear("sensor", obj_c);
-        }
-    }
-    publish_areas(true);
-}
-
 static void publish_discovery(void)
 {
     disco_sensor("sensor", "temp", "Temperature", "{{ value_json.tempC }}", "temperature", "°C",
@@ -719,63 +591,14 @@ static void publish_discovery(void)
     disco_sensor("binary_sensor", "usbbus", "Target USB port power", "{{ value_json.usbBus }}",
                  "connectivity", NULL, "mdi:usb-port", "diagnostic");
 
-    if (kvm_cap_available(KVM_CAP_ATX)) {
-        disco_sensor("binary_sensor", "power", "Target power", "{{ value_json.power }}", "power",
-                     NULL, NULL, NULL);
-        disco_button("btn_power", "Power button", "power", "mdi:power", NULL);
-        disco_button("btn_reset", "Reset", "reset", "mdi:restart-alert", NULL);
-        disco_button("btn_forceoff", "Force off (hold)", "forceoff", "mdi:power-plug-off", NULL);
-    } else {
-        disco_clear("binary_sensor", "power");
-        disco_clear("button", "btn_power");
-        disco_clear("button", "btn_reset");
-        disco_clear("button", "btn_forceoff");
-    }
-    if (kvm_cap_active(KVM_CAP_CEC)) {
-        disco_sensor("sensor", "cec_source", "HDMI source", "{{ value_json.cecSource }}", NULL, NULL,
-                     "mdi:television-play", NULL);
-        disco_sensor("sensor", "cec_power", "HDMI source power", "{{ value_json.cecPower }}", NULL,
-                     NULL, "mdi:power-sleep", NULL);
-        disco_button("btn_cec_wake", "HDMI: wake source", "cec_wake", "mdi:power-on", NULL);
-        disco_button("btn_cec_standby", "HDMI: put source to sleep", "cec_standby", "mdi:power-sleep",
-                     NULL);
-    } else {
-        disco_clear("sensor", "cec_source");
-        disco_clear("sensor", "cec_power");
-        disco_clear("button", "btn_cec_wake");
-        disco_clear("button", "btn_cec_standby");
-    }
     if (kvm_cap_available(KVM_CAP_WOL) && kvm_setting_str("pwr_wol_mac")[0]) {
         disco_button("btn_wol", "Wake on LAN", "wol", "mdi:lan-connect", NULL);
     } else {
         disco_clear("button", "btn_wol");
     }
     disco_button("btn_usb_wake", "Power on over USB", "usbwake", "mdi:usb", NULL);
-    kvm_kvmsw_status_t sw;
-    kvm_kvmsw_status(&sw);
-    if (sw.enabled) {
-        disco_button("btn_machine", "KVM switch: next machine", "machine", "mdi:swap-horizontal", NULL);
-    } else {
-        disco_clear("button", "btn_machine");
-    }
     disco_button("btn_restart", "Restart ESP-KVM", "restart", "mdi:restart", "diagnostic");
-    publish_area_discovery();
 
-    /* The jiggler, as a switch and the interval beside it: the point of having
-     * it here is an automation - quiet during the day, awake at night. */
-    /* Recording to the microSD card: a switch that shows whether it runs, and a
-     * screenshot saved there. A snapshot to MQTT is a separate thing - that one
-     * lands in Home Assistant, this one on the card. */
-    disco_switch("recording", "Recording to microSD", "record", "{{ value_json.recording }}",
-                 "mdi:record-rec", NULL);
-    disco_sensor("sensor", "recfile", "Recording file", "{{ value_json.recordingFile }}", NULL,
-                 NULL, "mdi:filmstrip", "diagnostic");
-    disco_button("btn_screenshot", "Screenshot to microSD", "screenshot", "mdi:camera", NULL);
-    disco_button("btn_clip", "Save dashcam clip", "clip", "mdi:record-circle-outline", NULL);
-    /* A timelapse is a recording too: the switch above stops it. */
-    disco_button("btn_timelapse", "Timelapse to microSD", "timelapse", "mdi:timelapse", NULL);
-    disco_number("tl_every", "Timelapse: seconds between frames", "tl_every",
-                 "{{ value_json.timelapseSec }}", 1, 3600, "s", "mdi:timelapse", "config");
     disco_switch("jiggler", "Mouse jiggler", "jiggler", "{{ value_json.jiggler }}",
                  "mdi:mouse-move-vertical", NULL);
     disco_number("jiggler_s", "Jiggle every", "jiggler_s", "{{ value_json.jigglerSec }}", 0, 3600,
@@ -995,17 +818,11 @@ static void handle_command(esp_mqtt_event_handle_t e)
     ESP_LOGI(TAG, "command: %.*s", (int)alen, e->topic + plen);
 
     switch (cmd) {
-    case 1: kvm_atx_power_click(); break;
-    case 2: kvm_atx_reset(); break;
-    case 3: kvm_atx_power_hold(); break;
-    case 4: (void)kvm_cec_wake(-1); break;
-    case 5: (void)kvm_cec_standby(-1); break;
     case 6: kvm_wol_send(kvm_setting_str("pwr_wol_mac")); break;
     case 7: (void)usb_hid_power_on(); break;
-    case 8: (void)kvm_kvmsw_next(); break;
     case 9:
         pub(s_avail_topic, "offline", 1);
-        vTaskDelay(pdMS_TO_TICKS(300)); /* let the offline notice go out first */
+        vTaskDelay(pdMS_TO_TICKS(300));
         esp_restart();
         break;
     case 10:
@@ -1014,49 +831,6 @@ static void handle_command(esp_mqtt_event_handle_t e)
     case 11:
         publish_snapshot();
         break;
-    case 12: {
-        char why[128] = "";
-        if (payload_is(e, "ON")) {
-            if (kvm_record_start(0, why, sizeof(why)) != ESP_OK) {
-                ESP_LOGW(TAG, "recording from Home Assistant: %s", why);
-            }
-        } else {
-            kvm_record_stop("stopped from Home Assistant");
-        }
-        publish_state();
-        break;
-    }
-    case 13: {
-        char why[128] = "";
-        if (kvm_record_start_timelapse((uint32_t)kvm_setting_int("rec_tl_every"), 0, why,
-                                       sizeof(why)) != ESP_OK) {
-            ESP_LOGW(TAG, "timelapse from Home Assistant: %s", why);
-        }
-        publish_state();
-        break;
-    }
-    case 14: {
-        const int32_t secs = kvm_blood_mqtt_parse_clamped_i32(
-            (const uint8_t *)(e->data ? e->data : ""), e->data_len > 0 ? (size_t)e->data_len : 0,
-            1, KVM_TIMELAPSE_EVERY_MAX);
-        (void)kvm_setting_set_int("rec_tl_every", secs);
-        publish_state();
-        break;
-    }
-    case 15: {
-        char why[96] = "";
-        if (!kvm_record_event("Saved from Home Assistant", why, sizeof(why))) {
-            ESP_LOGW(TAG, "clip from Home Assistant: %s", why);
-        }
-        break;
-    }
-    case 16: {
-        char file[64], why[128] = "";
-        if (kvm_record_screenshot(file, sizeof(file), why, sizeof(why)) != ESP_OK) {
-            ESP_LOGW(TAG, "screenshot from Home Assistant: %s", why);
-        }
-        break;
-    }
     case 17: {
         char name[RUNBOOK_NAME_MAX];
         const int n = e->data_len < (int)sizeof(name) - 1 ? e->data_len : (int)sizeof(name) - 1;

@@ -45,22 +45,14 @@ esp_err_t api_settings_get(httpd_req_t *req);
 esp_err_t api_settings_put(httpd_req_t *req);
 esp_err_t api_video_status_get(httpd_req_t *req);
 esp_err_t api_system_info_get(httpd_req_t *req);
-esp_err_t api_wifi_scan_post(httpd_req_t *req);
-esp_err_t api_wifi_scan_get(httpd_req_t *req);
-esp_err_t api_wifi_coproc_update_post(httpd_req_t *req);
 esp_err_t api_system_usbprobe_get(httpd_req_t *req);
 esp_err_t api_system_log_get(httpd_req_t *req);
 esp_err_t api_video_timing_get(httpd_req_t *req);
-esp_err_t api_vnc_session_post(httpd_req_t *req);
 esp_err_t api_system_coredump_get(httpd_req_t *req);
 esp_err_t api_system_coredump_delete(httpd_req_t *req);
 esp_err_t api_system_restart_post(httpd_req_t *req);
 esp_err_t api_power_wake_post(httpd_req_t *req);
 esp_err_t api_power_usb_post(httpd_req_t *req);
-esp_err_t api_power_click_post(httpd_req_t *req);
-esp_err_t api_power_hold_post(httpd_req_t *req);
-esp_err_t api_power_reset_post(httpd_req_t *req);
-esp_err_t api_power_switch_post(httpd_req_t *req);
 esp_err_t api_settings_reset_post(httpd_req_t *req);
 
 /* screentext_api.c */
@@ -81,9 +73,6 @@ esp_err_t api_system_boot_slot_post(httpd_req_t *req);
 
 /* storage_api.c */
 esp_err_t api_storage_images_get(httpd_req_t *req);
-esp_err_t api_storage_upload_post(httpd_req_t *req);
-esp_err_t api_storage_delete_post(httpd_req_t *req);
-esp_err_t api_storage_rescue_post(httpd_req_t *req);
 
 /* hid_api.c */
 esp_err_t api_video_frame_get(httpd_req_t *req);
@@ -102,7 +91,6 @@ esp_err_t api_runbooks_stop_post(httpd_req_t *req);
 esp_err_t api_schedules_status_get(httpd_req_t *req);
 esp_err_t api_schedules_run_post(httpd_req_t *req);
 esp_err_t api_notify_status_get(httpd_req_t *req);
-esp_err_t api_notify_chats_post(httpd_req_t *req);
 esp_err_t api_notify_test_post(httpd_req_t *req);
 
 /* ws_server.c */
@@ -119,7 +107,6 @@ bool ws_server_init(void);
 
 /* tls_api.c */
 esp_err_t api_tls_get(httpd_req_t *req);
-esp_err_t api_tls_acme_post(httpd_req_t *req);
 esp_err_t api_tls_cert_put(httpd_req_t *req);
 esp_err_t api_tls_cert_delete(httpd_req_t *req);
 

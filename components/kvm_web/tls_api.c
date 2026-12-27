@@ -47,6 +47,8 @@
 
 #include "esp_https_server.h"
 #include "esp_tls.h"
+#include "esp_crt_bundle.h"
+#include "esp_transport_ssl.h"
 #include "esp_netif.h"
 
 #include "lwip/sockets.h"
@@ -60,13 +62,8 @@
 #include "screentext_store.h"
 #include "ethernet.h"
 #include "kvm_ipv6.h"
-#include "wifi.h"
-#include "coproc.h"
 #include "kvm_rtc.h"
-#include "kvm_atx.h"
 #include "kvm_mqtt.h"
-#include "kvm_ts.h"
-#include "kvm_wg.h"
 #include "kvm_auth.h"
 #include "fw_install.h"
 #include "kvm_notify.h"
@@ -74,23 +71,56 @@
 #include "runbook.h"
 #include "kvm_board_header.h"
 #include "kvm_caps.h"
-#include "kvm_display.h"
 #include "kvm_log.h"
 #include "kvm_settings.h"
 #include "kvm_profiles.h"
-#include "kvm_record.h"
 #include "web_priv.h"
 #include "http_priv.h"
-#include "kvm_storage.h"
 #include "kvm_thermal.h"
 #include "kvm_tls.h"
-#include "kvm_acme.h"
-#include "kvm_tools.h"
 #include "kvm_proto.h"
 #include "usb_hid.h"
 #include "video_frame.h"
 
 static const char *TAG = "web";
+
+static const int *chacha_suites(void)
+{
+    static int list[4];
+    static bool built;
+    if (!built) {
+        built = true;
+        static const int want[] = {0xCCA9, 0xCCA8, 0xCCAA};
+        const int *have = esp_tls_get_ciphersuites_list();
+        size_t n = 0;
+        for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+            for (const int *h = have; h && *h; h++) {
+                if (*h == want[i]) {
+                    list[n++] = want[i];
+                    break;
+                }
+            }
+        }
+        list[n] = 0;
+    }
+    return list[0] ? list : NULL;
+}
+
+esp_transport_handle_t kvm_web_chacha_transport(void)
+{
+    const int *suites = chacha_suites();
+    if (!suites) {
+        return NULL;
+    }
+    esp_transport_handle_t ssl = esp_transport_ssl_init();
+    if (!ssl) {
+        return NULL;
+    }
+    esp_transport_set_default_port(ssl, 443);
+    esp_transport_ssl_crt_bundle_attach(ssl, esp_crt_bundle_attach);
+    esp_transport_ssl_set_ciphersuites_list(ssl, suites);
+    return ssl;
+}
 
 /* ---- TLS: operator-supplied certificate --------------------------------- */
 
@@ -103,37 +133,12 @@ esp_err_t api_tls_get(httpd_req_t *req)
         return kvm_auth_challenge(req);
     }
     const bool byo = kvm_tls_byo_present();
-    char acme[640];
-    kvm_acme_status_json(acme, sizeof(acme));
-    char body[768];
-    snprintf(body, sizeof(body), "{\"https\":%s,\"custom\":%s,\"acme\":%s}",
-             kvm_setting_bool("sec_https") ? "true" : "false", byo ? "true" : "false",
-             acme[0] ? acme : "null");
+    char body[128];
+    snprintf(body, sizeof(body), "{\"https\":%s,\"custom\":%s,\"acme\":null}",
+             kvm_setting_bool("sec_https") ? "true" : "false", byo ? "true" : "false");
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_sendstr(req, body);
-}
-
-/** Get or renew the Let's Encrypt certificate now. {"staging":true} uses the test CA. */
-esp_err_t api_tls_acme_post(httpd_req_t *req)
-{
-    if (!kvm_auth_check(req)) {
-        return kvm_auth_challenge(req);
-    }
-    char buf[64] = "";
-    if (req->content_len > 0 && req->content_len < (int)sizeof(buf)) {
-        (void)httpd_req_recv(req, buf, (size_t)req->content_len);
-    }
-    const bool staging = strstr(buf, "\"staging\":true") != NULL;
-    esp_err_t res = kvm_acme_run(staging);
-    if (res == ESP_ERR_INVALID_STATE) {
-        return send_json_error(req, "409 Conflict", "already running");
-    }
-    if (res != ESP_OK) {
-        return send_json_error(req, "500 Internal Server Error", esp_err_to_name(res));
-    }
-    httpd_resp_set_type(req, "application/json");
-    return httpd_resp_sendstr(req, "{\"status\":\"started\"}");
 }
 
 /** The start of the private-key block within a combined PEM, or NULL. */

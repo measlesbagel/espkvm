@@ -30,10 +30,8 @@
 #include "http_recv.h"
 #include "http_server.h" /* kvm_web_security_headers: the auth routes register themselves */
 #include "kvm_tls.h"
-#include "wifi.h" /* kvm_net_mode_t: AP mode serves the console plain */
 #include "web_priv.h" /* kvm_web_clock_from_browser */
 #include "totp.h"
-#include "kvm_ts.h"
 #include "kvm_net_guard.h"
 #include "oidc_api.h"
 
@@ -1521,14 +1519,7 @@ static bool json_str_field(const cJSON *root, const char *name, char *out, size_
 static void set_session_cookie(httpd_req_t *req, char *buf, size_t len, const char *token,
                                int max_age, bool force_secure)
 {
-    /* Secure only under TLS: a cookie marked Secure is simply not sent back
-     * over plain HTTP, which would lock out a device deliberately run without
-     * it. HttpOnly and SameSite apply either way. AP (setup hotspot) mode serves
-     * the console plain even when sec_https is on (the captive browser can't clear
-     * the self-signed cert), so it must not mark the cookie Secure either. */
-    const bool ap_mode = (kvm_setting_int("net_mode") == KVM_NET_WIFI_AP) ||
-                         kvm_wifi_setup_ap_active();
-    const bool tls = kvm_setting_bool("sec_https") && !ap_mode;
+    const bool tls = kvm_setting_bool("sec_https");
     snprintf(buf, len, COOKIE_NAME "=%s; Path=/; HttpOnly; SameSite=Strict%s; Max-Age=%d",
              token, (force_secure || tls) ? "; Secure" : "", max_age);
     httpd_resp_set_hdr(req, "Set-Cookie", buf);
@@ -1584,65 +1575,6 @@ static esp_err_t send_json(httpd_req_t *req, const char *status, const char *bod
     return httpd_resp_send(req, body, HTTPD_RESP_USE_STRLEN);
 }
 
-static bool setup_net_needed(void);
-
-/* @p login is one of the names in @p list (commas or spaces between them). */
-static bool login_listed(const char *list, const char *login)
-{
-    if (!list || !login || !login[0]) {
-        return false;
-    }
-    return kvm_blood_auth_login_listed((const uint8_t *)list, strlen(list),
-                                       (const uint8_t *)login, strlen(login));
-}
-
-/*
- * A browser on a tailnet device whose owner is listed in ts_trust (or
- * ts_trust_view) is signed in without a password: Tailscale has already
- * said who it is, and WireGuard ties the 100.x source address to that
- * device's key. Only once a real password is set, so the default one
- * still has to be changed first; two-factor is skipped for these, which
- * is the point. Returns true when a session was made.
- */
-static bool tailnet_sign_in(httpd_req_t *req, bool *view_only, char *cookie, size_t len)
-{
-    if (!s_have_password || !kvm_setting_bool("ts_enable")) {
-        return false;
-    }
-    const char *owners = kvm_setting_str("ts_trust");
-    const char *viewers = kvm_setting_str("ts_trust_view");
-    if ((!owners || !owners[0]) && (!viewers || !viewers[0])) {
-        return false;
-    }
-    /* Only over the tailnet itself: the peer's address alone proves nothing,
-     * as a host on a LAN can send from any 100.x address it likes. Over the
-     * tunnel, WireGuard ties that address to the peer's key. */
-    const int fd = httpd_req_to_sockfd(req);
-    if (!kvm_ts_fd_on_tailnet(fd)) {
-        return false;
-    }
-    char ip[48];
-    kvm_web_peer_ip(fd, ip, sizeof(ip));
-    kvm_ts_peer_t peer;
-    if (!kvm_ts_peer_by_ip(ip, &peer) || !peer.user[0]) {
-        return false;
-    }
-    const bool owner = login_listed(owners, peer.user);
-    const bool viewer = !owner && login_listed(viewers, peer.user);
-    if (!owner && !viewer) {
-        return false;
-    }
-    char token[TOKEN_CHARS + 1];
-    if (!session_create(false, viewer, NULL, token)) {
-        return false;
-    }
-    set_session_cookie(req, cookie, len, token, SESSION_TTL_S, false);
-    *view_only = viewer;
-    ESP_LOGI(TAG, "signed in %s from %s (%s) over Tailscale%s", peer.user, peer.name, ip,
-             viewer ? ", view only" : "");
-    return true;
-}
-
 static esp_err_t auth_session_get(httpd_req_t *req)
 {
     char token[TOKEN_CHARS + 1] = {0};
@@ -1671,40 +1603,18 @@ static esp_err_t auth_session_get(httpd_req_t *req)
         }
         unlock();
     }
-    /*
-     * A console that suddenly shows the login screen is only repeating this
-     * answer, so say which of the two reasons it was. Without it the report is
-     * "it signed me out" and there is no way to tell a browser that sent no
-     * cookie from a session the device no longer has (#31). The console asks
-     * this at start-up and after a 401, not on a timer, so it cannot flood.
-     */
-    if (!authenticated && kvm_auth_required() && tailnet_sign_in(req, &view_only, cookie, sizeof(cookie))) {
-        authenticated = true;
-    }
     if (!authenticated && kvm_auth_required()) {
         char ip[48];
         kvm_web_peer_ip(httpd_req_to_sockfd(req), ip, sizeof(ip));
         ESP_LOGI(TAG, "session check from %s: %s", ip,
                  had_cookie ? "cookie holds no session I know" : "no cookie sent");
     }
-    /* The session lives 12 hours from its last use, the cookie 12 hours from
-       when it was set. Setting it again here, at every console start, keeps
-       the browser from dropping a cookie the device still knows. */
     if (by_cookie && !sso) {
         set_session_cookie(req, cookie, sizeof(cookie), token, SESSION_TTL_S, false);
     }
 
-    /* The username is half of the credential: send it only to a sign-in that
-       holds it, "" before that. The viewer name is fixed, not a secret. */
     const char *who = view_only ? VIEWER_USER : (authenticated ? kvm_setting_str("sec_user") : "");
-
     const char *provider = oidc_provider(req);
-    const char *networks[] = {
-#if CONFIG_KVM_ETH_ENABLE
-        "ethernet",
-#endif
-        "wifi", "ap",
-    };
     cJSON *body = cJSON_CreateObject();
     if (!body || !cJSON_AddBoolToObject(body, "required", kvm_auth_required()) ||
         !cJSON_AddBoolToObject(body, "authenticated", authenticated) ||
@@ -1715,18 +1625,12 @@ static esp_err_t auth_session_get(httpd_req_t *req)
         !cJSON_AddBoolToObject(body, "viewToken", kvm_auth_token_exists()) ||
         !cJSON_AddBoolToObject(body, "twoFactor", s_totp_on) ||
         !cJSON_AddBoolToObject(body, "oidcSession", sso) ||
-        !(provider ? cJSON_AddStringToObject(body, "oidc", provider) : cJSON_AddNullToObject(body, "oidc"))) {
+        !(provider ? cJSON_AddStringToObject(body, "oidc", provider) : cJSON_AddNullToObject(body, "oidc")) ||
+        !cJSON_AddNullToObject(body, "setupNetwork")) {
         cJSON_Delete(body);
         return send_json(req, "500 Internal Server Error", "{}");
     }
-    cJSON *net = setup_net_needed() ? cJSON_CreateStringArray(networks, sizeof(networks) / sizeof(*networks))
-                                    : cJSON_CreateNull();
-    char *json = NULL;
-    if (net && cJSON_AddItemToObject(body, "setupNetwork", net)) {
-        json = cJSON_PrintUnformatted(body);
-    } else {
-        cJSON_Delete(net);
-    }
+    char *json = cJSON_PrintUnformatted(body);
     cJSON_Delete(body);
     esp_err_t rc = json ? send_json(req, "200 OK", json) : send_json(req, "500 Internal Server Error", "{}");
     free(json);
@@ -1857,68 +1761,6 @@ static esp_err_t auth_logout_post(httpd_req_t *req)
     return send_json(req, "200 OK", "{\"status\":\"logged out\"}");
 }
 
-/*
- * The first password, set over the open setup hotspot, also has to say how the
- * device reaches a network afterwards. A password ends the setup hotspot, and
- * without a choice the next boot would bring up a hotspot whose password only
- * the serial log shows - on a board with no network port, that is no way in.
- */
-typedef struct {
-    int mode; /* kvm_net_mode_t */
-    char ssid[33];
-    char pass[64];
-} setup_net_t;
-
-static bool setup_net_needed(void)
-{
-    return kvm_wifi_setup_ap_active() && !s_have_password;
-}
-
-static const char *setup_net_parse(const cJSON *j, setup_net_t *net)
-{
-    char mode[12] = {0};
-    if (!json_str_field(j, "network", mode, sizeof(mode))) {
-        return "choose how the device joins a network";
-    }
-    if (strcmp(mode, "ethernet") == 0) {
-#if CONFIG_KVM_ETH_ENABLE
-        net->mode = KVM_NET_ETHERNET;
-        return NULL;
-#else
-        return "this board has no network port";
-#endif
-    }
-    if (strcmp(mode, "wifi") == 0) {
-        net->mode = KVM_NET_WIFI_STA;
-        if (!json_str_field(j, "ssid", net->ssid, sizeof(net->ssid)) || !net->ssid[0]) {
-            return "the WiFi network name is required";
-        }
-        (void)json_str_field(j, "wifiPass", net->pass, sizeof(net->pass));
-        const size_t n = strlen(net->pass);
-        return n == 0 || n >= 8 ? NULL : "a WiFi password has at least 8 characters";
-    }
-    if (strcmp(mode, "ap") == 0) {
-        net->mode = KVM_NET_WIFI_AP;
-        (void)json_str_field(j, "apPass", net->pass, sizeof(net->pass));
-        return strlen(net->pass) >= 8 ? NULL : "the hotspot password must be at least 8 characters";
-    }
-    return "network must be ethernet, wifi or ap";
-}
-
-static void setup_net_apply(const setup_net_t *net)
-{
-    (void)kvm_setting_set_int("net_mode", net->mode);
-    if (net->mode == KVM_NET_WIFI_STA) {
-        (void)kvm_setting_set_str("wifi_ssid", net->ssid);
-        (void)kvm_setting_set_str("wifi_pass", net->pass);
-    } else if (net->mode == KVM_NET_WIFI_AP) {
-        (void)kvm_setting_set_int("ap_open", 0);
-        (void)kvm_setting_set_str("ap_pass", net->pass);
-    }
-    ESP_LOGI(TAG, "first password set over the setup hotspot; network: %s - restarting",
-             net->mode == KVM_NET_WIFI_STA ? "wifi" : net->mode == KVM_NET_WIFI_AP ? "hotspot" : "ethernet");
-}
-
 static esp_err_t auth_password_post(httpd_req_t *req)
 {
     if (!kvm_auth_check(req)) {
@@ -1930,16 +1772,10 @@ static esp_err_t auth_password_post(httpd_req_t *req)
     }
     char current[80] = {0};
     char next[80] = {0};
-    setup_net_t net = {0};
-    const bool need_net = setup_net_needed();
-    const char *net_err = NULL;
     cJSON *j = cJSON_Parse(body);
     memset(body, 0, sizeof(body));
     bool fields_ok = j && json_str_field(j, "current", current, sizeof(current)) &&
                      json_str_field(j, "next", next, sizeof(next));
-    if (fields_ok && need_net) {
-        net_err = setup_net_parse(j, &net);
-    }
     cJSON_Delete(j);
     if (!fields_ok) {
         return send_json(req, "400 Bad Request",
@@ -1948,12 +1784,6 @@ static esp_err_t auth_password_post(httpd_req_t *req)
     if (strlen(next) < 8) {
         return send_json(req, "400 Bad Request",
                          "{\"error\":\"the new password must be at least 8 characters\"}");
-    }
-    if (net_err) {
-        memset(&net, 0, sizeof(net));
-        char msg[96];
-        snprintf(msg, sizeof(msg), "{\"error\":\"%s\"}", net_err);
-        return send_json(req, "400 Bad Request", msg);
     }
     esp_err_t locked;
     if (locked_out(req, &locked)) {
@@ -1976,24 +1806,15 @@ static esp_err_t auth_password_post(httpd_req_t *req)
                          "{\"error\":\"the new password could not be stored\"}");
     }
     if (first) {
-        kvm_profiles_welcome(); /* a new device: the console asks what it will see */
+        kvm_profiles_welcome();
     }
 
-    /* Every session was established under the old password. Ending them is
-     * the point of changing it. */
     oidc_cancel_pending();
     session_clear_all();
-    close_dead_sockets(req->handle); /* sockets opened under the old password go too */
+    close_dead_sockets(req->handle);
     char cookie[192];
     set_session_cookie(req, cookie, sizeof(cookie), "", 0, false);
     ESP_LOGI(TAG, "password changed; all sessions ended");
-    if (need_net) {
-        /* The restart is what closes the open hotspot. */
-        setup_net_apply(&net);
-        memset(&net, 0, sizeof(net));
-        kvm_web_restart_soon(1500);
-        return send_json(req, "200 OK", "{\"status\":\"changed\",\"restart\":true}");
-    }
     return send_json(req, "200 OK", "{\"status\":\"changed\"}");
 }
 
@@ -2457,44 +2278,7 @@ void kvm_auth_check_reset_button(kvm_auth_reset_ui_cb_t ui)
                 if (kvm_setting_set_int("net_dhcp", 1) == ESP_OK) {
                     ESP_LOGW(TAG, "network reverted to DHCP");
                 }
-                /* A network change on trial would put back what this just undid. */
                 kvm_net_guard_forget();
-                /* The default password works again, and the target on the
-                 * USB network could sign in with it before the operator. */
-                if (kvm_setting_bool("usb_net") && kvm_setting_set_int("usb_net", 0) == ESP_OK) {
-                    ESP_LOGW(TAG, "USB network turned off");
-                }
-                /*
-                 * And back onto the wired link. A WiFi network that moved,
-                 * changed its passphrase or simply is not there any more locks
-                 * the device away exactly as a forgotten password does, and it
-                 * is worse than a wrong static address: a WiFi mode holds
-                 * Ethernet down, so plugging a cable in does nothing and the
-                 * panel just reads "no link". Nothing else can undo it - the
-                 * only way to change the setting is the console this is
-                 * locking you out of. Two comments and the setting's own help
-                 * have promised this since the mode was added; the code did
-                 * not do it.
-                 */
-#if CONFIG_KVM_ETH_ENABLE
-                if (kvm_setting_int("net_mode") != KVM_NET_ETHERNET &&
-                    kvm_setting_set_int("net_mode", KVM_NET_ETHERNET) == ESP_OK) {
-                    ESP_LOGW(TAG, "connection reverted to Ethernet");
-                    link_reset = true;
-                }
-#elif CONFIG_KVM_WIFI
-                /* No wired port on this board, so recovering "to Ethernet"
-                 * would recover to nothing. The hotspot is the way back in. */
-                if (kvm_setting_int("net_mode") != KVM_NET_WIFI_AP &&
-                    kvm_setting_set_int("net_mode", KVM_NET_WIFI_AP) == ESP_OK) {
-                    ESP_LOGW(TAG, "connection reverted to the hotspot");
-                    link_reset = true;
-                }
-#endif
-                /* And drop any operator-supplied TLS certificate: a wrong one
-                 * (expired, or a name that no longer matches) is another way to
-                 * lock oneself out of the console, recovered here the same way.
-                 * The self-signed identity takes over on the next start. */
                 if (kvm_tls_byo_present()) {
                     (void)kvm_tls_byo_clear();
                     ESP_LOGW(TAG, "operator TLS certificate cleared");

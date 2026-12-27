@@ -29,10 +29,6 @@
 #include "sdkconfig.h"
 #include "soc/usb_dwc_struct.h"
 #include "tinyusb.h"
-#include "usb_video.h"
-#if CONFIG_KVM_ENABLE_USB_VIDEO
-#include "usb_video_driver.h"
-#endif
 #include "tinyusb_cdc_acm.h"
 #include "tinyusb_default_config.h"
 
@@ -44,7 +40,6 @@
 #include "xinput.h"
 #include "kvm_timing.h"
 #include "usb_budget.h"
-#include "usb_net.h"
 #include "kvm_blood.h"
 
 static const char *TAG = "usb_hid";
@@ -814,23 +809,13 @@ static void tinyusb_on_event(tinyusb_event_t *event, void *arg)
         ESP_LOGI(TAG, "target attached");
         break;
     case TINYUSB_EVENT_DETACHED:
-        usb_net_link(false);
-        usb_net_suspend(false); /* the next target starts awake */
         msc_forget_request();
         s_leds = 0;
         s_probe_n = 0; /* next host's enumeration starts a fresh trace */
         ESP_LOGI(TAG, "target detached");
         break;
 #ifdef CONFIG_TINYUSB_SUSPEND_CALLBACK
-    /*
-     * The bus going quiet is what a target's sleep looks like from here, and it
-     * was invisible: an operator whose keyboard died after the machine woke had
-     * a log that said nothing at all between the last keystroke and the
-     * complaint. Whether the host ever came back is the first question, so
-     * write both down.
-     */
     case TINYUSB_EVENT_SUSPENDED:
-        usb_net_suspend(true);
         if (!atomic_load(&s_replugging)) {
             ESP_LOGW(TAG, "host suspended the bus (remote wakeup %s)",
                      event->suspended.remote_wakeup ? "enabled" : "disabled");
@@ -839,7 +824,6 @@ static void tinyusb_on_event(tinyusb_event_t *event, void *arg)
 #endif
 #ifdef CONFIG_TINYUSB_RESUME_CALLBACK
     case TINYUSB_EVENT_RESUMED:
-        usb_net_suspend(false);
         ESP_LOGI(TAG, "host resumed the bus");
         break;
 #endif
@@ -2490,12 +2474,7 @@ esp_err_t usb_hid_init(void)
     uint32_t fns = kvm_usb_budget_trim(
         kvm_usb_fns_from_settings(kvm_setting_bool("usb_legacy"), (int)pad_setting,
                                   kvm_setting_bool("msc_enable"), serial_mode,
-                                  CFG_TUD_AUDIO && kvm_setting_bool("aud_usb"),
-                                  USB_VIDEO_BUILT,
-                                  /* Never with the login off, however it was
-                                   * set: the target would get the console. */
-                                  CFG_TUD_NCM && kvm_setting_bool("usb_net") &&
-                                      kvm_setting_bool("sec_auth"),
+                                  false, false, false,
                                   atomic_load(&s_rel_mode)),
         true, &dropped);
     s_fns_on = fns;
@@ -2548,40 +2527,10 @@ esp_err_t usb_hid_init(void)
                  mac[3], mac[4], mac[5]);
         s_string_descriptor[3] = usb_serial;
     }
-    /* The speaker: not on the old-BIOS keyboard or a pad alone, which must
-     * look like the real thing. */
-    const bool with_audio = fns & KVM_USB_FN_BIT(KVM_USB_FN_SPEAKER);
-    bool with_net = fns & KVM_USB_FN_BIT(KVM_USB_FN_NET);
-    if (with_net) {
-        const esp_err_t err = usb_net_init();
-        if (err == ESP_OK) {
-            s_string_descriptor[STR_MAC] = usb_net_host_mac();
-        } else {
-            /* Without the interface behind it the function would be a dead
-             * network card on the target. */
-            ESP_LOGE(TAG, "USB network left out: %s", esp_err_to_name(err));
-            fns &= ~KVM_USB_FN_BIT(KVM_USB_FN_NET);
-            s_fns_on = fns;
-            with_net = false;
-        }
-    }
-#if CONFIG_KVM_ENABLE_USB_VIDEO
-    const bool with_video = fns & KVM_USB_FN_BIT(KVM_USB_FN_VIDEO);
-    if (s_kbd_only || s_pad == PAD_ALONE) {
-        kvm_cap_report(KVM_CAP_USB_VIDEO, false,
-                       "USB screen sharing does not work with the old BIOS keyboard or a pad-only gamepad.");
-    } else if (!with_video) {
-        kvm_cap_report(KVM_CAP_USB_VIDEO, false,
-                       "No USB endpoint is left for USB screen sharing. Turn off the gamepad, "
-                       "the serial port or virtual media.");
-    }
-#endif
+    const bool with_audio = false;
+    const bool with_net = false;
     build_config_descriptor(s_fs_config_descriptor, true, s_kbd_only, s_pad, fns, true);
     build_config_descriptor(s_hs_config_descriptor, false, s_kbd_only, s_pad, fns, true);
-#if CONFIG_KVM_ENABLE_USB_VIDEO
-    build_config_descriptor(s_fs_config_without_video, true, s_kbd_only, s_pad, fns, false);
-    build_config_descriptor(s_hs_config_without_video, false, s_kbd_only, s_pad, fns, false);
-#endif
     if (s_kbd_only) {
         ESP_LOGI(TAG, "USB functions: old BIOS mode - keyboard only, full speed");
     } else if (s_pad == PAD_ALONE) {
