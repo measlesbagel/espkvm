@@ -23,6 +23,7 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "kvm_blood.h"
 #include "kvm_settings.h"
 #include "nvs.h"
 #include "settings_priv.h"
@@ -78,6 +79,34 @@ static bool s_welcome;
 static char s_tour_ver[TOUR_VER_LEN];
 static uint8_t s_declined;
 #define N_PRESETS (sizeof(k_presets) / sizeof(k_presets[0]))
+
+/* Must match blood/kvm_core/profile_policy.blood. */
+#define PROF_SETTLED_SAME_FP 1u
+#define PROF_SETTLED_MANUAL 2u
+#define PROF_ACT_NOOP 0u
+#define PROF_ACT_SAVE_ONLY 1u
+#define PROF_ACT_SAVE_AND_SELECT 2u
+#define PROF_ACT_SELECT_ONLY 3u
+#define PROF_ACT_SAVE_AND_CLEAR_MANUAL 4u
+#define PROF_EDIT_OK 0u
+#define PROF_EDIT_DEFAULT 1u
+#define PROF_EDIT_NOT_FOUND 2u
+
+_Static_assert(NAME_LEN == 31, "NAME_LEN must match kvm_core.PROF_NAME_MAX");
+_Static_assert(TOUR_VER_LEN == 24, "TOUR_VER_LEN must match kvm_core.PROF_TOUR_VER_CAP");
+_Static_assert(KVM_PROFILE_DEFAULT == 0, "KVM_PROFILE_DEFAULT must be 0 for prof_id_editable");
+_Static_assert(KVM_PROFILES_MAX <= 31, "KVM_PROFILES_MAX must fit in 32-bit used_mask");
+
+static uint32_t used_mask_locked(void)
+{
+    uint32_t mask = 0;
+    for (uint8_t i = 0; i <= KVM_PROFILES_MAX; i++) {
+        if (s_p[i].used) {
+            mask |= (1u << i);
+        }
+    }
+    return mask;
+}
 
 static void lock(void)
 {
@@ -516,7 +545,8 @@ static esp_err_t take_name(profile_t *p, const cJSON *body, char *err, size_t er
     if (!n) {
         return ESP_OK;
     }
-    if (!cJSON_IsString(n) || !n->valuestring[0] || strlen(n->valuestring) > NAME_LEN) {
+    if (!cJSON_IsString(n) ||
+        !kvm_blood_prof_name_ok((const uint8_t *)n->valuestring, strlen(n->valuestring))) {
         snprintf(err, err_len, "\"name\" must be 1 to %d characters", NAME_LEN);
         return ESP_ERR_INVALID_ARG;
     }
@@ -577,12 +607,7 @@ esp_err_t kvm_profiles_create(const char *json, uint8_t *id, bool *reboot, char 
     }
 
     switch_lock();
-    uint8_t free_id = 0;
-    for (uint8_t i = 1; i <= KVM_PROFILES_MAX && !free_id; i++) {
-        if (!s_p[i].used) {
-            free_id = i;
-        }
-    }
+    const uint8_t free_id = kvm_blood_prof_pick_free_slot(used_mask_locked(), KVM_PROFILES_MAX);
     if (!free_id) {
         switch_unlock();
         cJSON_Delete(p.set);
@@ -626,14 +651,17 @@ esp_err_t kvm_profiles_update(const char *json, bool *reboot, char *err, size_t 
     }
     const cJSON *idj = cJSON_GetObjectItemCaseSensitive(body, "id");
     const int id = cJSON_IsNumber(idj) ? idj->valueint : -1;
-    if (id == KVM_PROFILE_DEFAULT) {
+
+    switch_lock();
+    const uint8_t edit = kvm_blood_prof_id_editable((int32_t)id, KVM_PROFILES_MAX,
+                                                    used_mask_locked());
+    if (edit == PROF_EDIT_DEFAULT) {
+        switch_unlock();
         cJSON_Delete(body);
         snprintf(err, err_len, "Default is changed through /api/v1/settings");
         return ESP_ERR_NOT_ALLOWED;
     }
-
-    switch_lock();
-    if (id < 1 || id > KVM_PROFILES_MAX || !s_p[id].used) {
+    if (edit != PROF_EDIT_OK) {
         switch_unlock();
         cJSON_Delete(body);
         snprintf(err, err_len, "no profile %d", id);
@@ -682,11 +710,14 @@ esp_err_t kvm_profiles_update(const char *json, bool *reboot, char *err, size_t 
 esp_err_t kvm_profiles_delete(uint8_t id, bool *reboot)
 {
     *reboot = false;
-    if (id == KVM_PROFILE_DEFAULT) {
+    switch_lock();
+    const uint8_t edit = kvm_blood_prof_id_editable((int32_t)id, KVM_PROFILES_MAX,
+                                                    used_mask_locked());
+    if (edit == PROF_EDIT_DEFAULT) {
+        switch_unlock();
         return ESP_ERR_NOT_ALLOWED;
     }
-    switch_lock();
-    if (id > KVM_PROFILES_MAX || !s_p[id].used) {
+    if (edit != PROF_EDIT_OK) {
         switch_unlock();
         return ESP_ERR_NOT_FOUND;
     }
@@ -770,7 +801,9 @@ esp_err_t kvm_profiles_dismiss(const char *json, char *err, size_t err_len)
         cJSON_Delete(body);
         return ESP_ERR_INVALID_ARG;
     }
-    if (t && (!cJSON_IsString(t) || strlen(t->valuestring) >= TOUR_VER_LEN)) {
+    if (t && (!cJSON_IsString(t) ||
+              !kvm_blood_prof_tour_ver_ok((const uint8_t *)t->valuestring,
+                                          strlen(t->valuestring)))) {
         snprintf(err, err_len, "tour: a version string");
         cJSON_Delete(body);
         return ESP_ERR_INVALID_ARG;
@@ -816,16 +849,15 @@ void kvm_profiles_note_seen(const kvm_prof_seen_t *seen, const char *fp)
  * Unlike the USB part, a restart does not change it. */
 static void cec_part(const char *fp, char *out, size_t len)
 {
-    const char *bar = strrchr(fp, '|');
-    size_t n = bar ? (size_t)(bar - fp) : 0;
+    if (!len) {
+        return;
+    }
+    size_t n = (size_t)kvm_blood_prof_cec_part_len((const uint8_t *)fp, strlen(fp));
     if (n >= len) {
         n = len - 1;
     }
     memcpy(out, fp, n);
     out[n] = '\0';
-    if (strcmp(out, "|") == 0) {
-        out[0] = '\0';
-    }
 }
 
 #define RESTART_CEC_KEY "rst_cec"
@@ -852,7 +884,8 @@ static void restarts_new_source(const char *fp)
         (void)nvs_get_str(nvs, RESTART_CEC_KEY, was, &len);
         nvs_close(nvs);
     }
-    if (was[0] && strcmp(was, cec) != 0) {
+    if (kvm_blood_prof_restart_should_reset((const uint8_t *)was, strlen(was),
+                                            (const uint8_t *)cec, strlen(cec))) {
         uint8_t n = 0;
         (void)nvs_write(write_restarts, &n);
     }
@@ -869,24 +902,30 @@ bool kvm_profiles_device_settled(const kvm_prof_seen_t *seen, const char *fp)
         nvs_close(nvs);
     }
     const bool same = strcmp(last, fp) == 0;
-    if (same && s_manual) {
-        return false; /* the same device as before: a choice by hand holds */
-    }
-    if (!same) {
-        (void)nvs_write(write_seen, (void *)fp);
-    }
-
-    /* The same device with a choice made here: the rules may have changed
-       since (a profile made for it), so they are asked again. */
-    const uint8_t id = kvm_profiles_pick(seen);
+    const bool manual = s_manual;
+    const uint8_t id = (same && manual) ? s_active : kvm_profiles_pick(seen);
     const uint8_t was = s_active;
-    if (same && id == was) {
+    const uint32_t flags = (same ? PROF_SETTLED_SAME_FP : 0u) |
+                           (manual ? PROF_SETTLED_MANUAL : 0u);
+    const uint8_t act = kvm_blood_prof_settled_action(flags, was, id);
+    if (act == PROF_ACT_NOOP) {
         return false;
     }
-    bool reboot;
+    if (act == PROF_ACT_SAVE_ONLY || act == PROF_ACT_SAVE_AND_SELECT ||
+        act == PROF_ACT_SAVE_AND_CLEAR_MANUAL) {
+        (void)nvs_write(write_seen, (void *)fp);
+    }
     ESP_LOGI(TAG, "%s device \"%s\": profile %u", same ? "same" : "new", fp, id);
-    (void)kvm_profiles_select(id, false, &reboot);
-    return id != was;
+    if (act == PROF_ACT_SAVE_AND_SELECT || act == PROF_ACT_SELECT_ONLY) {
+        bool reboot;
+        (void)kvm_profiles_select(id, false, &reboot);
+        return true;
+    }
+    if (act == PROF_ACT_SAVE_AND_CLEAR_MANUAL) {
+        bool reboot;
+        (void)kvm_profiles_select(id, false, &reboot);
+    }
+    return false;
 }
 
 static void write_restarts(nvs_handle_t nvs, void *arg)
@@ -908,7 +947,7 @@ static uint8_t read_restarts(void)
 bool kvm_profiles_restart_allowed(void)
 {
     uint8_t n = read_restarts();
-    if (n >= 2) {
+    if (!kvm_blood_prof_restart_allowed(n)) {
         ESP_LOGW(TAG, "restarted for a profile %u times in a row; not again until it settles", n);
         return false;
     }

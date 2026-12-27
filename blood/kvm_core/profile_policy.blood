@@ -1,0 +1,146 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood device profile validation, slot allocation, auto-selection,
+/// CEC fingerprint slicing, and restart-loop guard helpers (zero heap).
+namespace kvm_core;
+
+pub const PROF_NAME_MAX: u64 = 31u64
+pub const PROF_TOUR_VER_CAP: u64 = 24u64
+pub const PROF_MAX_RESTARTS: u8 = 2u8
+
+// `prof_settled_action` input flags and return actions.
+pub const PROF_SETTLED_SAME_FP: u32 = 1u32
+pub const PROF_SETTLED_MANUAL: u32 = 2u32
+
+pub const PROF_ACT_NOOP: u8 = 0u8
+pub const PROF_ACT_SAVE_ONLY: u8 = 1u8
+pub const PROF_ACT_SAVE_AND_SELECT: u8 = 2u8
+pub const PROF_ACT_SELECT_ONLY: u8 = 3u8
+pub const PROF_ACT_SAVE_AND_CLEAR_MANUAL: u8 = 4u8
+
+// `prof_id_editable` return codes.
+pub const PROF_EDIT_OK: u8 = 0u8
+pub const PROF_EDIT_DEFAULT: u8 = 1u8
+pub const PROF_EDIT_NOT_FOUND: u8 = 2u8
+
+@budget(max_heap_allocs: 0)
+priv fn pp_cstr_len(s: [u8]) -> u64 {
+    let n: u64 = 0u64
+    while n < s.len && s[n] != 0u8 {
+        n += 1u64
+    }
+    n
+}
+
+/// True when profile name length (scanning until NUL or `.len`) is in `1..=31`.
+@budget(max_heap_allocs: 0)
+pub fn prof_name_ok(name: [u8]) -> bool {
+    let n = pp_cstr_len(name)
+    n >= 1u64 && n <= PROF_NAME_MAX
+}
+
+/// True when tour version string length (scanning until NUL or `.len`) is `< 24`.
+@budget(max_heap_allocs: 0)
+pub fn prof_tour_ver_ok(ver: [u8]) -> bool {
+    pp_cstr_len(ver) < PROF_TOUR_VER_CAP
+}
+
+/// Return the prefix length before the last `'|'` in `fp` (scanning until NUL or `.len`),
+/// or `0` when there is no `'|'` or that prefix is `"|"`.
+@budget(max_heap_allocs: 0)
+pub fn prof_cec_part_len(fp: [u8]) -> u32 {
+    let len = pp_cstr_len(fp)
+    let last_bar: u64 = 0u64
+    for i in 0u64..len {
+        if fp[i] == 124u8 { // '|'
+            last_bar = i
+        }
+    }
+    if last_bar == 0u64 || (last_bar == 1u64 && fp[0] == 124u8) {
+        return 0u32
+    }
+    last_bar.to_u32()
+}
+
+/// True while another automatic profile-switch restart is allowed (`restarts < 2`).
+@budget(max_heap_allocs: 0)
+pub fn prof_restart_allowed(restarts: u8) -> bool {
+    restarts < PROF_MAX_RESTARTS
+}
+
+/// True when both CEC identifiers are non-empty and not byte-equal.
+@budget(max_heap_allocs: 0)
+pub fn prof_restart_should_reset(was_cec: [u8], now_cec: [u8]) -> bool {
+    let wa = pp_cstr_len(was_cec)
+    let nb = pp_cstr_len(now_cec)
+    if wa == 0u64 || nb == 0u64 {
+        return false
+    }
+    if wa != nb {
+        return true
+    }
+    for i in 0u64..wa {
+        if was_cec[i] != now_cec[i] {
+            return true
+        }
+    }
+    false
+}
+
+/// Return the first slot `id` in `1..=max_profiles` (capped at 31) where
+/// `(used_mask & (1u32 << id)) == 0`, or `0` when all slots are used.
+@budget(max_heap_allocs: 0)
+pub fn prof_pick_free_slot(used_mask: u32, max_profiles: u8) -> u8 {
+    let lim: u32 = if max_profiles > 31u8 { 31u32 } else { max_profiles.to_u32() }
+    let id: u32 = 1u32
+    while id <= lim {
+        if (used_mask & (1u32 << id)) == 0u32 {
+            return id.to_u8()
+        }
+        id += 1u32
+    }
+    0u8
+}
+
+/// Decide the settled-device auto-selection action.
+/// `flags`: bit 0 = `same_fp`, bit 1 = `manual`.
+/// Returns:
+/// - `0`: no-op (`same && manual`, or `same && picked_id == active_id`)
+/// - `1`: save `seen`, no switch (`!same && !manual && picked_id == active_id`)
+/// - `2`: save `seen` and select `picked_id` (`!same && picked_id != active_id`)
+/// - `3`: select `picked_id` without re-saving `seen` (`same && !manual && picked_id != active_id`)
+/// - `4`: save `seen` and clear manual flag (`!same && manual && picked_id == active_id`)
+@budget(max_heap_allocs: 0)
+pub fn prof_settled_action(flags: u32, active_id: u8, picked_id: u8) -> u8 {
+    let same = (flags & PROF_SETTLED_SAME_FP) != 0u32
+    let manual = (flags & PROF_SETTLED_MANUAL) != 0u32
+    if same {
+        if manual || picked_id == active_id {
+            return PROF_ACT_NOOP
+        }
+        return PROF_ACT_SELECT_ONLY
+    }
+    if picked_id == active_id {
+        if manual { PROF_ACT_SAVE_AND_CLEAR_MANUAL } else { PROF_ACT_SAVE_ONLY }
+    } else {
+        PROF_ACT_SAVE_AND_SELECT
+    }
+}
+
+/// Check whether profile `id` may be edited or deleted.
+/// Returns `0` (OK), `1` (Default / not allowed, `id == 0`), or `2` (not found).
+@budget(max_heap_allocs: 0)
+pub fn prof_id_editable(id: i32, max_profiles: u8, used_mask: u32) -> u8 {
+    if id == 0i32 {
+        return PROF_EDIT_DEFAULT
+    }
+    let lim: i32 = if max_profiles > 31u8 { 31i32 } else { max_profiles.to_i32() }
+    if id < 1i32 || id > lim {
+        return PROF_EDIT_NOT_FOUND
+    }
+    if (used_mask & (1u32 << id.to_u32())) == 0u32 {
+        return PROF_EDIT_NOT_FOUND
+    }
+    PROF_EDIT_OK
+}

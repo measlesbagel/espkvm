@@ -13,7 +13,6 @@
  */
 #include "cJSON.h"
 #include "fw_install.h"
-#include "fw_version.h"
 
 #include "esp_app_desc.h"
 #include "esp_crt_bundle.h"
@@ -33,7 +32,6 @@
 #include "web_priv.h"
 #include "kvm_blood.h"
 
-#include <ctype.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -376,8 +374,7 @@ static void install_task(void *arg)
         }
         total = esp_http_client_fetch_headers(http);
         status = esp_http_client_get_status_code(http);
-        if (status != 301 && status != 302 && status != 303 && status != 307 &&
-            status != 308) {
+        if (!kvm_blood_fw_is_redirect(status)) {
             break;
         }
         if (hop == MAX_REDIRECTS) {
@@ -389,19 +386,20 @@ static void install_task(void *arg)
         esp_http_client_close(http);
     }
 
-    if (status == 404) {
+    const uint8_t http_v = kvm_blood_fw_http_status_verdict(status, total, (uint64_t)target->size);
+    if (http_v == 1) {
         fail(http, 0, "that release has no image for this board");
         install_task_end();
         return;
     }
-    if (status != 200) {
+    if (http_v == 2) {
         char why[64];
         snprintf(why, sizeof(why), "the download answered %d", status);
         fail(http, 0, why);
         install_task_end();
         return;
     }
-    if (total > 0 && (size_t)total > target->size) {
+    if (http_v == 3) {
         fail(http, 0, "that image is larger than the app slot");
         install_task_end();
         return;
@@ -426,25 +424,27 @@ static void install_task(void *arg)
     }
 
     int64_t received = 0;
-    int shown = -1;
-    int stalls = 0;
+    int32_t shown = -1;
+    int32_t stalls = 0;
     while (total <= 0 || received < total) {
         const int n = esp_http_client_read(http, chunk, CHUNK);
-        if (n < 0) {
-            /*
-             * A read that timed out with nothing to show is "not yet", not
-             * "gone". esp_http_client_read returns -ESP_ERR_HTTP_EAGAIN for
-             * that and ESP_FAIL for a transport that has actually broken -
-             * both negative. Taking the first for the second is what cut a
-             * download short with "the download broke off" on a link that was
-             * merely quiet for a moment; the upload path has guarded the same
-             * distinction all along (kvm_recv_stalled).
-             */
-            if (n == -ESP_ERR_HTTP_EAGAIN && ++stalls <= MAX_STALLS) {
-                ESP_LOGW(TAG, "quiet at %lld of %lld bytes (%d/%d)", (long long)received,
-                         (long long)total, stalls, MAX_STALLS);
-                continue;
-            }
+        /*
+         * A read that timed out with nothing to show is "not yet", not "gone".
+         * esp_http_client_read returns -ESP_ERR_HTTP_EAGAIN for that and
+         * ESP_FAIL for a transport that has actually broken - both negative.
+         * Taking the first for the second is what cut a download short with
+         * "the download broke off" on a link that was merely quiet for a
+         * moment; the upload path has guarded the same distinction all along
+         * (kvm_recv_stalled).
+         */
+        const uint8_t act = kvm_blood_fw_read_stall_action(
+            (int32_t)n, n == -ESP_ERR_HTTP_EAGAIN, MAX_STALLS, &stalls, 1);
+        if (act == 0) {
+            ESP_LOGW(TAG, "quiet at %lld of %lld bytes (%d/%d)", (long long)received,
+                     (long long)total, (int)stalls, MAX_STALLS);
+            continue;
+        }
+        if (act == 1) {
             free(chunk);
             char why[80];
             snprintf(why, sizeof(why), "the download broke off after %lld of %lld bytes",
@@ -453,8 +453,7 @@ static void install_task(void *arg)
             install_task_end();
             return;
         }
-        stalls = 0;
-        if (n == 0) {
+        if (act == 2) {
             /* A clean end. With a known length that is short, and short means
              * a truncated image - esp_ota_end would refuse it anyway, but the
              * reason is clearer said here. */
@@ -475,12 +474,10 @@ static void install_task(void *arg)
             return;
         }
         received += n;
-        if (total > 0) {
-            const int pct = (int)(received * 100 / total);
-            if (pct / 5 != shown) {
-                shown = pct / 5;
-                set_state(FW_INSTALL_RUNNING, pct, "downloading");
-            }
+        const int32_t pct = kvm_blood_fw_progress_step(received, total, shown);
+        if (pct >= 0) {
+            shown = pct / 5;
+            set_state(FW_INSTALL_RUNNING, (int)pct, "downloading");
         }
     }
     free(chunk);
@@ -531,8 +528,10 @@ static void install_task(void *arg)
  */
 bool fw_may_check(void)
 {
-    return kvm_setting_bool("fw_fetch") ||
-           (kvm_setting_bool("upd_check") && kvm_notify_routes(KVM_NOTIFY_RELEASE));
+    const uint32_t flags = (kvm_setting_bool("fw_fetch") ? 1u : 0u) |
+                           (kvm_setting_bool("upd_check") ? 2u : 0u) |
+                           (kvm_notify_routes(KVM_NOTIFY_RELEASE) ? 4u : 0u);
+    return kvm_blood_fw_may_check(flags);
 }
 
 esp_err_t fw_latest_version(char *out, size_t out_len)
@@ -574,8 +573,7 @@ esp_err_t fw_latest_version(char *out, size_t out_len)
         open = true;
         (void)esp_http_client_fetch_headers(http);
         status = esp_http_client_get_status_code(http);
-        if (status != 301 && status != 302 && status != 303 && status != 307 &&
-            status != 308) {
+        if (!kvm_blood_fw_is_redirect(status)) {
             break;
         }
         esp_http_client_set_redirection(http);

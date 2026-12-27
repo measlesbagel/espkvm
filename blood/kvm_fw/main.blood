@@ -1473,4 +1473,167 @@ pub fn cfg_int_in_range(val: i32, is_bool: bool, min_v: i32, max_v: i32) -> bool
     kvm_core.cfg_int_in_range(val, is_bool, min_v, max_v)
 }
 
+// --- Device profile policy helpers -----------------------------------------
+
+@export("kvm_blood_prof_name_ok")
+@budget(max_heap_allocs: 0)
+pub fn prof_name_ok(name: [u8]) -> bool {
+    kvm_core.prof_name_ok(name)
+}
+
+@export("kvm_blood_prof_tour_ver_ok")
+@budget(max_heap_allocs: 0)
+pub fn prof_tour_ver_ok(ver: [u8]) -> bool {
+    kvm_core.prof_tour_ver_ok(ver)
+}
+
+@export("kvm_blood_prof_cec_part_len")
+@budget(max_heap_allocs: 0)
+pub fn prof_cec_part_len(fp: [u8]) -> u32 {
+    kvm_core.prof_cec_part_len(fp)
+}
+
+@export("kvm_blood_prof_restart_allowed")
+@budget(max_heap_allocs: 0)
+pub fn prof_restart_allowed(restarts: u8) -> bool {
+    kvm_core.prof_restart_allowed(restarts)
+}
+
+@export("kvm_blood_prof_restart_should_reset")
+@budget(max_heap_allocs: 0)
+pub fn prof_restart_should_reset(was_cec: [u8], now_cec: [u8]) -> bool {
+    kvm_core.prof_restart_should_reset(was_cec, now_cec)
+}
+
+@export("kvm_blood_prof_pick_free_slot")
+@budget(max_heap_allocs: 0)
+pub fn prof_pick_free_slot(used_mask: u32, max_profiles: u8) -> u8 {
+    kvm_core.prof_pick_free_slot(used_mask, max_profiles)
+}
+
+@export("kvm_blood_prof_settled_action")
+@budget(max_heap_allocs: 0)
+pub fn prof_settled_action(flags: u32, active_id: u8, picked_id: u8) -> u8 {
+    kvm_core.prof_settled_action(flags, active_id, picked_id)
+}
+
+@export("kvm_blood_prof_id_editable")
+@budget(max_heap_allocs: 0)
+pub fn prof_id_editable(id: i32, max_profiles: u8, used_mask: u32) -> u8 {
+    kvm_core.prof_id_editable(id, max_profiles, used_mask)
+}
+
+// --- Firmware update & OTA policy (fw_install.c / update_api.c) ------------
+
+@export("kvm_blood_fw_is_redirect")
+@budget(max_heap_allocs: 0)
+pub fn fw_is_redirect(status: i32) -> bool {
+    kvm_core.fw_is_redirect(status)
+}
+
+@export("kvm_blood_fw_parse_trial_param")
+@budget(max_heap_allocs: 0)
+pub fn fw_parse_trial_param(s: [u8]) -> i32 {
+    kvm_core.fw_parse_trial_param(s)
+}
+
+@export("kvm_blood_fw_progress_step")
+@budget(max_heap_allocs: 0)
+pub fn fw_progress_step(received: i64, total: i64, last_bucket: i32) -> i32 {
+    kvm_core.fw_progress_step(received, total, last_bucket)
+}
+
+@export("kvm_blood_fw_http_status_verdict")
+@budget(max_heap_allocs: 0)
+pub fn fw_http_status_verdict(status: i32, content_len: i64, slot_size: u64) -> u8 {
+    kvm_core.fw_http_status_verdict(status, content_len, slot_size)
+}
+
+@export("kvm_blood_fw_read_stall_action")
+@budget(max_heap_allocs: 0)
+pub fn fw_read_stall_action(n: i32, is_eagain: bool, max_stalls: i32, mut stalls: [i32]) -> u8 {
+    kvm_core.fw_read_stall_action(n, is_eagain, max_stalls, mut stalls)
+}
+
+@export("kvm_blood_fw_may_check")
+@budget(max_heap_allocs: 0)
+pub fn fw_may_check(flags: u32) -> bool {
+    kvm_core.fw_may_check(flags)
+}
+
+@export("kvm_blood_fw_boot_slot_verdict")
+@budget(max_heap_allocs: 0)
+pub fn fw_boot_slot_verdict(flags: u32) -> u8 {
+    kvm_core.fw_boot_slot_verdict(flags)
+}
+
+@export("kvm_blood_fw_install_status_json")
+@budget(max_heap_allocs: 0)
+pub fn fw_install_status_json(
+    state: u8,
+    percent: i32,
+    version: [u8],
+    message: [u8],
+    mut out: [u8],
+) -> u32 {
+    kvm_core.fw_install_status_json(state, percent, version, message, mut out)
+}
+
+// --- Video WebSocket flow control, demand, screentext diff & hello dispatch -
+
+@export("kvm_blood_vws_send_decide")
+@budget(max_heap_allocs: 0)
+pub fn vws_send_decide(flags: u32, now_us: i64, window: i64, mut st: [i64]) -> u32 {
+    kvm_core.vws_send_decide(flags, now_us, window, mut st)
+}
+
+@export("kvm_blood_vws_send_avg_update")
+@budget(max_heap_allocs: 0)
+pub fn vws_send_avg_update(prev_avg_us: i64, sample_us: i64) -> i64 {
+    kvm_core.vws_send_avg_update(prev_avg_us, sample_us)
+}
+
+@export("kvm_blood_vws_demand_slot_ready")
+@budget(max_heap_allocs: 0)
+pub fn vws_demand_slot_ready(
+    need_key: bool,
+    send_t0_us: i64,
+    send_avg_us: i64,
+    now_us: i64,
+    lead_us: i64,
+) -> bool {
+    kvm_core.vws_demand_slot_ready(need_key, send_t0_us, send_avg_us, now_us, lead_us)
+}
+
+@export("kvm_blood_vws_line_span")
+@budget(max_heap_allocs: 0)
+pub fn vws_line_span(text: [u8], row_index: u16, mut out_span: [u32]) -> bool {
+    kvm_core.vws_line_span(text, row_index, mut out_span)
+}
+
+@export("kvm_blood_vws_lines_equal")
+@budget(max_heap_allocs: 0)
+pub fn vws_lines_equal(
+    cur: [u8],
+    cur_off: u32,
+    cur_span_len: u32,
+    prev: [u8],
+    prev_off: u32,
+    prev_span_len: u32,
+) -> bool {
+    kvm_core.vws_lines_equal(cur, cur_off, cur_span_len, prev, prev_off, prev_span_len)
+}
+
+@export("kvm_blood_vws_refusal_log_step")
+@budget(max_heap_allocs: 0)
+pub fn vws_refusal_log_step(now_us: i64, mut st: [i64]) -> i64 {
+    kvm_core.vws_refusal_log_step(now_us, mut st)
+}
+
+@export("kvm_blood_vws_ws_hello_action")
+@budget(max_heap_allocs: 0)
+pub fn vws_ws_hello_action(pkt_len: u32, first_byte: u8, watches_picture: bool) -> u8 {
+    kvm_core.vws_ws_hello_action(pkt_len, first_byte, watches_picture)
+}
+
 pub fn main() {}

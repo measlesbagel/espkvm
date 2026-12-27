@@ -1,0 +1,210 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+namespace kvm_core;
+
+test "vws_send_decide handles H.264 ack stall, 500 ms stale recovery, and #85 missed repair" {
+    // New H.264 viewer waits for an IDR before sending deltas.
+    let st: [i64; 4] = [0i64, 0i64, VWS_ST_NEED_KEY, 0i64]
+    let a0 = vws_send_decide(VWS_FLAG_H264, 1000000i64, VWS_ACK_WINDOW_H264, mut st[..])
+    assert(a0 == 0u32)
+    assert(st[2] == VWS_ST_NEED_KEY && st[3] == 0i64)
+
+    // Keyframe arrives: sends and clears need_key.
+    let a1 = vws_send_decide(
+        VWS_FLAG_H264 | VWS_FLAG_KEYFRAME,
+        1033000i64,
+        VWS_ACK_WINDOW_H264,
+        mut st[..],
+    )
+    assert(a1 == VWS_ACT_SEND)
+    assert(st[0] == 0i64 && st[2] == 0i64 && st[3] == 1033000i64)
+
+    // Missed H.264 frame (#85): requests repair IDR while keeping deltas flowing.
+    let a2 = vws_send_decide(
+        VWS_FLAG_MISSED | VWS_FLAG_H264,
+        1066000i64,
+        VWS_ACK_WINDOW_H264,
+        mut st[..],
+    )
+    assert(a2 == (VWS_ACT_SEND | VWS_ACT_REPAIR))
+    assert(st[2] == 0i64 && st[3] == 1066000i64)
+    // Next normal delta still sends without freezing.
+    let a3 = vws_send_decide(VWS_FLAG_H264, 1099000i64, VWS_ACK_WINDOW_H264, mut st[..])
+    assert(a3 == VWS_ACT_SEND)
+
+    // Missed MJPEG frame never requests H.264 repair.
+    let mj_miss = vws_send_decide(VWS_FLAG_MISSED, 1132000i64, 2i64, mut st[..])
+    assert(mj_miss == VWS_ACT_SEND)
+
+    // H.264 ack-window fill (6 frames) -> stall -> need_key + repair -> 500 ms stale recovery.
+    let ast: [i64; 4] = [0i64, 0i64, 0i64, 0i64]
+    let h264_ack = VWS_FLAG_H264 | VWS_FLAG_ACKS
+    for k in 0i64..6i64 {
+        let tk = 2000000i64 + k * 33000i64
+        let r = vws_send_decide(h264_ack, tk, VWS_ACK_WINDOW_H264, mut ast[..])
+        assert(r == VWS_ACT_SEND)
+    }
+    let last_sent = 2000000i64 + 5i64 * 33000i64
+    assert(ast[0] == 6i64 && ast[1] == last_sent && ast[2] == 0i64 && ast[3] == last_sent)
+
+    // 7th frame within 500 ms: window full, drops frame, sets need_key and requests repair once.
+    let stall1 = vws_send_decide(h264_ack, last_sent + 100000i64, VWS_ACK_WINDOW_H264, mut ast[..])
+    assert(stall1 == VWS_ACT_REPAIR)
+    assert(ast[0] == 6i64 && ast[2] == VWS_ST_NEED_KEY && ast[3] == last_sent)
+
+    // Subsequent delta while stalled does not re-trigger repair.
+    let stall2 = vws_send_decide(h264_ack, last_sent + 200000i64, VWS_ACK_WINDOW_H264, mut ast[..])
+    assert(stall2 == 0u32 && ast[2] == VWS_ST_NEED_KEY)
+
+    // Even a keyframe is held while window is full and not yet stale (no duplicate repair).
+    let stall_kf = vws_send_decide(
+        h264_ack | VWS_FLAG_KEYFRAME,
+        last_sent + 300000i64,
+        VWS_ACK_WINDOW_H264,
+        mut ast[..],
+    )
+    assert(stall_kf == 0u32 && ast[0] == 6i64 && ast[2] == VWS_ST_NEED_KEY)
+
+    // Exact 500000 us boundary is not stale yet (> 500000 required).
+    let edge = vws_send_decide(h264_ack, last_sent + 500000i64, VWS_ACK_WINDOW_H264, mut ast[..])
+    assert(edge == 0u32 && ast[0] == 6i64 && ast[2] == VWS_ST_NEED_KEY)
+
+    // Past 500 ms with delta: stale-ack clears unacked and sets ack_lost, still waits for IDR.
+    let stale_p = vws_send_decide(h264_ack, last_sent + 500001i64, VWS_ACK_WINDOW_H264, mut ast[..])
+    assert(stale_p == 0u32)
+    assert(ast[0] == 0i64 && ast[2] == (VWS_ST_NEED_KEY | VWS_ST_ACK_LOST))
+
+    // Keyframe arrives after stale reset: sends, clears need_key and ack_lost, unacked becomes 1.
+    let t_rec = last_sent + 533000i64
+    let rec_kf = vws_send_decide(h264_ack | VWS_FLAG_KEYFRAME, t_rec, VWS_ACK_WINDOW_H264, mut ast[..])
+    assert(rec_kf == VWS_ACT_SEND)
+    assert(ast[0] == 1i64 && ast[1] == t_rec && ast[2] == 0i64 && ast[3] == t_rec)
+
+    // MJPEG ack stall drops without setting need_key, then resumes immediately after > 500 ms.
+    let mst: [i64; 4] = [2i64, 5000000i64, 0i64, 5000000i64]
+    assert(vws_send_decide(VWS_FLAG_ACKS, 5500000i64, 2i64, mut mst[..]) == 0u32)
+    assert(mst[0] == 2i64 && mst[2] == 0i64)
+    assert(vws_send_decide(VWS_FLAG_ACKS, 5500001i64, 2i64, mut mst[..]) == VWS_ACT_SEND)
+    assert(mst[0] == 1i64 && mst[1] == 5500001i64 && mst[2] == 0i64 && mst[3] == 5500001i64)
+
+    // Short state slice guard returns 0 safely.
+    let short_st: [i64; 2] = [0i64, 0i64]
+    assert(vws_send_decide(VWS_FLAG_H264, 1000i64, 6i64, mut short_st[..]) == 0u32)
+}
+
+test "vws_send_avg_update EMA and vws_demand_slot_ready timing" {
+    assert(vws_send_avg_update(0i64, 40000i64) == 10000i64)
+    assert(vws_send_avg_update(10000i64, 50000i64) == 20000i64)
+    assert(vws_send_avg_update(20000i64, 4000i64) == 16000i64)
+    assert(vws_send_avg_update(16000i64, 16000i64) == 16000i64)
+    assert(vws_send_avg_update(10i64, 8i64) == 10i64)
+    assert(vws_send_avg_update(10i64, 6i64) == 9i64)
+
+    // need_key or idle (send_t0 == 0) always demands a frame.
+    assert(vws_demand_slot_ready(true, 1000000i64, 500000i64, 1000000i64, 5000i64))
+    assert(vws_demand_slot_ready(false, 0i64, 500000i64, 1000000i64, 5000i64))
+
+    // Busy sender: ready only when remaining send time <= lead_us.
+    assert(!vws_demand_slot_ready(false, 1000000i64, 30000i64, 1010000i64, 10000i64))
+    assert(!vws_demand_slot_ready(false, 1000000i64, 30000i64, 1019999i64, 10000i64))
+    assert(vws_demand_slot_ready(false, 1000000i64, 30000i64, 1020000i64, 10000i64))
+    assert(vws_demand_slot_ready(false, 1000000i64, 30000i64, 1050000i64, 10000i64))
+}
+
+test "vws_line_span and vws_lines_equal cover line boundaries, NUL termination, and bounds" {
+    let sp: [u32; 2] = [99u32, 99u32]
+    let doc = std.bytes.of_str("row0\nrow1-long\nrow2")
+    assert(vws_line_span(doc.view_of(), 0u16, mut sp[..]) && sp[0] == 0u32 && sp[1] == 4u32)
+    assert(vws_line_span(doc.view_of(), 1u16, mut sp[..]) && sp[0] == 5u32 && sp[1] == 9u32)
+    assert(vws_line_span(doc.view_of(), 2u16, mut sp[..]) && sp[0] == 15u32 && sp[1] == 4u32)
+    assert(!vws_line_span(doc.view_of(), 3u16, mut sp[..]) && sp[0] == 0u32 && sp[1] == 0u32)
+
+    // Trailing newline ends before empty sentinel row (matches C `!*p`).
+    let trail = std.bytes.of_str("alpha\nbeta\n")
+    assert(vws_line_span(trail.view_of(), 0u16, mut sp[..]) && sp[0] == 0u32 && sp[1] == 5u32)
+    assert(vws_line_span(trail.view_of(), 1u16, mut sp[..]) && sp[0] == 6u32 && sp[1] == 4u32)
+    assert(!vws_line_span(trail.view_of(), 2u16, mut sp[..]))
+
+    // Empty leading and interior lines are valid 0-length rows.
+    let empties = std.bytes.of_str("\nmid\n\nend")
+    assert(vws_line_span(empties.view_of(), 0u16, mut sp[..]) && sp[0] == 0u32 && sp[1] == 0u32)
+    assert(vws_line_span(empties.view_of(), 1u16, mut sp[..]) && sp[0] == 1u32 && sp[1] == 3u32)
+    assert(vws_line_span(empties.view_of(), 2u16, mut sp[..]) && sp[0] == 5u32 && sp[1] == 0u32)
+    assert(vws_line_span(empties.view_of(), 3u16, mut sp[..]) && sp[0] == 6u32 && sp[1] == 3u32)
+    assert(!vws_line_span(empties.view_of(), 4u16, mut sp[..]))
+
+    // Empty text and embedded NUL boundary.
+    assert(!vws_line_span(std.bytes.of_str("").view_of(), 0u16, mut sp[..]))
+    let nul_buf: [u8; 9] = [97u8, 98u8, 10u8, 99u8, 0u8, 100u8, 10u8, 101u8, 0u8]
+    assert(vws_line_span(nul_buf[..], 0u16, mut sp[..]) && sp[0] == 0u32 && sp[1] == 2u32)
+    assert(vws_line_span(nul_buf[..], 1u16, mut sp[..]) && sp[0] == 3u32 && sp[1] == 1u32)
+    assert(!vws_line_span(nul_buf[..], 2u16, mut sp[..]))
+    let nul_first: [u8; 2] = [0u8, 65u8]
+    assert(!vws_line_span(nul_first[..], 0u16, mut sp[..]))
+
+    // Short output slice returns false safely.
+    let short_sp: [u32; 1] = [0u32]
+    assert(!vws_line_span(doc.view_of(), 0u16, mut short_sp[..]))
+
+    // vws_lines_equal comparisons and bounds checks.
+    let prev = std.bytes.of_str("hdr\nrow1-long\nROW2")
+    assert(vws_lines_equal(doc.view_of(), 5u32, 9u32, prev.view_of(), 4u32, 9u32))
+    assert(!vws_lines_equal(doc.view_of(), 15u32, 4u32, prev.view_of(), 14u32, 4u32))
+    assert(!vws_lines_equal(doc.view_of(), 0u32, 4u32, prev.view_of(), 0u32, 3u32))
+    assert(vws_lines_equal(empties.view_of(), 0u32, 0u32, empties.view_of(), 5u32, 0u32))
+    assert(!vws_lines_equal(doc.view_of(), 18u32, 2u32, prev.view_of(), 0u32, 2u32))
+    assert(!vws_lines_equal(doc.view_of(), 99u32, 0u32, prev.view_of(), 0u32, 0u32))
+}
+
+test "vws_refusal_log_step rate limits refusals to once per 60 seconds" {
+    let st: [i64; 2] = [0i64, 0i64]
+    // First refusal logs immediately with 0 skipped.
+    assert(vws_refusal_log_step(5000000i64, mut st[..]) == 0i64)
+    assert(st[0] == 5000000i64 && st[1] == 0i64)
+
+    // Refusals inside the 60 s window are suppressed and counted.
+    assert(vws_refusal_log_step(5000001i64, mut st[..]) == -1i64)
+    assert(vws_refusal_log_step(35000000i64, mut st[..]) == -1i64)
+    assert(vws_refusal_log_step(64999999i64, mut st[..]) == -1i64)
+    assert(st[0] == 5000000i64 && st[1] == 3i64)
+
+    // At exactly 60 s, emits with prior skipped count (3) and resets counter.
+    assert(vws_refusal_log_step(65000000i64, mut st[..]) == 3i64)
+    assert(st[0] == 65000000i64 && st[1] == 0i64)
+
+    // After another quiet interval, emits with 0 skipped.
+    assert(vws_refusal_log_step(135000000i64, mut st[..]) == 0i64)
+    assert(st[0] == 135000000i64 && st[1] == 0i64)
+
+    // Short state slice fails open without trapping.
+    let short_st: [i64; 1] = [0i64]
+    assert(vws_refusal_log_step(1000i64, mut short_st[..]) == 0i64)
+}
+
+test "vws_ws_hello_action dispatches close, ack, repair, text, and picture opcodes" {
+    // Oversized frame always closes, regardless of opcode or subscription state.
+    assert(vws_ws_hello_action(9u32, kvm_shared.WS_C2D_VIDEO_ACK, true) == VWS_HELLO_CLOSE)
+    assert(vws_ws_hello_action(64u32, 1u8, false) == VWS_HELLO_CLOSE)
+
+    // Video ack takes precedence over watches_picture when pkt_len in 1..=8.
+    assert(vws_ws_hello_action(1u32, kvm_shared.WS_C2D_VIDEO_ACK, false) == VWS_HELLO_ACK)
+    assert(vws_ws_hello_action(5u32, kvm_shared.WS_C2D_VIDEO_ACK, true) == VWS_HELLO_ACK)
+    assert(vws_ws_hello_action(8u32, kvm_shared.WS_C2D_VIDEO_ACK, true) == VWS_HELLO_ACK)
+
+    // Zero-length frame is never an ack or text subscribe, even with non-zero first_byte.
+    assert(vws_ws_hello_action(0u32, kvm_shared.WS_C2D_VIDEO_ACK, false) == VWS_HELLO_SUB_PICTURE)
+    assert(vws_ws_hello_action(0u32, kvm_shared.WS_C2D_VIDEO_ACK, true) == VWS_HELLO_REPAIR)
+    assert(vws_ws_hello_action(0u32, kvm_shared.WS_SUBSCRIBE_TEXT, false) == VWS_HELLO_SUB_PICTURE)
+
+    // Existing picture watcher sending any non-ack frame requests keyframe repair.
+    assert(vws_ws_hello_action(1u32, 1u8, true) == VWS_HELLO_REPAIR)
+    assert(vws_ws_hello_action(1u32, kvm_shared.WS_SUBSCRIBE_TEXT, true) == VWS_HELLO_REPAIR)
+    assert(vws_ws_hello_action(0u32, 0u8, true) == VWS_HELLO_REPAIR)
+
+    // Fresh subscriber chooses text on WS_SUBSCRIBE_TEXT (2), picture otherwise.
+    assert(vws_ws_hello_action(1u32, kvm_shared.WS_SUBSCRIBE_TEXT, false) == VWS_HELLO_SUB_TEXT)
+    assert(vws_ws_hello_action(1u32, 1u8, false) == VWS_HELLO_SUB_PICTURE)
+    assert(vws_ws_hello_action(1u32, 0u8, false) == VWS_HELLO_SUB_PICTURE)
+    assert(vws_ws_hello_action(0u32, 0u8, false) == VWS_HELLO_SUB_PICTURE)
+}

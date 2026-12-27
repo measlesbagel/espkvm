@@ -1,0 +1,214 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+namespace kvm_core;
+
+priv fn fwp_eq_str(buf: [u8], len: u32, want: str) -> bool {
+    if len.to_u64() != want.len { return false }
+    if buf.len <= want.len || buf[want.len] != 0u8 { return false }
+    for i in 0u64..want.len {
+        if buf[i] != want.byte(i) { return false }
+    }
+    true
+}
+
+test "fw redirect, trial param bounds, progress bucketing, and http status verdict" {
+    assert(fw_is_redirect(301i32))
+    assert(fw_is_redirect(302i32))
+    assert(fw_is_redirect(303i32))
+    assert(fw_is_redirect(307i32))
+    assert(fw_is_redirect(308i32))
+    assert(!fw_is_redirect(200i32))
+    assert(!fw_is_redirect(300i32))
+    assert(!fw_is_redirect(304i32))
+    assert(!fw_is_redirect(404i32))
+    assert(!fw_is_redirect(-1i32))
+
+    // Trial query param: empty and "0" -> 0; 60..=3600 -> N; invalid -> -1.
+    assert(fw_parse_trial_param(std.bytes.of_str("").view_of()) == 0i32)
+    assert(fw_parse_trial_param(std.bytes.of_str("0").view_of()) == 0i32)
+    assert(fw_parse_trial_param(std.bytes.of_str("1").view_of()) == -1i32)
+    assert(fw_parse_trial_param(std.bytes.of_str("59").view_of()) == -1i32)
+    assert(fw_parse_trial_param(std.bytes.of_str("60").view_of()) == 60i32)
+    assert(fw_parse_trial_param(std.bytes.of_str("180").view_of()) == 180i32)
+    assert(fw_parse_trial_param(std.bytes.of_str("3600").view_of()) == 3600i32)
+    assert(fw_parse_trial_param(std.bytes.of_str("3601").view_of()) == -1i32)
+    assert(fw_parse_trial_param(std.bytes.of_str("abc").view_of()) == -1i32)
+    assert(fw_parse_trial_param(std.bytes.of_str("-60").view_of()) == -1i32)
+    assert(fw_parse_trial_param(std.bytes.of_str("+60").view_of()) == -1i32)
+    assert(fw_parse_trial_param(std.bytes.of_str("60s").view_of()) == -1i32)
+    assert(fw_parse_trial_param(std.bytes.of_str(" 60").view_of()) == -1i32)
+    assert(fw_parse_trial_param(std.bytes.of_str("999999999999").view_of()) == -1i32)
+
+    // Progress step: 5% buckets and clamping.
+    assert(fw_progress_step(500i64, 0i64, -1i32) == -1i32)
+    assert(fw_progress_step(500i64, -10i64, -1i32) == -1i32)
+    assert(fw_progress_step(-50i64, 1000i64, -1i32) == 0i32)
+    assert(fw_progress_step(-50i64, 1000i64, 0i32) == -1i32)
+    assert(fw_progress_step(0i64, 1000i64, -1i32) == 0i32)
+    assert(fw_progress_step(49i64, 1000i64, 0i32) == -1i32)
+    assert(fw_progress_step(50i64, 1000i64, 0i32) == 5i32)
+    assert(fw_progress_step(99i64, 1000i64, 1i32) == -1i32)
+    assert(fw_progress_step(100i64, 1000i64, 1i32) == 10i32)
+    assert(fw_progress_step(1000i64, 1000i64, 19i32) == 100i32)
+    assert(fw_progress_step(1500i64, 1000i64, 19i32) == 100i32)
+    assert(fw_progress_step(1500i64, 1000i64, 20i32) == -1i32)
+
+    // HTTP status + slot size verdict.
+    assert(fw_http_status_verdict(404i32, 9999999i64, 1024u64) == FW_HTTP_NOT_FOUND)
+    assert(fw_http_status_verdict(500i32, 100i64, 1024u64) == FW_HTTP_BAD_STATUS)
+    assert(fw_http_status_verdict(206i32, 100i64, 1024u64) == FW_HTTP_BAD_STATUS)
+    assert(fw_http_status_verdict(200i32, 1025i64, 1024u64) == FW_HTTP_TOO_LARGE)
+    assert(fw_http_status_verdict(200i32, 1024i64, 1024u64) == FW_HTTP_OK)
+    assert(fw_http_status_verdict(200i32, -1i64, 1024u64) == FW_HTTP_OK)
+    assert(fw_http_status_verdict(200i32, 0i64, 0u64) == FW_HTTP_OK)
+}
+
+test "fw read stall state machine, may_check gate, and boot slot precedence" {
+    let stalls: [i32; 1] = [0i32]
+    assert(fw_read_stall_action(-1i32, true, 3i32, mut stalls[..]) == FW_READ_RETRY)
+    assert(stalls[0] == 1i32)
+    assert(fw_read_stall_action(-1i32, true, 3i32, mut stalls[..]) == FW_READ_RETRY)
+    assert(stalls[0] == 2i32)
+    assert(fw_read_stall_action(-1i32, true, 3i32, mut stalls[..]) == FW_READ_RETRY)
+    assert(stalls[0] == 3i32)
+    // Exceeding max_stalls is fatal.
+    assert(fw_read_stall_action(-1i32, true, 3i32, mut stalls[..]) == FW_READ_FATAL)
+    assert(stalls[0] == 3i32)
+    // Data resets stall counter.
+    assert(fw_read_stall_action(512i32, false, 3i32, mut stalls[..]) == FW_READ_DATA)
+    assert(stalls[0] == 0i32)
+    // Non-EAGAIN negative is immediately fatal.
+    assert(fw_read_stall_action(-1i32, false, 3i32, mut stalls[..]) == FW_READ_FATAL)
+    // EOF resets stall counter and reports EOF.
+    assert(fw_read_stall_action(-1i32, true, 3i32, mut stalls[..]) == FW_READ_RETRY)
+    assert(stalls[0] == 1i32)
+    assert(fw_read_stall_action(0i32, false, 3i32, mut stalls[..]) == FW_READ_EOF)
+    assert(stalls[0] == 0i32)
+    // Empty stall slice degrades safely.
+    assert(fw_read_stall_action(-1i32, true, 3i32, mut stalls[0u64..0u64]) == FW_READ_FATAL)
+    assert(fw_read_stall_action(0i32, false, 3i32, mut stalls[0u64..0u64]) == FW_READ_EOF)
+    assert(fw_read_stall_action(10i32, false, 3i32, mut stalls[0u64..0u64]) == FW_READ_DATA)
+
+    // Release-check gate (all 8 bit combinations).
+    assert(!fw_may_check(0u32))
+    assert(fw_may_check(FW_CHECK_FETCH))
+    assert(!fw_may_check(FW_CHECK_UPD_CHECK))
+    assert(fw_may_check(FW_CHECK_FETCH | FW_CHECK_UPD_CHECK))
+    assert(!fw_may_check(FW_CHECK_NOTIFY_RELEASE))
+    assert(fw_may_check(FW_CHECK_FETCH | FW_CHECK_NOTIFY_RELEASE))
+    assert(fw_may_check(FW_CHECK_UPD_CHECK | FW_CHECK_NOTIFY_RELEASE))
+    assert(fw_may_check(FW_CHECK_FETCH | FW_CHECK_UPD_CHECK | FW_CHECK_NOTIFY_RELEASE))
+
+    // Boot-slot verdict precedence: invalid OTA -> running -> no firmware -> marked bad -> OK.
+    assert(fw_boot_slot_verdict(0u32) == FW_SLOT_NOT_FOUND)
+    assert(
+        fw_boot_slot_verdict(FW_SLOT_IS_RUNNING | FW_SLOT_HAS_APP_DESC | FW_SLOT_MARKED_BAD)
+            == FW_SLOT_NOT_FOUND
+    )
+    assert(fw_boot_slot_verdict(FW_SLOT_VALID_OTA | FW_SLOT_IS_RUNNING) == FW_SLOT_ALREADY_RUNNING)
+    assert(
+        fw_boot_slot_verdict(
+            FW_SLOT_VALID_OTA | FW_SLOT_IS_RUNNING | FW_SLOT_HAS_APP_DESC | FW_SLOT_MARKED_BAD,
+        ) == FW_SLOT_ALREADY_RUNNING
+    )
+    assert(fw_boot_slot_verdict(FW_SLOT_VALID_OTA) == FW_SLOT_NO_FIRMWARE)
+    assert(fw_boot_slot_verdict(FW_SLOT_VALID_OTA | FW_SLOT_MARKED_BAD) == FW_SLOT_NO_FIRMWARE)
+    assert(
+        fw_boot_slot_verdict(FW_SLOT_VALID_OTA | FW_SLOT_HAS_APP_DESC | FW_SLOT_MARKED_BAD)
+            == FW_SLOT_MARKED_BAD_ERR
+    )
+    assert(fw_boot_slot_verdict(FW_SLOT_VALID_OTA | FW_SLOT_HAS_APP_DESC) == FW_SLOT_OK)
+}
+
+test "fw install status json formatting, negative percent, escaping, and overflow safety" {
+    let out: [u8; 256] = [0u8; 256]
+
+    let n0 = fw_install_status_json(
+        FW_STATE_IDLE,
+        0i32,
+        std.bytes.of_str("").view_of(),
+        std.bytes.of_str("").view_of(),
+        mut out[..],
+    )
+    assert(fwp_eq_str(out[..], n0, "{\"state\":\"idle\",\"percent\":0,\"version\":\"\",\"message\":\"\"}"))
+
+    let n1 = fw_install_status_json(
+        FW_STATE_RUNNING,
+        -1i32,
+        std.bytes.of_str("v.0.99.4").view_of(),
+        std.bytes.of_str("asking GitHub for the image").view_of(),
+        mut out[..],
+    )
+    assert(fwp_eq_str(
+        out[..],
+        n1,
+        "{\"state\":\"running\",\"percent\":-1,\"version\":\"v.0.99.4\",\"message\":\"asking GitHub for the image\"}",
+    ))
+
+    let n2 = fw_install_status_json(
+        FW_STATE_DONE,
+        100i32,
+        std.bytes.of_str("v.1.0.0").view_of(),
+        std.bytes.of_str("installed; restarting").view_of(),
+        mut out[..],
+    )
+    assert(fwp_eq_str(
+        out[..],
+        n2,
+        "{\"state\":\"done\",\"percent\":100,\"version\":\"v.1.0.0\",\"message\":\"installed; restarting\"}",
+    ))
+
+    // Failed state with negative percent and JSON quote/backslash/control escaping in message.
+    let n3 = fw_install_status_json(
+        FW_STATE_FAILED,
+        -1i32,
+        std.bytes.of_str("v.1.0.0").view_of(),
+        std.bytes.of_str("bad \"quote\" \\ \n").view_of(),
+        mut out[..],
+    )
+    assert(fwp_eq_str(
+        out[..],
+        n3,
+        "{\"state\":\"failed\",\"percent\":-1,\"version\":\"v.1.0.0\",\"message\":\"bad \\\"quote\\\" \\\\ \\u000a\"}",
+    ))
+
+    // Out-of-range state ordinal falls back to "idle".
+    let n4 = fw_install_status_json(
+        99u8,
+        50i32,
+        std.bytes.of_str("").view_of(),
+        std.bytes.of_str("ok").view_of(),
+        mut out[..],
+    )
+    assert(fwp_eq_str(out[..], n4, "{\"state\":\"idle\",\"percent\":50,\"version\":\"\",\"message\":\"ok\"}"))
+
+    // Buffer overflow safety: 0-byte, 1-byte, and truncated buffers never overflow and NUL-terminate.
+    assert(fw_install_status_json(
+        FW_STATE_RUNNING,
+        42i32,
+        std.bytes.of_str("v.1.0.0").view_of(),
+        std.bytes.of_str("downloading").view_of(),
+        mut out[0u64..0u64],
+    ) == 0u32)
+
+    let tiny1: [u8; 1] = [0xAAu8]
+    assert(fw_install_status_json(
+        FW_STATE_RUNNING,
+        42i32,
+        std.bytes.of_str("v.1.0.0").view_of(),
+        std.bytes.of_str("downloading").view_of(),
+        mut tiny1[..],
+    ) == 0u32)
+    assert(tiny1[0] == 0u8)
+
+    let small: [u8; 24] = [0xAAu8; 24]
+    let ns = fw_install_status_json(
+        FW_STATE_RUNNING,
+        42i32,
+        std.bytes.of_str("v.1.0.0").view_of(),
+        std.bytes.of_str("downloading").view_of(),
+        mut small[..],
+    )
+    assert(ns == 23u32 && small[23] == 0u8)
+}

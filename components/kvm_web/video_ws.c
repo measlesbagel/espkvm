@@ -78,6 +78,7 @@
 #include "kvm_thermal.h"
 #include "kvm_tls.h"
 #include "kvm_proto.h"
+#include "kvm_blood.h"
 #include "usb_hid.h"
 #include "kvm_timing.h"
 #include "video_frame.h"
@@ -305,6 +306,12 @@ static bool s_video_ack_lost[VIDEO_MAX_CLIENTS];
  * alone, so skipping one is free and its window stays at VIDEO_ACK_WINDOW.
  */
 #define VIDEO_ACK_WINDOW_H264 6
+#define VIDEO_WS_HELLO_MAX 8
+
+_Static_assert(WS_C2D_VIDEO_ACK == 0x09 && WS_SUBSCRIBE_TEXT == 2 &&
+                   VIDEO_ACK_WINDOW == 2 && VIDEO_ACK_WINDOW_H264 == 6 &&
+                   VIDEO_WS_HELLO_MAX == 8,
+               "video WS constants must match blood/kvm_core/video_ws_policy.blood");
 static int64_t s_video_sent_at[VIDEO_MAX_CLIENTS];
 /*
  * A subscriber on this socket wants the screen read as characters, not encoded
@@ -476,25 +483,6 @@ static uint32_t s_push_seq;
 static uint16_t s_push_runs[HIGHLIGHT_RUNS_MAX][3];
 static int s_push_runs_n;
 
-/** Row @p index of a '\n'-separated reading, and how long it is. */
-static char *line_at(char *text, uint16_t index, size_t *len)
-{
-    char *p = text;
-    for (uint16_t i = 0; i < index && p; i++) {
-        p = strchr(p, '\n');
-        if (p) {
-            p++;
-        }
-    }
-    if (!p || !*p) {
-        *len = 0;
-        return NULL;
-    }
-    const char *nl = strchr(p, '\n');
-    *len = nl ? (size_t)(nl - p) : strlen(p);
-    return p;
-}
-
 /**
  * The rows where two readings differ, as [row, text] pairs.
  *
@@ -508,16 +496,27 @@ static cJSON *changed_lines(char *cur, char *prev, uint16_t rows)
     if (!arr) {
         return NULL;
     }
+    if (!cur) {
+        return arr;
+    }
+    static const uint8_t empty = 0;
+    const uint8_t *cur_b = (const uint8_t *)cur;
+    const size_t cur_n = strlen(cur);
+    const uint8_t *prev_b = prev ? (const uint8_t *)prev : &empty;
+    const size_t prev_n = prev ? strlen(prev) : 0;
     for (uint16_t i = 0; i < rows; i++) {
-        size_t cl = 0, pl = 0;
-        char *c = line_at(cur, i, &cl);
-        char *pv = line_at(prev, i, &pl);
-        if (!c) {
+        uint32_t cs[2] = {0, 0};
+        uint32_t ps[2] = {0, 0};
+        if (!kvm_blood_vws_line_span(cur_b, cur_n, i, cs, 2)) {
             break;
         }
-        if (pv && cl == pl && memcmp(c, pv, cl) == 0) {
+        const bool has_prev = prev && kvm_blood_vws_line_span(prev_b, prev_n, i, ps, 2);
+        if (has_prev &&
+            kvm_blood_vws_lines_equal(cur_b, cur_n, cs[0], cs[1], prev_b, prev_n, ps[0], ps[1])) {
             continue;
         }
+        char *c = cur + cs[0];
+        const size_t cl = cs[1];
         const char save = c[cl];
         c[cl] = '\0';
         cJSON *pair = cJSON_CreateArray();
@@ -881,41 +880,25 @@ static void video_sender_task(void *arg)
             xSemaphoreGive(s_video_mu);
             break;
         }
-        bool send = false;
-        bool repair = false;
-        /* Ask for a keyframe but keep sending deltas: the picture smudges
-         * until it comes. Holding them back froze the picture (#85). A 1080p
-         * keyframe takes longer to send than one frame lasts, so the frame
-         * after it was skipped, the viewer waited for the next keyframe, and
-         * the one asked for went by while it was still sending. */
-        if (missed && f_payload == VIDEO_PAYLOAD_H264) {
-            repair = true;
-        }
-        const int window = f_payload == VIDEO_PAYLOAD_H264 ? VIDEO_ACK_WINDOW_H264 : VIDEO_ACK_WINDOW;
-        if (s_video_acks[i] && s_video_unacked[i] >= window &&
-            esp_timer_get_time() - s_video_sent_at[i] > 500000) {
-            s_video_unacked[i] = 0; /* an ack went missing: do not wait forever */
-            s_video_ack_lost[i] = true;
-        }
-        if (s_video_need_key[i] && !keyframe) {
-            /* still waiting for a decodable frame */
-        } else if (s_video_acks[i] && s_video_unacked[i] >= window) {
-            /* Still showing what it has: the newest frame goes next time,
-             * rather than this one waiting in a buffer. */
-            if (f_payload == VIDEO_PAYLOAD_H264 && !s_video_need_key[i]) {
-                s_video_need_key[i] = true;
-                repair = true;
-            }
-        } else {
-            s_video_ack_lost[i] = false;
-            s_video_need_key[i] = false; /* decodable frame (a keyframe if it was waiting) */
-            if (s_video_acks[i]) {
-                s_video_unacked[i]++;
-                s_video_sent_at[i] = esp_timer_get_time();
-            }
-            s_video_send_t0[i] = esp_timer_get_time();
-            send = true;
-        }
+        const bool is_h264 = f_payload == VIDEO_PAYLOAD_H264;
+        const int window = is_h264 ? VIDEO_ACK_WINDOW_H264 : VIDEO_ACK_WINDOW;
+        const uint32_t flags = (missed ? 1u : 0u) | (is_h264 ? 2u : 0u) | (keyframe ? 4u : 0u) |
+                               (s_video_acks[i] ? 8u : 0u);
+        /* [0]=unacked, [1]=sent_at_us, [2]=state_bits (bit0=need_key, bit1=ack_lost), [3]=send_t0_us */
+        int64_t st[4] = {
+            (int64_t)s_video_unacked[i],
+            s_video_sent_at[i],
+            (int64_t)((s_video_need_key[i] ? 1 : 0) | (s_video_ack_lost[i] ? 2 : 0)),
+            s_video_send_t0[i],
+        };
+        const uint32_t act = kvm_blood_vws_send_decide(flags, esp_timer_get_time(), (int64_t)window, st, 4);
+        s_video_unacked[i] = (int)st[0];
+        s_video_sent_at[i] = st[1];
+        s_video_need_key[i] = (st[2] & 1) != 0;
+        s_video_ack_lost[i] = (st[2] & 2) != 0;
+        s_video_send_t0[i] = st[3];
+        const bool send = (act & 1u) != 0;
+        const bool repair = (act & 2u) != 0;
         xSemaphoreGive(s_video_mu);
         if (repair) {
             video_request_repair_idr();
@@ -940,7 +923,8 @@ static void video_sender_task(void *arg)
         if (xSemaphoreTake(s_video_mu, portMAX_DELAY) == pdTRUE) {
             if (video_sender_owns_locked(&v)) {
                 s_video_send_t0[i] = 0;
-                s_video_send_avg_us[i] += (send_ms * 1000 - s_video_send_avg_us[i]) / 4;
+                s_video_send_avg_us[i] =
+                    kvm_blood_vws_send_avg_update(s_video_send_avg_us[i], send_ms * 1000);
             }
             xSemaphoreGive(s_video_mu);
         }
@@ -983,8 +967,8 @@ static bool video_demand(int64_t lead_us)
         if (s_video_fds[i] < 0 || s_text_mode[i]) {
             continue;
         }
-        want = s_video_need_key[i] || s_video_send_t0[i] == 0 ||
-               s_video_send_t0[i] + s_video_send_avg_us[i] - now <= lead_us;
+        want = kvm_blood_vws_demand_slot_ready(s_video_need_key[i], s_video_send_t0[i],
+                                               s_video_send_avg_us[i], now, lead_us);
         if (want) {
             break;
         }
@@ -1036,23 +1020,19 @@ static void video_sender_start(int index, int fd, uint32_t gen)
  */
 static void log_refusal(httpd_req_t *req, const char *why)
 {
-    static int64_t last_us;
-    static uint32_t skipped;
-    const int64_t now = esp_timer_get_time();
-
-    if (last_us != 0 && now - last_us < 60 * 1000 * 1000) {
-        skipped++;
+    /* [0]=last_us, [1]=skipped */
+    static int64_t st[2];
+    const int64_t skipped = kvm_blood_vws_refusal_log_step(esp_timer_get_time(), st, 2);
+    if (skipped < 0) {
         return;
     }
     char ip[48];
     kvm_web_peer_ip(httpd_req_to_sockfd(req), ip, sizeof(ip));
-    if (skipped) {
-        ESP_LOGW(TAG, "websocket from %s refused: %s (and %" PRIu32 " more)", ip, why, skipped);
+    if (skipped > 0) {
+        ESP_LOGW(TAG, "websocket from %s refused: %s (and %" PRIu32 " more)", ip, why, (uint32_t)skipped);
     } else {
         ESP_LOGW(TAG, "websocket from %s refused: %s", ip, why);
     }
-    skipped = 0;
-    last_us = now;
 }
 
 esp_err_t ws_pre_handshake(httpd_req_t *req)
@@ -1128,7 +1108,7 @@ esp_err_t video_ws_handler(httpd_req_t *req)
      * sent a byte here, and a firmware that met an older console would otherwise
      * have to guess.
      */
-    uint8_t hello[8] = {0};
+    uint8_t hello[VIDEO_WS_HELLO_MAX] = {0};
     if (pkt.len > sizeof(hello)) {
         return ESP_FAIL; /* left unread it would desync the socket: close */
     }
@@ -1139,33 +1119,31 @@ esp_err_t video_ws_handler(httpd_req_t *req)
         }
     }
     const int fd = httpd_req_to_sockfd(req);
-    if (pkt.len >= 1 && hello[0] == WS_C2D_VIDEO_ACK) {
+    /* Avoid acquiring s_video_mu twice on every high-rate WS_C2D_VIDEO_ACK frame. */
+    const bool is_ack = pkt.len >= 1 && hello[0] == WS_C2D_VIDEO_ACK;
+    const uint8_t action = kvm_blood_vws_ws_hello_action(
+        (uint32_t)pkt.len, hello[0], !is_ack && video_client_watches_picture(fd));
+    switch (action) {
+    case 1:
         video_client_acked(fd);
         return ESP_OK;
-    }
-    /*
-     * A second message from a client that is already watching asks for a
-     * keyframe. The console needs that when its own decoder has lost the
-     * reference chain - a tab that Chrome throttled in the background drops
-     * frames on the way into the decoder, and the device cannot see that
-     * happen: it sent them. Without this the picture stays in blocks until the
-     * next scheduled IDR repairs it, and a decoder that is still behind drops
-     * that one too.
-     *
-     * Deliberately not a new opcode: an older console sends its subscribe byte
-     * again and gets the same repair.
-     */
-    if (video_client_watches_picture(fd)) {
+    case 2:
+        /* A second message from a client that is already watching asks for a
+         * keyframe (deliberately not a new opcode so older consoles get repair too). */
         video_frame_request_keyframe();
         return ESP_OK;
-    }
-    const bool text = hello[0] == WS_SUBSCRIBE_TEXT;
-    video_add_client(fd, text);
-    if (!text) {
+    case 3:
+        video_add_client(fd, true);
+        return ESP_OK;
+    case 4: {
+        video_add_client(fd, false);
         const uint8_t acks = WS_D2C_VIDEO_ACKS;
         ws_send_binary(fd, &acks, 1);
+        return ESP_OK;
     }
-    return ESP_OK;
+    default:
+        return ESP_FAIL;
+    }
 }
 
 esp_err_t stream_get(httpd_req_t *req)

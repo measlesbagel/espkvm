@@ -14,7 +14,6 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
@@ -78,10 +77,17 @@
 #include "kvm_thermal.h"
 #include "kvm_tls.h"
 #include "kvm_proto.h"
+#include "kvm_blood.h"
 #include "usb_hid.h"
 #include "video_frame.h"
 
 static const char *TAG = "web";
+
+_Static_assert(FW_INSTALL_IDLE == 0 && FW_INSTALL_RUNNING == 1 && FW_INSTALL_DONE == 2 &&
+                   FW_INSTALL_FAILED == 3,
+               "fw_install_state_t ordinals must match blood/kvm_core/fw_update_policy.blood");
+_Static_assert(KVM_OTA_TRIAL_MIN_S == 60 && KVM_OTA_TRIAL_MAX_S == 3600,
+               "KVM_OTA_TRIAL_* bounds must match blood/kvm_core/fw_update_policy.blood");
 
 /* WS_D2C_UPDATE phases, mirrored from the enum below. */
 #define UPDATE_RECEIVING 0
@@ -143,7 +149,7 @@ esp_err_t api_system_update_post(httpd_req_t *req)
  * kvm_ota_trial.h). 0 or absent: it confirms itself as before. -1: a value out
  * of range.
  */
-static long update_trial_seconds(httpd_req_t *req)
+static int32_t update_trial_seconds(httpd_req_t *req)
 {
     char q[32] = {0};
     char v[12] = {0};
@@ -151,11 +157,7 @@ static long update_trial_seconds(httpd_req_t *req)
         httpd_query_key_value(q, "trial", v, sizeof(v)) != ESP_OK) {
         return 0;
     }
-    const long secs = strtol(v, NULL, 10);
-    if (secs != 0 && (secs < KVM_OTA_TRIAL_MIN_S || secs > KVM_OTA_TRIAL_MAX_S)) {
-        return -1;
-    }
-    return secs;
+    return kvm_blood_fw_parse_trial_param((const uint8_t *)v, strlen(v));
 }
 
 /* A new image now would be written over the one a trial falls back to. */
@@ -173,7 +175,7 @@ static esp_err_t api_system_update_post_body(httpd_req_t *req)
     if (kvm_ota_trial_left()) {
         return refuse_during_trial(req);
     }
-    const long trial = update_trial_seconds(req);
+    const int32_t trial = update_trial_seconds(req);
     if (trial < 0) {
         return send_json_error(req, "400 Bad Request", "trial must be 60 to 3600 seconds");
     }
@@ -209,26 +211,28 @@ static esp_err_t api_system_update_post_body(httpd_req_t *req)
 
     char chunk[2048];
     int received = 0;
-    int shown = -1;
-    int stalls = 0;
+    int32_t shown = -1;
+    int32_t stalls = 0;
     while (received < req->content_len) {
         const int want = (int)sizeof(chunk) < (req->content_len - received)
                              ? (int)sizeof(chunk)
                              : (req->content_len - received);
         const int n = httpd_req_recv(req, chunk, (size_t)want);
-        if (kvm_recv_stalled(n)) {
-            /* A gap in a multi-megabyte upload is normal: a slow sender, or a
-             * device busy enough - live video - to starve the socket. */
-            if (++stalls > KVM_RECV_MAX_STALLS) {
-                esp_ota_abort(ota);
-                ws_broadcast_update(UPDATE_FAILED, 0);
-                ESP_LOGE(TAG, "update stalled after %d of %d bytes", received, req->content_len);
-                return send_json_error(req, "408 Request Timeout", "the upload went quiet");
-            }
+        const bool stalled = kvm_recv_stalled(n);
+        /* A gap in a multi-megabyte upload is normal: a slow sender, or a
+         * device busy enough - live video - to starve the socket. */
+        const uint8_t act = kvm_blood_fw_read_stall_action(
+            (int32_t)n, stalled, KVM_RECV_MAX_STALLS, &stalls, 1);
+        if (act == 0) {
             continue;
         }
-        stalls = 0;
-        if (n <= 0) {
+        if (act == 1 && stalled) {
+            esp_ota_abort(ota);
+            ws_broadcast_update(UPDATE_FAILED, 0);
+            ESP_LOGE(TAG, "update stalled after %d of %d bytes", received, req->content_len);
+            return send_json_error(req, "408 Request Timeout", "the upload went quiet");
+        }
+        if (act != 3) {
             esp_ota_abort(ota);
             ws_broadcast_update(UPDATE_FAILED, 0);
             ESP_LOGE(TAG, "update aborted after %d of %d bytes (recv %d)", received,
@@ -245,8 +249,9 @@ static esp_err_t api_system_update_post_body(httpd_req_t *req)
         received += n;
         /* In twentieths: the notice repaints only on a change, but there is no
          * reason to hand it 850 identical percentages to throw away. */
-        const int pct = (int)((int64_t)received * 100 / req->content_len);
-        if (pct / 5 != shown) {
+        const int32_t pct =
+            kvm_blood_fw_progress_step((int64_t)received, (int64_t)req->content_len, shown);
+        if (pct >= 0) {
             shown = pct / 5;
             ws_broadcast_update(UPDATE_RECEIVING, (uint8_t)pct);
         }
@@ -349,13 +354,12 @@ esp_err_t api_system_install_get(httpd_req_t *req)
     }
     fw_install_status_t st;
     fw_install_get_status(&st);
-    static const char *const k_states[] = {"idle", "running", "done", "failed"};
-    char body[256];
-    snprintf(body, sizeof(body),
-             "{\"state\":\"%s\",\"percent\":%d,\"version\":\"%s\",\"message\":\"%s\"}",
-             k_states[st.state], st.percent, st.version, st.message);
+    char body[512];
+    const uint32_t n = kvm_blood_fw_install_status_json(
+        (uint8_t)st.state, (int32_t)st.percent, (const uint8_t *)st.version, strlen(st.version),
+        (const uint8_t *)st.message, strlen(st.message), (uint8_t *)body, sizeof(body));
     httpd_resp_set_type(req, "application/json");
-    return httpd_resp_sendstr(req, body);
+    return httpd_resp_send(req, body, (ssize_t)n);
 }
 
 /* The running update is on trial and the operator says it works. */
@@ -413,22 +417,31 @@ esp_err_t api_system_boot_slot_post(httpd_req_t *req)
     const esp_partition_t *running = esp_ota_get_running_partition();
     const esp_partition_t *target =
         esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, label);
-    if (!target || target->subtype < ESP_PARTITION_SUBTYPE_APP_OTA_MIN ||
-        target->subtype > ESP_PARTITION_SUBTYPE_APP_OTA_MAX) {
-        return send_json_error(req, "404 Not Found", "no such OTA slot");
-    }
-    if (running && target->address == running->address) {
-        return send_json_error(req, "409 Conflict", "that slot is already running");
-    }
+    const bool valid_ota = target &&
+                           target->subtype >= ESP_PARTITION_SUBTYPE_APP_OTA_MIN &&
+                           target->subtype <= ESP_PARTITION_SUBTYPE_APP_OTA_MAX;
+    const bool is_running = valid_ota && running && target->address == running->address;
     /* A slot with no valid app, or one the bootloader has marked bad, would brick
      * the next boot - refuse both. */
-    esp_app_desc_t d;
-    if (esp_ota_get_partition_description(target, &d) != ESP_OK) {
+    esp_app_desc_t d = {0};
+    const bool has_app_desc =
+        valid_ota && !is_running && esp_ota_get_partition_description(target, &d) == ESP_OK;
+    esp_ota_img_states_t st;
+    const bool marked_bad = has_app_desc && esp_ota_get_state_partition(target, &st) == ESP_OK &&
+                            (st == ESP_OTA_IMG_INVALID || st == ESP_OTA_IMG_ABORTED);
+    const uint32_t flags = (valid_ota ? 1u : 0u) | (is_running ? 2u : 0u) |
+                           (has_app_desc ? 4u : 0u) | (marked_bad ? 8u : 0u);
+    const uint8_t verdict = kvm_blood_fw_boot_slot_verdict(flags);
+    if (verdict == 1) {
+        return send_json_error(req, "404 Not Found", "no such OTA slot");
+    }
+    if (verdict == 2) {
+        return send_json_error(req, "409 Conflict", "that slot is already running");
+    }
+    if (verdict == 3) {
         return send_json_error(req, "409 Conflict", "that slot has no firmware");
     }
-    esp_ota_img_states_t st;
-    if (esp_ota_get_state_partition(target, &st) == ESP_OK &&
-        (st == ESP_OTA_IMG_INVALID || st == ESP_OTA_IMG_ABORTED)) {
+    if (verdict != 0) {
         return send_json_error(req, "409 Conflict", "that slot's image was marked bad");
     }
     esp_err_t err = esp_ota_set_boot_partition(target);
