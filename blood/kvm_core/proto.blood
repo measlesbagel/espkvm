@@ -1,0 +1,346 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Zero-heap binary encoders and decoders for `/ws` and `/video` frames.
+namespace kvm_core;
+
+@budget(max_heap_allocs: 0)
+priv fn rd_u16_le(buf: [u8], off: u64) -> u16 {
+    buf[off].to_u16() | (buf[off + 1u64].to_u16() << 8u16)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rd_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wr_u16_le(mut out: [u8], off: u64, v: u16) {
+    out[off] = (v & 0xffu16).to_u8()
+    out[off + 1u64] = ((v >> 8u16) & 0xffu16).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wr_u32_le(mut out: [u8], off: u64, v: u32) {
+    out[off] = (v & 0xffu32).to_u8()
+    out[off + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    out[off + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    out[off + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn u8_to_i8(b: u8) -> i8 {
+    if b >= 128u8 { (b.to_i32() - 256i32).to_i8() } else { b.to_i8() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn i8_to_u8(v: i8) -> u8 {
+    (v.to_i32() & 0xffi32).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn u16_to_i16(v: u16) -> i16 {
+    if v >= 32768u16 { (v.to_i32() - 65536i32).to_i16() } else { v.to_i16() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn i16_to_u16(v: i16) -> u16 {
+    (v.to_i32() & 0xffffi32).to_u16()
+}
+
+/// True for `/ws` client opcodes that send target input (and therefore claim free control).
+@budget(max_heap_allocs: 0)
+pub fn ws_c2d_is_input(op: u8) -> bool {
+    (op >= kvm_shared.WS_C2D_MOUSE_ABS && op <= kvm_shared.WS_C2D_RELEASE_ALL)
+        || op == kvm_shared.WS_C2D_PAD
+}
+
+// --- /video frame header ---------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+pub fn encode_video_hdr(h: kvm_shared.VideoHdr, mut out: [u8]) -> u32 {
+    if out.len < kvm_shared.VIDEO_HDR_LEN { return 0u32 }
+    out[0] = kvm_shared.VIDEO_MAGIC
+    out[1] = h.payload_type
+    wr_u16_le(mut out, 2u64, h.width)
+    wr_u16_le(mut out, 4u64, h.height)
+    wr_u32_le(mut out, 6u64, h.seq)
+    wr_u16_le(mut out, 10u64, h.pts_ms)
+    12u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn decode_video_hdr(buf: [u8]) -> Option<kvm_shared.VideoHdr> {
+    if buf.len < kvm_shared.VIDEO_HDR_LEN || buf[0] != kvm_shared.VIDEO_MAGIC {
+        return .None
+    }
+    .Some(kvm_shared.VideoHdr {
+        payload_type: buf[1],
+        width: rd_u16_le(buf, 2u64),
+        height: rd_u16_le(buf, 4u64),
+        seq: rd_u32_le(buf, 6u64),
+        pts_ms: rd_u16_le(buf, 10u64),
+    })
+}
+
+/// Inspect the leading bytes of an H.264 Annex-B frame for an IDR slice (NAL type 5).
+@budget(max_heap_allocs: 0)
+pub fn h264_is_keyframe(buf: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i + 3u64 < buf.len {
+        if buf[i] == 0u8 && buf[i + 1u64] == 0u8 {
+            if buf[i + 2u64] == 1u8 {
+                let nal = buf[i + 3u64] & 0x1fu8
+                if nal == 5u8 { return true }
+                i += 4u64
+                continue
+            }
+            if i + 4u64 < buf.len && buf[i + 2u64] == 0u8 && buf[i + 3u64] == 1u8 {
+                let nal = buf[i + 4u64] & 0x1fu8
+                if nal == 5u8 { return true }
+                i += 5u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Extract `(profile_idc << 16) | (constraint_flags << 8) | level_idc` from the first
+/// H.264 Annex-B SPS NAL (type 7) in `buf`, or `0` if none is present.
+@budget(max_heap_allocs: 0)
+pub fn h264_sps_avc1(buf: [u8]) -> u32 {
+    let i: u64 = 0u64
+    while i + 6u64 < buf.len {
+        if buf[i] == 0u8 && buf[i + 1u64] == 0u8 {
+            if buf[i + 2u64] == 1u8 {
+                if (buf[i + 3u64] & 0x1fu8) == 7u8 && i + 6u64 < buf.len {
+                    return (buf[i + 4u64].to_u32() << 16u32)
+                        | (buf[i + 5u64].to_u32() << 8u32)
+                        | buf[i + 6u64].to_u32()
+                }
+                i += 4u64
+                continue
+            }
+            if i + 7u64 < buf.len && buf[i + 2u64] == 0u8 && buf[i + 3u64] == 1u8 {
+                if (buf[i + 4u64] & 0x1fu8) == 7u8 {
+                    return (buf[i + 5u64].to_u32() << 16u32)
+                        | (buf[i + 6u64].to_u32() << 8u32)
+                        | buf[i + 7u64].to_u32()
+                }
+                i += 5u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    0u32
+}
+
+// --- /ws client -> device encoders -----------------------------------------
+
+@budget(max_heap_allocs: 0)
+pub fn encode_c2d_mouse_abs(
+    buttons: u8,
+    x: u16,
+    y: u16,
+    wheel: i8,
+    pan: i8,
+    mut out: [u8],
+) -> u32 {
+    if out.len < 8u64 { return 0u32 }
+    let cx: u16 = if x > kvm_shared.KVM_ABS_MAX { kvm_shared.KVM_ABS_MAX } else { x }
+    let cy: u16 = if y > kvm_shared.KVM_ABS_MAX { kvm_shared.KVM_ABS_MAX } else { y }
+    out[0] = kvm_shared.WS_C2D_MOUSE_ABS
+    out[1] = buttons
+    wr_u16_le(mut out, 2u64, cx)
+    wr_u16_le(mut out, 4u64, cy)
+    out[6] = i8_to_u8(wheel)
+    out[7] = i8_to_u8(pan)
+    8u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_c2d_mouse_rel(
+    buttons: u8,
+    dx: i16,
+    dy: i16,
+    wheel: i8,
+    pan: i8,
+    mut out: [u8],
+) -> u32 {
+    if out.len < 8u64 { return 0u32 }
+    out[0] = kvm_shared.WS_C2D_MOUSE_REL
+    out[1] = buttons
+    wr_u16_le(mut out, 2u64, i16_to_u16(dx))
+    wr_u16_le(mut out, 4u64, i16_to_u16(dy))
+    out[6] = i8_to_u8(wheel)
+    out[7] = i8_to_u8(pan)
+    8u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_c2d_keyboard(modifier: u8, keys: [u8], mut out: [u8]) -> u32 {
+    if out.len < 8u64 { return 0u32 }
+    out[0] = kvm_shared.WS_C2D_KEYBOARD
+    out[1] = modifier
+    for i in 0u64..6u64 {
+        out[2u64 + i] = if i < keys.len { keys[i] } else { 0u8 }
+    }
+    8u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_c2d_consumer(usage: u16, mut out: [u8]) -> u32 {
+    if out.len < 3u64 { return 0u32 }
+    out[0] = kvm_shared.WS_C2D_CONSUMER
+    wr_u16_le(mut out, 1u64, usage)
+    3u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_c2d_pad(
+    buttons: u16,
+    hat: u8,
+    lx: u8,
+    ly: u8,
+    rx: u8,
+    ry: u8,
+    mut out: [u8],
+) -> u32 {
+    if out.len < 8u64 { return 0u32 }
+    out[0] = kvm_shared.WS_C2D_PAD
+    wr_u16_le(mut out, 1u64, buttons)
+    out[3] = hat
+    out[4] = lx
+    out[5] = ly
+    out[6] = rx
+    out[7] = ry
+    8u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_c2d_simple(op: u8, mut out: [u8]) -> u32 {
+    if out.len < 1u64 { return 0u32 }
+    out[0] = op
+    1u32
+}
+
+// --- /ws client -> device decoder ------------------------------------------
+
+@budget(max_heap_allocs: 0)
+pub fn decode_c2d(buf: [u8]) -> Option<kvm_shared.WsC2dMsg> {
+    if buf.len == 0u64 { return .None }
+    let op = buf[0]
+    if op == kvm_shared.WS_C2D_MOUSE_ABS {
+        if buf.len < 8u64 { return .None }
+        return .Some(kvm_shared.WsC2dMsg.MouseAbs {
+            buttons: buf[1],
+            x: rd_u16_le(buf, 2u64),
+            y: rd_u16_le(buf, 4u64),
+            wheel: u8_to_i8(buf[6]),
+            pan: u8_to_i8(buf[7]),
+        })
+    }
+    if op == kvm_shared.WS_C2D_MOUSE_REL {
+        if buf.len < 8u64 { return .None }
+        return .Some(kvm_shared.WsC2dMsg.MouseRel {
+            buttons: buf[1],
+            dx: u16_to_i16(rd_u16_le(buf, 2u64)),
+            dy: u16_to_i16(rd_u16_le(buf, 4u64)),
+            wheel: u8_to_i8(buf[6]),
+            pan: u8_to_i8(buf[7]),
+        })
+    }
+    if op == kvm_shared.WS_C2D_KEYBOARD {
+        if buf.len < 8u64 { return .None }
+        let keys: [u8; 6] = [buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]]
+        return .Some(kvm_shared.WsC2dMsg.Keyboard { modifier: buf[1], keys })
+    }
+    if op == kvm_shared.WS_C2D_CONSUMER {
+        if buf.len < 3u64 { return .None }
+        return .Some(kvm_shared.WsC2dMsg.Consumer { usage: rd_u16_le(buf, 1u64) })
+    }
+    if op == kvm_shared.WS_C2D_RELEASE_ALL {
+        return .Some(kvm_shared.WsC2dMsg.ReleaseAll)
+    }
+    if op == kvm_shared.WS_C2D_PING {
+        return .Some(kvm_shared.WsC2dMsg.Ping)
+    }
+    if op == kvm_shared.WS_C2D_TAKEOVER {
+        return .Some(kvm_shared.WsC2dMsg.Takeover)
+    }
+    if op == kvm_shared.WS_C2D_PAD {
+        if buf.len < 8u64 { return .None }
+        return .Some(kvm_shared.WsC2dMsg.Pad {
+            buttons: rd_u16_le(buf, 1u64),
+            hat: buf[3],
+            lx: buf[4],
+            ly: buf[5],
+            rx: buf[6],
+            ry: buf[7],
+        })
+    }
+    .None
+}
+
+// --- /ws device -> client encoders & decoder -------------------------------
+
+@budget(max_heap_allocs: 0)
+pub fn encode_d2c_status(flags: u8, leds: u8, mut out: [u8]) -> u32 {
+    if out.len < 3u64 { return 0u32 }
+    out[0] = kvm_shared.WS_D2C_STATUS
+    out[1] = flags
+    out[2] = leds
+    3u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_d2c_pong(mut out: [u8]) -> u32 {
+    if out.len < 1u64 { return 0u32 }
+    out[0] = kvm_shared.WS_D2C_PONG
+    1u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_d2c_control(state: u8, mut out: [u8]) -> u32 {
+    if out.len < 2u64 { return 0u32 }
+    out[0] = kvm_shared.WS_D2C_CONTROL
+    out[1] = state
+    2u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_d2c_update(phase: u8, percent: u8, mut out: [u8]) -> u32 {
+    if out.len < 3u64 { return 0u32 }
+    out[0] = kvm_shared.WS_D2C_UPDATE
+    out[1] = phase
+    out[2] = percent
+    3u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn decode_d2c(buf: [u8]) -> Option<kvm_shared.WsD2cMsg> {
+    if buf.len == 0u64 { return .None }
+    let op = buf[0]
+    if op == kvm_shared.WS_D2C_STATUS {
+        if buf.len < 3u64 { return .None }
+        return .Some(kvm_shared.WsD2cMsg.Status { flags: buf[1], leds: buf[2] })
+    }
+    if op == kvm_shared.WS_D2C_PONG {
+        return .Some(kvm_shared.WsD2cMsg.Pong)
+    }
+    if op == kvm_shared.WS_D2C_CONTROL {
+        if buf.len < 2u64 { return .None }
+        return .Some(kvm_shared.WsD2cMsg.Control { state: buf[1] })
+    }
+    if op == kvm_shared.WS_D2C_UPDATE {
+        if buf.len < 3u64 { return .None }
+        return .Some(kvm_shared.WsD2cMsg.Update { phase: buf[1], percent: buf[2] })
+    }
+    .None
+}

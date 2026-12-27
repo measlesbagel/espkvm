@@ -90,6 +90,7 @@
 #include "kvm_acme.h"
 #include "kvm_tools.h"
 #include "kvm_proto.h"
+#include "kvm_blood.h"
 #include "usb_hid.h"
 #include "video_frame.h"
 
@@ -415,15 +416,21 @@ esp_err_t kvm_web_ws_send_binary(int fd, const uint8_t *data, size_t len)
 
 static void ws_send_pong(int fd)
 {
-    const uint8_t pong[] = {WS_D2C_PONG};
-    ws_send_binary(fd, pong, sizeof(pong));
+    uint8_t pong[1];
+    const uint32_t n = kvm_blood_ws_encode_d2c_pong(pong, sizeof(pong));
+    if (n > 0) {
+        ws_send_binary(fd, pong, n);
+    }
 }
 
 /** Tell a client whether it holds control (see CTRL_* / WS_D2C_CONTROL). */
 static void ws_send_control(int fd, uint8_t state)
 {
-    const uint8_t msg[] = {WS_D2C_CONTROL, state};
-    ws_send_binary(fd, msg, sizeof(msg));
+    uint8_t msg[2];
+    const uint32_t n = kvm_blood_ws_encode_d2c_control(state, msg, sizeof(msg));
+    if (n > 0) {
+        ws_send_binary(fd, msg, n);
+    }
 }
 
 /* Remember a control socket, so a notice can reach every console. */
@@ -459,10 +466,11 @@ void ws_broadcast_update(uint8_t phase, uint8_t percent)
     }
     memcpy(fds, s_ctrl_fds, sizeof(fds));
     xSemaphoreGive(s_ws_mu);
-    const uint8_t msg[] = {WS_D2C_UPDATE, phase, percent};
-    for (int i = 0; i < TX_MAX_SOCKETS; i++) {
+    uint8_t msg[3];
+    const uint32_t n = kvm_blood_ws_encode_d2c_update(phase, percent, msg, sizeof(msg));
+    for (int i = 0; i < TX_MAX_SOCKETS && n > 0; i++) {
         if (fds[i] > 0) {
-            ws_send_binary(fds[i], msg, sizeof(msg));
+            ws_send_binary(fds[i], msg, n);
         }
     }
 }
@@ -479,8 +487,11 @@ static void ws_send_status_to(int fd)
        of those is worth pressing re-plug over. */
     const uint8_t flags = (usb_hid_ready() ? 1u : 0u) | (usb_hid_bus_alive() ? 2u : 0u) |
                           (capture_source_is_usb() ? 4u : 0u);
-    const uint8_t msg[] = {WS_D2C_STATUS, flags, usb_hid_leds()};
-    ws_send_binary(fd, msg, sizeof(msg));
+    uint8_t msg[3];
+    const uint32_t n = kvm_blood_ws_encode_d2c_status(flags, usb_hid_leds(), msg, sizeof(msg));
+    if (n > 0) {
+        ws_send_binary(fd, msg, n);
+    }
 }
 
 /*
@@ -725,7 +736,7 @@ esp_err_t ws_input_handler(httpd_req_t *req)
         return ESP_OK;
     }
 #endif
-    const bool is_input = (op >= WS_C2D_MOUSE_ABS && op <= WS_C2D_RELEASE_ALL) || op == WS_C2D_PAD;
+    const bool is_input = kvm_blood_ws_c2d_is_input(op);
 
     /*
      * One controlling client at a time, held first-come rather than last-write:
@@ -783,45 +794,29 @@ esp_err_t ws_input_handler(httpd_req_t *req)
         return ESP_OK;
     }
 
-    /* Dispatch on `op` (0 for a zero-length frame), never a raw read of buf[0]:
-     * the buffer is only initialised when pkt.len > 0, so switching on buf[0]
-     * would act on uninitialised stack for an empty frame - and the unguarded
-     * cases below (release-all, ping, takeover) would then fire on garbage. */
-    switch (op) {
+    int32_t fields[6] = {0};
+    uint8_t keys[6] = {0};
+    const uint8_t decoded = pkt.len ? kvm_blood_ws_decode_c2d(buf, pkt.len, fields, 6, keys, 6) : 0;
+    switch (decoded) {
     case WS_C2D_MOUSE_ABS:
-        if (pkt.len >= 8) {
-            /* Coordinates are 0..32767 on both axes, so the client never has to
-             * know the capture resolution and a mode change mid-drag cannot
-             * shift the pointer. */
-            const uint16_t x = (uint16_t)buf[2] | ((uint16_t)buf[3] << 8);
-            const uint16_t y = (uint16_t)buf[4] | ((uint16_t)buf[5] << 8);
-            s_ws_buttons = buf[1];
-            usb_hid_mouse_abs(buf[1], x, y, (int8_t)buf[6], (int8_t)buf[7]);
-        }
+        s_ws_buttons = (uint8_t)fields[0];
+        usb_hid_mouse_abs((uint8_t)fields[0], (uint16_t)fields[1], (uint16_t)fields[2],
+                          (int8_t)fields[3], (int8_t)fields[4]);
         break;
     case WS_C2D_MOUSE_REL:
-        if (pkt.len >= 8) {
-            const int16_t dx = (int16_t)((uint16_t)buf[2] | ((uint16_t)buf[3] << 8));
-            const int16_t dy = (int16_t)((uint16_t)buf[4] | ((uint16_t)buf[5] << 8));
-            s_ws_buttons = buf[1];
-            usb_hid_mouse_rel(buf[1], dx, dy, (int8_t)buf[6], (int8_t)buf[7]);
-        }
+        s_ws_buttons = (uint8_t)fields[0];
+        usb_hid_mouse_rel((uint8_t)fields[0], (int16_t)fields[1], (int16_t)fields[2],
+                          (int8_t)fields[3], (int8_t)fields[4]);
         break;
     case WS_C2D_KEYBOARD:
-        if (pkt.len >= 8) {
-            usb_hid_keyboard(buf[1], &buf[2]);
-        }
+        usb_hid_keyboard((uint8_t)fields[0], keys);
         break;
     case WS_C2D_CONSUMER:
-        if (pkt.len >= 3) {
-            usb_hid_consumer((uint16_t)buf[1] | ((uint16_t)buf[2] << 8));
-        }
+        usb_hid_consumer((uint16_t)fields[0]);
         break;
     case WS_C2D_PAD:
-        if (pkt.len >= 8) {
-            usb_hid_pad((uint16_t)buf[1] | ((uint16_t)buf[2] << 8), buf[3], buf[4], buf[5], buf[6],
-                        buf[7]);
-        }
+        usb_hid_pad((uint16_t)fields[0], (uint8_t)fields[1], (uint8_t)fields[2],
+                    (uint8_t)fields[3], (uint8_t)fields[4], (uint8_t)fields[5]);
         break;
     case WS_C2D_RELEASE_ALL:
         usb_hid_release_console();
@@ -837,7 +832,9 @@ esp_err_t ws_input_handler(httpd_req_t *req)
         /* Control was already transferred above; nothing more to do. */
         break;
     default:
-        ESP_LOGD(TAG, "unknown ws message 0x%02x", buf[0]);
+        if (pkt.len > 0) {
+            ESP_LOGD(TAG, "unknown or short ws message 0x%02x (len=%zu)", buf[0], (size_t)pkt.len);
+        }
         break;
     }
 
@@ -869,14 +866,13 @@ void kvm_web_webrtc_input(const uint8_t owner[32], const uint8_t *msg, size_t le
     if (!ours || !kvm_auth_session_alive(owner)) {
         return;
     }
-    if (msg[0] == WS_C2D_MOUSE_ABS) {
-        const uint16_t x = (uint16_t)msg[2] | ((uint16_t)msg[3] << 8);
-        const uint16_t y = (uint16_t)msg[4] | ((uint16_t)msg[5] << 8);
-        usb_hid_mouse_abs(buttons, x, y, 0, 0);
-    } else {
-        const int16_t dx = (int16_t)((uint16_t)msg[2] | ((uint16_t)msg[3] << 8));
-        const int16_t dy = (int16_t)((uint16_t)msg[4] | ((uint16_t)msg[5] << 8));
-        usb_hid_mouse_rel(buttons, dx, dy, 0, 0);
+    int32_t fields[6] = {0};
+    uint8_t keys[6] = {0};
+    const uint8_t decoded = kvm_blood_ws_decode_c2d(msg, len, fields, 6, keys, 6);
+    if (decoded == WS_C2D_MOUSE_ABS) {
+        usb_hid_mouse_abs(buttons, (uint16_t)fields[1], (uint16_t)fields[2], 0, 0);
+    } else if (decoded == WS_C2D_MOUSE_REL) {
+        usb_hid_mouse_rel(buttons, (int16_t)fields[1], (int16_t)fields[2], 0, 0);
     }
 }
 

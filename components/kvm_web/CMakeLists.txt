@@ -52,6 +52,7 @@ idf_component_register(
         fatfs
         wear_levelling
         kvm_proto
+        kvm_blood
         kvm_timing
         tcp_transport
         esp_driver_pcnt

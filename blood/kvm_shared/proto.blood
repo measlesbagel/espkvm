@@ -1,0 +1,80 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Binary wire protocol definitions for `/ws` (input/control) and `/video` (frames).
+/// Shared between ESP32-P4 firmware (`kvm_fw`) and the browser console (`kvm_console` WASM).
+/// Matches `components/kvm_proto/include/kvm_proto.h`.
+namespace kvm_shared;
+
+// Client -> Device opcodes
+pub const WS_C2D_MOUSE_ABS: u8 = 0x01u8
+pub const WS_C2D_MOUSE_REL: u8 = 0x02u8
+pub const WS_C2D_KEYBOARD: u8 = 0x03u8
+pub const WS_C2D_CONSUMER: u8 = 0x04u8
+pub const WS_C2D_RELEASE_ALL: u8 = 0x05u8
+pub const WS_C2D_PING: u8 = 0x06u8
+pub const WS_C2D_TAKEOVER: u8 = 0x07u8
+pub const WS_C2D_PAD: u8 = 0x08u8
+pub const WS_C2D_VIDEO_ACK: u8 = 0x09u8
+pub const WS_C2D_USB_VIDEO: u8 = 0x0au8
+
+// Device -> Client opcodes
+pub const WS_D2C_STATUS: u8 = 0x81u8
+pub const WS_D2C_PONG: u8 = 0x82u8
+pub const WS_D2C_CONTROL: u8 = 0x83u8
+pub const WS_D2C_UPDATE: u8 = 0x84u8
+pub const WS_D2C_VIDEO_ACKS: u8 = 0x85u8
+pub const WS_D2C_USB_VIDEO: u8 = 0x86u8
+
+// WS_D2C_CONTROL states
+pub const CTRL_HELD_OTHER: u8 = 0u8
+pub const CTRL_YOU: u8 = 1u8
+pub const CTRL_FREE: u8 = 2u8
+pub const CTRL_VIEW_ONLY: u8 = 3u8
+
+// WS_D2C_STATUS flag bits
+pub const STATUS_FLAG_ATTACHED: u8 = 0x01u8
+
+// Absolute pointer coordinate range (0..=32767)
+pub const KVM_ABS_MAX: u16 = 32767u16
+
+// /video 12-byte binary frame header
+pub const VIDEO_HDR_LEN: u64 = 12u64
+pub const VIDEO_MAGIC: u8 = 0x4bu8
+pub const VIDEO_TYPE_JPEG: u8 = 1u8
+pub const VIDEO_TYPE_H264: u8 = 2u8
+pub const WS_SUBSCRIBE_TEXT: u8 = 2u8
+pub const VIDEO_ACK_WINDOW: u32 = 2u32
+
+// USB HID modifier usage range (Left Ctrl 0xE0 .. Right Meta 0xE7)
+pub const HID_MOD_MIN: u8 = 0xe0u8
+pub const HID_MOD_MAX: u8 = 0xe7u8
+
+@derive(Copy, Eq)
+pub struct VideoHdr {
+    pub payload_type: u8,
+    pub width: u16,
+    pub height: u16,
+    pub seq: u32,
+    pub pts_ms: u16,
+}
+
+@derive(Copy, Eq)
+pub enum WsC2dMsg {
+    MouseAbs { buttons: u8, x: u16, y: u16, wheel: i8, pan: i8 },
+    MouseRel { buttons: u8, dx: i16, dy: i16, wheel: i8, pan: i8 },
+    Keyboard { modifier: u8, keys: [u8; 6] },
+    Consumer { usage: u16 },
+    ReleaseAll,
+    Ping,
+    Takeover,
+    Pad { buttons: u16, hat: u8, lx: u8, ly: u8, rx: u8, ry: u8 },
+}
+
+@derive(Copy, Eq)
+pub enum WsD2cMsg {
+    Status { flags: u8, leds: u8 },
+    Pong,
+    Control { state: u8 },
+    Update { phase: u8, percent: u8 },
+}

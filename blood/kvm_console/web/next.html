@@ -29,7 +29,7 @@
     font: 14px/1.45 var(--sans);
   }
   header {
-    display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
     padding: 10px 16px; border-bottom: 1px solid var(--border);
     background: var(--panel);
   }
@@ -45,14 +45,15 @@
   .spacer { flex: 1; }
   a.btn, button {
     appearance: none; border: 1px solid var(--border); background: var(--panel-2);
-    color: var(--text); border-radius: 7px; padding: 6px 11px; font: 13px var(--sans);
+    color: var(--text); border-radius: 7px; padding: 5px 10px; font: 12.5px var(--sans);
     cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 6px;
   }
   a.btn:hover, button:hover { border-color: var(--accent); }
   button.active { background: #1c3556; border-color: var(--accent); color: #d8ebff; }
+  button.danger:hover { border-color: var(--bad); color: #ffb3b3; }
   main {
-    display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(320px, 1fr);
-    gap: 14px; padding: 14px; max-width: 1680px; margin: 0 auto;
+    display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(320px, 1fr);
+    gap: 14px; padding: 14px; max-width: 1720px; margin: 0 auto;
   }
   @media (max-width: 980px) { main { grid-template-columns: 1fr; } }
   .card {
@@ -60,22 +61,33 @@
     overflow: hidden; display: flex; flex-direction: column;
   }
   .card-hd {
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    padding: 10px 13px; border-bottom: 1px solid var(--border); background: var(--panel-2);
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 9px 13px; border-bottom: 1px solid var(--border); background: var(--panel-2);
     font-weight: 600; font-size: 13px;
   }
   .card-bd { padding: 12px 13px; display: flex; flex-direction: column; gap: 12px; }
   .stage {
-    position: relative; background: #05070a; min-height: 360px;
+    position: relative; background: #05070a; min-height: 400px;
     display: flex; align-items: center; justify-content: center; flex: 1;
+    outline: none; user-select: none; cursor: crosshair;
   }
-  .stage img { max-width: 100%; max-height: 74vh; object-fit: contain; display: block; }
+  .stage:focus { box-shadow: inset 0 0 0 2px var(--accent); }
+  .stage canvas {
+    max-width: 100%; max-height: 75vh; object-fit: contain; display: block;
+    background: #000;
+  }
   .stage-msg {
     position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
     padding: 20px; text-align: center; color: var(--muted); background: rgba(5, 7, 10, 0.72);
+    pointer-events: none;
   }
   .stage-msg[hidden] { display: none; }
-  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .stage-bar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 7px;
+    padding: 8px 13px; border-top: 1px solid var(--border); background: #10151f;
+    font-size: 12px;
+  }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
   .meter { display: flex; flex-direction: column; gap: 4px; }
   .meter-hd { display: flex; justify-content: space-between; font: 12px var(--mono); color: var(--muted); }
   .bar { height: 8px; border-radius: 999px; background: #0b0e13; border: 1px solid var(--border); overflow: hidden; }
@@ -89,7 +101,7 @@
   }
   .fn-btn .sub { font: 11px var(--mono); color: var(--muted); }
   .fn-btn.dropped { border-style: dashed; border-color: var(--warn); }
-  .kv { display: grid; grid-template-columns: 126px minmax(0, 1fr); gap: 5px 10px; font-size: 12.5px; }
+  .kv { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 5px 10px; font-size: 12.5px; }
   .kv dt { color: var(--muted); }
   .kv dd { margin: 0; font-family: var(--mono); word-break: break-word; }
   .note {
@@ -106,6 +118,9 @@
     <span>ESP-KVM</span>
     <span class="pill ok" id="wasm-pill">WASM: loading...</span>
   </div>
+  <span class="pill" id="ws-pill">/ws: connecting...</span>
+  <span class="pill" id="ctrl-pill">Control: --</span>
+  <span class="pill" id="usb-pill">USB: --</span>
   <span class="pill" id="vid-pill">Video: --</span>
   <span class="pill" id="sys-pill">Device: --</span>
   <span class="spacer"></span>
@@ -115,16 +130,30 @@
 <main>
   <section class="card">
     <div class="card-hd">
-      <span>Live Viewport (/stream)</span>
+      <span>Live Viewport (/video + Blood WASM /ws HID)</span>
       <div class="row">
+        <button id="btn-takeover" type="button">Take Control</button>
+        <button id="btn-cad" type="button">Ctrl+Alt+Del</button>
+        <button id="btn-release" type="button">Release All</button>
+        <button id="btn-rel-mouse" type="button">Relative Mouse</button>
         <button id="btn-toggle-stream" type="button">Pause</button>
-        <button id="btn-reload-stream" type="button">Reload</button>
+        <button id="btn-keyframe" type="button">Keyframe</button>
         <button id="btn-fullscreen" type="button">Fullscreen</button>
       </div>
     </div>
-    <div class="stage" id="stage">
-      <img id="video-img" alt="ESP-KVM MJPEG stream" src="/stream">
-      <div class="stage-msg" id="stage-msg" hidden></div>
+    <div class="stage" id="stage" tabindex="0" title="Click to focus keyboard &amp; pointer control">
+      <canvas id="video-canvas" width="1280" height="720"></canvas>
+      <div class="stage-msg" id="stage-msg">Connecting to /video...</div>
+    </div>
+    <div class="stage-bar">
+      <span class="pill" id="kbd-pill">Keys: click viewport to focus</span>
+      <span class="pill" id="dec-pill">Decoder: waiting</span>
+      <span class="pill" id="led-num">NUM</span>
+      <span class="pill" id="led-caps">CAPS</span>
+      <span class="pill" id="led-scroll">SCRL</span>
+      <span class="spacer"></span>
+      <button id="btn-pwr-click" type="button">ATX Power</button>
+      <button id="btn-pwr-reset" type="button" class="danger">ATX Reset</button>
     </div>
   </section>
 
@@ -182,24 +211,73 @@
     'Gamepad', 'Mass Storage', 'Serial',
     'Speaker', 'USB Video', 'USB Net'
   ];
+  const WS_D2C_STATUS = 0x81;
+  const WS_D2C_PONG = 0x82;
+  const WS_D2C_CONTROL = 0x83;
+  const WS_D2C_UPDATE = 0x84;
+  const WS_D2C_VIDEO_ACKS = 0x85;
+  const VIDEO_TYPE_JPEG = 1;
+  const VIDEO_TYPE_H264 = 2;
 
   const $ = id => document.getElementById(id);
   const wasmPill = $('wasm-pill');
+  const wsPill = $('ws-pill');
+  const ctrlPill = $('ctrl-pill');
+  const usbPill = $('usb-pill');
   const vidPill = $('vid-pill');
   const sysPill = $('sys-pill');
   const parityPill = $('parity-pill');
+  const kbdPill = $('kbd-pill');
+  const decPill = $('dec-pill');
   const fnGrid = $('fn-grid');
   const trimNote = $('trim-note');
   const sysKv = $('sys-kv');
-  const videoImg = $('video-img');
+  const stage = $('stage');
+  const videoCanvas = $('video-canvas');
+  const videoCtx = videoCanvas.getContext('2d', { alpha: false });
   const stageMsg = $('stage-msg');
 
+  const enc = new TextEncoder();
+
   let wasm = null;
+  let scratchPtr = 0;
+  let bufPtr = 0;    // 16 B: wire frames & 12-byte /video header
+  let kbdPtr = 0;    // 7 B: [modifier, k0..k5]
+  let codePtr = 0;   // 24 B: DOM KeyboardEvent.code
+  let fieldsPtr = 0; // 32 B: up to 8 x i32 decoded fields
+  let nalPtr = 0;    // 256 B: H.264 Annex-B header bytes
+
+  // /ws control state
+  let ws = null;
+  let wsRetryTimer = null;
+  let pingTimer = null;
+  let mouseButtons = 0;
+  let lastAbsX = 16384;
+  let lastAbsY = 16384;
+  let txCount = 0;
+
+  // /video WebSocket + H.264 WebCodecs / JPEG decoder state
+  let videoWs = null;
+  let videoRetryTimer = null;
+  let videoPaused = false;
+  let videoUseAcks = false;
+  let h264Decoder = null;
+  let h264Codec = '';
+  let h264NeedKey = true;
+  let jpegBusy = false;
+  let renderedFrames = 0;
+  let lastFpsStamp = performance.now();
+  let shownFps = 0;
+  let lastFrameSeq = 0;
+
+  // USB budget planner state
   let highSpeed = true;
-  let mask = 3; // Keyboard + Pointer default
+  let mask = 3;
   let liveMask = null;
-  let streamPaused = false;
   let fwSets = null;
+
+  const memU8 = () => new Uint8Array(wasm.memory.buffer);
+  const memI32 = () => new Int32Array(wasm.memory.buffer);
 
   function setPill(el, text, cls) {
     el.textContent = text;
@@ -215,6 +293,419 @@
       stageMsg.textContent = text;
     }
   }
+
+  function wsUrl(path) {
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${proto}//${location.host}${path}`;
+  }
+
+  // --- /video WebSocket (H.264 WebCodecs + JPEG) ---
+
+  function sendVideoAck() {
+    if (!wasm || !videoUseAcks || !videoWs || videoWs.readyState !== WebSocket.OPEN) return;
+    const n = wasm.kvm_ui_video_encode_ack(bufPtr, 16) >>> 0;
+    if (n > 0) videoWs.send(memU8().slice(bufPtr, bufPtr + n));
+  }
+
+  function requestVideoKeyframe() {
+    if (videoWs && videoWs.readyState === WebSocket.OPEN) {
+      videoWs.send(new Uint8Array([1]));
+    }
+  }
+
+  function noteFrameDrawn(kind, w, h) {
+    if (videoCanvas.width !== w || videoCanvas.height !== h) {
+      videoCanvas.width = w;
+      videoCanvas.height = h;
+    }
+    showStageMsg('');
+    renderedFrames++;
+    const now = performance.now();
+    if (now - lastFpsStamp >= 1000) {
+      shownFps = Math.round((renderedFrames * 1000) / (now - lastFpsStamp));
+      renderedFrames = 0;
+      lastFpsStamp = now;
+      setPill(decPill, `${kind} ${w}x${h} | ${shownFps} fps`, 'ok');
+    }
+  }
+
+  function resetH264Decoder() {
+    if (h264Decoder) {
+      try { h264Decoder.close(); } catch (_) {}
+      h264Decoder = null;
+    }
+    h264Codec = '';
+    h264NeedKey = true;
+  }
+
+  function ensureH264Decoder(avc1Val) {
+    if (typeof VideoDecoder === 'undefined') {
+      setPill(decPill, 'WebCodecs unavailable (needs HTTPS)', 'bad');
+      showStageMsg('Device is streaming H.264, which requires WebCodecs (open over HTTPS or switch codec to MJPEG).');
+      return false;
+    }
+    const codec = avc1Val
+      ? 'avc1.' + avc1Val.toString(16).padStart(6, '0')
+      : (h264Codec || 'avc1.42e01f');
+    if (h264Decoder && h264Decoder.state === 'configured' && h264Codec === codec) {
+      return true;
+    }
+    resetH264Decoder();
+    try {
+      h264Decoder = new VideoDecoder({
+        output(frame) {
+          const w = frame.displayWidth || frame.codedWidth;
+          const h = frame.displayHeight || frame.codedHeight;
+          if (videoCanvas.width !== w || videoCanvas.height !== h) {
+            videoCanvas.width = w;
+            videoCanvas.height = h;
+          }
+          videoCtx.drawImage(frame, 0, 0);
+          frame.close();
+          noteFrameDrawn('H.264', w, h);
+        },
+        error(err) {
+          setPill(decPill, 'H.264 error: recovering', 'warn');
+          resetH264Decoder();
+          requestVideoKeyframe();
+        }
+      });
+      h264Decoder.configure({ codec, optimizeForLatency: true });
+      h264Codec = codec;
+      h264NeedKey = true;
+      setPill(decPill, `H.264 (${codec})`, 'ok');
+      return true;
+    } catch (err) {
+      setPill(decPill, 'H.264 config failed', 'bad');
+      showStageMsg('VideoDecoder configure failed: ' + err.message);
+      resetH264Decoder();
+      return false;
+    }
+  }
+
+  function handleVideoMessage(data) {
+    if (!wasm || !(data instanceof ArrayBuffer)) return;
+    const raw = new Uint8Array(data);
+    if (raw.length === 1 && raw[0] === WS_D2C_VIDEO_ACKS) {
+      videoUseAcks = true;
+      return;
+    }
+    if (raw.length < 12) return;
+    if (videoPaused) {
+      sendVideoAck();
+      return;
+    }
+
+    memU8().set(raw.subarray(0, 12), bufPtr);
+    if (wasm.kvm_ui_video_decode_hdr(bufPtr, 12, fieldsPtr, 5) === 0) return;
+
+    const f = memI32();
+    const base = fieldsPtr >> 2;
+    const ptype = f[base];
+    const width = f[base + 1];
+    const height = f[base + 2];
+    const seq = f[base + 3] >>> 0;
+    const payload = raw.subarray(12);
+    if (!payload.length) {
+      sendVideoAck();
+      return;
+    }
+
+    const missed = lastFrameSeq !== 0 && ((seq - lastFrameSeq) >>> 0) > 1;
+    lastFrameSeq = seq;
+
+    if (ptype === VIDEO_TYPE_JPEG) {
+      if (jpegBusy) {
+        sendVideoAck();
+        return;
+      }
+      jpegBusy = true;
+      const blob = new Blob([payload], { type: 'image/jpeg' });
+      createImageBitmap(blob).then(bmp => {
+        if (videoCanvas.width !== bmp.width || videoCanvas.height !== bmp.height) {
+          videoCanvas.width = bmp.width;
+          videoCanvas.height = bmp.height;
+        }
+        videoCtx.drawImage(bmp, 0, 0);
+        bmp.close();
+        noteFrameDrawn('JPEG', width || videoCanvas.width, height || videoCanvas.height);
+      }).catch(() => {}).finally(() => {
+        jpegBusy = false;
+        sendVideoAck();
+      });
+      return;
+    }
+
+    if (ptype === VIDEO_TYPE_H264) {
+      const headLen = Math.min(256, payload.length);
+      memU8().set(payload.subarray(0, headLen), nalPtr);
+      const isKey = wasm.kvm_ui_h264_is_keyframe(nalPtr, headLen) !== 0;
+      const avc1 = wasm.kvm_ui_h264_sps_avc1(nalPtr, headLen) >>> 0;
+
+      if (missed && !isKey) {
+        requestVideoKeyframe();
+      }
+      if (!ensureH264Decoder(avc1)) {
+        sendVideoAck();
+        return;
+      }
+      if (h264NeedKey && !isKey) {
+        requestVideoKeyframe();
+        sendVideoAck();
+        return;
+      }
+      if (h264Decoder.decodeQueueSize > 4 && !isKey) {
+        h264NeedKey = true;
+        requestVideoKeyframe();
+        sendVideoAck();
+        return;
+      }
+      try {
+        h264Decoder.decode(new EncodedVideoChunk({
+          type: isKey ? 'key' : 'delta',
+          timestamp: Math.round(performance.now() * 1000),
+          data: payload
+        }));
+        if (isKey) h264NeedKey = false;
+      } catch (err) {
+        resetH264Decoder();
+        requestVideoKeyframe();
+      }
+      sendVideoAck();
+    }
+  }
+
+  function connectVideoWs() {
+    if (!wasm || videoPaused) return;
+    clearTimeout(videoRetryTimer);
+    if (videoWs && (videoWs.readyState === WebSocket.OPEN || videoWs.readyState === WebSocket.CONNECTING)) return;
+    videoUseAcks = false;
+    lastFrameSeq = 0;
+    h264NeedKey = true;
+    setPill(decPill, '/video: connecting...', 'warn');
+    videoWs = new WebSocket(wsUrl('/video'));
+    videoWs.binaryType = 'arraybuffer';
+    videoWs.addEventListener('open', () => {
+      videoWs.send(new Uint8Array([1]));
+      setPill(decPill, '/video: waiting keyframe', 'warn');
+    });
+    videoWs.addEventListener('message', ev => handleVideoMessage(ev.data));
+    videoWs.addEventListener('close', () => {
+      resetH264Decoder();
+      if (!videoPaused) {
+        setPill(decPill, '/video: reconnecting...', 'warn');
+        showStageMsg('Video stream reconnecting (if auth is enabled, sign in at / first).');
+        videoRetryTimer = setTimeout(connectVideoWs, 1500);
+      }
+    });
+    videoWs.addEventListener('error', () => {
+      setPill(decPill, '/video: error', 'bad');
+    });
+  }
+
+  // --- /ws control & HID ---
+
+  function wsSendEncoded(nBytes) {
+    if (!ws || ws.readyState !== WebSocket.OPEN || !nBytes) return false;
+    ws.send(memU8().slice(bufPtr, bufPtr + nBytes));
+    txCount++;
+    return true;
+  }
+
+  function sendPing() {
+    if (!wasm) return;
+    wsSendEncoded(wasm.kvm_ui_ws_encode_ping(bufPtr, 16) >>> 0);
+  }
+
+  function sendTakeover() {
+    if (!wasm) return;
+    wsSendEncoded(wasm.kvm_ui_ws_encode_takeover(bufPtr, 16) >>> 0);
+  }
+
+  function sendReleaseAll() {
+    if (!wasm) return;
+    wasm.kvm_ui_kbd_clear(kbdPtr, 7);
+    mouseButtons = 0;
+    wsSendEncoded(wasm.kvm_ui_ws_encode_release_all(bufPtr, 16) >>> 0);
+    updateKbdPill();
+  }
+
+  function sendCurrentKeyboard() {
+    if (!wasm) return;
+    const mod = memU8()[kbdPtr];
+    const n = wasm.kvm_ui_ws_encode_keyboard(mod, kbdPtr + 1, 6, bufPtr, 16) >>> 0;
+    wsSendEncoded(n);
+    updateKbdPill();
+  }
+
+  function updateKbdPill() {
+    if (!wasm) return;
+    const focused = document.activeElement === stage;
+    const mod = memU8()[kbdPtr];
+    let held = 0;
+    for (let i = 1; i <= 6; i++) if (memU8()[kbdPtr + i] !== 0) held++;
+    if (!focused) {
+      setPill(kbdPill, 'Keys: click viewport to capture', '');
+    } else {
+      setPill(kbdPill, `Keys: active (mod 0x${mod.toString(16)}, ${held} held, ${txCount} tx)`, 'ok');
+    }
+  }
+
+  function updateLeds(leds) {
+    setPill($('led-num'), 'NUM', (leds & 1) ? 'ok' : '');
+    setPill($('led-caps'), 'CAPS', (leds & 2) ? 'ok' : '');
+    setPill($('led-scroll'), 'SCRL', (leds & 4) ? 'ok' : '');
+  }
+
+  function handleWsMessage(data) {
+    if (!wasm || !(data instanceof ArrayBuffer)) return;
+    const bytes = new Uint8Array(data);
+    if (!bytes.length || bytes.length > 16) return;
+    memU8().set(bytes, bufPtr);
+    const op = wasm.kvm_ui_ws_decode_d2c(bufPtr, bytes.length, fieldsPtr, 4) & 0xff;
+    const f = memI32();
+    const base = fieldsPtr >> 2;
+    if (op === WS_D2C_STATUS) {
+      const flags = f[base];
+      const leds = f[base + 1];
+      const ready = (flags & 1) !== 0;
+      const alive = (flags & 2) !== 0;
+      setPill(usbPill, ready ? 'USB: ready' : alive ? 'USB: bus alive' : 'USB: detached',
+        ready ? 'ok' : alive ? 'warn' : 'bad');
+      updateLeds(leds);
+    } else if (op === WS_D2C_CONTROL) {
+      const st = f[base];
+      if (st === 1) setPill(ctrlPill, 'Control: YOU', 'ok');
+      else if (st === 2) setPill(ctrlPill, 'Control: free', 'ok');
+      else if (st === 0) setPill(ctrlPill, 'Control: other client', 'warn');
+      else if (st === 3) setPill(ctrlPill, 'Control: view-only', 'warn');
+    } else if (op === WS_D2C_UPDATE) {
+      setPill(wsPill, `OTA phase ${f[base]} (${f[base + 1]}%)`, 'warn');
+    } else if (op === WS_D2C_PONG) {
+      setPill(wsPill, '/ws: connected', 'ok');
+    }
+  }
+
+  function connectWs() {
+    if (!wasm) return;
+    clearTimeout(wsRetryTimer);
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+    setPill(wsPill, '/ws: connecting...', 'warn');
+    ws = new WebSocket(wsUrl('/ws'));
+    ws.binaryType = 'arraybuffer';
+    ws.addEventListener('open', () => {
+      setPill(wsPill, '/ws: connected', 'ok');
+      sendPing();
+      clearInterval(pingTimer);
+      pingTimer = setInterval(sendPing, 10000);
+    });
+    ws.addEventListener('message', ev => handleWsMessage(ev.data));
+    ws.addEventListener('close', () => {
+      clearInterval(pingTimer);
+      setPill(wsPill, '/ws: reconnecting...', 'warn');
+      setPill(ctrlPill, 'Control: --', '');
+      wsRetryTimer = setTimeout(connectWs, 2000);
+    });
+    ws.addEventListener('error', () => {
+      setPill(wsPill, '/ws: error', 'bad');
+    });
+  }
+
+  function domButtonsToHid(maskBits) {
+    return maskBits & 0x1f;
+  }
+
+  function pointerAbsCoords(ev) {
+    const rect = videoCanvas.getBoundingClientRect();
+    if (rect.width <= 1 || rect.height <= 1) return [lastAbsX, lastAbsY];
+    const rx = Math.round(ev.clientX - rect.left);
+    const ry = Math.round(ev.clientY - rect.top);
+    const w = Math.round(rect.width);
+    const h = Math.round(rect.height);
+    lastAbsX = wasm.kvm_ui_abs_coord(rx, w) & 0xffff;
+    lastAbsY = wasm.kvm_ui_abs_coord(ry, h) & 0xffff;
+    return [lastAbsX, lastAbsY];
+  }
+
+  function sendMouseEvent(ev, wheel, pan) {
+    if (!wasm || !ws || ws.readyState !== WebSocket.OPEN) return;
+    mouseButtons = domButtonsToHid(ev.buttons);
+    const w = Math.max(-127, Math.min(127, wheel | 0));
+    const p = Math.max(-127, Math.min(127, pan | 0));
+    if (document.pointerLockElement === stage) {
+      const dx = Math.max(-32767, Math.min(32767, Math.round(ev.movementX || 0)));
+      const dy = Math.max(-32767, Math.min(32767, Math.round(ev.movementY || 0)));
+      const n = wasm.kvm_ui_ws_encode_mouse_rel(mouseButtons, dx, dy, w, p, bufPtr, 16) >>> 0;
+      wsSendEncoded(n);
+    } else {
+      const [x, y] = pointerAbsCoords(ev);
+      const n = wasm.kvm_ui_ws_encode_mouse_abs(mouseButtons, x, y, w, p, bufPtr, 16) >>> 0;
+      wsSendEncoded(n);
+    }
+    updateKbdPill();
+  }
+
+  function handleKey(ev, pressed) {
+    if (!wasm || document.activeElement !== stage) return;
+    const bytes = enc.encode(ev.code || '');
+    if (!bytes.length || bytes.length > 24) return;
+    memU8().set(bytes, codePtr);
+    const usage = wasm.kvm_ui_hid_usage_from_code(codePtr, bytes.length) & 0xff;
+    if (!usage) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    const changed = wasm.kvm_ui_kbd_apply(usage, pressed ? 1 : 0, kbdPtr, 7) !== 0;
+    if (changed) sendCurrentKeyboard();
+  }
+
+  function sendCtrlAltDel() {
+    if (!wasm) return;
+    wasm.kvm_ui_kbd_clear(kbdPtr, 7);
+    wasm.kvm_ui_kbd_apply(0xe0, 1, kbdPtr, 7);
+    wasm.kvm_ui_kbd_apply(0xe2, 1, kbdPtr, 7);
+    wasm.kvm_ui_kbd_apply(0x4c, 1, kbdPtr, 7);
+    sendCurrentKeyboard();
+    setTimeout(sendReleaseAll, 120);
+  }
+
+  stage.addEventListener('pointerdown', ev => {
+    stage.focus();
+    ev.preventDefault();
+    sendMouseEvent(ev, 0, 0);
+  });
+  stage.addEventListener('pointerup', ev => {
+    ev.preventDefault();
+    sendMouseEvent(ev, 0, 0);
+  });
+  stage.addEventListener('pointermove', ev => {
+    if (document.pointerLockElement === stage || document.activeElement === stage || ev.buttons) {
+      sendMouseEvent(ev, 0, 0);
+    }
+  });
+  stage.addEventListener('wheel', ev => {
+    ev.preventDefault();
+    const wy = ev.deltaY === 0 ? 0 : (ev.deltaY < 0 ? 1 : -1);
+    const wx = ev.deltaX === 0 ? 0 : (ev.deltaX > 0 ? 1 : -1);
+    sendMouseEvent(ev, wy, wx);
+  }, { passive: false });
+  stage.addEventListener('contextmenu', ev => ev.preventDefault());
+  stage.addEventListener('focus', updateKbdPill);
+  stage.addEventListener('blur', () => { sendReleaseAll(); updateKbdPill(); });
+
+  window.addEventListener('keydown', ev => handleKey(ev, true));
+  window.addEventListener('keyup', ev => handleKey(ev, false));
+  window.addEventListener('blur', sendReleaseAll);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && !videoPaused) {
+      h264NeedKey = true;
+      requestVideoKeyframe();
+    }
+  });
+  document.addEventListener('pointerlockchange', () => {
+    $('btn-rel-mouse').classList.toggle('active', document.pointerLockElement === stage);
+  });
+
+  // --- USB DWC2 budget planner ---
 
   function formatNames(bitmask) {
     const out = [];
@@ -313,17 +804,30 @@
       const { instance } = await WebAssembly.instantiate(bytes, {});
       wasm = instance.exports;
       if (typeof wasm.__wasm_call_ctors === 'function') wasm.__wasm_call_ctors();
+      scratchPtr = wasm.blood_alloc(384, 8) >>> 0;
+      bufPtr = scratchPtr;
+      kbdPtr = scratchPtr + 16;
+      codePtr = scratchPtr + 24;
+      fieldsPtr = scratchPtr + 48;
+      nalPtr = scratchPtr + 80;
+      wasm.kvm_ui_kbd_clear(kbdPtr, 7);
+
       const abi = wasm.kvm_ui_abi_version() >>> 0;
       const kb = (bytes.byteLength / 1024).toFixed(1);
       setPill(wasmPill, `Blood WASM v${abi} (${kb} KiB)`, 'ok');
       renderPlanner();
       verifyFirmwareParity();
+      updateKbdPill();
+      connectWs();
+      connectVideoWs();
     } catch (err) {
       setPill(wasmPill, 'WASM failed', 'bad');
       trimNote.className = 'note bad';
       trimNote.textContent = 'Failed to load /next/app.wasm: ' + err.message;
     }
   }
+
+  // --- Device telemetry & ATX actions ---
 
   function renderKv(rows) {
     sysKv.textContent = '';
@@ -341,6 +845,15 @@
     if (r.status === 401) return { _auth: true };
     if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
     return r.json();
+  }
+
+  async function postAction(url) {
+    try {
+      const r = await fetch(url, { method: 'POST', credentials: 'same-origin' });
+      if (!r.ok) alert(`Action failed (${url}): HTTP ${r.status}`);
+    } catch (err) {
+      alert(`Action failed (${url}): ${err.message}`);
+    }
   }
 
   async function refreshUsb() {
@@ -404,6 +917,18 @@
     }
   }
 
+  $('btn-takeover').addEventListener('click', sendTakeover);
+  $('btn-cad').addEventListener('click', sendCtrlAltDel);
+  $('btn-release').addEventListener('click', sendReleaseAll);
+  $('btn-rel-mouse').addEventListener('click', () => {
+    if (document.pointerLockElement === stage) document.exitPointerLock?.();
+    else stage.requestPointerLock?.();
+  });
+  $('btn-pwr-click').addEventListener('click', () => postAction('/api/v1/power/click'));
+  $('btn-pwr-reset').addEventListener('click', () => {
+    if (confirm('Pulse ATX Reset on target machine?')) postAction('/api/v1/power/reset');
+  });
+
   $('btn-hs').addEventListener('click', () => { highSpeed = true; renderPlanner(); });
   $('btn-fs').addEventListener('click', () => { highSpeed = false; renderPlanner(); });
   $('btn-preset-live').addEventListener('click', () => { if (liveMask !== null) { mask = liveMask; renderPlanner(); } });
@@ -412,31 +937,29 @@
   $('btn-refresh').addEventListener('click', () => { refreshTelemetry(); refreshUsb(); });
 
   $('btn-toggle-stream').addEventListener('click', () => {
-    streamPaused = !streamPaused;
-    $('btn-toggle-stream').textContent = streamPaused ? 'Resume' : 'Pause';
-    if (streamPaused) {
-      videoImg.removeAttribute('src');
+    videoPaused = !videoPaused;
+    $('btn-toggle-stream').textContent = videoPaused ? 'Resume' : 'Pause';
+    if (videoPaused) {
       showStageMsg('Stream paused');
+      setPill(decPill, 'Paused', '');
     } else {
       showStageMsg('');
-      videoImg.src = '/stream?t=' + Date.now();
+      h264NeedKey = true;
+      if (!videoWs || videoWs.readyState !== WebSocket.OPEN) connectVideoWs();
+      else requestVideoKeyframe();
     }
   });
-  $('btn-reload-stream').addEventListener('click', () => {
-    streamPaused = false;
+  $('btn-keyframe').addEventListener('click', () => {
+    videoPaused = false;
     $('btn-toggle-stream').textContent = 'Pause';
-    showStageMsg('');
-    videoImg.src = '/stream?t=' + Date.now();
+    h264NeedKey = true;
+    if (!videoWs || videoWs.readyState !== WebSocket.OPEN) connectVideoWs();
+    else requestVideoKeyframe();
   });
   $('btn-fullscreen').addEventListener('click', () => {
-    const el = $('stage');
     if (document.fullscreenElement) document.exitFullscreen();
-    else el.requestFullscreen?.();
+    else stage.requestFullscreen?.();
   });
-  videoImg.addEventListener('error', () => {
-    if (!streamPaused) showStageMsg('Stream disconnected or auth required (click Reload or sign in at /).');
-  });
-  videoImg.addEventListener('load', () => showStageMsg(''));
 
   loadWasm();
   refreshUsb();

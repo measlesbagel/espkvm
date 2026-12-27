@@ -5,11 +5,13 @@
 /// Every computation delegates directly to `kvm_shared` and `kvm_core` - zero JS duplication.
 namespace kvm_console;
 
-pub const ABI_VERSION: u32 = 1u32
+pub const ABI_VERSION: u32 = 2u32
 
 @export("kvm_ui_abi_version")
 @budget(max_heap_allocs: 0)
 pub fn kvm_ui_abi_version() -> u32 { ABI_VERSION }
+
+// --- USB DWC2 budget & planner ---------------------------------------------
 
 @export("kvm_ui_usb_fn_count")
 @budget(max_heap_allocs: 0)
@@ -90,6 +92,153 @@ pub fn kvm_ui_usb_fns_from_settings(
 @budget(max_heap_allocs: 0)
 pub fn kvm_ui_pct_of(used: i32, max_val: i32) -> i32 {
     pct_of(used, max_val)
+}
+
+// --- /ws HID & control binary protocol -------------------------------------
+
+@export("kvm_ui_abs_coord")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_abs_coord(pos: i32, size: i32) -> u16 {
+    kvm_core.abs_coord_from_px(pos, size)
+}
+
+@export("kvm_ui_hid_usage_from_code")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_hid_usage_from_code(code: [u8]) -> u8 {
+    kvm_core.hid_usage_from_dom_code(code)
+}
+
+@export("kvm_ui_kbd_apply")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_kbd_apply(usage: u8, pressed: bool, mut state: [u8]) -> bool {
+    kvm_core.kbd_state_apply(usage, pressed, mut state)
+}
+
+@export("kvm_ui_kbd_clear")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_kbd_clear(mut state: [u8]) {
+    kvm_core.kbd_state_clear(mut state)
+}
+
+@export("kvm_ui_ws_encode_mouse_abs")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_ws_encode_mouse_abs(
+    buttons: u8,
+    x: u16,
+    y: u16,
+    wheel: i8,
+    pan: i8,
+    mut out: [u8],
+) -> u32 {
+    kvm_core.encode_c2d_mouse_abs(buttons, x, y, wheel, pan, mut out)
+}
+
+@export("kvm_ui_ws_encode_mouse_rel")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_ws_encode_mouse_rel(
+    buttons: u8,
+    dx: i16,
+    dy: i16,
+    wheel: i8,
+    pan: i8,
+    mut out: [u8],
+) -> u32 {
+    kvm_core.encode_c2d_mouse_rel(buttons, dx, dy, wheel, pan, mut out)
+}
+
+@export("kvm_ui_ws_encode_keyboard")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_ws_encode_keyboard(modifier: u8, keys: [u8], mut out: [u8]) -> u32 {
+    kvm_core.encode_c2d_keyboard(modifier, keys, mut out)
+}
+
+@export("kvm_ui_ws_encode_consumer")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_ws_encode_consumer(usage: u16, mut out: [u8]) -> u32 {
+    kvm_core.encode_c2d_consumer(usage, mut out)
+}
+
+@export("kvm_ui_ws_encode_release_all")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_ws_encode_release_all(mut out: [u8]) -> u32 {
+    kvm_core.encode_c2d_simple(kvm_shared.WS_C2D_RELEASE_ALL, mut out)
+}
+
+@export("kvm_ui_ws_encode_ping")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_ws_encode_ping(mut out: [u8]) -> u32 {
+    kvm_core.encode_c2d_simple(kvm_shared.WS_C2D_PING, mut out)
+}
+
+@export("kvm_ui_ws_encode_takeover")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_ws_encode_takeover(mut out: [u8]) -> u32 {
+    kvm_core.encode_c2d_simple(kvm_shared.WS_C2D_TAKEOVER, mut out)
+}
+
+@export("kvm_ui_ws_decode_d2c")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_ws_decode_d2c(buf: [u8], mut out_fields: [i32]) -> u8 {
+    match kvm_core.decode_d2c(buf) {
+        Option.Some(kvm_shared.WsD2cMsg.Status { flags, leds }) => {
+            if out_fields.len >= 2u64 {
+                out_fields[0] = flags.to_i32()
+                out_fields[1] = leds.to_i32()
+            }
+            kvm_shared.WS_D2C_STATUS
+        }
+        Option.Some(kvm_shared.WsD2cMsg.Pong) => kvm_shared.WS_D2C_PONG,
+        Option.Some(kvm_shared.WsD2cMsg.Control { state }) => {
+            if out_fields.len >= 1u64 { out_fields[0] = state.to_i32() }
+            kvm_shared.WS_D2C_CONTROL
+        }
+        Option.Some(kvm_shared.WsD2cMsg.Update { phase, percent }) => {
+            if out_fields.len >= 2u64 {
+                out_fields[0] = phase.to_i32()
+                out_fields[1] = percent.to_i32()
+            }
+            kvm_shared.WS_D2C_UPDATE
+        }
+        Option.None => 0u8
+    }
+}
+
+// --- /video binary frame header & H.264 Annex-B helpers --------------------
+
+@export("kvm_ui_video_decode_hdr")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_video_decode_hdr(buf: [u8], mut out_fields: [i32]) -> bool {
+    match kvm_core.decode_video_hdr(buf) {
+        Option.Some(h) => {
+            if out_fields.len >= 5u64 {
+                out_fields[0] = h.payload_type.to_i32()
+                out_fields[1] = h.width.to_i32()
+                out_fields[2] = h.height.to_i32()
+                out_fields[3] = h.seq.to_i32()
+                out_fields[4] = h.pts_ms.to_i32()
+            }
+            true
+        }
+        Option.None => false
+    }
+}
+
+@export("kvm_ui_video_encode_ack")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_video_encode_ack(mut out: [u8]) -> u32 {
+    kvm_core.encode_c2d_simple(kvm_shared.WS_C2D_VIDEO_ACK, mut out)
+}
+
+@export("kvm_ui_h264_is_keyframe")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_h264_is_keyframe(head: [u8]) -> bool {
+    kvm_core.h264_is_keyframe(head)
+}
+
+@export("kvm_ui_h264_sps_avc1")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_h264_sps_avc1(head: [u8]) -> u32 {
+    kvm_core.h264_sps_avc1(head)
 }
 
 pub fn main() -> () {}

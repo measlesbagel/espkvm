@@ -1,0 +1,185 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood HID input helpers:
+/// - 6-key rollover (6KRO) keyboard report state machine
+/// - Normalized absolute pointer coordinates (`0..=32767`)
+/// - W3C `KeyboardEvent.code` -> USB HID Usage Page 0x07 lookup
+namespace kvm_core;
+
+@budget(max_heap_allocs: 0)
+priv fn bytes_eq(a: [u8], b: str) -> bool {
+    if a.len != b.len { return false }
+    for i in 0u64..a.len {
+        if a[i] != b.byte(i) { return false }
+    }
+    true
+}
+
+/// Map a pixel coordinate `pos` within `[0, size]` onto the USB HID range `0..=32767`.
+@budget(max_heap_allocs: 0)
+pub fn abs_coord_from_px(pos: i32, size: i32) -> u16 {
+    if size <= 1i32 || pos <= 0i32 { return 0u16 }
+    let max_i: i64 = kvm_shared.KVM_ABS_MAX.to_i64()
+    let clamped: i64 = if pos >= size { size.to_i64() } else { pos.to_i64() }
+    let denom: i64 = size.to_i64()
+    let scaled: i64 = (clamped * max_i + denom / 2i64) / denom
+    if scaled < 0i64 { return 0u16 }
+    if scaled > max_i { return kvm_shared.KVM_ABS_MAX }
+    scaled.to_u16()
+}
+
+/// Apply a key press/release to a 7-byte boot-keyboard state `[modifier, k0..k5]`.
+/// Returns `true` if the state changed.
+@budget(max_heap_allocs: 0)
+pub fn kbd_state_apply(usage: u8, pressed: bool, mut state: [u8]) -> bool {
+    if state.len < 7u64 || usage == 0u8 { return false }
+    // Modifier usages 0xE0..0xE7 map directly onto modifier bits 0..7.
+    if usage >= kvm_shared.HID_MOD_MIN && usage <= kvm_shared.HID_MOD_MAX {
+        let bit: u8 = 1u8 << (usage - kvm_shared.HID_MOD_MIN)
+        let prev = state[0]
+        let next = if pressed { prev | bit } else { prev & ~bit }
+        state[0] = next
+        return next != prev
+    }
+    if pressed {
+        // Already held?
+        for i in 1u64..7u64 {
+            if state[i] == usage { return false }
+        }
+        // First empty slot.
+        for i in 1u64..7u64 {
+            if state[i] == 0u8 {
+                state[i] = usage
+                return true
+            }
+        }
+        return false
+    } else {
+        let changed = false
+        for i in 1u64..7u64 {
+            if state[i] == usage {
+                state[i] = 0u8
+                changed = true
+            }
+        }
+        // Compact slots left so active usages stay packed at indices 1..k.
+        if changed {
+            let wr: u64 = 1u64
+            for i in 1u64..7u64 {
+                if state[i] != 0u8 {
+                    let v = state[i]
+                    state[i] = 0u8
+                    state[wr] = v
+                    wr += 1u64
+                }
+            }
+        }
+        return changed
+    }
+}
+
+/// Clear all held modifiers and keys in a 7-byte keyboard state buffer.
+@budget(max_heap_allocs: 0)
+pub fn kbd_state_clear(mut state: [u8]) {
+    let lim = if state.len < 7u64 { state.len } else { 7u64 }
+    for i in 0u64..lim {
+        state[i] = 0u8
+    }
+}
+
+/// Translate a W3C `KeyboardEvent.code` ASCII byte slice into a USB HID Usage Page 0x07 code.
+/// Returns `0` for unrecognized codes.
+@budget(max_heap_allocs: 0)
+pub fn hid_usage_from_dom_code(code: [u8]) -> u8 {
+    // Fast paths for KeyA..KeyZ (0x04..0x1D)
+    if code.len == 4u64 && code[0] == 75u8 && code[1] == 101u8 && code[2] == 121u8 {
+        let ch = code[3]
+        if ch >= 65u8 && ch <= 90u8 {
+            return 0x04u8 + (ch - 65u8)
+        }
+    }
+    // Fast path for Digit0..Digit9 (Digit1..9 = 0x1E..0x26, Digit0 = 0x27)
+    if code.len == 6u64
+        && code[0] == 68u8 && code[1] == 105u8 && code[2] == 103u8
+        && code[3] == 105u8 && code[4] == 116u8
+    {
+        let d = code[5]
+        if d >= 49u8 && d <= 57u8 { return 0x1eu8 + (d - 49u8) }
+        if d == 48u8 { return 0x27u8 }
+    }
+    // Fast path for F1..F12 (0x3A..0x45)
+    if code.len == 2u64 && code[0] == 70u8 && code[1] >= 49u8 && code[1] <= 57u8 {
+        return 0x3au8 + (code[1] - 49u8)
+    }
+    if code.len == 3u64 && code[0] == 70u8 && code[1] == 49u8 && code[2] >= 48u8 && code[2] <= 50u8 {
+        return 0x43u8 + (code[2] - 48u8)
+    }
+
+    // Core control / whitespace / punctuation
+    if bytes_eq(code, "Enter") { return 0x28u8 }
+    if bytes_eq(code, "Escape") { return 0x29u8 }
+    if bytes_eq(code, "Backspace") { return 0x2au8 }
+    if bytes_eq(code, "Tab") { return 0x2bu8 }
+    if bytes_eq(code, "Space") { return 0x2cu8 }
+    if bytes_eq(code, "Minus") { return 0x2du8 }
+    if bytes_eq(code, "Equal") { return 0x2eu8 }
+    if bytes_eq(code, "BracketLeft") { return 0x2fu8 }
+    if bytes_eq(code, "BracketRight") { return 0x30u8 }
+    if bytes_eq(code, "Backslash") { return 0x31u8 }
+    if bytes_eq(code, "Semicolon") { return 0x33u8 }
+    if bytes_eq(code, "Quote") { return 0x34u8 }
+    if bytes_eq(code, "Backquote") { return 0x35u8 }
+    if bytes_eq(code, "Comma") { return 0x36u8 }
+    if bytes_eq(code, "Period") { return 0x37u8 }
+    if bytes_eq(code, "Slash") { return 0x38u8 }
+    if bytes_eq(code, "CapsLock") { return 0x39u8 }
+
+    // System & navigation
+    if bytes_eq(code, "PrintScreen") { return 0x46u8 }
+    if bytes_eq(code, "ScrollLock") { return 0x47u8 }
+    if bytes_eq(code, "Pause") { return 0x48u8 }
+    if bytes_eq(code, "Insert") { return 0x49u8 }
+    if bytes_eq(code, "Home") { return 0x4au8 }
+    if bytes_eq(code, "PageUp") { return 0x4bu8 }
+    if bytes_eq(code, "Delete") { return 0x4cu8 }
+    if bytes_eq(code, "End") { return 0x4du8 }
+    if bytes_eq(code, "PageDown") { return 0x4eu8 }
+    if bytes_eq(code, "ArrowRight") { return 0x4fu8 }
+    if bytes_eq(code, "ArrowLeft") { return 0x50u8 }
+    if bytes_eq(code, "ArrowDown") { return 0x51u8 }
+    if bytes_eq(code, "ArrowUp") { return 0x52u8 }
+    if bytes_eq(code, "NumLock") { return 0x53u8 }
+
+    // Numpad
+    if bytes_eq(code, "NumpadDivide") { return 0x54u8 }
+    if bytes_eq(code, "NumpadMultiply") { return 0x55u8 }
+    if bytes_eq(code, "NumpadSubtract") { return 0x56u8 }
+    if bytes_eq(code, "NumpadAdd") { return 0x57u8 }
+    if bytes_eq(code, "NumpadEnter") { return 0x58u8 }
+    if bytes_eq(code, "Numpad1") { return 0x59u8 }
+    if bytes_eq(code, "Numpad2") { return 0x5au8 }
+    if bytes_eq(code, "Numpad3") { return 0x5bu8 }
+    if bytes_eq(code, "Numpad4") { return 0x5cu8 }
+    if bytes_eq(code, "Numpad5") { return 0x5du8 }
+    if bytes_eq(code, "Numpad6") { return 0x5eu8 }
+    if bytes_eq(code, "Numpad7") { return 0x5fu8 }
+    if bytes_eq(code, "Numpad8") { return 0x60u8 }
+    if bytes_eq(code, "Numpad9") { return 0x61u8 }
+    if bytes_eq(code, "Numpad0") { return 0x62u8 }
+    if bytes_eq(code, "NumpadDecimal") { return 0x63u8 }
+    if bytes_eq(code, "IntlBackslash") { return 0x64u8 }
+    if bytes_eq(code, "ContextMenu") { return 0x65u8 }
+
+    // Modifiers (0xE0..0xE7)
+    if bytes_eq(code, "ControlLeft") { return 0xe0u8 }
+    if bytes_eq(code, "ShiftLeft") { return 0xe1u8 }
+    if bytes_eq(code, "AltLeft") { return 0xe2u8 }
+    if bytes_eq(code, "MetaLeft") { return 0xe3u8 }
+    if bytes_eq(code, "ControlRight") { return 0xe4u8 }
+    if bytes_eq(code, "ShiftRight") { return 0xe5u8 }
+    if bytes_eq(code, "AltRight") { return 0xe6u8 }
+    if bytes_eq(code, "MetaRight") { return 0xe7u8 }
+
+    0u8
+}

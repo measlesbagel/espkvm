@@ -152,4 +152,105 @@ pub fn rtc_temp_q(chip: u8, mut out_q: [i32]) -> bool {
     }
 }
 
+// --- WebSocket (/ws) and video (/video) binary wire protocol ---------------
+
+@export("kvm_blood_ws_c2d_is_input")
+@budget(max_heap_allocs: 0)
+pub fn ws_c2d_is_input(op: u8) -> bool {
+    kvm_core.ws_c2d_is_input(op)
+}
+
+@export("kvm_blood_ws_decode_c2d")
+@budget(max_heap_allocs: 0)
+pub fn ws_decode_c2d(buf: [u8], mut out_fields: [i32], mut out_keys: [u8]) -> u8 {
+    match kvm_core.decode_c2d(buf) {
+        Option.Some(kvm_shared.WsC2dMsg.MouseAbs { buttons, x, y, wheel, pan }) => {
+            if out_fields.len >= 5u64 {
+                out_fields[0] = buttons.to_i32()
+                out_fields[1] = x.to_i32()
+                out_fields[2] = y.to_i32()
+                out_fields[3] = wheel.to_i32()
+                out_fields[4] = pan.to_i32()
+            }
+            kvm_shared.WS_C2D_MOUSE_ABS
+        }
+        Option.Some(kvm_shared.WsC2dMsg.MouseRel { buttons, dx, dy, wheel, pan }) => {
+            if out_fields.len >= 5u64 {
+                out_fields[0] = buttons.to_i32()
+                out_fields[1] = dx.to_i32()
+                out_fields[2] = dy.to_i32()
+                out_fields[3] = wheel.to_i32()
+                out_fields[4] = pan.to_i32()
+            }
+            kvm_shared.WS_C2D_MOUSE_REL
+        }
+        Option.Some(kvm_shared.WsC2dMsg.Keyboard { modifier, keys }) => {
+            if out_fields.len >= 1u64 { out_fields[0] = modifier.to_i32() }
+            if out_keys.len >= 6u64 {
+                for i in 0u64..6u64 { out_keys[i] = keys[i] }
+            }
+            kvm_shared.WS_C2D_KEYBOARD
+        }
+        Option.Some(kvm_shared.WsC2dMsg.Consumer { usage }) => {
+            if out_fields.len >= 1u64 { out_fields[0] = usage.to_i32() }
+            kvm_shared.WS_C2D_CONSUMER
+        }
+        Option.Some(kvm_shared.WsC2dMsg.ReleaseAll) => kvm_shared.WS_C2D_RELEASE_ALL,
+        Option.Some(kvm_shared.WsC2dMsg.Ping) => kvm_shared.WS_C2D_PING,
+        Option.Some(kvm_shared.WsC2dMsg.Takeover) => kvm_shared.WS_C2D_TAKEOVER,
+        Option.Some(kvm_shared.WsC2dMsg.Pad { buttons, hat, lx, ly, rx, ry }) => {
+            if out_fields.len >= 6u64 {
+                out_fields[0] = buttons.to_i32()
+                out_fields[1] = hat.to_i32()
+                out_fields[2] = lx.to_i32()
+                out_fields[3] = ly.to_i32()
+                out_fields[4] = rx.to_i32()
+                out_fields[5] = ry.to_i32()
+            }
+            kvm_shared.WS_C2D_PAD
+        }
+        Option.None => 0u8
+    }
+}
+
+@export("kvm_blood_ws_encode_d2c_status")
+@budget(max_heap_allocs: 0)
+pub fn ws_encode_d2c_status(flags: u8, leds: u8, mut out: [u8]) -> u32 {
+    kvm_core.encode_d2c_status(flags, leds, mut out)
+}
+
+@export("kvm_blood_ws_encode_d2c_pong")
+@budget(max_heap_allocs: 0)
+pub fn ws_encode_d2c_pong(mut out: [u8]) -> u32 {
+    kvm_core.encode_d2c_pong(mut out)
+}
+
+@export("kvm_blood_ws_encode_d2c_control")
+@budget(max_heap_allocs: 0)
+pub fn ws_encode_d2c_control(state: u8, mut out: [u8]) -> u32 {
+    kvm_core.encode_d2c_control(state, mut out)
+}
+
+@export("kvm_blood_ws_encode_d2c_update")
+@budget(max_heap_allocs: 0)
+pub fn ws_encode_d2c_update(phase: u8, percent: u8, mut out: [u8]) -> u32 {
+    kvm_core.encode_d2c_update(phase, percent, mut out)
+}
+
+@export("kvm_blood_video_hdr_write")
+@budget(max_heap_allocs: 0)
+pub fn video_hdr_write(
+    payload_type: u8,
+    width: u16,
+    height: u16,
+    seq: u32,
+    pts_ms: u16,
+    mut out: [u8],
+) -> u32 {
+    kvm_core.encode_video_hdr(
+        kvm_shared.VideoHdr { payload_type, width, height, seq, pts_ms },
+        mut out,
+    )
+}
+
 pub fn main() {}

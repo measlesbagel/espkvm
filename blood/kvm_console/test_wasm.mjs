@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2026 ESP-KVM contributors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Smoke-tests the compiled Blood wasm32-unknown-unknown `kvm_console.wasm` module in Node.js.
+// Smoke-tests the compiled Blood wasm32-unknown-unknown `kvm_console.wasm` module in Node.js:
+// - USB DWC2 endpoint/FIFO budget and trim across all 1024 (mask x speed) cases
+// - /ws binary HID encoders, D2C decoders, 6KRO keyboard state machine, and DOM code lookup
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -29,7 +31,7 @@ const inst = await WebAssembly.instantiate(mod, {});
 const e = inst.exports;
 if (typeof e.__wasm_call_ctors === 'function') e.__wasm_call_ctors();
 
-assert((e.kvm_ui_abi_version() >>> 0) === 1, 'abi_version');
+assert((e.kvm_ui_abi_version() >>> 0) === 2, 'abi_version');
 assert((e.kvm_ui_usb_fn_count() >>> 0) === 9, 'fn_count');
 assert(e.kvm_ui_usb_in_max() === 7, 'in_max');
 assert(e.kvm_ui_usb_fifo_max_bytes() === 4096, 'fifo_max_bytes');
@@ -49,7 +51,7 @@ assert((e.kvm_ui_usb_toggle_fn(5, 1) >>> 0) === 3, 'rel_mouse -> pointer');
 assert(e.kvm_ui_usb_in_used(511, 1) === 10, 'all in_used');
 assert(e.kvm_ui_usb_fits(511, 1) === 0, 'all !fits');
 
-// Exhaustive check across all 512 masks x 2 USB speeds
+// Exhaustive USB budget check across all 512 masks x 2 USB speeds
 for (let m = 0; m < 512; m++) {
   for (const hs of [0, 1]) {
     const kept = e.kvm_ui_usb_trim_kept(m, hs) >>> 0;
@@ -62,4 +64,85 @@ for (let m = 0; m < 512; m++) {
   }
 }
 
-console.log(`PASS kvm_console.wasm (${bytes.byteLength} B raw, 1024/1024 mask x speed cases)`);
+// --- /ws protocol & HID input tests in WASM linear memory ---
+const scratch = e.blood_alloc(64, 8) >>> 0;
+const bufPtr = scratch;         // 16 B wire frame
+const kbdPtr = scratch + 16;    // 7 B [mod, k0..k5]
+const codePtr = scratch + 24;   // 24 B DOM KeyboardEvent.code
+const fieldsPtr = scratch + 48; // 4 x i32 decoded fields
+
+const memU8 = () => new Uint8Array(e.memory.buffer);
+const memI32 = () => new Int32Array(e.memory.buffer);
+const enc = new TextEncoder();
+
+function lookupCode(name) {
+  const b = enc.encode(name);
+  memU8().set(b, codePtr);
+  return e.kvm_ui_hid_usage_from_code(codePtr, b.length) & 0xff;
+}
+
+assert(lookupCode('KeyA') === 0x04, 'KeyA');
+assert(lookupCode('Delete') === 0x4c, 'Delete');
+assert(lookupCode('ControlLeft') === 0xe0, 'ControlLeft');
+assert(lookupCode('AltLeft') === 0xe2, 'AltLeft');
+assert(lookupCode('F12') === 0x45, 'F12');
+assert(lookupCode('Unknown') === 0, 'Unknown');
+
+// 6KRO Ctrl+Alt+Del -> encode WS_C2D_KEYBOARD
+e.kvm_ui_kbd_clear(kbdPtr, 7);
+assert(e.kvm_ui_kbd_apply(0xe0, 1, kbdPtr, 7) === 1, 'ctrl down');
+assert(e.kvm_ui_kbd_apply(0xe2, 1, kbdPtr, 7) === 1, 'alt down');
+assert(e.kvm_ui_kbd_apply(0x4c, 1, kbdPtr, 7) === 1, 'del down');
+const kbdMod = memU8()[kbdPtr];
+const nKbd = e.kvm_ui_ws_encode_keyboard(kbdMod, kbdPtr + 1, 6, bufPtr, 16) >>> 0;
+assert(nKbd === 8, 'kbd len');
+assert(memU8()[bufPtr] === 0x03 && memU8()[bufPtr + 1] === 0x05 && memU8()[bufPtr + 2] === 0x4c, 'kbd wire bytes');
+
+// Absolute & relative mouse encoding
+const absX = e.kvm_ui_abs_coord(960, 1920) & 0xffff;
+assert(absX === 16384, 'abs_coord midpoint');
+const nAbs = e.kvm_ui_ws_encode_mouse_abs(0x01, absX, 32767, -2, 1, bufPtr, 16) >>> 0;
+assert(nAbs === 8 && memU8()[bufPtr] === 0x01 && memU8()[bufPtr + 1] === 0x01, 'mouse abs wire');
+assert(memU8()[bufPtr + 2] === 0x00 && memU8()[bufPtr + 3] === 0x40, 'mouse abs x=16384');
+assert(memU8()[bufPtr + 6] === 0xfe && memU8()[bufPtr + 7] === 0x01, 'mouse abs wheel/pan');
+
+const nRel = e.kvm_ui_ws_encode_mouse_rel(0x02, -5, 12, 0, 0, bufPtr, 16) >>> 0;
+assert(nRel === 8 && memU8()[bufPtr] === 0x02 && memU8()[bufPtr + 2] === 0xfb && memU8()[bufPtr + 3] === 0xff, 'mouse rel wire');
+
+// Simple 1-byte ops
+assert((e.kvm_ui_ws_encode_ping(bufPtr, 16) >>> 0) === 1 && memU8()[bufPtr] === 0x06, 'ping wire');
+assert((e.kvm_ui_ws_encode_takeover(bufPtr, 16) >>> 0) === 1 && memU8()[bufPtr] === 0x07, 'takeover wire');
+assert((e.kvm_ui_ws_encode_release_all(bufPtr, 16) >>> 0) === 1 && memU8()[bufPtr] === 0x05, 'release_all wire');
+
+// D2C decoding (STATUS, CONTROL, PONG, UPDATE)
+memU8().set([0x81, 0x03, 0x02], bufPtr);
+assert((e.kvm_ui_ws_decode_d2c(bufPtr, 3, fieldsPtr, 4) & 0xff) === 0x81, 'decode status');
+assert(memI32()[fieldsPtr >> 2] === 3 && memI32()[(fieldsPtr >> 2) + 1] === 2, 'status fields');
+
+memU8().set([0x83, 0x01], bufPtr);
+assert((e.kvm_ui_ws_decode_d2c(bufPtr, 2, fieldsPtr, 4) & 0xff) === 0x83, 'decode control');
+assert(memI32()[fieldsPtr >> 2] === 1, 'control state=CTRL_YOU');
+
+memU8().set([0x82], bufPtr);
+assert((e.kvm_ui_ws_decode_d2c(bufPtr, 1, fieldsPtr, 4) & 0xff) === 0x82, 'decode pong');
+
+// /video header decoding & H.264 Annex-B SPS/IDR scanning
+const vbuf = e.blood_alloc(64, 8) >>> 0;
+const vfields = vbuf + 32;
+// magic 'K' (0x4b), type=2 (H264), 1920x1080, seq=42, pts=1000
+memU8().set([0x4b, 2, 0x80, 0x07, 0x38, 0x04, 42, 0, 0, 0, 0xe8, 0x03], vbuf);
+assert(e.kvm_ui_video_decode_hdr(vbuf, 12, vfields, 5) === 1, 'video hdr decode');
+assert(memI32()[vfields >> 2] === 2 && memI32()[(vfields >> 2) + 1] === 1920 && memI32()[(vfields >> 2) + 2] === 1080, 'video hdr wxh');
+assert(memI32()[(vfields >> 2) + 3] === 42 && memI32()[(vfields >> 2) + 4] === 1000, 'video hdr seq/pts');
+
+assert((e.kvm_ui_video_encode_ack(bufPtr, 16) >>> 0) === 1 && memU8()[bufPtr] === 0x09, 'video ack wire');
+
+const idr = [0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x28, 0, 0, 0, 1, 0x68, 0xce, 0, 0, 1, 0x65];
+memU8().set(idr, vbuf);
+assert(e.kvm_ui_h264_is_keyframe(vbuf, idr.length) === 1, 'h264 idr detected');
+assert((e.kvm_ui_h264_sps_avc1(vbuf, idr.length) >>> 0) === 0x42e028, 'h264 sps avc1');
+e.blood_free(vbuf, 64);
+
+e.blood_free(scratch, 64);
+
+console.log(`PASS kvm_console.wasm (${bytes.byteLength} B raw, 1024 USB + /ws HID + /video H.264 cases)`);
