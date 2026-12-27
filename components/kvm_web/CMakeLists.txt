@@ -67,7 +67,6 @@ idf_component_register(
         esp_http_client
         esp-tls
     EMBED_FILES
-        "assets/index.html.gz"
         "assets/next.html.gz"
         "assets/next.wasm.gz"
         "assets/favicon.ico"

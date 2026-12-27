@@ -7,7 +7,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ESP-KVM /next (Blood WASM)</title>
+<meta name="theme-color" content="#0c0f14">
+<link rel="icon" href="/favicon.ico">
+<link rel="manifest" href="/manifest.webmanifest">
+<title>ESP-KVM (Blood WASM)</title>
 <style>
   :root {
     --bg: #0c0f14;
@@ -73,8 +76,8 @@
   .chk-row { display: flex; align-items: center; gap: 7px; font-size: 12.5px; cursor: pointer; }
   .mask-grid { display: flex; flex-wrap: wrap; gap: 6px 12px; }
   main {
-    display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(350px, 1fr);
-    gap: 14px; padding: 14px; max-width: 1760px; margin: 0 auto;
+    display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(370px, 1fr);
+    gap: 14px; padding: 14px; max-width: 1800px; margin: 0 auto;
   }
   @media (max-width: 1020px) { main { grid-template-columns: 1fr; } }
   .card {
@@ -91,7 +94,7 @@
     display: flex; gap: 4px; padding: 8px 10px; border-bottom: 1px solid var(--border);
     background: var(--panel-2); flex-wrap: wrap;
   }
-  .tab-pane { display: none; flex-direction: column; gap: 12px; padding: 12px 13px; }
+  .tab-pane { display: none; flex-direction: column; gap: 11px; padding: 12px 13px; }
   .tab-pane.active { display: flex; }
   .sub-hd {
     font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.06em;
@@ -138,7 +141,7 @@
   .kv dd { margin: 0; font-family: var(--mono); word-break: break-word; }
   .note {
     font-size: 12px; color: var(--muted); padding: 8px 10px; border-radius: 7px;
-    background: #10151f; border: 1px solid var(--border);
+    background: #10151f; border: 1px solid var(--border); word-break: break-word;
   }
   .note.bad { color: #ffb3b3; border-color: #5e2323; background: #1d1114; }
   .note.ok { color: #9ff0d3; border-color: #215744; background: #0e1d18; }
@@ -146,8 +149,14 @@
   pre.logbox {
     margin: 0; padding: 9px 10px; border-radius: 7px; background: #080b10;
     border: 1px solid var(--border); color: #c7d5e8;
-    font: 11.5px/1.4 var(--mono); max-height: 270px; overflow: auto;
+    font: 11.5px/1.4 var(--mono); max-height: 280px; overflow: auto;
     white-space: pre-wrap; word-break: break-word;
+  }
+  pre.termbox {
+    margin: 0; padding: 10px; border-radius: 7px; background: #05080d;
+    border: 1px solid var(--border); color: #b8f3d1;
+    font: 12px/1.38 var(--mono); height: 300px; overflow: auto;
+    white-space: pre-wrap; word-break: break-all;
   }
   .list { display: flex; flex-direction: column; gap: 6px; }
   .list-item {
@@ -164,6 +173,8 @@
     width: min(390px, 100%); background: var(--panel); border: 1px solid var(--border);
     border-radius: 12px; overflow: hidden; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
   }
+  .qr-wrap { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .qr-wrap canvas { background: #fff; border-radius: 6px; padding: 4px; image-rendering: pixelated; }
 </style>
 </head>
 <body>
@@ -181,17 +192,16 @@
   <span class="pill" id="auth-pill" hidden>User: --</span>
   <button id="btn-auth-action" type="button" hidden>Sign Out</button>
   <span class="pill" id="parity-pill">Parity: pending</span>
-  <a class="btn" href="/">Classic Console (/)</a>
 </header>
 
 <div class="modal-bg" id="auth-modal" hidden>
   <div class="modal-card">
     <div class="card-hd">
-      <span>ESP-KVM Sign In (Blood Console)</span>
+      <span>ESP-KVM Sign In</span>
       <button id="btn-auth-close" type="button">Close</button>
     </div>
     <form class="card-bd" id="auth-form">
-      <div class="set-help">Authenticates directly via /api/v1/auth/login (pure-Blood PBKDF2-HMAC-SHA256 on device).</div>
+      <div class="set-help">Pure-Blood PBKDF2-HMAC-SHA256 authentication on ESP32-P4.</div>
       <label class="set-row">
         <span class="set-hd">Username</span>
         <input id="auth-user" type="text" autocomplete="username" value="admin" required>
@@ -207,7 +217,7 @@
       <div class="note bad" id="auth-err" hidden></div>
       <div class="row">
         <button id="btn-auth-submit" type="submit" class="active" style="flex:1;justify-content:center;">Sign In</button>
-        <a id="btn-auth-oidc" class="btn" href="/api/v1/auth/oidc/login" hidden>Sign in with SSO</a>
+        <button id="btn-auth-oidc" type="button" hidden>Sign in with SSO</button>
       </div>
     </form>
   </div>
@@ -224,6 +234,7 @@
         <button id="btn-rel-mouse" type="button">Relative Mouse</button>
         <button id="btn-toggle-stream" type="button">Pause</button>
         <button id="btn-keyframe" type="button">Keyframe</button>
+        <a class="btn" href="/api/v1/video/frame.jpg" target="_blank" rel="noopener">Snapshot</a>
         <button id="btn-fullscreen" type="button">Fullscreen</button>
       </div>
     </div>
@@ -238,27 +249,30 @@
       <span class="pill" id="led-caps">CAPS</span>
       <span class="pill" id="led-scroll">SCRL</span>
       <span class="spacer"></span>
-      <button id="btn-pwr-click" type="button">ATX Power</button>
-      <button id="btn-pwr-reset" type="button" class="danger">ATX Reset</button>
+      <button id="btn-bar-wol" type="button">Wake-on-LAN</button>
+      <button id="btn-bar-usbwake" type="button">USB Wake</button>
+      <button id="btn-bar-hdmi" type="button">Reconnect HDMI</button>
     </div>
   </section>
 
   <section class="card">
     <div class="tabs" id="sidebar-tabs">
       <button type="button" class="active" data-tab="control">Control</button>
+      <button type="button" data-tab="serial">Serial</button>
       <button type="button" data-tab="usb">USB &amp; Media</button>
-      <button type="button" data-tab="settings">Settings</button>
       <button type="button" data-tab="auto">Automation</button>
-      <button type="button" data-tab="logs">Logs &amp; System</button>
+      <button type="button" data-tab="security">Security &amp; MCP</button>
+      <button type="button" data-tab="settings">Settings</button>
+      <button type="button" data-tab="logs">System</button>
     </div>
 
-    <!-- Tab 1: Control (Paste, Chords, ATX Power, CEC) -->
+    <!-- Tab 1: Control -->
     <div class="tab-pane active" id="tab-control">
       <div class="sub-hd">
         <span>Quick Paste (Blood ASCII Validator)</span>
         <span class="pill" id="paste-pill">Ready</span>
       </div>
-      <textarea id="paste-input" placeholder="Type or paste ASCII text to type onto the target..."></textarea>
+      <textarea id="paste-input" placeholder="Type or paste ASCII text to send to target..."></textarea>
       <div class="row">
         <button id="btn-paste-send" type="button">Type on Target</button>
         <button id="btn-paste-clear" type="button">Clear</button>
@@ -278,27 +292,47 @@
         <button type="button" data-quick-chord="gui">Win/Super</button>
         <button type="button" data-quick-chord="ctrl+alt+f1">TTY1</button>
         <button type="button" data-quick-chord="ctrl+alt+f2">TTY2</button>
+        <button type="button" data-quick-chord="f2">F2</button>
+        <button type="button" data-quick-chord="f12">F12</button>
         <button type="button" data-quick-chord="esc">Esc</button>
       </div>
 
-      <div class="sub-hd"><span>Power, USB &amp; HDMI-CEC</span></div>
+      <div class="sub-hd"><span>Target Wake, USB &amp; HDMI</span></div>
       <div class="row">
-        <button id="btn-atx-click2" type="button">ATX Click</button>
-        <button id="btn-atx-hold" type="button" class="danger">ATX Hold (Hard Off)</button>
-        <button id="btn-atx-reset2" type="button" class="danger">ATX Reset</button>
         <button id="btn-wol" type="button">Wake-on-LAN</button>
         <button id="btn-usb-wake" type="button">USB Wake</button>
         <button id="btn-usb-reattach" type="button">USB Reattach</button>
-      </div>
-      <div class="row">
-        <button id="btn-cec-wake" type="button">CEC Wake</button>
-        <button id="btn-cec-standby" type="button">CEC Standby</button>
-        <button id="btn-cec-scan" type="button">CEC Scan</button>
+        <button id="btn-hdmi-reconnect" type="button">Reconnect HDMI</button>
       </div>
       <div class="note" id="action-note">Actions use authenticated POST with X-ESP-KVM CSRF header.</div>
     </div>
 
-    <!-- Tab 2: USB DWC2 Budget Planner & Virtual Media -->
+    <!-- Tab 2: USB Serial Terminal (/serial) -->
+    <div class="tab-pane" id="tab-serial">
+      <div class="sub-hd">
+        <span>Target Serial Console (/serial)</span>
+        <div class="row">
+          <span class="pill" id="ser-pill">Disconnected</span>
+          <button id="btn-ser-connect" type="button">Connect</button>
+          <button id="btn-ser-clear" type="button">Clear</button>
+        </div>
+      </div>
+      <div class="note" id="ser-meta">Open tab to inspect /api/v1/serial status.</div>
+      <pre class="termbox" id="ser-term"></pre>
+      <div class="row">
+        <input id="ser-input" type="text" placeholder="Type command and press Enter..." style="flex:1;">
+        <button id="btn-ser-send" type="button" class="active">Send + CR</button>
+      </div>
+      <div class="row">
+        <button id="btn-ser-ctrlc" type="button">Ctrl+C</button>
+        <button id="btn-ser-ctrld" type="button">Ctrl+D</button>
+        <button id="btn-ser-ctrlz" type="button">Ctrl+Z</button>
+        <button id="btn-ser-esc" type="button">Esc</button>
+        <button id="btn-ser-nl" type="button">Enter</button>
+      </div>
+    </div>
+
+    <!-- Tab 3: USB Budget Planner & Network Virtual Media -->
     <div class="tab-pane" id="tab-usb">
       <div class="sub-hd"><span>USB DWC2 Budget Planner (Blood WASM)</span></div>
       <div class="row">
@@ -318,10 +352,10 @@
         <div class="meter-hd"><span>DWC2 FIFO RAM</span><span id="fifo-txt">--</span></div>
         <div class="bar"><i id="fifo-bar"></i></div>
       </div>
-      <div class="note" id="trim-note">Loading kvm_console.wasm...</div>
+      <div class="note" id="trim-note">Loading /app.wasm...</div>
 
       <div class="sub-hd">
-        <span>Virtual Media (SD / Rescue / URL)</span>
+        <span>Network Virtual Media (@url / @browser)</span>
         <div class="row">
           <button id="btn-media-eject" type="button" class="danger">Eject</button>
           <button id="btn-media-refresh" type="button">Refresh</button>
@@ -331,11 +365,145 @@
         <input id="media-url-input" type="text" placeholder="https://host/image.iso (HTTP Range URL)" style="flex:1;min-width:150px;">
         <button id="btn-media-url" type="button">Mount URL</button>
       </div>
+      <div class="set-row">
+        <div class="set-hd">
+          <span>Serve Local Image From This Browser (/ws/media)</span>
+          <span class="pill" id="bmedia-pill">Idle</span>
+        </div>
+        <div class="row">
+          <input id="bmedia-file" type="file" accept=".iso,.img,.raw,.bin" style="flex:1;min-width:150px;font-size:12px;">
+          <label class="chk-row"><input id="bmedia-cdrom" type="checkbox" checked> CD-ROM</label>
+        </div>
+        <div class="row">
+          <button id="btn-bmedia-serve" type="button" class="active">Serve File</button>
+          <button id="btn-bmedia-stop" type="button" class="danger" disabled>Stop Serving</button>
+        </div>
+      </div>
       <div class="note" id="media-note">Open tab or click Refresh to inspect virtual media.</div>
-      <div class="list" id="media-list"></div>
     </div>
 
-    <!-- Tab 3: Schema-Driven Settings (Network, Video, USB, Display, VNC, OIDC/MCP, AWG) -->
+    <!-- Tab 4: Automation (Runbooks, Schedules, Notify/ntfy, MQTT) -->
+    <div class="tab-pane" id="tab-auto">
+      <div class="sub-hd">
+        <span>Notifications (Webhook &amp; ntfy) &amp; MQTT</span>
+        <button id="btn-auto-refresh" type="button">Refresh</button>
+      </div>
+      <div class="row">
+        <span class="pill" id="notify-pill">Notify: --</span>
+        <span class="pill" id="hook-pill">Webhook: --</span>
+        <span class="pill" id="ntfy-pill">ntfy: --</span>
+        <span class="pill" id="mqtt-pill">MQTT: --</span>
+      </div>
+      <div class="row">
+        <button id="btn-notify-test-all" type="button">Test All</button>
+        <button id="btn-notify-test-hook" type="button">Test Webhook</button>
+        <button id="btn-notify-test-ntfy" type="button">Test ntfy</button>
+      </div>
+      <div class="note" id="notify-note">Click Refresh to inspect notification status.</div>
+
+      <div class="sub-hd">
+        <span>Runbooks &amp; Cron Schedules</span>
+        <button id="btn-rb-stop" type="button" class="danger">Stop Runbook</button>
+      </div>
+      <div class="row">
+        <select id="rb-select" style="flex:1;"></select>
+        <button id="btn-rb-run" type="button">Run</button>
+      </div>
+      <div class="row">
+        <select id="sc-select" style="flex:1;"></select>
+        <button id="btn-sc-run" type="button">Trigger</button>
+      </div>
+      <pre class="logbox" id="auto-status">Click Refresh to inspect runbooks and schedules.</pre>
+
+      <div class="sub-hd">
+        <span>Cron Expression Validator (Blood WASM)</span>
+        <span class="pill ok" id="cron-pill">Valid</span>
+      </div>
+      <input id="cron-input" type="text" value="*/15 9-17 * * 1-5" placeholder="min hour dom month dow">
+      <div class="note ok" id="cron-note">Matches firmware Blood cron parser (`kvm_sched`).</div>
+
+      <div class="sub-hd">
+        <span>Runbook / DuckyScript Inspector (Blood WASM)</span>
+        <span class="pill" id="rb-lang-pill">Native</span>
+      </div>
+      <textarea id="rb-input" placeholder="Paste native runbook or DuckyScript...">REM Quick wake &amp; terminal
+DELAY 300
+GUI r</textarea>
+    </div>
+
+    <!-- Tab 5: Security, 2FA, OIDC & MCP Agent Tokens -->
+    <div class="tab-pane" id="tab-security">
+      <div class="sub-hd">
+        <span>MCP Agent Token (/mcp)</span>
+        <button id="btn-sec-refresh" type="button">Refresh</button>
+      </div>
+      <div class="row">
+        <span class="pill" id="mcp-tok-pill">Token: --</span>
+        <label class="chk-row"><input id="mcp-scope-input" type="checkbox" checked> input</label>
+        <label class="chk-row"><input id="mcp-scope-power" type="checkbox"> power</label>
+      </div>
+      <div class="row">
+        <button id="btn-mcp-create" type="button" class="active">Create / Rotate Agent Token</button>
+        <button id="btn-mcp-revoke" type="button" class="danger">Revoke</button>
+      </div>
+      <div class="note" id="mcp-tok-note" hidden></div>
+
+      <div class="sub-hd"><span>Read-Only Viewing Token</span></div>
+      <div class="row">
+        <span class="pill" id="view-tok-pill">View Token: --</span>
+        <button id="btn-vtok-create" type="button">Create</button>
+        <button id="btn-vtok-revoke" type="button" class="danger">Revoke</button>
+      </div>
+      <div class="note" id="vtok-note" hidden></div>
+
+      <div class="sub-hd"><span>Two-Factor Auth (TOTP)</span></div>
+      <div class="row">
+        <span class="pill" id="tfa-pill">2FA: --</span>
+        <button id="btn-tfa-begin" type="button">Enroll 2FA</button>
+        <button id="btn-tfa-disable" type="button" class="danger">Disable 2FA</button>
+      </div>
+      <div class="set-row" id="tfa-enroll-box" hidden>
+        <div class="qr-wrap">
+          <canvas id="tfa-qr" width="140" height="140"></canvas>
+          <div style="flex:1;min-width:150px;">
+            <div class="set-hd">Scan with Authenticator</div>
+            <div class="set-help" id="tfa-secret-txt"></div>
+          </div>
+        </div>
+        <div class="row">
+          <input id="tfa-pass" type="password" placeholder="Current password" style="flex:1;">
+          <input id="tfa-code" type="text" placeholder="6-digit code" style="width:120px;">
+          <button id="btn-tfa-enable" type="button" class="active">Confirm</button>
+        </div>
+      </div>
+      <div class="note" id="tfa-note" hidden></div>
+
+      <div class="sub-hd">
+        <span>OIDC / SSO &amp; MCP OAuth (/api/v1/auth/oidc)</span>
+        <span class="pill" id="oidc-clock-pill">Clock: --</span>
+      </div>
+      <textarea id="oidc-json" placeholder="OIDC JSON config (issuer, clientId, origin, ...)" style="min-height:92px;"></textarea>
+      <div class="row">
+        <input id="oidc-pass" type="password" placeholder="Current password to save/clear OIDC" style="flex:1;">
+        <button id="btn-oidc-save" type="button">Save OIDC</button>
+        <button id="btn-oidc-clear" type="button" class="danger">Clear</button>
+      </div>
+      <div class="note" id="oidc-note" hidden></div>
+
+      <div class="sub-hd"><span>Change Owner Password &amp; TLS</span></div>
+      <div class="row">
+        <input id="pw-cur" type="password" placeholder="Current password" style="flex:1;">
+        <input id="pw-next" type="password" placeholder="New password (8+ chars)" style="flex:1;">
+        <button id="btn-pw-save" type="button">Change</button>
+      </div>
+      <div class="row">
+        <span class="pill" id="tls-pill">TLS: --</span>
+        <a class="btn" href="/cert.pem">Download Device CA (.crt)</a>
+      </div>
+      <div class="note" id="sec-note" hidden></div>
+    </div>
+
+    <!-- Tab 6: Schema-Driven Settings -->
     <div class="tab-pane" id="tab-settings">
       <div class="sub-hd">
         <span>Device Profile</span>
@@ -353,49 +521,35 @@
           <button id="btn-set-save" type="button" class="active" disabled>Save</button>
         </div>
       </div>
-      <input id="set-search" type="text" placeholder="Filter settings (e.g. oidc, mqtt, ntfy, video, usb)...">
+      <input id="set-search" type="text" placeholder="Filter settings (e.g. oidc, mqtt, ntfy, video, usb, ser)...">
       <div class="sec-pills" id="set-sections"></div>
       <div class="note" id="pin-conflict-note" hidden></div>
       <div class="note" id="set-note">Open tab to load /api/v1/settings/schema and current values.</div>
       <div class="set-list" id="set-list"></div>
     </div>
 
-    <!-- Tab 3: Automation (Runbook + Cron Blood Validators) -->
-    <div class="tab-pane" id="tab-auto">
-      <div class="sub-hd">
-        <span>Cron Expression Validator (Blood WASM)</span>
-        <span class="pill ok" id="cron-pill">Valid</span>
-      </div>
-      <input id="cron-input" type="text" value="*/15 9-17 * * 1-5" placeholder="min hour dom month dow">
-      <div class="note ok" id="cron-note">Matches firmware Blood cron parser (`kvm_sched`).</div>
-
-      <div class="sub-hd">
-        <span>Runbook / DuckyScript Inspector (Blood WASM)</span>
-        <span class="pill" id="rb-lang-pill">Native</span>
-      </div>
-      <textarea id="rb-input" placeholder="Paste native runbook or DuckyScript...">REM Quick wake &amp; terminal
-DELAY 300
-GUI r</textarea>
-      <div class="row">
-        <button id="btn-auto-refresh" type="button">Refresh Status</button>
-        <button id="btn-rb-stop" type="button" class="danger">Stop Running Runbook</button>
-      </div>
-      <pre class="logbox" id="auto-status">Click Refresh Status to inspect active runbooks and schedules.</pre>
-    </div>
-
-    <!-- Tab 4: Logs, Screen Text OCR, Hardware & OTA -->
+    <!-- Tab 7: System, OTA, Logs & Screen Text OCR -->
     <div class="tab-pane" id="tab-logs">
       <div class="sub-hd">
-        <span>Hardware &amp; Runtime</span>
-        <button id="btn-refresh" type="button">Refresh</button>
+        <span>Hardware, OTA Slots &amp; Runtime</span>
+        <div class="row">
+          <button id="btn-refresh" type="button">Refresh</button>
+          <button id="btn-sys-restart" type="button" class="danger">Restart</button>
+        </div>
       </div>
       <dl class="kv" id="sys-kv">
         <dt>Status</dt><dd>Fetching /api/v1/system/info...</dd>
       </dl>
+      <div class="row" id="ota-slots-row"></div>
       <div class="row" id="trial-bar" hidden>
         <span class="pill warn" id="trial-pill">Trial OTA active</span>
-        <button id="btn-ota-keep" type="button">Keep Firmware</button>
+        <button id="btn-ota-keep" type="button" class="active">Keep Firmware</button>
         <button id="btn-ota-rollback" type="button" class="danger">Rollback</button>
+      </div>
+      <div class="row" id="dump-bar" hidden>
+        <span class="pill bad" id="dump-pill">Crash dump present</span>
+        <a class="btn" href="/api/v1/system/coredump">Download Dump</a>
+        <button id="btn-dump-erase" type="button" class="danger">Erase</button>
       </div>
 
       <div class="sub-hd">
@@ -415,14 +569,14 @@ GUI r</textarea>
       <div class="note" id="ota-note" hidden></div>
 
       <div class="sub-hd">
-        <span>System Log (/api/v1/system/log)</span>
+        <span>System Log &amp; Screen Text OCR</span>
         <div class="row">
-          <button id="btn-log-refresh" type="button">Fetch</button>
+          <button id="btn-log-refresh" type="button">Fetch Log</button>
           <button id="btn-ocr-refresh" type="button">Screen Text OCR</button>
         </div>
       </div>
-      <input id="log-filter" type="text" placeholder="Filter log lines (e.g. blood, usb, cec, tc358743)...">
-      <pre class="logbox" id="log-box">Click Fetch to load device boot/runtime logs.</pre>
+      <input id="log-filter" type="text" placeholder="Filter log lines (e.g. blood, usb, tc358743, h264)...">
+      <pre class="logbox" id="log-box">Click Fetch Log to load device boot/runtime logs.</pre>
     </div>
   </section>
 </main>
@@ -506,6 +660,14 @@ GUI r</textarea>
   let shownFps = 0;
   let lastFrameSeq = 0;
 
+  let serWs = null;
+  let serBuf = '';
+
+  let bmediaWs = null;
+  let bmediaFile = null;
+  let bmediaToken = null;
+  let bmediaReads = 0;
+
   let highSpeed = true;
   let mask = 3;
   let liveMask = null;
@@ -518,18 +680,65 @@ GUI r</textarea>
   let cachedPins = null;
   let authSession = null;
 
+  const memU8 = () => new Uint8Array(wasm.memory.buffer);
+  const memI32 = () => new Int32Array(wasm.memory.buffer);
+
+  function setPill(el, text, cls) {
+    el.textContent = text;
+    el.className = 'pill' + (cls ? ' ' + cls : '');
+  }
+
+  function setNote(el, text, cls) {
+    el.textContent = text;
+    el.className = 'note' + (cls ? ' ' + cls : '');
+  }
+
+  function showStageMsg(text) {
+    stageMsg.hidden = !text;
+    stageMsg.textContent = text || '';
+  }
+
+  function wsUrl(path) {
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${proto}//${location.host}${path}`;
+  }
+
+  function writeScratchStr(s, maxLen) {
+    const raw = enc.encode(s || '');
+    const n = Math.min(raw.length, maxLen);
+    memU8().set(raw.subarray(0, n), nalPtr);
+    return n;
+  }
+
+  // --- Tabs ---
+  document.querySelectorAll('#sidebar-tabs button').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const target = btn.dataset.tab;
+      document.querySelectorAll('#sidebar-tabs button').forEach(b => b.classList.toggle('active', b === btn));
+      document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === 'tab-' + target));
+      if (target === 'serial') { refreshSerialStatus(); if (!serWs || serWs.readyState !== WebSocket.OPEN) connectSerialWs(); }
+      if (target === 'usb') refreshMedia();
+      if (target === 'settings' && !settingsSchema) refreshSettings();
+      if (target === 'auto') refreshAutomation();
+      if (target === 'security') refreshSecurity();
+      if (target === 'logs' && !cachedLogText) refreshLogs();
+    });
+  });
+
+  // --- Pin conflict checker (Blood WASM) ---
   function checkPinConflictWasm() {
     const note = $('pin-conflict-note');
     if (!wasm || !settingsSchema || !settingsSchema.settings || !wasm.kvm_ui_pin_conflict) {
       note.hidden = true;
       return;
     }
-    const pinDefs = settingsSchema.settings.filter(s => s.pin || (s.key && (s.key.endsWith('_gpio') || s.key.endsWith('_pin') || s.key.endsWith('_sda') || s.key.endsWith('_scl'))));
+    const pinDefs = settingsSchema.settings.filter(s =>
+      s.pin || (s.key && (s.key.endsWith('_gpio') || s.key.endsWith('_pin') || s.key.endsWith('_sda') || s.key.endsWith('_scl'))));
     if (!pinDefs.length) { note.hidden = true; return; }
     const n = Math.min(pinDefs.length, 48);
     const fixedSet = new Set();
-    if (cachedPins && Array.isArray(cachedPins.fixed)) {
-      for (const f of cachedPins.fixed) if (typeof f.gpio === 'number' && f.gpio >= 0) fixedSet.add(f.gpio);
+    if (cachedPins && Array.isArray(cachedPins.reserved)) {
+      for (const f of cachedPins.reserved) if (typeof f.pin === 'number' && f.pin >= 0) fixedSet.add(f.pin);
     }
     const gPtr = wasm.blood_alloc(n * 4, 4) >>> 0;
     const fPtr = wasm.blood_alloc(n, 1) >>> 0;
@@ -544,8 +753,8 @@ GUI r</textarea>
       i32[(gPtr >> 2) + i] = gpio;
       const kb = enc.encode(k);
       const kl = Math.min(kb.length, 240);
-      u8.set(kb.subarray(0, kl), scratch + 64);
-      const role = wasm.kvm_ui_pin_bus_role(scratch + 64, kl) & 0x07;
+      u8.set(kb.subarray(0, kl), nalPtr);
+      const role = wasm.kvm_ui_pin_bus_role(nalPtr, kl) & 0x07;
       let fl = (role << 2);
       if (dirty) fl |= 1;
       if (gpio >= 0 && fixedSet.has(gpio)) fl |= 2;
@@ -568,23 +777,7 @@ GUI r</textarea>
     }
   }
 
-  async function refreshProfiles() {
-    try {
-      const data = await fetchJson('/api/v1/profiles');
-      if (data._auth) return;
-      const sel = $('prof-select');
-      sel.textContent = '';
-      const list = Array.isArray(data.profiles) ? data.profiles : [];
-      for (const p of list) {
-        const opt = document.createElement('option');
-        opt.value = String(p.id);
-        opt.textContent = `${p.name || ('Profile ' + p.id)}${p.id === data.active ? ' (active)' : ''}`;
-        if (p.id === data.active) opt.selected = true;
-        sel.append(opt);
-      }
-    } catch (_) {}
-  }
-
+  // --- Auth & OIDC ---
   async function refreshAuthSession() {
     try {
       const s = await fetchJson('/api/v1/auth/session');
@@ -594,6 +787,8 @@ GUI r</textarea>
       if (s.oidc) {
         $('btn-auth-oidc').hidden = false;
         $('btn-auth-oidc').textContent = `Sign in with ${s.oidc}`;
+      } else {
+        $('btn-auth-oidc').hidden = true;
       }
       if (!s.required) {
         pill.hidden = true;
@@ -616,6 +811,29 @@ GUI r</textarea>
         $('auth-modal').hidden = false;
       }
     } catch (_) {}
+  }
+
+  async function startOidcLogin() {
+    const errBox = $('auth-err');
+    errBox.hidden = true;
+    try {
+      const r = await fetch('/api/v1/auth/oidc/start', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', 'X-ESP-KVM': '1' },
+        body: '{}'
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok || !data.url) {
+        errBox.hidden = false;
+        errBox.textContent = data.error || `OIDC start HTTP ${r.status}`;
+        return;
+      }
+      location.href = data.url;
+    } catch (e) {
+      errBox.hidden = false;
+      errBox.textContent = e.message;
+    }
   }
 
   async function submitLogin(ev) {
@@ -656,51 +874,7 @@ GUI r</textarea>
     }
   }
 
-  const memU8 = () => new Uint8Array(wasm.memory.buffer);
-  const memI32 = () => new Int32Array(wasm.memory.buffer);
-
-  function setPill(el, text, cls) {
-    el.textContent = text;
-    el.className = 'pill' + (cls ? ' ' + cls : '');
-  }
-
-  function setNote(el, text, cls) {
-    el.textContent = text;
-    el.className = 'note' + (cls ? ' ' + cls : '');
-  }
-
-  function showStageMsg(text) {
-    stageMsg.hidden = !text;
-    stageMsg.textContent = text || '';
-  }
-
-  function wsUrl(path) {
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    return `${proto}//${location.host}${path}`;
-  }
-
-  function writeScratchStr(s, maxLen) {
-    const raw = enc.encode(s || '');
-    const n = Math.min(raw.length, maxLen);
-    memU8().set(raw.subarray(0, n), nalPtr);
-    return n;
-  }
-
-  // --- Tabs ---
-  document.querySelectorAll('#sidebar-tabs button').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const target = btn.dataset.tab;
-      document.querySelectorAll('#sidebar-tabs button').forEach(b => b.classList.toggle('active', b === btn));
-      document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === 'tab-' + target));
-      if (target === 'usb') refreshMedia();
-      if (target === 'settings' && !settingsSchema) refreshSettings();
-      if (target === 'auto') refreshAutomation();
-      if (target === 'logs' && !cachedLogText) refreshLogs();
-    });
-  });
-
   // --- /video WebSocket (H.264 WebCodecs + JPEG) ---
-
   function sendVideoAck() {
     if (!wasm || !videoUseAcks || !videoWs || videoWs.readyState !== WebSocket.OPEN) return;
     const n = wasm.kvm_ui_video_encode_ack(bufPtr, 16) >>> 0;
@@ -868,7 +1042,7 @@ GUI r</textarea>
       resetH264Decoder();
       if (!videoPaused) {
         setPill(decPill, '/video: reconnecting...', 'warn');
-        showStageMsg('Video stream reconnecting (sign in at / if auth is enabled).');
+        showStageMsg('Video stream reconnecting (sign in if authentication is enabled).');
         videoRetryTimer = setTimeout(connectVideoWs, 1500);
       }
     });
@@ -876,7 +1050,6 @@ GUI r</textarea>
   }
 
   // --- /ws control & HID ---
-
   function wsSendEncoded(nBytes) {
     if (!ws || ws.readyState !== WebSocket.OPEN || !nBytes) return false;
     ws.send(memU8().slice(bufPtr, bufPtr + nBytes));
@@ -1042,8 +1215,148 @@ GUI r</textarea>
     $('btn-rel-mouse').classList.toggle('active', document.pointerLockElement === stage);
   });
 
-  // --- Shared Blood WASM live validators (Paste, Chord, Cron, Runbook) ---
+  // --- USB Serial Console (/serial) ---
+  async function refreshSerialStatus() {
+    try {
+      const st = await fetchJson('/api/v1/serial');
+      if (st._auth) return;
+      const mode = st.usb ? 'USB CDC-ACM (/dev/ttyACM0)' : `UART (TX=${st.tx}, RX=${st.rx}, ${st.baud} baud)`;
+      setNote($('ser-meta'), `${st.running ? 'Running' : 'Stopped'} | ${mode} | RX ${st.rxBytes || 0} B / TX ${st.txBytes || 0} B`, st.running ? 'ok' : 'warn');
+    } catch (e) {
+      setNote($('ser-meta'), 'Serial status unavailable: ' + e.message, 'warn');
+    }
+  }
 
+  function appendSerialText(txt) {
+    serBuf += txt;
+    if (serBuf.length > 65536) serBuf = serBuf.slice(-49152);
+    const el = $('ser-term');
+    el.textContent = serBuf;
+    el.scrollTop = el.scrollHeight;
+  }
+
+  function connectSerialWs() {
+    if (serWs && (serWs.readyState === WebSocket.OPEN || serWs.readyState === WebSocket.CONNECTING)) {
+      serWs.close();
+      return;
+    }
+    setPill($('ser-pill'), 'Connecting...', 'warn');
+    serWs = new WebSocket(wsUrl('/serial'));
+    serWs.binaryType = 'arraybuffer';
+    serWs.addEventListener('open', () => {
+      serWs.send(new Uint8Array([0x01]));
+      setPill($('ser-pill'), 'Connected', 'ok');
+      $('btn-ser-connect').textContent = 'Disconnect';
+    });
+    serWs.addEventListener('message', ev => {
+      if (ev.data instanceof ArrayBuffer) appendSerialText(dec.decode(ev.data, { stream: true }));
+    });
+    serWs.addEventListener('close', () => {
+      setPill($('ser-pill'), 'Disconnected', '');
+      $('btn-ser-connect').textContent = 'Connect';
+      serWs = null;
+    });
+    serWs.addEventListener('error', () => setPill($('ser-pill'), 'Error', 'bad'));
+  }
+
+  function sendSerialBytes(bytes) {
+    if (!serWs || serWs.readyState !== WebSocket.OPEN) return;
+    const msg = new Uint8Array(1 + bytes.length);
+    msg[0] = 0x02;
+    msg.set(bytes, 1);
+    serWs.send(msg);
+  }
+
+  // --- Browser Virtual Media (/ws/media) ---
+  function stopBrowserMedia() {
+    if (bmediaWs && bmediaWs.readyState === WebSocket.OPEN) {
+      try { bmediaWs.send(new Uint8Array([0x04])); } catch (_) {}
+      bmediaWs.close();
+    }
+    bmediaWs = null;
+    bmediaFile = null;
+    bmediaToken = null;
+    setPill($('bmedia-pill'), 'Idle', '');
+    $('btn-bmedia-stop').disabled = true;
+    $('btn-bmedia-serve').disabled = false;
+    refreshMedia();
+  }
+
+  function startBrowserMedia() {
+    const file = $('bmedia-file').files && $('bmedia-file').files[0];
+    if (!file) { setNote($('media-note'), 'Choose a local .iso or .img file first.', 'warn'); return; }
+    if (bmediaWs) stopBrowserMedia();
+    bmediaFile = file;
+    bmediaReads = 0;
+    bmediaToken = new Uint8Array(16);
+    crypto.getRandomValues(bmediaToken);
+    const cdrom = $('bmedia-cdrom').checked ? 1 : 0;
+    const nameBytes = enc.encode(file.name.slice(0, 60));
+
+    setPill($('bmedia-pill'), 'Connecting...', 'warn');
+    $('btn-bmedia-serve').disabled = true;
+    $('btn-bmedia-stop').disabled = false;
+    bmediaWs = new WebSocket(wsUrl('/ws/media'));
+    bmediaWs.binaryType = 'arraybuffer';
+    bmediaWs.addEventListener('open', () => {
+      const msg = new Uint8Array(26 + nameBytes.length);
+      const dv = new DataView(msg.buffer);
+      msg[0] = 0x01;
+      msg[1] = cdrom;
+      dv.setBigUint64(2, BigInt(file.size), true);
+      msg.set(bmediaToken, 10);
+      msg.set(nameBytes, 26);
+      bmediaWs.send(msg);
+    });
+    bmediaWs.addEventListener('message', async ev => {
+      if (!(ev.data instanceof ArrayBuffer)) return;
+      const raw = new Uint8Array(ev.data);
+      const dv = new DataView(ev.data);
+      if (raw[0] === 0x82 && raw.length >= 2) {
+        const st = raw[1];
+        if (st === 0) {
+          setPill($('bmedia-pill'), `Serving (${(file.size / (1024 * 1024)).toFixed(1)} MiB)`, 'ok');
+          refreshMedia();
+        } else {
+          const why = ['ok', 'replaced by another tab', 'virtual media is disabled in Settings', 'view-only session', 'ejected'][st] || ('state ' + st);
+          setPill($('bmedia-pill'), why, 'warn');
+          setNote($('media-note'), `Browser media stopped: ${why}`, 'warn');
+          $('btn-bmedia-stop').disabled = true;
+          $('btn-bmedia-serve').disabled = false;
+          if (bmediaWs) bmediaWs.close();
+        }
+      } else if (raw[0] === 0x81 && raw.length >= 17 && bmediaFile) {
+        const id = dv.getUint32(1, true);
+        const off = Number(dv.getBigUint64(5, true));
+        const len = dv.getUint32(13, true);
+        try {
+          const ab = await bmediaFile.slice(off, off + len).arrayBuffer();
+          if (!bmediaWs || bmediaWs.readyState !== WebSocket.OPEN) return;
+          const out = new Uint8Array(5 + ab.byteLength);
+          new DataView(out.buffer).setUint32(1, id, true);
+          out[0] = 0x02;
+          out.set(new Uint8Array(ab), 5);
+          bmediaWs.send(out);
+          bmediaReads++;
+          if ((bmediaReads & 15) === 1) setPill($('bmedia-pill'), `Serving (${bmediaReads} reads)`, 'ok');
+        } catch (_) {
+          if (bmediaWs && bmediaWs.readyState === WebSocket.OPEN) {
+            const fail = new Uint8Array(5);
+            fail[0] = 0x03;
+            new DataView(fail.buffer).setUint32(1, id, true);
+            bmediaWs.send(fail);
+          }
+        }
+      }
+    });
+    bmediaWs.addEventListener('close', () => {
+      $('btn-bmedia-stop').disabled = true;
+      $('btn-bmedia-serve').disabled = false;
+      bmediaWs = null;
+    });
+  }
+
+  // --- Shared Blood WASM live validators ---
   function validatePaste() {
     if (!wasm) return true;
     const text = $('paste-input').value;
@@ -1054,10 +1367,7 @@ GUI r</textarea>
       if (cp === 13) continue;
       if (cp > 127 || wasm.kvm_ui_hid_ascii_usage(cp, fieldsPtr, 2) === 0) bad++;
     }
-    if (bad > 0) {
-      setPill($('paste-pill'), `${bad} non-US-ASCII char(s)`, 'warn');
-      return false;
-    }
+    if (bad > 0) { setPill($('paste-pill'), `${bad} non-US-ASCII char(s)`, 'warn'); return false; }
     setPill($('paste-pill'), `${text.length} chars OK`, 'ok');
     return true;
   }
@@ -1099,7 +1409,6 @@ GUI r</textarea>
   }
 
   // --- USB DWC2 budget planner ---
-
   function formatNames(bitmask) {
     const out = [];
     for (let i = 0; i < FN_LABELS.length; i++) if ((bitmask & (1 << i)) !== 0) out.push(FN_LABELS[i]);
@@ -1170,7 +1479,7 @@ GUI r</textarea>
 
   async function loadWasm() {
     try {
-      const resp = await fetch('/next/app.wasm', { cache: 'no-cache' });
+      const resp = await fetch('/app.wasm', { cache: 'no-cache' });
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
       const bytes = await resp.arrayBuffer();
       const { instance } = await WebAssembly.instantiate(bytes, {});
@@ -1197,12 +1506,11 @@ GUI r</textarea>
       connectVideoWs();
     } catch (err) {
       setPill(wasmPill, 'WASM failed', 'bad');
-      setNote(trimNote, 'Failed to load /next/app.wasm: ' + err.message, 'bad');
+      setNote(trimNote, 'Failed to load /app.wasm: ' + err.message, 'bad');
     }
   }
 
-  // --- REST API helpers & panels ---
-
+  // --- REST API helpers ---
   function renderKv(rows) {
     sysKv.textContent = '';
     for (const [k, v] of rows) {
@@ -1219,21 +1527,26 @@ GUI r</textarea>
     return r.json();
   }
 
+  async function reqJson(method, url, bodyObj) {
+    const opts = { method, credentials: 'same-origin', headers: { 'X-ESP-KVM': '1' } };
+    if (bodyObj !== undefined) {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(bodyObj);
+    }
+    const r = await fetch(url, opts);
+    const txt = await r.text();
+    let parsed = null;
+    try { parsed = JSON.parse(txt); } catch (_) {}
+    if (!r.ok) throw new Error((parsed && parsed.error) || txt || `HTTP ${r.status}`);
+    return parsed || {};
+  }
+
   async function postJson(url, bodyObj) {
     try {
-      const opts = {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'X-ESP-KVM': '1' }
-      };
-      if (bodyObj !== undefined) {
-        opts.headers['Content-Type'] = 'application/json';
-        opts.body = JSON.stringify(bodyObj);
-      }
-      const r = await fetch(url, opts);
-      const txt = await r.text();
-      setNote(actionNote, `${url} -> HTTP ${r.status}${txt ? ': ' + txt.slice(0, 140) : ''}`, r.ok ? 'ok' : 'bad');
-      return r.ok;
+      const parsed = await reqJson('POST', url, bodyObj);
+      const summary = Object.keys(parsed).length ? ': ' + JSON.stringify(parsed).slice(0, 120) : '';
+      setNote(actionNote, `${url} -> OK${summary}`, 'ok');
+      return true;
     } catch (err) {
       setNote(actionNote, `${url} failed: ${err.message}`, 'bad');
       return false;
@@ -1243,7 +1556,7 @@ GUI r</textarea>
   async function refreshUsb() {
     try {
       const data = await fetchJson('/api/v1/usb');
-      if (data._auth) { setPill(parityPill, 'Sign in at /', 'warn'); return; }
+      if (data._auth) { setPill(parityPill, 'Sign in required', 'warn'); return; }
       if (typeof data.on === 'number') { liveMask = data.on >>> 0; mask = liveMask; }
       fwSets = data.sets || null;
       renderPlanner();
@@ -1251,20 +1564,6 @@ GUI r</textarea>
     } catch (_) {
       setPill(parityPill, 'USB API offline', 'warn');
     }
-  }
-
-  async function putJson(url, bodyObj) {
-    const r = await fetch(url, {
-      method: 'PUT',
-      credentials: 'same-origin',
-      headers: { 'X-ESP-KVM': '1', 'Content-Type': 'application/json' },
-      body: JSON.stringify(bodyObj)
-    });
-    const txt = await r.text();
-    let parsed = null;
-    try { parsed = JSON.parse(txt); } catch (_) {}
-    if (!r.ok) throw new Error((parsed && parsed.error) || txt || `HTTP ${r.status}`);
-    return parsed || {};
   }
 
   function redactUrlWasm(url) {
@@ -1282,15 +1581,73 @@ GUI r</textarea>
       const ok = olen > 0;
       return { ok, msg: ok ? `Blood WASM: valid HTTPS origin (${val.slice(0, olen)})` : 'Blood WASM: must be a strict https:// origin without credentials' };
     }
-    if (key === 'msc_url') {
-      return { ok: true, msg: 'Blood WASM shown URL: ' + redactUrlWasm(val) };
-    }
+    if (key === 'msc_url') return { ok: true, msg: 'Blood WASM shown URL: ' + redactUrlWasm(val) };
     if (key === 'net_hostname' && wasm.kvm_ui_hostname_ok) {
       const n = writeScratchStr(val, 64);
       const ok = wasm.kvm_ui_hostname_ok(nalPtr, n) !== 0;
       return { ok, msg: ok ? 'Blood WASM: valid RFC 1123 mDNS hostname' : 'Blood WASM: hostname must use A-Z, 0-9, or - (not at ends)' };
     }
     return null;
+  }
+
+  // --- Security, 2FA, OIDC & MCP Agent Token ---
+  function drawQrMatrix(canvas, size, bits) {
+    const scale = Math.max(2, Math.floor(156 / (size + 4)));
+    const dim = (size + 4) * scale;
+    canvas.width = dim;
+    canvas.height = dim;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, dim, dim);
+    ctx.fillStyle = '#000';
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        if (bits[y * size + x] === '1') ctx.fillRect((x + 2) * scale, (y + 2) * scale, scale, scale);
+      }
+    }
+  }
+
+  async function refreshSecurity() {
+    try {
+      const [sess, atok, tls, oidc] = await Promise.all([
+        fetchJson('/api/v1/auth/session'),
+        fetchJson('/api/v1/auth/agent-token').catch(() => null),
+        fetchJson('/api/v1/tls').catch(() => null),
+        fetchJson('/api/v1/auth/oidc').catch(() => null)
+      ]);
+      if (sess && !sess._auth) {
+        setPill($('tfa-pill'), sess.twoFactor ? '2FA: Enabled' : '2FA: Off', sess.twoFactor ? 'ok' : '');
+        setPill($('view-tok-pill'), sess.viewToken ? 'View Token: Active' : 'View Token: None', sess.viewToken ? 'ok' : '');
+      }
+      if (atok && !atok._auth) {
+        const scopes = ['read', atok.input ? 'input' : null, atok.power ? 'power' : null].filter(Boolean).join('+');
+        setPill($('mcp-tok-pill'), atok.exists ? `Active (${scopes})` : 'None', atok.exists ? 'ok' : '');
+      }
+      if (tls && !tls._auth) {
+        setPill($('tls-pill'), tls.https ? (tls.custom ? 'HTTPS (custom cert)' : 'HTTPS (device CA)') : 'Plain HTTP', tls.https ? 'ok' : 'warn');
+      }
+      if (oidc && !oidc._auth) {
+        setPill($('oidc-clock-pill'), oidc.clockReady ? 'NTP Clock: Ready' : 'NTP Clock: Unsynced', oidc.clockReady ? 'ok' : 'warn');
+        $('oidc-json').value = oidc.config ? JSON.stringify(oidc.config, null, 2) : '';
+      }
+    } catch (_) {}
+  }
+
+  // --- Profiles & Settings ---
+  async function refreshProfiles() {
+    try {
+      const data = await fetchJson('/api/v1/profiles');
+      if (data._auth) return;
+      const sel = $('prof-select');
+      sel.textContent = '';
+      for (const p of (Array.isArray(data.profiles) ? data.profiles : [])) {
+        const opt = document.createElement('option');
+        opt.value = String(p.id);
+        opt.textContent = `${p.name || ('Profile ' + p.id)}${p.id === data.active ? ' (active)' : ''}`;
+        if (p.id === data.active) opt.selected = true;
+        sel.append(opt);
+      }
+    } catch (_) {}
   }
 
   function updateDirtyBadge() {
@@ -1363,10 +1720,9 @@ GUI r</textarea>
         const inp = document.createElement('input');
         inp.type = 'checkbox';
         inp.checked = Boolean(curVal);
-        inp.addEventListener('change', () => markChange(inp.checked));
         const sp = document.createElement('span');
         sp.textContent = inp.checked ? 'Enabled' : 'Disabled';
-        inp.addEventListener('change', () => { sp.textContent = inp.checked ? 'Enabled' : 'Disabled'; });
+        inp.addEventListener('change', () => { sp.textContent = inp.checked ? 'Enabled' : 'Disabled'; markChange(inp.checked); });
         lbl.append(inp, sp);
         row.append(lbl);
       } else if (s.type === 'enum' && Array.isArray(s.choices)) {
@@ -1410,12 +1766,7 @@ GUI r</textarea>
         inp.value = curVal != null ? String(curVal) : '0';
         inp.addEventListener('input', () => markChange(Number(inp.value)));
         wrap.append(inp);
-        if (s.unit) {
-          const u = document.createElement('span');
-          u.className = 'pill';
-          u.textContent = s.unit;
-          wrap.append(u);
-        }
+        if (s.unit) { const u = document.createElement('span'); u.className = 'pill'; u.textContent = s.unit; wrap.append(u); }
         row.append(wrap);
       } else {
         const inp = document.createElement('input');
@@ -1443,7 +1794,7 @@ GUI r</textarea>
       cachedPins = pins;
       refreshProfiles();
       if (schema._auth || vals._auth) {
-        setNote($('set-note'), 'Sign in at / first to view or edit settings.', 'warn');
+        setNote($('set-note'), 'Sign in first to view or edit settings.', 'warn');
         return;
       }
       settingsSchema = schema;
@@ -1481,7 +1832,7 @@ GUI r</textarea>
     if (!keys.length) return;
     try {
       setNote($('set-note'), `Saving ${keys.length} setting(s)...`, '');
-      const updated = await putJson('/api/v1/settings', settingsDirty);
+      const updated = await reqJson('PUT', '/api/v1/settings', settingsDirty);
       settingsValues = updated && Object.keys(updated).length ? updated : { ...settingsValues, ...settingsDirty };
       settingsDirty = {};
       updateDirtyBadge();
@@ -1496,7 +1847,7 @@ GUI r</textarea>
 
   async function selectMedia(patch, label) {
     try {
-      await putJson('/api/v1/settings', patch);
+      await reqJson('PUT', '/api/v1/settings', patch);
       setNote($('media-note'), `Updated virtual media: ${label}`, 'ok');
       refreshMedia();
     } catch (err) {
@@ -1505,53 +1856,16 @@ GUI r</textarea>
   }
 
   async function refreshMedia() {
-    const list = $('media-list');
     try {
       const data = await fetchJson('/api/v1/storage/images');
-      if (data._auth) { setNote($('media-note'), 'Sign in at / first.', 'warn'); return; }
-      const imgs = Array.isArray(data.images) ? data.images : [];
+      if (data._auth) { setNote($('media-note'), 'Sign in first.', 'warn'); return; }
       const active = data.active || '';
       const urlInfo = data.url || {};
-      const statusParts = [];
-      statusParts.push(active ? `Active: ${active}` : 'Drive: empty');
-      if (urlInfo.url) statusParts.push(`URL (${urlInfo.state || '?'}): ${redactUrlWasm(urlInfo.url)}`);
-      if (!data.mounted) statusParts.push('No microSD mounted');
-      setNote($('media-note'), statusParts.join(' | '), active ? 'ok' : '');
-
-      list.textContent = '';
-      if (data.rescue && data.rescue.hasImage) {
-        const row = document.createElement('div');
-        row.className = 'list-item';
-        const sp = document.createElement('span');
-        sp.textContent = `@rescue (Flash Rescue Image)${active === '@rescue' ? ' [MOUNTED]' : ''}`;
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.textContent = active === '@rescue' ? 'Eject' : 'Mount';
-        btn.addEventListener('click', () => selectMedia({ msc_image: active === '@rescue' ? '' : '@rescue' }, active === '@rescue' ? 'ejected' : '@rescue'));
-        row.append(sp, btn);
-        list.append(row);
-      }
-      for (const img of imgs) {
-        const row = document.createElement('div');
-        row.className = 'list-item';
-        const name = typeof img === 'string' ? img : (img.name || '?');
-        const sz = img.size ? ` (${Math.round(img.size / (1024 * 1024))} MiB)` : '';
-        const isMounted = active === name;
-        const span = document.createElement('span');
-        span.textContent = name + sz + (isMounted ? ' [MOUNTED]' : '');
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.textContent = isMounted ? 'Eject' : 'Mount';
-        btn.addEventListener('click', () => selectMedia({ msc_image: isMounted ? '' : name, msc_url: '' }, isMounted ? 'ejected' : name));
-        row.append(span, btn);
-        list.append(row);
-      }
-      if (!list.childElementCount) {
-        const d = document.createElement('div');
-        d.className = 'note';
-        d.textContent = data.mounted ? 'No ISO/IMG files on microSD card.' : 'Insert a microSD card or enter an HTTP Range URL above.';
-        list.append(d);
-      }
+      const brInfo = data.browser || {};
+      const parts = [active ? `Active: ${active}` : 'Drive: empty'];
+      if (urlInfo.url) parts.push(`URL (${urlInfo.state || '?'}): ${redactUrlWasm(urlInfo.url)}`);
+      if (brInfo.state && brInfo.state !== 'off') parts.push(`Browser (${brInfo.state}): ${brInfo.name || '?'}`);
+      setNote($('media-note'), parts.join(' | '), active ? 'ok' : '');
     } catch (err) {
       setNote($('media-note'), 'Storage API unavailable: ' + err.message, 'warn');
     }
@@ -1559,11 +1873,7 @@ GUI r</textarea>
 
   function uploadOtaFirmware() {
     const file = $('ota-file').files && $('ota-file').files[0];
-    if (!file) {
-      $('ota-note').hidden = false;
-      setNote($('ota-note'), 'Choose a .bin firmware image first.', 'warn');
-      return;
-    }
+    if (!file) { $('ota-note').hidden = false; setNote($('ota-note'), 'Choose a .bin firmware image first.', 'warn'); return; }
     const trial = $('ota-trial-chk').checked;
     const url = trial ? '/api/v1/system/update?trial=180' : '/api/v1/system/update';
     if (!confirm(`Flash ${file.name} (${(file.size / (1024 * 1024)).toFixed(2)} MiB)${trial ? ' in 180s trial mode' : ''}?`)) return;
@@ -1585,11 +1895,8 @@ GUI r</textarea>
     };
     xhr.onload = () => {
       $('btn-ota-upload').disabled = false;
-      if (xhr.status >= 200 && xhr.status < 300) {
-        setNote($('ota-note'), 'Firmware flashed! Device is rebooting into new slot (~15s)...', 'ok');
-      } else {
-        setNote($('ota-note'), `OTA failed (HTTP ${xhr.status}): ${xhr.responseText || ''}`, 'bad');
-      }
+      if (xhr.status >= 200 && xhr.status < 300) setNote($('ota-note'), 'Firmware flashed! Device is rebooting (~15s)...', 'ok');
+      else setNote($('ota-note'), `OTA failed (HTTP ${xhr.status}): ${xhr.responseText || ''}`, 'bad');
     };
     xhr.onerror = () => {
       $('btn-ota-upload').disabled = false;
@@ -1601,10 +1908,40 @@ GUI r</textarea>
   async function refreshAutomation() {
     const box = $('auto-status');
     try {
-      const [rb, sc] = await Promise.all([
+      const [rb, sc, nt, sys, vals] = await Promise.all([
         fetchJson('/api/v1/runbooks/status'),
-        fetchJson('/api/v1/schedules/status')
+        fetchJson('/api/v1/schedules/status'),
+        fetchJson('/api/v1/notify/status'),
+        fetchJson('/api/v1/system/info'),
+        fetchJson('/api/v1/settings').catch(() => ({}))
       ]);
+      if (nt && !nt._auth) {
+        const ready = nt.ready || {};
+        setPill($('notify-pill'), nt.enabled ? 'Notify: ON' : 'Notify: Off', nt.enabled ? 'ok' : '');
+        setPill($('hook-pill'), ready.notify_hook_ev ? 'Webhook: Ready' : 'Webhook: Unset', ready.notify_hook_ev ? 'ok' : '');
+        setPill($('ntfy-pill'), ready.notify_ntfy_ev ? 'ntfy: Ready' : 'ntfy: Unset', ready.notify_ntfy_ev ? 'ok' : '');
+        setNote($('notify-note'), `Last result: ${nt.lastResult || '--'}${nt.lastAt ? ' @ ' + nt.lastAt : ''} (pending: ${nt.pending || 0})`, nt.lastResult === 'ok' ? 'ok' : '');
+      }
+      if (sys && sys.mqtt) {
+        setPill($('mqtt-pill'), sys.mqtt.connected ? 'MQTT: Connected' : sys.mqtt.enabled ? 'MQTT: Connecting' : 'MQTT: Off',
+          sys.mqtt.connected ? 'ok' : sys.mqtt.enabled ? 'warn' : '');
+      }
+      const fillSelect = (id, rawJson, emptyLabel) => {
+        const sel = $(id);
+        sel.textContent = '';
+        let arr = [];
+        try { arr = JSON.parse(rawJson || '[]'); } catch (_) {}
+        if (!Array.isArray(arr) || !arr.length) {
+          const o = document.createElement('option'); o.value = ''; o.textContent = emptyLabel; sel.append(o);
+          return;
+        }
+        for (const item of arr) {
+          if (!item || !item.name) continue;
+          const o = document.createElement('option'); o.value = item.name; o.textContent = item.name; sel.append(o);
+        }
+      };
+      fillSelect('rb-select', vals && vals.runbooks_json, '(no saved runbooks)');
+      fillSelect('sc-select', vals && vals.schedules_json, '(no saved schedules)');
       box.textContent = JSON.stringify({ runbooks: rb, schedules: sc }, null, 2);
     } catch (err) {
       box.textContent = 'Automation status error: ' + err.message;
@@ -1646,7 +1983,7 @@ GUI r</textarea>
       if (vid._auth || sys._auth) {
         setPill(vidPill, 'Auth required', 'warn');
         setPill(sysPill, 'Sign in required', 'warn');
-        showStageMsg('Authentication is enabled. Sign in using the overlay to unlock /next.');
+        showStageMsg('Authentication is enabled. Sign in using the overlay.');
         refreshAuthSession();
         return;
       }
@@ -1662,6 +1999,28 @@ GUI r</textarea>
       $('trial-bar').hidden = trial <= 0;
       if (trial > 0) setPill($('trial-pill'), `Trial OTA: ${trial}s left`, 'warn');
 
+      const dumpBytes = sys.crashDumpBytes || 0;
+      $('dump-bar').hidden = dumpBytes <= 0;
+      if (dumpBytes > 0) setPill($('dump-pill'), `Crash dump: ${dumpBytes} B`, 'bad');
+
+      const slotsRow = $('ota-slots-row');
+      slotsRow.textContent = '';
+      for (const sl of (Array.isArray(sys.ota) ? sys.ota : [])) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = sl.running ? 'active' : '';
+        b.disabled = Boolean(sl.running || !sl.version);
+        b.textContent = `${sl.label}: ${sl.version || 'empty'}${sl.running ? ' (running)' : ''}`;
+        if (!sl.running && sl.version) {
+          b.addEventListener('click', () => {
+            if (confirm(`Switch boot slot to ${sl.label} (${sl.version}) and restart?`)) {
+              postJson('/api/v1/system/boot-slot', { label: sl.label });
+            }
+          });
+        }
+        slotsRow.append(b);
+      }
+
       const upMin = Math.floor((sys.uptimeSeconds || 0) / 60);
       const rtcStr = sys.rtc
         ? `${sys.rtcChip || 'present'}${sys.boardTempC != null ? ` (${sys.boardTempC} C)` : ''}`
@@ -1674,7 +2033,7 @@ GUI r</textarea>
         ['Board', sys.boardId || '?'],
         ['Network', `${net.active || '?'} | ${net.ip4 || '--'} (${net.hostname || '--'})`],
         ['SoC / RTC', `${sys.tempC} C | RTC: ${rtcStr}`],
-        ['Memory', `Internal ${Math.round((sys.internalFree || 0) / 1024)} KiB | PSRAM ${Math.round((sys.psramFree || 0) / 1024)} KiB`],
+        ['Memory', `Internal ${Math.round((sys.internalFree || 0) / 1024)} KiB (max ${Math.round((sys.internalLargest || 0) / 1024)} KiB) | PSRAM ${Math.round((sys.psramFree || 0) / 1024)} KiB`],
         ['Uptime', `${Math.floor(upMin / 60)}h ${upMin % 60}m`]
       ]);
     } catch (_) {
@@ -1695,8 +2054,7 @@ GUI r</textarea>
   $('btn-paste-clear').addEventListener('click', () => { $('paste-input').value = ''; validatePaste(); });
   $('btn-paste-send').addEventListener('click', () => {
     const text = $('paste-input').value;
-    if (!text) return;
-    postJson('/api/v1/hid/type', { text });
+    if (text) postJson('/api/v1/hid/type', { text });
   });
 
   $('chord-input').addEventListener('input', validateChord);
@@ -1712,19 +2070,31 @@ GUI r</textarea>
     });
   });
 
-  const doPwrClick = () => postJson('/api/v1/power/click');
-  const doPwrReset = () => { if (confirm('Pulse ATX Reset on target machine?')) postJson('/api/v1/power/reset'); };
-  $('btn-pwr-click').addEventListener('click', doPwrClick);
-  $('btn-atx-click2').addEventListener('click', doPwrClick);
-  $('btn-pwr-reset').addEventListener('click', doPwrReset);
-  $('btn-atx-reset2').addEventListener('click', doPwrReset);
-  $('btn-atx-hold').addEventListener('click', () => { if (confirm('Hold ATX Power (hard off)?')) postJson('/api/v1/power/hold'); });
-  $('btn-wol').addEventListener('click', () => postJson('/api/v1/power/wake'));
-  $('btn-usb-wake').addEventListener('click', () => postJson('/api/v1/power/usb'));
+  const doWol = () => postJson('/api/v1/power/wake');
+  const doUsbWake = () => postJson('/api/v1/power/usb');
+  const doHdmiReconnect = () => postJson('/api/v1/video/reconnect');
+  $('btn-bar-wol').addEventListener('click', doWol);
+  $('btn-wol').addEventListener('click', doWol);
+  $('btn-bar-usbwake').addEventListener('click', doUsbWake);
+  $('btn-usb-wake').addEventListener('click', doUsbWake);
   $('btn-usb-reattach').addEventListener('click', () => postJson('/api/v1/hid/reattach'));
-  $('btn-cec-wake').addEventListener('click', () => postJson('/api/v1/cec/power', { on: true }));
-  $('btn-cec-standby').addEventListener('click', () => postJson('/api/v1/cec/power', { on: false }));
-  $('btn-cec-scan').addEventListener('click', () => postJson('/api/v1/cec/scan'));
+  $('btn-bar-hdmi').addEventListener('click', doHdmiReconnect);
+  $('btn-hdmi-reconnect').addEventListener('click', doHdmiReconnect);
+
+  $('btn-ser-connect').addEventListener('click', connectSerialWs);
+  $('btn-ser-clear').addEventListener('click', () => { serBuf = ''; $('ser-term').textContent = ''; });
+  const sendSerLine = () => {
+    const v = $('ser-input').value;
+    sendSerialBytes(enc.encode(v + '\r'));
+    $('ser-input').value = '';
+  };
+  $('btn-ser-send').addEventListener('click', sendSerLine);
+  $('ser-input').addEventListener('keydown', ev => { if (ev.key === 'Enter') { ev.preventDefault(); sendSerLine(); } });
+  $('btn-ser-ctrlc').addEventListener('click', () => sendSerialBytes(new Uint8Array([0x03])));
+  $('btn-ser-ctrld').addEventListener('click', () => sendSerialBytes(new Uint8Array([0x04])));
+  $('btn-ser-ctrlz').addEventListener('click', () => sendSerialBytes(new Uint8Array([0x1a])));
+  $('btn-ser-esc').addEventListener('click', () => sendSerialBytes(new Uint8Array([0x1b])));
+  $('btn-ser-nl').addEventListener('click', () => sendSerialBytes(new Uint8Array([0x0d])));
 
   $('btn-hs').addEventListener('click', () => { highSpeed = true; renderPlanner(); });
   $('btn-fs').addEventListener('click', () => { highSpeed = false; renderPlanner(); });
@@ -1732,11 +2102,114 @@ GUI r</textarea>
   $('btn-preset-hid').addEventListener('click', () => { mask = 3; renderPlanner(); });
   $('btn-preset-all').addEventListener('click', () => { mask = 0x1ff; renderPlanner(); });
   $('btn-media-refresh').addEventListener('click', refreshMedia);
-  $('btn-media-eject').addEventListener('click', () => selectMedia({ msc_image: '', msc_url: '' }, 'ejected'));
+  $('btn-media-eject').addEventListener('click', () => { if (bmediaWs) stopBrowserMedia(); selectMedia({ msc_image: '', msc_url: '' }, 'ejected'); });
   $('btn-media-url').addEventListener('click', () => {
     const u = $('media-url-input').value.trim();
     if (!u) return;
-    selectMedia({ msc_url: u, msc_image: '' }, redactUrlWasm(u));
+    selectMedia({ msc_url: u, msc_image: '@url' }, redactUrlWasm(u));
+  });
+  $('btn-bmedia-serve').addEventListener('click', startBrowserMedia);
+  $('btn-bmedia-stop').addEventListener('click', stopBrowserMedia);
+
+  $('btn-sec-refresh').addEventListener('click', refreshSecurity);
+  $('btn-mcp-create').addEventListener('click', async () => {
+    const note = $('mcp-tok-note'); note.hidden = false;
+    try {
+      const res = await reqJson('POST', '/api/v1/auth/agent-token', {
+        input: $('mcp-scope-input').checked,
+        power: $('mcp-scope-power').checked
+      });
+      setNote(note, `New MCP Bearer Token (copy now, shown once): ${res.token}`, 'ok');
+      refreshSecurity();
+    } catch (e) { setNote(note, e.message, 'bad'); }
+  });
+  $('btn-mcp-revoke').addEventListener('click', async () => {
+    const note = $('mcp-tok-note'); note.hidden = false;
+    try {
+      await reqJson('DELETE', '/api/v1/auth/agent-token');
+      setNote(note, 'MCP agent token revoked.', 'warn');
+      refreshSecurity();
+    } catch (e) { setNote(note, e.message, 'bad'); }
+  });
+  $('btn-vtok-create').addEventListener('click', async () => {
+    const note = $('vtok-note'); note.hidden = false;
+    try {
+      const res = await reqJson('POST', '/api/v1/auth/token');
+      setNote(note, `Viewing token (shown once): ${res.token}`, 'ok');
+      refreshSecurity();
+    } catch (e) { setNote(note, e.message, 'bad'); }
+  });
+  $('btn-vtok-revoke').addEventListener('click', async () => {
+    const note = $('vtok-note'); note.hidden = false;
+    try {
+      await reqJson('DELETE', '/api/v1/auth/token');
+      setNote(note, 'Viewing token revoked.', 'warn');
+      refreshSecurity();
+    } catch (e) { setNote(note, e.message, 'bad'); }
+  });
+  $('btn-tfa-begin').addEventListener('click', async () => {
+    const note = $('tfa-note'); note.hidden = false;
+    try {
+      const res = await reqJson('POST', '/api/v1/auth/2fa/begin');
+      $('tfa-enroll-box').hidden = false;
+      $('tfa-secret-txt').textContent = `Secret: ${res.secret}`;
+      if (res.qr && res.qrSize) drawQrMatrix($('tfa-qr'), res.qrSize, res.qr);
+      setNote(note, 'Scan QR code and enter the 6-digit code + your password to enable 2FA.', 'ok');
+    } catch (e) { setNote(note, e.message, 'bad'); }
+  });
+  $('btn-tfa-enable').addEventListener('click', async () => {
+    const note = $('tfa-note'); note.hidden = false;
+    try {
+      const res = await reqJson('POST', '/api/v1/auth/2fa/enable', {
+        password: $('tfa-pass').value,
+        code: $('tfa-code').value.trim(),
+        now: Math.floor(Date.now() / 1000)
+      });
+      $('tfa-pass').value = ''; $('tfa-code').value = '';
+      $('tfa-enroll-box').hidden = true;
+      setNote(note, `2FA enabled! Save recovery codes: ${(res.recovery || []).join(', ')}`, 'ok');
+      refreshSecurity();
+    } catch (e) { setNote(note, e.message, 'bad'); }
+  });
+  $('btn-tfa-disable').addEventListener('click', async () => {
+    const password = prompt('Current owner password:');
+    if (!password) return;
+    const code = prompt('Current 2FA code (or recovery code):');
+    if (!code) return;
+    const note = $('tfa-note'); note.hidden = false;
+    try {
+      await reqJson('POST', '/api/v1/auth/2fa/disable', { password, code, now: Math.floor(Date.now() / 1000) });
+      setNote(note, '2FA disabled.', 'warn');
+      refreshSecurity();
+    } catch (e) { setNote(note, e.message, 'bad'); }
+  });
+  $('btn-oidc-save').addEventListener('click', async () => {
+    const note = $('oidc-note'); note.hidden = false;
+    try {
+      const cfg = JSON.parse($('oidc-json').value);
+      await reqJson('PUT', '/api/v1/auth/oidc', { config: cfg, current: $('oidc-pass').value });
+      $('oidc-pass').value = '';
+      setNote(note, 'OIDC config saved.', 'ok');
+      refreshSecurity(); refreshAuthSession();
+    } catch (e) { setNote(note, e.message, 'bad'); }
+  });
+  $('btn-oidc-clear').addEventListener('click', async () => {
+    const note = $('oidc-note'); note.hidden = false;
+    try {
+      await reqJson('PUT', '/api/v1/auth/oidc', { config: null, current: $('oidc-pass').value });
+      $('oidc-pass').value = ''; $('oidc-json').value = '';
+      setNote(note, 'OIDC config cleared.', 'warn');
+      refreshSecurity(); refreshAuthSession();
+    } catch (e) { setNote(note, e.message, 'bad'); }
+  });
+  $('btn-pw-save').addEventListener('click', async () => {
+    const note = $('sec-note'); note.hidden = false;
+    try {
+      await reqJson('POST', '/api/v1/auth/password', { current: $('pw-cur').value, next: $('pw-next').value });
+      $('pw-cur').value = ''; $('pw-next').value = '';
+      setNote(note, 'Password changed. Please sign in again.', 'ok');
+      refreshAuthSession();
+    } catch (e) { setNote(note, e.message, 'bad'); }
   });
 
   $('set-search').addEventListener('input', renderSettingsList);
@@ -1747,11 +2220,11 @@ GUI r</textarea>
     const id = Number($('prof-select').value);
     if (!Number.isFinite(id)) return;
     await postJson('/api/v1/profiles/select', { id });
-    refreshProfiles();
-    refreshSettings();
-    refreshUsb();
+    refreshProfiles(); refreshSettings(); refreshUsb();
   });
+
   $('auth-form').addEventListener('submit', submitLogin);
+  $('btn-auth-oidc').addEventListener('click', startOidcLogin);
   $('btn-auth-close').addEventListener('click', () => { $('auth-modal').hidden = true; });
   $('btn-auth-action').addEventListener('click', async () => {
     if (authSession && authSession.authenticated) {
@@ -1767,13 +2240,33 @@ GUI r</textarea>
   $('rb-input').addEventListener('input', inspectRunbook);
   $('btn-auto-refresh').addEventListener('click', refreshAutomation);
   $('btn-rb-stop').addEventListener('click', () => postJson('/api/v1/runbooks/stop'));
+  $('btn-rb-run').addEventListener('click', async () => {
+    const name = $('rb-select').value;
+    if (name) { await postJson('/api/v1/runbooks/run', { name }); refreshAutomation(); }
+  });
+  $('btn-sc-run').addEventListener('click', async () => {
+    const name = $('sc-select').value;
+    if (name) { await postJson('/api/v1/schedules/run', { name }); refreshAutomation(); }
+  });
+  const testNotify = async ch => {
+    try {
+      await reqJson('POST', '/api/v1/notify/test', ch ? { channel: ch } : {});
+      setNote($('notify-note'), `Queued test notification (${ch || 'all channels'}).`, 'ok');
+      setTimeout(refreshAutomation, 2500);
+    } catch (e) { setNote($('notify-note'), e.message, 'bad'); }
+  };
+  $('btn-notify-test-all').addEventListener('click', () => testNotify(''));
+  $('btn-notify-test-hook').addEventListener('click', () => testNotify('notify_hook_ev'));
+  $('btn-notify-test-ntfy').addEventListener('click', () => testNotify('notify_ntfy_ev'));
 
   $('btn-refresh').addEventListener('click', () => { refreshTelemetry(); refreshUsb(); });
+  $('btn-sys-restart').addEventListener('click', () => { if (confirm('Restart ESP-KVM now?')) postJson('/api/v1/system/restart'); });
   $('btn-log-refresh').addEventListener('click', refreshLogs);
   $('btn-ocr-refresh').addEventListener('click', refreshOcr);
   $('log-filter').addEventListener('input', renderFilteredLog);
   $('btn-ota-keep').addEventListener('click', async () => { await postJson('/api/v1/system/update/keep'); refreshTelemetry(); });
   $('btn-ota-rollback').addEventListener('click', () => { if (confirm('Rollback trial firmware?')) postJson('/api/v1/system/update/rollback'); });
+  $('btn-dump-erase').addEventListener('click', async () => { await reqJson('DELETE', '/api/v1/system/coredump'); refreshTelemetry(); });
 
   $('btn-toggle-stream').addEventListener('click', () => {
     videoPaused = !videoPaused;

@@ -125,7 +125,7 @@ void kvm_web_clock_from_browser(long long t)
  */
 void kvm_web_security_headers(httpd_req_t *req)
 {
-    /* 'wasm-unsafe-eval' allows WebAssembly compilation (/next/app.wasm)
+    /* 'wasm-unsafe-eval' allows WebAssembly compilation (/app.wasm)
        without permitting JavaScript eval() or Function(). */
     httpd_resp_set_hdr(req, "Content-Security-Policy",
                        "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; "
@@ -222,10 +222,8 @@ bool viewing_allowed(httpd_req_t *req, esp_err_t *out)
     return false;
 }
 
-/* The console is embedded already compressed: it costs a third of the flash
- * and a third of the transfer, and the browser does the decompression. */
-extern const char index_html_gz_start[] asm("_binary_index_html_gz_start");
-extern const char index_html_gz_end[] asm("_binary_index_html_gz_end");
+/* The Blood WASM console is embedded already compressed: it costs a third of
+ * the flash and a third of the transfer, and the browser does the decompression. */
 extern const char next_html_gz_start[] asm("_binary_next_html_gz_start");
 extern const char next_html_gz_end[] asm("_binary_next_html_gz_end");
 extern const char next_wasm_gz_start[] asm("_binary_next_wasm_gz_start");
@@ -283,15 +281,10 @@ static esp_err_t send_embedded_gz(httpd_req_t *req, const char *content_type, co
 
 static esp_err_t root_get(httpd_req_t *req)
 {
-    return send_embedded_gz(req, "text/html", index_html_gz_start, index_html_gz_end);
-}
-
-static esp_err_t next_get(httpd_req_t *req)
-{
     return send_embedded_gz(req, "text/html", next_html_gz_start, next_html_gz_end);
 }
 
-static esp_err_t next_wasm_get(httpd_req_t *req)
+static esp_err_t wasm_get(httpd_req_t *req)
 {
     return send_embedded_gz(req, "application/wasm", next_wasm_gz_start, next_wasm_gz_end);
 }
@@ -622,9 +615,12 @@ httpd_handle_t http_server_start(void)
 
     httpd_uri_t u_root = {.uri = "/", .method = HTTP_GET, .handler = root_get};
     register_route(h, &u_root);
-    httpd_uri_t u_next = {.uri = "/next", .method = HTTP_GET, .handler = next_get};
+    httpd_uri_t u_wasm = {.uri = "/app.wasm", .method = HTTP_GET, .handler = wasm_get};
+    register_route(h, &u_wasm);
+    /* Legacy /next aliases kept for bookmarks and scripts. */
+    httpd_uri_t u_next = {.uri = "/next", .method = HTTP_GET, .handler = root_get};
     register_route(h, &u_next);
-    httpd_uri_t u_next_wasm = {.uri = "/next/app.wasm", .method = HTTP_GET, .handler = next_wasm_get};
+    httpd_uri_t u_next_wasm = {.uri = "/next/app.wasm", .method = HTTP_GET, .handler = wasm_get};
     register_route(h, &u_next_wasm);
     httpd_uri_t u_favicon = {.uri = "/favicon.ico", .method = HTTP_GET, .handler = favicon_get};
     register_route(h, &u_favicon);
