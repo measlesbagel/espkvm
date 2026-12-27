@@ -119,8 +119,10 @@ static const char *TAG = "web";
  */
 void kvm_web_security_headers(httpd_req_t *req)
 {
+    /* 'wasm-unsafe-eval' allows WebAssembly compilation (/next/app.wasm)
+       without permitting JavaScript eval() or Function(). */
     httpd_resp_set_hdr(req, "Content-Security-Policy",
-                       "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                       "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; "
                        "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
                        "media-src 'self' blob:; connect-src 'self' https: ws: wss:; "
                        "font-src 'self' data:; object-src 'none'; base-uri 'none'; "
@@ -224,6 +226,10 @@ bool viewing_allowed(httpd_req_t *req, esp_err_t *out)
  * and a third of the transfer, and the browser does the decompression. */
 extern const char index_html_gz_start[] asm("_binary_index_html_gz_start");
 extern const char index_html_gz_end[] asm("_binary_index_html_gz_end");
+extern const char next_html_gz_start[] asm("_binary_next_html_gz_start");
+extern const char next_html_gz_end[] asm("_binary_next_html_gz_end");
+extern const char next_wasm_gz_start[] asm("_binary_next_wasm_gz_start");
+extern const char next_wasm_gz_end[] asm("_binary_next_wasm_gz_end");
 extern const char favicon_ico_start[] asm("_binary_favicon_ico_start");
 extern const char favicon_ico_end[] asm("_binary_favicon_ico_end");
 /* PWA assets, so the console installs and runs full-screen from a home screen. */
@@ -243,14 +249,15 @@ static char *s_cert_pem;
 /** Port 80, answering only with redirects while TLS is on. */
 static httpd_handle_t s_redirect_httpd;
 
-static esp_err_t root_get(httpd_req_t *req)
+static esp_err_t send_embedded_gz(httpd_req_t *req, const char *content_type, const char *start,
+                                  const char *end)
 {
     /* The console is embedded in the firmware, so its identity is the firmware's:
      * version plus a few bytes of the app's ELF hash, which changes on any build.
      * Serving it "no-cache" with this ETag means a browser (or the PWA's service
      * worker) always revalidates and can never keep an old console against new
      * firmware after an OTA - yet an unchanged reload costs only a 304, not a
-     * fresh 57 KB download. */
+     * fresh download. */
     const esp_app_desc_t *app = esp_app_get_description();
     char etag[96];
     snprintf(etag, sizeof(etag), "\"%s-%02x%02x%02x%02x\"", app->version,
@@ -266,12 +273,27 @@ static esp_err_t root_get(httpd_req_t *req)
         return httpd_resp_send(req, NULL, 0);
     }
 
-    const size_t len = (size_t)(index_html_gz_end - index_html_gz_start);
-    httpd_resp_set_type(req, "text/html");
+    const size_t len = (size_t)(end - start);
+    httpd_resp_set_type(req, content_type);
     httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
     httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
     httpd_resp_set_hdr(req, "ETag", etag);
-    return httpd_resp_send(req, index_html_gz_start, len);
+    return httpd_resp_send(req, start, len);
+}
+
+static esp_err_t root_get(httpd_req_t *req)
+{
+    return send_embedded_gz(req, "text/html", index_html_gz_start, index_html_gz_end);
+}
+
+static esp_err_t next_get(httpd_req_t *req)
+{
+    return send_embedded_gz(req, "text/html", next_html_gz_start, next_html_gz_end);
+}
+
+static esp_err_t next_wasm_get(httpd_req_t *req)
+{
+    return send_embedded_gz(req, "application/wasm", next_wasm_gz_start, next_wasm_gz_end);
 }
 
 /*
@@ -733,6 +755,10 @@ httpd_handle_t http_server_start(void)
 
     httpd_uri_t u_root = {.uri = "/", .method = HTTP_GET, .handler = root_get};
     register_route(h, &u_root);
+    httpd_uri_t u_next = {.uri = "/next", .method = HTTP_GET, .handler = next_get};
+    register_route(h, &u_next);
+    httpd_uri_t u_next_wasm = {.uri = "/next/app.wasm", .method = HTTP_GET, .handler = next_wasm_get};
+    register_route(h, &u_next_wasm);
     httpd_uri_t u_favicon = {.uri = "/favicon.ico", .method = HTTP_GET, .handler = favicon_get};
     register_route(h, &u_favicon);
     httpd_uri_t u_cert = {.uri = "/cert.pem", .method = HTTP_GET, .handler = cert_get};

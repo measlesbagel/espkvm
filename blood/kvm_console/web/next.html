@@ -1,0 +1,448 @@
+<!doctype html>
+<!--
+  SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+  SPDX-License-Identifier: Apache-2.0
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ESP-KVM /next (Blood WASM)</title>
+<style>
+  :root {
+    --bg: #0c0f14;
+    --panel: #141923;
+    --panel-2: #1b2230;
+    --border: #263144;
+    --text: #e6edf7;
+    --muted: #8ea0b8;
+    --accent: #5aa9ff;
+    --ok: #3ad29f;
+    --warn: #f5b942;
+    --bad: #ff6b6b;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.45 var(--sans);
+  }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px;
+    padding: 10px 16px; border-bottom: 1px solid var(--border);
+    background: var(--panel);
+  }
+  .brand { font-weight: 700; letter-spacing: 0.02em; display: flex; align-items: center; gap: 8px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 2px 9px; border-radius: 999px; font-size: 12px; font-family: var(--mono);
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
+  }
+  .pill.ok { color: var(--ok); border-color: #215744; }
+  .pill.warn { color: var(--warn); border-color: #5c4618; }
+  .pill.bad { color: var(--bad); border-color: #5e2323; }
+  .spacer { flex: 1; }
+  a.btn, button {
+    appearance: none; border: 1px solid var(--border); background: var(--panel-2);
+    color: var(--text); border-radius: 7px; padding: 6px 11px; font: 13px var(--sans);
+    cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 6px;
+  }
+  a.btn:hover, button:hover { border-color: var(--accent); }
+  button.active { background: #1c3556; border-color: var(--accent); color: #d8ebff; }
+  main {
+    display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(320px, 1fr);
+    gap: 14px; padding: 14px; max-width: 1680px; margin: 0 auto;
+  }
+  @media (max-width: 980px) { main { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    overflow: hidden; display: flex; flex-direction: column;
+  }
+  .card-hd {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 10px 13px; border-bottom: 1px solid var(--border); background: var(--panel-2);
+    font-weight: 600; font-size: 13px;
+  }
+  .card-bd { padding: 12px 13px; display: flex; flex-direction: column; gap: 12px; }
+  .stage {
+    position: relative; background: #05070a; min-height: 360px;
+    display: flex; align-items: center; justify-content: center; flex: 1;
+  }
+  .stage img { max-width: 100%; max-height: 74vh; object-fit: contain; display: block; }
+  .stage-msg {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    padding: 20px; text-align: center; color: var(--muted); background: rgba(5, 7, 10, 0.72);
+  }
+  .stage-msg[hidden] { display: none; }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .meter { display: flex; flex-direction: column; gap: 4px; }
+  .meter-hd { display: flex; justify-content: space-between; font: 12px var(--mono); color: var(--muted); }
+  .bar { height: 8px; border-radius: 999px; background: #0b0e13; border: 1px solid var(--border); overflow: hidden; }
+  .bar > i { display: block; height: 100%; width: 0%; background: var(--ok); transition: width 0.12s ease; }
+  .bar > i.warn { background: var(--warn); }
+  .bar > i.bad { background: var(--bad); }
+  .fn-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; }
+  .fn-btn {
+    flex-direction: column; align-items: flex-start; gap: 2px; padding: 8px 9px;
+    text-align: left; font-size: 12px;
+  }
+  .fn-btn .sub { font: 11px var(--mono); color: var(--muted); }
+  .fn-btn.dropped { border-style: dashed; border-color: var(--warn); }
+  .kv { display: grid; grid-template-columns: 126px minmax(0, 1fr); gap: 5px 10px; font-size: 12.5px; }
+  .kv dt { color: var(--muted); }
+  .kv dd { margin: 0; font-family: var(--mono); word-break: break-word; }
+  .note {
+    font-size: 12px; color: var(--muted); padding: 8px 10px; border-radius: 7px;
+    background: #10151f; border: 1px solid var(--border);
+  }
+  .note.bad { color: #ffb3b3; border-color: #5e2323; background: #1d1114; }
+  .note.ok { color: #9ff0d3; border-color: #215744; background: #0e1d18; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>ESP-KVM</span>
+    <span class="pill ok" id="wasm-pill">WASM: loading...</span>
+  </div>
+  <span class="pill" id="vid-pill">Video: --</span>
+  <span class="pill" id="sys-pill">Device: --</span>
+  <span class="spacer"></span>
+  <a class="btn" href="/">Classic Console (/)</a>
+</header>
+
+<main>
+  <section class="card">
+    <div class="card-hd">
+      <span>Live Viewport (/stream)</span>
+      <div class="row">
+        <button id="btn-toggle-stream" type="button">Pause</button>
+        <button id="btn-reload-stream" type="button">Reload</button>
+        <button id="btn-fullscreen" type="button">Fullscreen</button>
+      </div>
+    </div>
+    <div class="stage" id="stage">
+      <img id="video-img" alt="ESP-KVM MJPEG stream" src="/stream">
+      <div class="stage-msg" id="stage-msg" hidden></div>
+    </div>
+  </section>
+
+  <div style="display:flex;flex-direction:column;gap:14px;">
+    <section class="card">
+      <div class="card-hd">
+        <span>USB DWC2 Budget Planner (Blood WASM)</span>
+        <span class="pill" id="parity-pill">Parity: pending</span>
+      </div>
+      <div class="card-bd">
+        <div class="row">
+          <button id="btn-hs" type="button" class="active">High-Speed (480M)</button>
+          <button id="btn-fs" type="button">Full-Speed (12M)</button>
+          <span class="spacer"></span>
+          <button id="btn-preset-live" type="button">Live</button>
+          <button id="btn-preset-hid" type="button">HID</button>
+          <button id="btn-preset-all" type="button">All</button>
+        </div>
+
+        <div class="fn-grid" id="fn-grid"></div>
+
+        <div class="meter">
+          <div class="meter-hd"><span>IN Endpoints</span><span id="in-txt">--</span></div>
+          <div class="bar"><i id="in-bar"></i></div>
+        </div>
+        <div class="meter">
+          <div class="meter-hd"><span>DWC2 FIFO RAM</span><span id="fifo-txt">--</span></div>
+          <div class="bar"><i id="fifo-bar"></i></div>
+        </div>
+
+        <div class="note" id="trim-note">Loading kvm_console.wasm...</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-hd">
+        <span>Hardware &amp; Runtime</span>
+        <button id="btn-refresh" type="button">Refresh</button>
+      </div>
+      <div class="card-bd">
+        <dl class="kv" id="sys-kv">
+          <dt>Status</dt><dd>Fetching /api/v1/system/info...</dd>
+        </dl>
+      </div>
+    </section>
+  </div>
+</main>
+
+<script>
+(() => {
+  'use strict';
+
+  const FN_LABELS = [
+    'Keyboard', 'Pointer', 'Rel Mouse',
+    'Gamepad', 'Mass Storage', 'Serial',
+    'Speaker', 'USB Video', 'USB Net'
+  ];
+
+  const $ = id => document.getElementById(id);
+  const wasmPill = $('wasm-pill');
+  const vidPill = $('vid-pill');
+  const sysPill = $('sys-pill');
+  const parityPill = $('parity-pill');
+  const fnGrid = $('fn-grid');
+  const trimNote = $('trim-note');
+  const sysKv = $('sys-kv');
+  const videoImg = $('video-img');
+  const stageMsg = $('stage-msg');
+
+  let wasm = null;
+  let highSpeed = true;
+  let mask = 3; // Keyboard + Pointer default
+  let liveMask = null;
+  let streamPaused = false;
+  let fwSets = null;
+
+  function setPill(el, text, cls) {
+    el.textContent = text;
+    el.className = 'pill' + (cls ? ' ' + cls : '');
+  }
+
+  function showStageMsg(text) {
+    if (!text) {
+      stageMsg.hidden = true;
+      stageMsg.textContent = '';
+    } else {
+      stageMsg.hidden = false;
+      stageMsg.textContent = text;
+    }
+  }
+
+  function formatNames(bitmask) {
+    const out = [];
+    for (let i = 0; i < FN_LABELS.length; i++) {
+      if ((bitmask & (1 << i)) !== 0) out.push(FN_LABELS[i]);
+    }
+    return out.length ? out.join(', ') : 'none';
+  }
+
+  function renderPlanner() {
+    if (!wasm) return;
+    const hs = highSpeed ? 1 : 0;
+    const inUsed = wasm.kvm_ui_usb_in_used(mask, hs);
+    const inMax = wasm.kvm_ui_usb_in_max();
+    const fifoBytes = wasm.kvm_ui_usb_fifo_bytes(mask, hs);
+    const fifoMax = wasm.kvm_ui_usb_fifo_max_bytes();
+    const fits = wasm.kvm_ui_usb_fits(mask, hs) !== 0;
+    const kept = wasm.kvm_ui_usb_trim_kept(mask, hs) >>> 0;
+    const dropped = wasm.kvm_ui_usb_trim_dropped(mask, hs) >>> 0;
+
+    $('btn-hs').classList.toggle('active', highSpeed);
+    $('btn-fs').classList.toggle('active', !highSpeed);
+
+    const fnCount = wasm.kvm_ui_usb_fn_count() >>> 0;
+    fnGrid.textContent = '';
+    for (let i = 0; i < fnCount; i++) {
+      const bit = 1 << i;
+      const on = (mask & bit) !== 0;
+      const isDropped = (dropped & bit) !== 0;
+      const inEp = wasm.kvm_ui_usb_fn_in_eps(i);
+      const outEp = wasm.kvm_ui_usb_fn_out_eps(i);
+
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'fn-btn' + (on ? ' active' : '') + (isDropped ? ' dropped' : '');
+      const title = document.createElement('span');
+      title.textContent = FN_LABELS[i] || ('Fn ' + i);
+      const sub = document.createElement('span');
+      sub.className = 'sub';
+      sub.textContent = `${inEp} IN / ${outEp} OUT` + (isDropped ? ' (trimmed)' : '');
+      b.append(title, sub);
+      b.addEventListener('click', () => {
+        mask = wasm.kvm_ui_usb_toggle_fn(mask, i) >>> 0;
+        renderPlanner();
+      });
+      fnGrid.append(b);
+    }
+
+    const inPct = wasm.kvm_ui_pct_of(inUsed, inMax);
+    const fifoPct = wasm.kvm_ui_pct_of(fifoBytes, fifoMax);
+    $('in-txt').textContent = `${inUsed} / ${inMax} (${inPct}%)`;
+    $('fifo-txt').textContent = `${fifoBytes} / ${fifoMax} B (${fifoPct}%)`;
+
+    const inBar = $('in-bar');
+    inBar.style.width = Math.min(100, inPct) + '%';
+    inBar.className = inUsed > inMax ? 'bad' : inPct >= 85 ? 'warn' : '';
+
+    const fifoBar = $('fifo-bar');
+    fifoBar.style.width = Math.min(100, fifoPct) + '%';
+    fifoBar.className = fifoBytes > fifoMax ? 'bad' : fifoPct >= 85 ? 'warn' : '';
+
+    if (fits) {
+      trimNote.className = 'note ok';
+      trimNote.textContent = `Fits DWC2 budget (mask 0x${mask.toString(16)}). No functions trimmed.`;
+    } else {
+      const effIn = wasm.kvm_ui_usb_in_used(kept, hs);
+      const effFifo = wasm.kvm_ui_usb_fifo_bytes(kept, hs);
+      trimNote.className = 'note bad';
+      trimNote.textContent =
+        `Over budget - firmware trims: ${formatNames(dropped)}. ` +
+        `Effective mask 0x${kept.toString(16)} (${effIn}/${inMax} IN, ${effFifo}/${fifoMax} B).`;
+    }
+  }
+
+  function verifyFirmwareParity() {
+    if (!wasm || !Array.isArray(fwSets)) return;
+    let mismatches = 0;
+    for (let m = 0; m < fwSets.length; m++) {
+      const [fwIn, fwBytes] = fwSets[m];
+      const wIn = wasm.kvm_ui_usb_in_used(m, 1);
+      const wBytes = wasm.kvm_ui_usb_fifo_bytes(m, 1);
+      if (wIn !== fwIn || wBytes !== fwBytes) mismatches++;
+    }
+    if (mismatches === 0) {
+      setPill(parityPill, `Parity: ${fwSets.length}/${fwSets.length} exact`, 'ok');
+    } else {
+      setPill(parityPill, `Parity: ${mismatches} mismatches`, 'bad');
+    }
+  }
+
+  async function loadWasm() {
+    try {
+      const resp = await fetch('/next/app.wasm', { cache: 'no-cache' });
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      const bytes = await resp.arrayBuffer();
+      const { instance } = await WebAssembly.instantiate(bytes, {});
+      wasm = instance.exports;
+      if (typeof wasm.__wasm_call_ctors === 'function') wasm.__wasm_call_ctors();
+      const abi = wasm.kvm_ui_abi_version() >>> 0;
+      const kb = (bytes.byteLength / 1024).toFixed(1);
+      setPill(wasmPill, `Blood WASM v${abi} (${kb} KiB)`, 'ok');
+      renderPlanner();
+      verifyFirmwareParity();
+    } catch (err) {
+      setPill(wasmPill, 'WASM failed', 'bad');
+      trimNote.className = 'note bad';
+      trimNote.textContent = 'Failed to load /next/app.wasm: ' + err.message;
+    }
+  }
+
+  function renderKv(rows) {
+    sysKv.textContent = '';
+    for (const [k, v] of rows) {
+      const dt = document.createElement('dt');
+      dt.textContent = k;
+      const dd = document.createElement('dd');
+      dd.textContent = v;
+      sysKv.append(dt, dd);
+    }
+  }
+
+  async function fetchJson(url) {
+    const r = await fetch(url, { credentials: 'same-origin', cache: 'no-store' });
+    if (r.status === 401) return { _auth: true };
+    if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
+    return r.json();
+  }
+
+  async function refreshUsb() {
+    try {
+      const data = await fetchJson('/api/v1/usb');
+      if (data._auth) {
+        setPill(parityPill, 'Sign in at /', 'warn');
+        return;
+      }
+      if (typeof data.on === 'number') {
+        liveMask = data.on >>> 0;
+        mask = liveMask;
+      }
+      fwSets = data.sets || null;
+      renderPlanner();
+      verifyFirmwareParity();
+    } catch (err) {
+      setPill(parityPill, 'USB API offline', 'warn');
+    }
+  }
+
+  async function refreshTelemetry() {
+    try {
+      const [vid, sys] = await Promise.all([
+        fetchJson('/api/v1/video/status'),
+        fetchJson('/api/v1/system/info')
+      ]);
+      if (vid._auth || sys._auth) {
+        setPill(vidPill, 'Auth required', 'warn');
+        setPill(sysPill, 'Sign in via Classic Console (/)', 'warn');
+        showStageMsg('Authentication is enabled on this ESP-KVM. Sign in on Classic Console (/), then return to /next.');
+        return;
+      }
+      if (vid.signal) {
+        setPill(vidPill, `${vid.width}x${vid.height}@${vid.inputHz}Hz | ${vid.fps} fps | ${vid.codec}`, 'ok');
+      } else {
+        setPill(vidPill, 'No HDMI signal', 'warn');
+      }
+
+      const revMajor = Math.floor((sys.chipRev || 0) / 100);
+      const revMinor = (sys.chipRev || 0) % 100;
+      const revStr = sys.chipRev ? `ESP32-P4 v${revMajor}.${revMinor}` : 'ESP32-P4';
+      setPill(sysPill, `${revStr} | ${sys.tempC} C`, 'ok');
+
+      const upMin = Math.floor((sys.uptimeSeconds || 0) / 60);
+      const rtcStr = sys.rtc
+        ? `${sys.rtcChip || 'present'}${sys.boardTempC != null ? ` (${sys.boardTempC} C)` : ''}`
+        : 'not detected';
+      const net = sys.net || {};
+      renderKv([
+        ['Firmware', `${sys.version || '?'} (${sys.partition || '?'})`],
+        ['ESP-IDF', `${sys.idf || '?'} | ${revStr}`],
+        ['Board', sys.boardId || '?'],
+        ['Network', `${net.active || '?'} | ${net.ip4 || '--'} (${net.hostname || '--'})`],
+        ['SoC / RTC', `${sys.tempC} C | RTC: ${rtcStr}`],
+        ['Memory', `Internal ${Math.round((sys.internalFree || 0) / 1024)} KiB | PSRAM ${Math.round((sys.psramFree || 0) / 1024)} KiB`],
+        ['Uptime', `${Math.floor(upMin / 60)}h ${upMin % 60}m`]
+      ]);
+    } catch (err) {
+      setPill(sysPill, 'Telemetry error', 'warn');
+    }
+  }
+
+  $('btn-hs').addEventListener('click', () => { highSpeed = true; renderPlanner(); });
+  $('btn-fs').addEventListener('click', () => { highSpeed = false; renderPlanner(); });
+  $('btn-preset-live').addEventListener('click', () => { if (liveMask !== null) { mask = liveMask; renderPlanner(); } });
+  $('btn-preset-hid').addEventListener('click', () => { mask = 3; renderPlanner(); });
+  $('btn-preset-all').addEventListener('click', () => { mask = 0x1ff; renderPlanner(); });
+  $('btn-refresh').addEventListener('click', () => { refreshTelemetry(); refreshUsb(); });
+
+  $('btn-toggle-stream').addEventListener('click', () => {
+    streamPaused = !streamPaused;
+    $('btn-toggle-stream').textContent = streamPaused ? 'Resume' : 'Pause';
+    if (streamPaused) {
+      videoImg.removeAttribute('src');
+      showStageMsg('Stream paused');
+    } else {
+      showStageMsg('');
+      videoImg.src = '/stream?t=' + Date.now();
+    }
+  });
+  $('btn-reload-stream').addEventListener('click', () => {
+    streamPaused = false;
+    $('btn-toggle-stream').textContent = 'Pause';
+    showStageMsg('');
+    videoImg.src = '/stream?t=' + Date.now();
+  });
+  $('btn-fullscreen').addEventListener('click', () => {
+    const el = $('stage');
+    if (document.fullscreenElement) document.exitFullscreen();
+    else el.requestFullscreen?.();
+  });
+  videoImg.addEventListener('error', () => {
+    if (!streamPaused) showStageMsg('Stream disconnected or auth required (click Reload or sign in at /).');
+  });
+  videoImg.addEventListener('load', () => showStageMsg(''));
+
+  loadWasm();
+  refreshUsb();
+  refreshTelemetry();
+  setInterval(refreshTelemetry, 3000);
+})();
+</script>
+</body>
+</html>

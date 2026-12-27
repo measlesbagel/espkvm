@@ -99,6 +99,8 @@ idf_component_register(
         esp_driver_gpio
     EMBED_FILES
         "assets/index.html.gz"
+        "assets/next.html.gz"
+        "assets/next.wasm.gz"
         "assets/favicon.ico"
         "assets/manifest.webmanifest"
         "assets/sw.js"
