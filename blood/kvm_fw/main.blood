@@ -1339,4 +1339,42 @@ pub fn rb_ducky_translate(src: [u8], mut out: [u8], mut err_info: [u32]) -> i32 
     kvm_core.rb_ducky_translate(src, mut out, mut err_info)
 }
 
+// --- Settings policy, visibility rules, and RFC 8259 JSON escaper ----------
+
+@export("kvm_blood_json_escape_full")
+@budget(max_heap_allocs: 0)
+pub fn json_escape_full(src: [u8], mut dst: [u8]) -> u32 {
+    kvm_core.json_escape_full(src, mut dst)
+}
+
+@export("kvm_blood_cfg_is_legacy_update_url")
+@budget(max_heap_allocs: 0)
+pub fn cfg_is_legacy_update_url(url: [u8]) -> bool {
+    kvm_core.cfg_is_legacy_update_url(url)
+}
+
+@export("kvm_blood_cfg_show_if_matches")
+@budget(max_heap_allocs: 0)
+pub fn cfg_show_if_matches(val: i32, visible_val: i32, flags: u32) -> bool {
+    kvm_core.cfg_show_if_matches(val, visible_val, flags)
+}
+
+@export("kvm_blood_cfg_usb_net_verdict")
+@budget(max_heap_allocs: 0)
+pub fn cfg_usb_net_verdict(flags: u32, legacy: i32, pad: i32) -> u32 {
+    kvm_core.cfg_usb_net_verdict(flags, legacy, pad)
+}
+
+@export("kvm_blood_cfg_usb_net_auth_ok")
+@budget(max_heap_allocs: 0)
+pub fn cfg_usb_net_auth_ok(flags: u32) -> bool {
+    kvm_core.cfg_usb_net_auth_ok(flags)
+}
+
+@export("kvm_blood_cfg_int_in_range")
+@budget(max_heap_allocs: 0)
+pub fn cfg_int_in_range(val: i32, is_bool: bool, min_v: i32, max_v: i32) -> bool {
+    kvm_core.cfg_int_in_range(val, is_bool, min_v, max_v)
+}
+
 pub fn main() {}

@@ -158,12 +158,12 @@ static void load_one(nvs_handle_t nvs, size_t idx)
  */
 static void migrate_update_url(nvs_handle_t nvs)
 {
-    static const char old_prefix[] = "https://espkvm.github.io/espkvm/";
     for (size_t i = 0; i < s_count; i++) {
         if (strcmp(s_table[i].key, "upd_url") != 0 || is_numeric(&s_table[i])) {
             continue;
         }
-        if (strncmp(s_values[i].s, old_prefix, sizeof(old_prefix) - 1) == 0) {
+        if (kvm_blood_cfg_is_legacy_update_url((const uint8_t *)s_values[i].s,
+                                               strlen(s_values[i].s))) {
             if (nvs_erase_key(nvs, "upd_url") == ESP_OK) {
                 (void)nvs_commit(nvs);
             }
@@ -805,10 +805,9 @@ static bool pin_setting_applies(const cJSON *root, const kvm_setting_t *d)
             return true;
         }
         const int32_t v = resulting_int(root, (size_t)j);
-        const bool eq = (d->flags & KVM_SF_SHOW_IN)
-                            ? (v >= 0 && v < 31 && ((uint32_t)d->visible_val & (1u << v)))
-                            : v == d->visible_val;
-        if (eq == ((d->flags & KVM_SF_SHOW_NE) != 0)) {
+        const uint32_t flags = ((d->flags & KVM_SF_SHOW_IN) ? 1u : 0u) |
+                               ((d->flags & KVM_SF_SHOW_NE) ? 2u : 0u);
+        if (!kvm_blood_cfg_show_if_matches(v, d->visible_val, flags)) {
             return false;
         }
         d = &s_table[j];
@@ -948,30 +947,23 @@ static esp_err_t check_usb_net(const cJSON *root, char *err, size_t err_len)
     const int32_t pad =
         custom ? settings_default_int_locked("usb_pad") : resulting_by_key(root, "usb_pad");
     unlock();
-    const bool held = !net && (was || on_trial);
-    if (!net && !held) {
+    const uint32_t flags = (net ? 1u : 0u) | (was ? 2u : 0u) | (on_trial ? 4u : 0u);
+    const uint32_t verdict = kvm_blood_cfg_usb_net_verdict(flags, legacy, pad);
+    if (verdict == 0u) {
         return ESP_OK;
     }
-    if (kvm_usb_net_fits(legacy, pad)) {
-        return ESP_OK;
-    }
-    if (held) {
+    if (verdict == 1u) {
         return refuse(KVM_USB_NET_HELD_MSG, err, err_len);
     }
-    /* Say what to change: the profile when the network is being turned on, the
-     * network when it is on already and the keyboard or gamepad is changing. */
-    char msg[KVM_SETTINGS_ERR_LEN];
-    if (!was) {
-        snprintf(msg, sizeof(msg),
-                 "Default uses the old BIOS keyboard or a pad-only gamepad, which take the whole "
-                 "USB port. Change that in Default first, then turn the USB network on.");
-    } else {
-        snprintf(msg, sizeof(msg),
-                 "The USB network does not fit with the old BIOS keyboard or a pad-only gamepad "
-                 "in Default. Turn the USB network off first, or pick that mode in another "
-                 "profile.");
+    if (verdict == 2u) {
+        return refuse("Default uses the old BIOS keyboard or a pad-only gamepad, which take the "
+                      "whole USB port. Change that in Default first, then turn the USB network on.",
+                      err, err_len);
     }
-    return refuse(msg, err, err_len);
+    return refuse("The USB network does not fit with the old BIOS keyboard or a pad-only gamepad "
+                  "in Default. Turn the USB network off first, or pick that mode in another "
+                  "profile.",
+                  err, err_len);
 }
 
 /*
@@ -1033,7 +1025,8 @@ static esp_err_t check_usb_net_auth(const cJSON *root, char *err, size_t err_len
     const int32_t net = resulting_by_key(root, "usb_net");
     const int32_t auth = resulting_by_key(root, "sec_auth");
     unlock();
-    if ((net || on_trial) && !auth) {
+    const uint32_t flags = (net ? 1u : 0u) | (on_trial ? 2u : 0u) | (auth ? 4u : 0u);
+    if (!kvm_blood_cfg_usb_net_auth_ok(flags)) {
         return refuse("The USB network needs the console's login on: without it the target would "
                       "reach the console with no password.",
                       err, err_len);

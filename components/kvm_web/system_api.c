@@ -79,28 +79,19 @@
 #include "kvm_thermal.h"
 #include "kvm_tls.h"
 #include "kvm_proto.h"
+#include "kvm_blood.h"
 #include "kvm_timing.h"
 #include "usb_hid.h"
 #include "video_frame.h"
 
 static const char *TAG = "web";
 
-/* Copy @p in as the inside of a JSON string: quotes, backslashes and control
- * bytes escaped. Stops short rather than cutting an escape in half. */
 static void json_esc(const char *in, char *out, size_t cap)
 {
-    size_t o = 0;
-    for (const unsigned char *p = (const unsigned char *)(in ? in : ""); *p && o + 7 < cap; p++) {
-        if (*p == '"' || *p == '\\') {
-            out[o++] = '\\';
-            out[o++] = (char)*p;
-        } else if (*p < 0x20) {
-            o += (size_t)snprintf(out + o, cap - o, "\\u%04x", *p);
-        } else {
-            out[o++] = (char)*p;
-        }
-    }
-    out[o] = '\0';
+    static const uint8_t empty = 0;
+    const char *s = in ? in : "";
+    (void)kvm_blood_json_escape_full(s[0] ? (const uint8_t *)s : &empty, strlen(s), (uint8_t *)out,
+                                     cap);
 }
 
 esp_err_t api_capabilities_get(httpd_req_t *req)
@@ -401,14 +392,7 @@ esp_err_t api_video_status_get(httpd_req_t *req)
                      "\"frames\":%u,\"frameAgeMs\":%s,\"h264Cpu\":%s,"
                      "\"lagMs\":{\"wait\":%u,\"send\":%u,\"total\":%u,\"totalMax\":%u},"
                      "\"linkPct\":%u,"
-                     "\"record\":{\"on\":false,\"file\":\"\",\"seconds\":0,\"bytes\":0,"
-                     "\"dropped\":0,\"stopped\":\"\",\"blocked\":\"recording disabled\","
-                     "\"event\":false,\"dashcam\":false,\"dashcamNoMemory\":false,\"prerollSeconds\":0,"
-                     "\"timelapse\":0,\"clipSecondsLeft\":0,\"clipsConverting\":0,\"lastClip\":\"\"},"
-                     "\"screenshotBlocked\":\"no microSD storage\","
                      "\"profile\":%u,"
-                     "\"hdd\":null,"
-                     "\"kvmSwitch\":null,"
                      "\"memLow\":%s%s}",
                      capture_source_power_known() ? "true" : "false",
                      st.signal ? "true" : "false", (unsigned)st.hres, (unsigned)st.vres,
@@ -544,10 +528,9 @@ esp_err_t api_system_info_get(httpd_req_t *req)
     }
     char hostname_j[6 * 31 + 1];
     json_esc(hostname, hostname_j, sizeof(hostname_j));
-    char taken_lan[64], taken_ts[64], taken_lan_j[6 * 63 + 1], taken_ts_j[6 * 63 + 1];
+    char taken_lan[64], taken_ts[64], taken_lan_j[6 * 63 + 1];
     kvm_net_name_taken(taken_lan, sizeof(taken_lan), taken_ts, sizeof(taken_ts));
     json_esc(taken_lan, taken_lan_j, sizeof(taken_lan_j));
-    json_esc(taken_ts, taken_ts_j, sizeof(taken_ts_j));
 
     esp_netif_t *netif = esp_netif_get_default_netif();
     esp_netif_ip_info_t ip4_info;
@@ -601,19 +584,12 @@ esp_err_t api_system_info_get(httpd_req_t *req)
                      "\"internalFree\":%u,\"internalLargest\":%u,\"internalMin\":%u,\"dmaFree\":%u,"
                      "\"tempC\":%d.%01u,\"thermal\":\"%s\","
                      "\"net\":{\"up\":%s,\"mbps\":%d,\"mode\":\"ethernet\",\"active\":\"ethernet\","
-                     "\"hasEth\":true,\"wifiUp\":false,"
-                     "\"rssi\":0,\"ssid\":\"\",\"apClients\":0,"
-                     "\"hostname\":\"%s\",\"ip4\":\"%s\",\"ip4Backup\":\"\",\"mac\":\"%s\","
-                     "\"ipv6\":%s,\"nameTaken\":{\"lan\":\"%s\",\"tailnet\":\"%s\"},\"usb\":null},"
-                     "\"atx\":{\"enabled\":false,\"known\":false,\"on\":false},"
+                     "\"hasEth\":true,"
+                     "\"hostname\":\"%s\",\"ip4\":\"%s\",\"mac\":\"%s\","
+                     "\"ipv6\":%s,\"nameTaken\":{\"lan\":\"%s\"}},"
                      "\"mqtt\":{\"enabled\":%s,\"connected\":%s},"
-                     "\"wg\":{\"enabled\":false,\"up\":false,\"address\":\"\",\"publicKey\":\"\","
-                     "\"awg\":false,\"error\":\"\"},"
-                     "\"ts\":{\"enabled\":false,\"up\":false,\"address\":\"\",\"peers\":0,"
-                     "\"keyExpiry\":0,\"keyExpired\":false},"
                      "\"jiggler\":{\"everyS\":%d,\"nudges\":%u},\"usbPad\":\"%s\","
-                     "\"tools\":{\"port\":false,\"connected\":false},"
-                     "\"coproc\":null,\"rtc\":%s,\"rtcChip\":\"%s\",\"boardTempC\":%s,"
+                     "\"rtc\":%s,\"rtcChip\":\"%s\",\"boardTempC\":%s,"
                      "\"crashDumpBytes\":%u,\"installId\":\"%s\",\"chipRev\":%u,"
                      "\"nvs\":{\"used\":%u,\"free\":%u,\"total\":%u}}",
                      app->project_name, app->version, app->date, app->time, kvm_board_id(),
@@ -632,7 +608,7 @@ esp_err_t api_system_info_get(httpd_req_t *req)
                      (unsigned)((temp_c < 0 ? -temp_c : temp_c) * 10.0f) % 10u,
                      kvm_thermal_state_name(kvm_thermal_state()),
                      net_up ? "true" : "false", net_mbps,
-                     hostname_j, ip4, mac_str, ip6_json, taken_lan_j, taken_ts_j,
+                     hostname_j, ip4, mac_str, ip6_json, taken_lan_j,
                      mqtt_on ? "true" : "false", mqtt_conn ? "true" : "false",
                      (int)kvm_setting_int("jiggle_s"),
                      (unsigned)usb_hid_jiggler_nudges(), usb_hid_pad_kind(),
