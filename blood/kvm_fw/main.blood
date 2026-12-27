@@ -2101,4 +2101,66 @@ pub fn frame_ring_copy_out(ring: [u8], off: u32, mut dst: [u8]) -> bool {
     kvm_core.frame_ring_copy_out(ring, off, mut dst)
 }
 
+// --- WebRTC SRTP/SRTCP & SDP codecs ----------------------------------------
+
+@export("kvm_blood_webrtc_srtp_make_iv")
+@budget(max_heap_allocs: 0)
+pub fn webrtc_srtp_make_iv(salt: [u8], ssrc: [u8], index: u64, mut iv: [u8]) -> bool {
+    kvm_core.webrtc_srtp_make_iv(salt, ssrc, index, mut iv)
+}
+
+@export("kvm_blood_webrtc_srtp_rtp_hdr_len")
+@budget(max_heap_allocs: 0)
+pub fn webrtc_srtp_rtp_hdr_len(pkt: [u8]) -> i32 {
+    kvm_core.webrtc_srtp_rtp_hdr_len(pkt)
+}
+
+@export("kvm_blood_webrtc_srtp_update_roc")
+@budget(max_heap_allocs: 0)
+pub fn webrtc_srtp_update_roc(seq: u16, mut st: [u32]) -> u64 {
+    kvm_core.webrtc_srtp_update_roc(seq, mut st)
+}
+
+@export("kvm_blood_webrtc_srtcp_replay_accept")
+@budget(max_heap_allocs: 0)
+pub fn webrtc_srtcp_replay_accept(ssrc: u32, index: u32, sender_count: u32, mut slots: [u64]) -> bool {
+    kvm_core.webrtc_srtcp_replay_accept(ssrc, index, sender_count, mut slots)
+}
+
+@export("kvm_blood_webrtc_sdp_parse_fingerprint")
+@budget(max_heap_allocs: 0)
+pub fn webrtc_sdp_parse_fingerprint(v: [u8], mut out: [u8]) -> bool {
+    kvm_core.webrtc_sdp_parse_fingerprint(v, mut out)
+}
+
+@export("kvm_blood_webrtc_sdp_read_pt")
+@budget(max_heap_allocs: 0)
+pub fn webrtc_sdp_read_pt(v: [u8], mut out_used: [u32]) -> i32 {
+    kvm_core.webrtc_sdp_read_pt(v, mut out_used)
+}
+
+@export("kvm_blood_webrtc_sdp_token_valid")
+@budget(max_heap_allocs: 0)
+pub fn webrtc_sdp_token_valid(t: [u8]) -> bool {
+    kvm_core.webrtc_sdp_token_valid(t)
+}
+
+@export("kvm_blood_webrtc_sdp_hex_valid")
+@budget(max_heap_allocs: 0)
+pub fn webrtc_sdp_hex_valid(t: [u8]) -> bool {
+    kvm_core.webrtc_sdp_hex_valid(t)
+}
+
+@export("kvm_blood_webrtc_sdp_parse_fmtp")
+@budget(max_heap_allocs: 0)
+pub fn webrtc_sdp_parse_fmtp(v: [u8], mut out_flags: [u8], mut out_plid: [u8]) {
+    kvm_core.webrtc_sdp_parse_fmtp(v, mut out_flags, mut out_plid)
+}
+
+@export("kvm_blood_webrtc_sdp_h264_profile_rank")
+@budget(max_heap_allocs: 0)
+pub fn webrtc_sdp_h264_profile_rank(plid: [u8]) -> u8 {
+    kvm_core.webrtc_sdp_h264_profile_rank(plid)
+}
+
 pub fn main() {}

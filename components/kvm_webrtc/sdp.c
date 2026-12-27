@@ -12,6 +12,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "kvm_blood.h"
+
 #define MAX_PT 8
 
 typedef struct {
@@ -53,55 +55,20 @@ static void copy_rest(const char *line, size_t len, size_t skip, char *out, size
     out[n] = 0;
 }
 
-static int hexval(char c)
-{
-    if (c >= '0' && c <= '9') {
-        return c - '0';
-    }
-    if (c >= 'a' && c <= 'f') {
-        return c - 'a' + 10;
-    }
-    if (c >= 'A' && c <= 'F') {
-        return c - 'A' + 10;
-    }
-    return -1;
-}
-
 /* "sha-256 AB:CD:..." -> 32 bytes. */
 static bool parse_fingerprint(const char *v, size_t len, uint8_t out[32])
 {
-    if (!starts(v, len, "sha-256 ")) {
-        return false;
-    }
-    v += 8;
-    len -= 8;
-    for (int i = 0; i < 32; i++) {
-        const size_t at = (size_t)i * 3;
-        if (at + 2 > len) {
-            return false;
-        }
-        const int hi = hexval(v[at]), lo = hexval(v[at + 1]);
-        if (hi < 0 || lo < 0 || (i < 31 && (at + 2 >= len || v[at + 2] != ':'))) {
-            return false;
-        }
-        out[i] = (uint8_t)(hi << 4 | lo);
-    }
-    return true;
+    return kvm_blood_webrtc_sdp_parse_fingerprint((const uint8_t *)v, len, out, 32);
 }
 
 /* A payload type at the start of @p v, or -1. */
 static int read_pt(const char *v, size_t len, size_t *used)
 {
-    int pt = 0;
-    size_t i = 0;
-    while (i < len && i < 3 && v[i] >= '0' && v[i] <= '9') {
-        pt = pt * 10 + (v[i] - '0');
-        i++;
+    uint32_t u = 0;
+    const int32_t pt = kvm_blood_webrtc_sdp_read_pt((const uint8_t *)v, len, &u, 1);
+    if (pt >= 0 && used) {
+        *used = u;
     }
-    if (i == 0 || pt > 127) {
-        return -1;
-    }
-    *used = i;
     return pt;
 }
 
@@ -118,50 +85,26 @@ static pt_info_t *find_pt(pt_info_t *pts, int n, int pt)
 /* "profile-level-id=42e01f" in an fmtp parameter list. */
 static void read_fmtp(pt_info_t *p, const char *v, size_t len)
 {
-    size_t i = 0;
-    while (i < len) {
-        size_t j = i;
-        while (j < len && v[j] != ';') {
-            j++;
-        }
-        const char *kv = v + i;
-        size_t kl = j - i;
-        while (kl && *kv == ' ') {
-            kv++;
-            kl--;
-        }
-        if (starts(kv, kl, "packetization-mode=")) {
-            p->pmode1 = kl == 20 && kv[19] == '1';
-        } else if (starts(kv, kl, "profile-level-id=")) {
-            copy_rest(kv, kl, 17, p->plid, sizeof(p->plid));
-        }
-        i = j + 1;
+    uint8_t flags = 0;
+    char plid[SDP_PLID_MAX] = "";
+    kvm_blood_webrtc_sdp_parse_fmtp((const uint8_t *)v, len, &flags, 1, (uint8_t *)plid,
+                                    sizeof(plid));
+    if (flags & 1u) {
+        p->pmode1 = true;
+    }
+    if (flags & 2u) {
+        memcpy(p->plid, plid, sizeof(p->plid));
     }
 }
 
 static bool token(const char *t)
 {
-    if (!*t) {
-        return false;
-    }
-    for (; *t; t++) {
-        const char c = *t;
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-              c == '-' || c == '_' || c == '.')) {
-            return false;
-        }
-    }
-    return true;
+    return t && kvm_blood_webrtc_sdp_token_valid((const uint8_t *)t, strlen(t));
 }
 
 static bool hex_token(const char *t)
 {
-    for (; *t; t++) {
-        if (hexval(*t) < 0) {
-            return false;
-        }
-    }
-    return true;
+    return t && kvm_blood_webrtc_sdp_hex_valid((const uint8_t *)t, strlen(t));
 }
 
 int sdp_parse_offer(const char *sdp, sdp_offer_t *out)
@@ -325,16 +268,18 @@ int sdp_parse_offer(const char *sdp, sdp_offer_t *out)
 
     /* Constrained Baseline first (what the encoder writes), then Baseline. */
     const pt_info_t *best = NULL;
-    for (int pass = 0; pass < 2 && !best; pass++) {
-        for (int i = 0; i < pt_n; i++) {
-            const pt_info_t *e = &pts[i];
-            if (!e->h264 || !e->pmode1 || strlen(e->plid) != 6) {
-                continue;
-            }
-            const bool cb = strncmp(e->plid, "42e0", 4) == 0 || strncmp(e->plid, "42E0", 4) == 0;
-            const bool b = strncmp(e->plid, "4200", 4) == 0;
-            if ((pass == 0 && cb) || (pass == 1 && b)) {
-                best = e;
+    uint8_t best_rank = 0;
+    for (int i = 0; i < pt_n; i++) {
+        const pt_info_t *e = &pts[i];
+        if (!e->h264 || !e->pmode1) {
+            continue;
+        }
+        const uint8_t rank =
+            kvm_blood_webrtc_sdp_h264_profile_rank((const uint8_t *)e->plid, strlen(e->plid));
+        if (rank > best_rank) {
+            best = e;
+            best_rank = rank;
+            if (rank == 2) {
                 break;
             }
         }

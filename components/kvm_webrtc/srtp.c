@@ -9,6 +9,8 @@
 
 #include <string.h>
 
+#include "kvm_blood.h"
+
 #define RTP_HDR_LEN 12
 
 enum {
@@ -77,14 +79,7 @@ void srtp_free(srtp_ctx_t *c)
 static void make_iv(uint8_t iv[16], const uint8_t salt[SRTP_SALT_LEN], const uint8_t ssrc[4],
                     uint64_t index)
 {
-    memset(iv, 0, 16);
-    memcpy(iv, salt, SRTP_SALT_LEN);
-    for (int i = 0; i < 4; i++) {
-        iv[4 + i] ^= ssrc[i];
-    }
-    for (int i = 0; i < 6; i++) {
-        iv[13 - i] ^= (uint8_t)(index >> (8 * i));
-    }
+    (void)kvm_blood_webrtc_srtp_make_iv(salt, SRTP_SALT_LEN, ssrc, 4, index, iv, 16);
 }
 
 static void put32(uint8_t *p, uint32_t v)
@@ -102,32 +97,23 @@ static uint32_t get32(const uint8_t *p)
 
 int srtp_protect(srtp_ctx_t *c, uint8_t *pkt, size_t len, size_t cap)
 {
-    if (len < RTP_HDR_LEN || cap < len + SRTP_TAG_LEN || (pkt[0] >> 6) != 2) {
+    if (cap < len + SRTP_TAG_LEN) {
         return -1;
     }
-    /* The header is authenticated but not encrypted, so where the payload
-       starts matters: past any CSRCs and the header extension (RFC 3550 5.3.1). */
-    size_t hl = RTP_HDR_LEN + 4u * (pkt[0] & 0x0f);
-    if (pkt[0] & 0x10) {
-        if (len < hl + 4) {
-            return -1;
-        }
-        hl += 4u + 4u * (size_t)(pkt[hl + 2] << 8 | pkt[hl + 3]);
-    }
-    if (hl > len) {
+    const int32_t hl_i = kvm_blood_webrtc_srtp_rtp_hdr_len(pkt, len);
+    if (hl_i < 0) {
         return -1;
     }
+    const size_t hl = (size_t)hl_i;
     const uint16_t seq = (uint16_t)(pkt[2] << 8 | pkt[3]);
-    if (c->seq_seen && seq < c->last_seq && (uint16_t)(c->last_seq - seq) > 0x8000) {
-        c->roc++; /* wrapped */
-    }
-    if (!c->seq_seen || (uint16_t)(seq - c->last_seq) < 0x8000) {
-        c->last_seq = seq;
-    }
-    c->seq_seen = true;
+    uint32_t roc_st[3] = {c->roc, c->last_seq, c->seq_seen ? 1u : 0u};
+    const uint64_t index = kvm_blood_webrtc_srtp_update_roc(seq, roc_st, 3);
+    c->roc = roc_st[0];
+    c->last_seq = (uint16_t)roc_st[1];
+    c->seq_seen = roc_st[2] != 0;
 
     uint8_t iv[16];
-    make_iv(iv, c->rtp_salt, pkt + 8, (uint64_t)c->roc << 16 | seq);
+    make_iv(iv, c->rtp_salt, pkt + 8, index);
     if (wr_aes_ctr(c->rtp_aes, iv, pkt + hl, pkt + hl, len - hl) != 0) {
         return -1;
     }
@@ -164,15 +150,6 @@ int srtcp_protect(srtp_ctx_t *c, uint8_t *pkt, size_t len, size_t cap)
     return (int)(len + SRTCP_TRAILER_LEN);
 }
 
-static bool same(const uint8_t *a, const uint8_t *b, size_t n)
-{
-    uint8_t d = 0;
-    for (size_t i = 0; i < n; i++) {
-        d |= a[i] ^ b[i];
-    }
-    return d == 0;
-}
-
 int srtcp_unprotect(srtp_ctx_t *c, uint8_t *pkt, size_t len)
 {
     if (len < 8 + SRTCP_TRAILER_LEN) {
@@ -183,43 +160,30 @@ int srtcp_unprotect(srtp_ctx_t *c, uint8_t *pkt, size_t len)
     const uint8_t *parts[1] = {pkt};
     const size_t lens[1] = {body + 4};
     if (wr_hmac_sha1(c->rtcp_auth, parts, lens, 1, mac) != 0 ||
-        !same(mac, pkt + body + 4, SRTP_TAG_LEN)) {
+        !kvm_blood_webrtc_ct_eq(mac, SRTP_TAG_LEN, pkt + body + 4, SRTP_TAG_LEN)) {
         return -1;
     }
     const uint32_t e_index = get32(pkt + body);
     const uint32_t index = e_index & 0x7fffffffu;
 
-    /* Replay: anything at or below the sender's window, or already seen in
-       it. A third sender takes the second's place. */
+    /* Replay window via pure Blood (SRTCP_SENDERS x 4 u64 slots). */
     const uint32_t ssrc = get32(pkt + 4);
-    int w = SRTCP_SENDERS - 1;
+    uint64_t slots[SRTCP_SENDERS * 4];
     for (int i = 0; i < SRTCP_SENDERS; i++) {
-        if (!c->in[i].seen || c->in[i].ssrc == ssrc) {
-            w = i;
-            break;
-        }
+        slots[i * 4 + 0] = c->in[i].seen ? 1u : 0u;
+        slots[i * 4 + 1] = c->in[i].ssrc;
+        slots[i * 4 + 2] = c->in[i].max;
+        slots[i * 4 + 3] = c->in[i].window;
     }
-    if (c->in[w].seen && c->in[w].ssrc != ssrc) {
-        c->in[w].seen = false;
+    if (!kvm_blood_webrtc_srtcp_replay_accept(ssrc, index, SRTCP_SENDERS, slots,
+                                              SRTCP_SENDERS * 4)) {
+        return -1;
     }
-    if (c->in[w].seen) {
-        if (index > c->in[w].max) {
-            const uint32_t shift = index - c->in[w].max;
-            c->in[w].window = shift >= 64 ? 0 : c->in[w].window << shift;
-            c->in[w].window |= 1;
-            c->in[w].max = index;
-        } else {
-            const uint32_t back = c->in[w].max - index;
-            if (back >= 64 || (c->in[w].window >> back) & 1) {
-                return -1;
-            }
-            c->in[w].window |= (uint64_t)1 << back;
-        }
-    } else {
-        c->in[w].seen = true;
-        c->in[w].ssrc = ssrc;
-        c->in[w].max = index;
-        c->in[w].window = 1;
+    for (int i = 0; i < SRTCP_SENDERS; i++) {
+        c->in[i].seen = slots[i * 4 + 0] != 0;
+        c->in[i].ssrc = (uint32_t)slots[i * 4 + 1];
+        c->in[i].max = (uint32_t)slots[i * 4 + 2];
+        c->in[i].window = slots[i * 4 + 3];
     }
 
     if (e_index & 0x80000000u) {

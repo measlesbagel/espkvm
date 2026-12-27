@@ -1,0 +1,59 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+namespace kvm_core;
+
+test "SRTP IV derivation, RTP header bounds, ROC wraparound, and multi-sender SRTCP replay" {
+    let salt: [u8; 14] = [0u8; 14]
+    let ssrc: [u8; 4] = [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+    let iv: [u8; 16] = [0u8; 16]
+    assert webrtc_srtp_make_iv(salt[..], ssrc[..], 0x010203040506u64, mut iv[..])
+    assert iv[4] == 0x11u8 && iv[7] == 0x44u8 && iv[8] == 0x01u8 && iv[13] == 0x06u8 && iv[14] == 0u8
+
+    // RTP v2 with 1-word extension -> header len = 12 + 4 + 4 = 20
+    let pkt: [u8; 24] = [0u8; 24]
+    pkt[0] = 0x90u8
+    pkt[15] = 1u8
+    assert webrtc_srtp_rtp_hdr_len(pkt[..]) == 20i32
+    pkt[15] = 0x40u8 // overflow extension rejected
+    assert webrtc_srtp_rtp_hdr_len(pkt[..]) == -1i32
+
+    // ROC wraps across 0xFFF0 -> 0x0002
+    let roc_st: [u32; 3] = [0u32; 3]
+    assert webrtc_srtp_update_roc(0xFFF0u16, mut roc_st[..]) == 0xFFF0u64
+    assert webrtc_srtp_update_roc(0x0002u16, mut roc_st[..]) == 0x10002u64
+
+    // Multi-sender SRTCP replay window accepts 7, rejects 7, accepts 0, rejects 0
+    let slots: [u64; 8] = [0u64; 8]
+    assert webrtc_srtcp_replay_accept(0xAAAAu32, 7u32, 2u32, mut slots[..])
+    assert !webrtc_srtcp_replay_accept(0xAAAAu32, 7u32, 2u32, mut slots[..])
+    assert webrtc_srtcp_replay_accept(0xAAAAu32, 0u32, 2u32, mut slots[..])
+    assert !webrtc_srtcp_replay_accept(0xAAAAu32, 0u32, 2u32, mut slots[..])
+    assert webrtc_srtcp_replay_accept(0xBBBBu32, 0u32, 2u32, mut slots[..])
+    assert !webrtc_srtcp_replay_accept(0xBBBBu32, 0u32, 2u32, mut slots[..])
+}
+
+test "SDP fingerprint, payload type, fmtp, and H.264 profile-level-id validators" {
+    let fp_s = std.bytes.of_str("sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:01:23:45:67:89:ab:cd:ef:fe:dc:ba:98:76:54:32:10")
+    let fp: [u8; 32] = [0u8; 32]
+    assert webrtc_sdp_parse_fingerprint(fp_s.view_of(), mut fp[..])
+    assert fp[0] == 0x00u8 && fp[15] == 0xFFu8 && fp[31] == 0x10u8
+
+    let bad_fp = std.bytes.of_str("sha-512 00:11")
+    assert !webrtc_sdp_parse_fingerprint(bad_fp.view_of(), mut fp[..])
+
+    let used: [u32; 1] = [0u32; 1]
+    let pt_s = std.bytes.of_str("102 H264/90000")
+    assert webrtc_sdp_read_pt(pt_s.view_of(), mut used[..]) == 102i32 && used[0] == 3u32
+
+    let fmtp = std.bytes.of_str("level-asymmetry-allowed=1; packetization-mode=1; profile-level-id=42e01f")
+    let fl: [u8; 1] = [0u8; 1]
+    let plid: [u8; 8] = [0u8; 8]
+    webrtc_sdp_parse_fmtp(fmtp.view_of(), mut fl[..], mut plid[..])
+    assert fl[0] == 3u8 && webrtc_sdp_h264_profile_rank(plid[0u64..6u64]) == 2u8
+
+    let tok_ok = std.bytes.of_str("video-0_a.1")
+    let tok_bad = std.bytes.of_str("bad mid!")
+    assert webrtc_sdp_token_valid(tok_ok.view_of())
+    assert !webrtc_sdp_token_valid(tok_bad.view_of())
+}

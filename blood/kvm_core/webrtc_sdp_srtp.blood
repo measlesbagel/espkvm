@@ -1,0 +1,255 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Pure-Blood WebRTC SRTP/SRTCP framing & replay window (srtp.c) and SDP offer
+// parsers/validators (sdp.c). Zero heap allocations throughout.
+
+namespace kvm_core;
+
+// ---------------------------------------------------------------------------
+// RFC 3711 SRTP / SRTCP IV derivation, RTP header bounds, ROC & replay window
+// ---------------------------------------------------------------------------
+
+// IV = (salt * 2^16) XOR (SSRC * 2^64) XOR (index * 2^16), 48-bit index.
+@budget(max_heap_allocs: 0)
+pub fn webrtc_srtp_make_iv(salt: [u8], ssrc: [u8], index: u64, mut iv: [u8]) -> bool {
+    if salt.len < 14u64 || ssrc.len < 4u64 || iv.len < 16u64 { return false }
+    let i: u64 = 0u64
+    while i < 14u64 {
+        iv[i] = salt[i]
+        i = i + 1u64
+    }
+    iv[14] = 0u8
+    iv[15] = 0u8
+    let j: u64 = 0u64
+    while j < 4u64 {
+        iv[4u64 + j] = iv[4u64 + j] ^ ssrc[j]
+        j = j + 1u64
+    }
+    let k: u64 = 0u64
+    while k < 6u64 {
+        let shift = 8u64 * k
+        iv[13u64 - k] = iv[13u64 - k] ^ ((index >> shift) & 0xFFu64).to_u8()
+        k = k + 1u64
+    }
+    true
+}
+
+// Validate an RTP v2 packet header (CSRCs + optional RFC 3550 extension) and
+// return the payload offset (header length), or -1 if malformed/truncated.
+@budget(max_heap_allocs: 0)
+pub fn webrtc_srtp_rtp_hdr_len(pkt: [u8]) -> i32 {
+    if pkt.len < 12u64 || (pkt[0] >> 6u8) != 2u8 { return -1i32 }
+    let hl: u64 = 12u64 + 4u64 * (pkt[0] & 0x0Fu8).to_u64()
+    if (pkt[0] & 0x10u8) != 0u8 {
+        if pkt.len < hl + 4u64 { return -1i32 }
+        let ext_words: u64 = (pkt[hl + 2u64].to_u64() << 8u64) | pkt[hl + 3u64].to_u64()
+        hl = hl + 4u64 + 4u64 * ext_words
+    }
+    if hl > pkt.len { return -1i32 }
+    hl.to_i32()
+}
+
+// Update SRTP sender rollover counter across 16-bit sequence wraparound.
+// `st` = [roc, last_seq, seq_seen (0/1)]. Returns 48-bit index `(roc << 16) | seq`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn webrtc_srtp_update_roc(seq: u16, mut st: [u32]) -> u64 {
+    if st.len < 3u64 { return seq.to_u64() }
+    let roc = st[0]
+    let last_seq = (st[1] & 0xFFFFu32).to_u16()
+    let seen = st[2] != 0u32
+    if seen && seq < last_seq && ((last_seq - seq) > 0x8000u16) {
+        roc = roc + 1u32
+    }
+    if !seen || ((seq - last_seq) < 0x8000u16) {
+        last_seq = seq
+    }
+    st[0] = roc
+    st[1] = last_seq.to_u32()
+    st[2] = 1u32
+    (roc.to_u64() << 16u64) | seq.to_u64()
+}
+
+// Multi-sender 64-packet SRTCP replay window (RFC 3711).
+// Each sender slot occupies 4 u64s in `slots`: [seen(0/1), ssrc, max_index, window_mask].
+// Returns true if accepted (not a replay), false if replayed/too old.
+@budget(max_heap_allocs: 0)
+pub fn webrtc_srtcp_replay_accept(ssrc: u32, index: u32, sender_count: u32, mut slots: [u64]) -> bool {
+    let sc = sender_count.to_u64()
+    if sc == 0u64 || slots.len < sc * 4u64 { return false }
+    let w = sc - 1u64
+    let i: u64 = 0u64
+    while i < sc {
+        let base = i * 4u64
+        if slots[base] == 0u64 || slots[base + 1u64] == ssrc.to_u64() {
+            w = i
+            break
+        }
+        i = i + 1u64
+    }
+    let b = w * 4u64
+    if slots[b] != 0u64 && slots[b + 1u64] != ssrc.to_u64() {
+        slots[b] = 0u64
+    }
+    let idx64 = index.to_u64()
+    if slots[b] != 0u64 {
+        let max_idx = slots[b + 2u64]
+        if idx64 > max_idx {
+            let shift = idx64 - max_idx
+            let win = if shift >= 64u64 { 0u64 } else { slots[b + 3u64] << shift }
+            slots[b + 3u64] = win | 1u64
+            slots[b + 2u64] = idx64
+        } else {
+            let back = max_idx - idx64
+            if back >= 64u64 || ((slots[b + 3u64] >> back) & 1u64) != 0u64 {
+                return false
+            }
+            slots[b + 3u64] = slots[b + 3u64] | (1u64 << back)
+        }
+    } else {
+        slots[b] = 1u64
+        slots[b + 1u64] = ssrc.to_u64()
+        slots[b + 2u64] = idx64
+        slots[b + 3u64] = 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// SDP offer parsers & validators (sdp.c)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn sdp_hexval(c: u8) -> i32 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i32() }
+    if c >= 97u8 && c <= 102u8 { return (c - 97u8 + 10u8).to_i32() }
+    if c >= 65u8 && c <= 70u8 { return (c - 65u8 + 10u8).to_i32() }
+    -1i32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sdp_starts_with(v: [u8], off: u64, end: u64, prefix: str) -> bool {
+    if off > end || end > v.len || end - off < prefix.len { return false }
+    let i: u64 = 0u64
+    while i < prefix.len {
+        if v[off + i] != prefix.byte(i) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+// Parse "sha-256 AB:CD:..." (32 colon-separated hex bytes) into `out[0..32]`.
+@budget(max_heap_allocs: 0)
+pub fn webrtc_sdp_parse_fingerprint(v: [u8], mut out: [u8]) -> bool {
+    if out.len < 32u64 || !sdp_starts_with(v, 0u64, v.len, "sha-256 ") { return false }
+    let base: u64 = 8u64
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let at = base + i * 3u64
+        if at + 2u64 > v.len { return false }
+        let hi = sdp_hexval(v[at])
+        let lo = sdp_hexval(v[at + 1u64])
+        if hi < 0i32 || lo < 0i32 { return false }
+        if i < 31u64 && (at + 2u64 >= v.len || v[at + 2u64] != 58u8) { return false }
+        out[i] = ((hi << 4i32) | lo).to_u8()
+        i = i + 1u64
+    }
+    true
+}
+
+// Parse a 0..127 RTP payload type at the start of `v`.
+// Writes bytes consumed to `out_used[0]` and returns payload type, or -1.
+@budget(max_heap_allocs: 0)
+pub fn webrtc_sdp_read_pt(v: [u8], mut out_used: [u32]) -> i32 {
+    let pt: i32 = 0i32
+    let i: u64 = 0u64
+    while i < v.len && i < 3u64 && v[i] >= 48u8 && v[i] <= 57u8 {
+        pt = pt * 10i32 + (v[i] - 48u8).to_i32()
+        i = i + 1u64
+    }
+    if i == 0u64 || pt > 127i32 { return -1i32 }
+    if out_used.len >= 1u64 { out_used[0] = i.to_u32() }
+    pt
+}
+
+// Check whether `t` is a non-empty plain SDP token ([0-9A-Za-z._-]).
+@budget(max_heap_allocs: 0)
+pub fn webrtc_sdp_token_valid(t: [u8]) -> bool {
+    if t.len == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < t.len {
+        let c = t[i]
+        let ok = (c >= 48u8 && c <= 57u8)
+            || (c >= 97u8 && c <= 122u8)
+            || (c >= 65u8 && c <= 90u8)
+            || c == 45u8 || c == 95u8 || c == 46u8
+        if !ok { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+// Check whether every byte of `t` is an ASCII hex digit.
+@budget(max_heap_allocs: 0)
+pub fn webrtc_sdp_hex_valid(t: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < t.len {
+        if sdp_hexval(t[i]) < 0i32 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+// Parse fmtp parameters ("packetization-mode=1;profile-level-id=42e01f").
+// Writes `out_flags[0]`: bit 0 = packetization-mode=1 seen, bit 1 = plid written.
+// Copies trimmed `profile-level-id` (NUL-terminated) into `out_plid`.
+@budget(max_heap_allocs: 0)
+pub fn webrtc_sdp_parse_fmtp(v: [u8], mut out_flags: [u8], mut out_plid: [u8]) {
+    if out_flags.len >= 1u64 { out_flags[0] = 0u8 }
+    let i: u64 = 0u64
+    while i < v.len {
+        let j = i
+        while j < v.len && v[j] != 59u8 { j = j + 1u64 }
+        let ks = i
+        while ks < j && v[ks] == 32u8 { ks = ks + 1u64 }
+        let kl = j - ks
+        if sdp_starts_with(v, ks, j, "packetization-mode=") {
+            if kl == 20u64 && v[ks + 19u64] == 49u8 && out_flags.len >= 1u64 {
+                out_flags[0] = out_flags[0] | 1u8
+            }
+        } else if sdp_starts_with(v, ks, j, "profile-level-id=") && out_plid.len > 1u64 {
+            let ps = ks + 17u64
+            let pe = j
+            while pe > ps && (v[pe - 1u64] == 32u8 || v[pe - 1u64] == 9u8) {
+                pe = pe - 1u64
+            }
+            let plen = pe - ps
+            let n = if plen < out_plid.len - 1u64 { plen } else { out_plid.len - 1u64 }
+            let k: u64 = 0u64
+            while k < n {
+                out_plid[k] = v[ps + k]
+                k = k + 1u64
+            }
+            out_plid[n] = 0u8
+            if out_flags.len >= 1u64 { out_flags[0] = out_flags[0] | 2u8 }
+        }
+        i = if j < v.len { j + 1u64 } else { v.len }
+    }
+}
+
+// Classify an H.264 profile-level-id (6 hex chars):
+//   2 = Constrained Baseline (42e0 / 42E0)
+//   1 = Baseline (4200)
+//   0 = unsupported / invalid
+@budget(max_heap_allocs: 0)
+pub fn webrtc_sdp_h264_profile_rank(plid: [u8]) -> u8 {
+    if plid.len != 6u64 || !webrtc_sdp_hex_valid(plid) { return 0u8 }
+    if plid[0] == 52u8 && plid[1] == 50u8 && (plid[2] == 101u8 || plid[2] == 69u8) && plid[3] == 48u8 {
+        return 2u8
+    }
+    if plid[0] == 52u8 && plid[1] == 50u8 && plid[2] == 48u8 && plid[3] == 48u8 {
+        return 1u8
+    }
+    0u8
+}
