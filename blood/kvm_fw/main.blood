@@ -1452,4 +1452,66 @@ pub fn audio_resample_block(
     kvm_core.audio_resample_block(rate, out_rate, in_pcm, in_frames, mut out_pcm, max_out_frames, mut state_u32)
 }
 
+// --- RFC 8439 ChaCha20 & AmneziaWG obfuscation / classifier ----------------
+
+@export("kvm_blood_awg_parse_key")
+@budget(max_heap_allocs: 0)
+pub fn awg_parse_key(s: [u8], mut out: [u8]) -> bool {
+    kvm_core.awg_parse_key(s, mut out)
+}
+
+@export("kvm_blood_awg_parse_range")
+@budget(max_heap_allocs: 0)
+pub fn awg_parse_range(s: [u8], mut out_lh: [u32]) -> bool {
+    match kvm_core.awg_parse_range(s) {
+        Option.Some((lo, hi)) => {
+            if out_lh.len >= 2u64 {
+                out_lh[0] = lo
+                out_lh[1] = hi
+            }
+            true
+        }
+        Option.None => false,
+    }
+}
+
+@export("kvm_blood_awg_find_h_overlap")
+@budget(max_heap_allocs: 0)
+pub fn awg_find_h_overlap(h_ranges: [u32], mut out_ab: [u8]) -> bool {
+    match kvm_core.awg_find_h_overlap(h_ranges) {
+        Option.Some((a, b)) => {
+            if out_ab.len >= 2u64 {
+                out_ab[0] = a
+                out_ab[1] = b
+            }
+            true
+        }
+        Option.None => false,
+    }
+}
+
+@export("kvm_blood_awg_protect")
+@budget(max_heap_allocs: 0)
+pub fn awg_protect(hp_key: [u8], msg_type: u8, nonce: [u8], mut msg: [u8]) {
+    kvm_core.awg_protect(hp_key, msg_type, nonce, mut msg)
+}
+
+@export("kvm_blood_awg_input")
+@budget(max_heap_allocs: 0)
+pub fn awg_input(
+    s_pre: [u32],
+    h_ranges: [u32],
+    hp_key: [u8],
+    flags: u8,
+    mut data: [u8],
+    mut out_off_len: [u32],
+) -> u8 {
+    let (mt, off, mlen) = kvm_core.awg_input(s_pre, h_ranges, hp_key, flags, mut data)
+    if out_off_len.len >= 2u64 {
+        out_off_len[0] = off
+        out_off_len[1] = mlen
+    }
+    mt
+}
+
 pub fn main() {}

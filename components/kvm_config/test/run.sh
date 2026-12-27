@@ -92,6 +92,16 @@ cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_web" \
    "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_fw_version"
 "$out/test_fw_version"
 
+wg_dir="$repo/third_party/microlink/components/microlink/components/wireguard_lwip/src"
+if [ -f "$wg_dir/crypto/refc/chacha20.c" ]; then
+    cc -std=c11 -O2 -w -c "$wg_dir/crypto/refc/chacha20.c" -o "$out/chacha20.o"
+    cc -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -O2 -I "$out/blood" \
+       -I "$here/../../kvm_net/include" -I "$wg_dir/crypto/refc" \
+       "$here/../../kvm_net/test/test_awg.c" "$here/../../kvm_net/kvm_awg.c" \
+       "$out/chacha20.o" "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_awg"
+    "$out/test_awg"
+fi
+
 cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_atx/include" \
    "$here/../../kvm_atx/test/test_kvmsw_expand.c" "$here/../../kvm_atx/kvmsw_expand.c" \
    "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_kvmsw_expand"

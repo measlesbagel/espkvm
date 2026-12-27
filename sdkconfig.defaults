@@ -167,7 +167,7 @@ CONFIG_ETH_SOFT_FLOW_CONTROL=y
 # arrives as ~45 datagrams in a burst; the default mailbox of 6 dropped most
 # of them and a viewer over the tunnel got ~50 KB/s.
 CONFIG_LWIP_UDP_RECVMBOX_SIZE=64
-CONFIG_LWIP_TCPIP_TASK_STACK_SIZE=6144
+CONFIG_LWIP_TCPIP_TASK_STACK_SIZE=8192
 
 # Resumption: a full handshake costs this chip ~330 ms and the console opens
 # several connections at once.

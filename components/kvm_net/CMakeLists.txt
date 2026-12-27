@@ -52,6 +52,7 @@ idf_component_register(
     PRIV_REQUIRES
         kvm_board
         kvm_config
+        kvm_blood
         kvm_notify
         kvm_storage
         esp_eth

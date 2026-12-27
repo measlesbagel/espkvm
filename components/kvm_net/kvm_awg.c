@@ -7,6 +7,7 @@
  * on the way in, and what header protection covers all follow it.
  */
 #include "kvm_awg.h"
+#include "kvm_blood.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -15,11 +16,6 @@
 #include <strings.h>
 #include <time.h>
 
-#include "chacha20.h"
-
-/* Message sizes, by type - 1. Data is the smallest one (a keepalive). */
-static const size_t k_msg_size[4] = {148, 92, 64, 32};
-#define DATA_HEADER 16 /* type, receiver, counter: what protection covers in data */
 #define HP_NONCE 12
 /* amneziawg-go's DefaultUdpWindow: handshake trailers stay within it. */
 #define TRAILER_WINDOW 500
@@ -37,16 +33,6 @@ static uint32_t rand_u32(void)
 static uint32_t rand_below(uint32_t n)
 {
     return (uint32_t)(((uint64_t)rand_u32() * n) >> 32);
-}
-
-static uint32_t le32(const uint8_t *p)
-{
-    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
-}
-
-static bool in_range(kvm_awg_range_t r, uint32_t v)
-{
-    return v >= r.lo && v <= r.hi;
 }
 
 static void say(char *err, size_t err_n, const char *fmt, const char *a, const char *b)
@@ -71,31 +57,15 @@ static bool parse_u32(const char *s, uint32_t max, uint32_t *out)
     return true;
 }
 
-/* "x" or "x-y", x <= y. */
+/* "x" or "x-y", x <= y (delegated to pure Blood). */
 static bool parse_range(const char *s, kvm_awg_range_t *out)
 {
-    char buf[32];
-    if (strlen(s) >= sizeof(buf)) {
+    uint32_t lh[2] = {0, 0};
+    if (!kvm_blood_awg_parse_range((const uint8_t *)s, strlen(s), lh, 2)) {
         return false;
     }
-    strcpy(buf, s);
-    char *dash = strchr(buf, '-');
-    if (dash) {
-        *dash = '\0';
-    }
-    uint32_t lo, hi;
-    if (!buf[0] || !parse_u32(buf, UINT32_MAX, &lo)) {
-        return false;
-    }
-    hi = lo;
-    if (dash && (!dash[1] || !parse_u32(dash + 1, UINT32_MAX, &hi))) {
-        return false;
-    }
-    if (hi < lo) {
-        return false;
-    }
-    out->lo = lo;
-    out->hi = hi;
+    out->lo = lh[0];
+    out->hi = lh[1];
     return true;
 }
 
@@ -118,16 +88,6 @@ static bool parse_bool(const char *s, bool *out)
     return false;
 }
 
-static int b64_val(int c)
-{
-    if (c >= 'A' && c <= 'Z') return c - 'A';
-    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-    if (c >= '0' && c <= '9') return c - '0' + 52;
-    if (c == '+') return 62;
-    if (c == '/') return 63;
-    return -1;
-}
-
 static int hex_val(int c)
 {
     if (c >= '0' && c <= '9') return c - '0';
@@ -136,39 +96,10 @@ static int hex_val(int c)
     return -1;
 }
 
-/* A 32-byte key: base64 (as in a .conf) or 64 hex digits (as awg prints it). */
+/* A 32-byte key: base64 or 64 hex digits (delegated to pure Blood). */
 static bool parse_key(const char *s, uint8_t out[32])
 {
-    size_t n = strlen(s);
-    if (n == 64) {
-        for (size_t i = 0; i < 32; i++) {
-            int a = hex_val(s[2 * i]), b = hex_val(s[2 * i + 1]);
-            if (a < 0 || b < 0) {
-                return false;
-            }
-            out[i] = (uint8_t)(a << 4 | b);
-        }
-        return true;
-    }
-    if (n != 44 || s[43] != '=' || s[42] == '=') {
-        return false;
-    }
-    uint32_t acc = 0;
-    int bits = 0;
-    size_t o = 0;
-    for (size_t i = 0; i < 43; i++) {
-        int v = b64_val(s[i]);
-        if (v < 0) {
-            return false;
-        }
-        acc = acc << 6 | (uint32_t)v;
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            out[o++] = (uint8_t)(acc >> bits);
-        }
-    }
-    return o == 32;
+    return kvm_blood_awg_parse_key((const uint8_t *)s, strlen(s), out, 32);
 }
 
 /* ---- I packets -------------------------------------------------------------- */
@@ -473,16 +404,17 @@ bool kvm_awg_parse(kvm_awg_t *cfg, const char *text, const char *hp_key, char *e
         say(err, err_n, "Jmin is larger than Jmax%s%s", "", "");
         goto fail;
     }
-    for (int a = 0; a < 4; a++) {
-        for (int b = a + 1; b < 4; b++) {
-            if (cfg->h[a].lo <= cfg->h[b].hi && cfg->h[b].lo <= cfg->h[a].hi) {
-                char ha[4], hb[4];
-                snprintf(ha, sizeof(ha), "H%d", a + 1);
-                snprintf(hb, sizeof(hb), "H%d", b + 1);
-                say(err, err_n, "%s and %s overlap", ha, hb);
-                goto fail;
-            }
-        }
+    const uint32_t h_ranges[8] = {
+        cfg->h[0].lo, cfg->h[0].hi, cfg->h[1].lo, cfg->h[1].hi,
+        cfg->h[2].lo, cfg->h[2].hi, cfg->h[3].lo, cfg->h[3].hi,
+    };
+    uint8_t ab[2] = {0, 0};
+    if (kvm_blood_awg_find_h_overlap(h_ranges, 8, ab, 2)) {
+        char ha[8], hb[8];
+        snprintf(ha, sizeof(ha), "H%u", (unsigned)ab[0] + 1u);
+        snprintf(hb, sizeof(hb), "H%u", (unsigned)ab[1] + 1u);
+        say(err, err_n, "%s and %s overlap", ha, hb);
+        goto fail;
     }
     if (cfg->hp) {
         for (int t = 0; t < 4; t++) {
@@ -525,15 +457,10 @@ size_t kvm_awg_trailer(const kvm_awg_t *cfg, uint8_t type, size_t size)
     return rand_below((uint32_t)(TRAILER_WINDOW - size));
 }
 
-/* XOR the protection's key stream over a message, nonce = the datagram's
- * first 12 bytes. Handshake messages are covered whole, data only its header. */
+/* Pure-Blood RFC 8439 IETF ChaCha20 header protection & datagram classifier. */
 static void protect(const kvm_awg_t *cfg, uint8_t type, const uint8_t *nonce, uint8_t *msg, size_t msg_len)
 {
-    const size_t n = type == KVM_AWG_DATA ? DATA_HEADER : msg_len;
-    struct chacha20_ctx ctx;
-    chacha20_init_ietf(&ctx, cfg->hp_key, nonce);
-    chacha20(&ctx, msg, msg, (uint32_t)n);
-    wipe(&ctx, sizeof(ctx));
+    kvm_blood_awg_protect(cfg->hp_key, 32, type, nonce, HP_NONCE, msg, msg_len);
 }
 
 void kvm_awg_seal(const kvm_awg_t *cfg, uint8_t type, uint8_t *dgram, size_t msg_len, size_t trailer)
@@ -552,40 +479,20 @@ void kvm_awg_seal(const kvm_awg_t *cfg, uint8_t type, uint8_t *dgram, size_t msg
 
 uint8_t kvm_awg_input(const kvm_awg_t *cfg, uint8_t *data, size_t len, size_t *offset, size_t *msg_len)
 {
-    if (len < k_msg_size[KVM_AWG_DATA - 1]) {
-        return 0;
+    const uint32_t s_pre[4] = {cfg->s[0], cfg->s[1], cfg->s[2], cfg->s[3]};
+    const uint32_t h_ranges[8] = {
+        cfg->h[0].lo, cfg->h[0].hi, cfg->h[1].lo, cfg->h[1].hi,
+        cfg->h[2].lo, cfg->h[2].hi, cfg->h[3].lo, cfg->h[3].hi,
+    };
+    const uint8_t flags = (cfg->hp ? 1u : 0u) | (cfg->trailers ? 2u : 0u);
+    uint32_t off_len[2] = {0, 0};
+    const uint8_t mt = kvm_blood_awg_input(s_pre, 4, h_ranges, 8, cfg->hp_key, 32, flags,
+                                           data, len, off_len, 2);
+    if (mt) {
+        *offset = off_len[0];
+        *msg_len = off_len[1];
     }
-    /* The first block of key stream, for the type fields. */
-    uint8_t ks[64] = {0};
-    if (cfg->hp) {
-        struct chacha20_ctx ctx;
-        chacha20_init_ietf(&ctx, cfg->hp_key, data);
-        chacha20(&ctx, ks, ks, sizeof(ks));
-        wipe(&ctx, sizeof(ctx));
-    }
-    /* Each kind in turn, by its size and then its type field, as
-     * amneziawg-go tells them apart: handshakes are a fixed size (or longer
-     * with trailers), data anything from a keepalive up. */
-    for (uint8_t type = KVM_AWG_INIT; type <= KVM_AWG_DATA; type++) {
-        const size_t pre = cfg->s[type - 1];
-        const size_t want = pre + k_msg_size[type - 1];
-        const bool fits = type == KVM_AWG_DATA ? len >= want : (len == want || (cfg->trailers && len > want));
-        if (!fits) {
-            continue;
-        }
-        const uint32_t h = le32(data + pre) ^ le32(ks);
-        if (!in_range(cfg->h[type - 1], h)) {
-            continue;
-        }
-        const size_t mlen = type == KVM_AWG_DATA ? len - pre : k_msg_size[type - 1];
-        if (cfg->hp) {
-            protect(cfg, type, data, data + pre, mlen);
-        }
-        *offset = pre;
-        *msg_len = mlen;
-        return type;
-    }
-    return 0;
+    return mt;
 }
 
 size_t kvm_awg_junk_len(const kvm_awg_t *cfg)
