@@ -148,26 +148,24 @@ static void deck(void)
     CHECK(id == 1);
     CHECK(!reboot);
     CHECK(kvm_profiles_active() == 1 && kvm_profiles_manual());
-    CHECK(kvm_setting_int("target_os") == 3);
-    /* target_os and the hidden buttons changed; mouse_mode and the desk did not
-       (the defaults already). */
-    CHECK(s_notified == 2);
-    CHECK(strcmp(kvm_setting_str("ui_hidden"), "netlog,serial") == 0);
+    CHECK(kvm_setting_int("vid_codec") == 1);
+    /* vid_codec changed; mouse_mode was already relative in Default from fresh(). */
+    CHECK(s_notified == 1);
 
     /* A profile key goes to the profile, anything else to Default. */
-    CHECK(kvm_setting_set_int("mouse_sens", 250) == ESP_OK);
+    CHECK(kvm_setting_set_int("jpg_quality", 65) == ESP_OK);
     int32_t v;
-    CHECK(stored_i32("kvm", "mouse_sens", &v) == -1);
+    CHECK(stored_i32("kvm", "jpg_quality", &v) == -1);
     CHECK(kvm_setting_set_int("jiggle_s", 30) == ESP_OK);
     CHECK(stored_i32("kvm", "jiggle_s", &v) == 0 && v == 30);
     /* The same value as in effect makes no value of the profile's own. */
-    CHECK(kvm_setting_set_int("scroll_inv", 0) == ESP_OK);
+    CHECK(kvm_setting_set_int("vid_fps_max", 60) == ESP_OK);
 
     cJSON *p = profiles();
     const cJSON *set = cJSON_GetObjectItem(cJSON_GetArrayItem(cJSON_GetObjectItem(p, "profiles"), 1), "set");
-    CHECK(cJSON_GetObjectItem(set, "mouse_sens") != NULL);
+    CHECK(cJSON_GetObjectItem(set, "jpg_quality") != NULL);
     CHECK(cJSON_GetObjectItem(set, "mouse_mode")->valueint == 1);
-    CHECK(cJSON_GetObjectItem(set, "scroll_inv") == NULL);
+    CHECK(cJSON_GetObjectItem(set, "vid_fps_max") == NULL);
     cJSON_Delete(p);
 }
 
@@ -175,8 +173,8 @@ static void deck(void)
 static void deck_again(void)
 {
     CHECK(kvm_profiles_active() == 1);
-    CHECK(kvm_setting_int("target_os") == 3);
-    CHECK(kvm_setting_int("mouse_sens") == 250);
+    CHECK(kvm_setting_int("vid_codec") == 1);
+    CHECK(kvm_setting_int("jpg_quality") == 65);
     CHECK(kvm_setting_int("jiggle_s") == 30);
 
     bool reboot = false;
@@ -185,7 +183,7 @@ static void deck_again(void)
     CHECK(reboot); /* usb_pad moved */
     CHECK(kvm_setting_int("usb_pad") == 2);
     /* Values the Switch profile does not hold come from Default. */
-    CHECK(kvm_setting_int("target_os") == 0);
+    CHECK(kvm_setting_int("vid_codec") == 0);
     CHECK(kvm_setting_int("mouse_mode") == 1);
 }
 
@@ -201,15 +199,15 @@ static void delete_and_select(void)
 
     CHECK(kvm_profiles_select(1, true, &reboot) == ESP_OK);
     char err[96];
-    CHECK(kvm_profiles_update("{\"id\":1,\"unset\":[\"target_os\"],\"set\":{\"ptr_engage\":\"hover\"}}",
+    CHECK(kvm_profiles_update("{\"id\":1,\"unset\":[\"vid_codec\"],\"set\":{\"h264_kbps\":6000}}",
                               &reboot, err, sizeof(err)) == ESP_OK);
-    CHECK(kvm_setting_int("target_os") == 0);
-    CHECK(kvm_setting_int("ptr_engage") == 1);
+    CHECK(kvm_setting_int("vid_codec") == 0);
+    CHECK(kvm_setting_int("h264_kbps") == 6000);
 
     /* Refused whole: one bad value leaves the profile as it was. */
-    CHECK(kvm_profiles_update("{\"id\":1,\"set\":{\"ptr_engage\":0,\"jiggle_s\":5}}", &reboot, err,
+    CHECK(kvm_profiles_update("{\"id\":1,\"set\":{\"h264_kbps\":5000,\"jiggle_s\":5}}", &reboot, err,
                               sizeof(err)) == ESP_ERR_INVALID_ARG);
-    CHECK(kvm_setting_int("ptr_engage") == 1);
+    CHECK(kvm_setting_int("h264_kbps") == 6000);
     CHECK(kvm_profiles_update("{\"id\":1,\"set\":{\"mouse_mode\":\"sideways\"}}", &reboot, err,
                               sizeof(err)) == ESP_ERR_INVALID_ARG);
     CHECK(kvm_profiles_update("{\"id\":0,\"name\":\"x\"}", &reboot, err, sizeof(err)) ==
@@ -217,8 +215,8 @@ static void delete_and_select(void)
 
     /* Default's own value is under the profile, not lost. */
     CHECK(kvm_profiles_select(KVM_PROFILE_DEFAULT, true, &reboot) == ESP_OK);
-    CHECK(kvm_setting_int("mouse_sens") != 250);
-    CHECK(kvm_setting_int("ptr_engage") == 0);
+    CHECK(kvm_setting_int("jpg_quality") != 65);
+    CHECK(kvm_setting_int("h264_kbps") == 4000);
 }
 
 static void pick(void)
@@ -243,13 +241,13 @@ static void pick(void)
     CHECK(kvm_profiles_select(1, true, &reboot) == ESP_OK);
     uint8_t copy = create("{\"name\":\"copy\"}", &reboot);
     CHECK(kvm_profiles_active() == copy);
-    CHECK(kvm_setting_int("mouse_sens") == 250);
+    CHECK(kvm_setting_int("jpg_quality") == 65);
 
     /* Default as it is under a profile: what an export writes. */
     char *def = kvm_settings_default_values_json();
     cJSON *dv = cJSON_Parse(def);
     free(def);
-    CHECK(cJSON_GetObjectItem(dv, "mouse_sens")->valueint != 250);
+    CHECK(cJSON_GetObjectItem(dv, "jpg_quality")->valueint != 65);
     cJSON_Delete(dv);
 
     /* An import gives a new profile its values in one go. */
@@ -369,7 +367,7 @@ static void reset(void)
 static void after_reset(void)
 {
     CHECK(kvm_profiles_active() == KVM_PROFILE_DEFAULT);
-    CHECK(kvm_setting_int("mouse_sens") != 250);
+    CHECK(kvm_setting_int("jpg_quality") != 65);
 }
 
 /* What "suggest" says in the list now, or "" for nothing. */
@@ -480,41 +478,25 @@ static void seed_old_table(void)
     nvs_handle_t h;
     CHECK(nvs_open("kvm", NVS_READWRITE, &h) == ESP_OK);
     (void)nvs_erase_key(h, "nev_release");
-    CHECK(nvs_set_i32(h, "notify_tg_ev", 63) == ESP_OK);  /* everything that existed */
-    CHECK(nvs_set_i32(h, "notify_push_ev", 0) == ESP_OK); /* every box cleared */
-    (void)nvs_erase_key(h, "notify_hook_ev");               /* never saved */
+    CHECK(nvs_set_i32(h, "notify_hook_ev", 63) == ESP_OK); /* everything that existed */
+    CHECK(nvs_set_i32(h, "notify_ntfy_ev", 0) == ESP_OK);  /* every box cleared */
     nvs_commit(h);
     nvs_close(h);
 }
 
 static void release_row(void)
 {
-    CHECK(kvm_setting_int("notify_tg_ev") == 127);  /* the new row joins a channel in use */
-    CHECK(kvm_setting_int("notify_push_ev") == 0);  /* a cleared channel stays cleared */
-    CHECK(kvm_setting_int("notify_hook_ev") & (1 << 6)); /* the default has it */
+    CHECK(kvm_setting_int("notify_hook_ev") == 127); /* the new row joins a channel in use */
+    CHECK(kvm_setting_int("notify_ntfy_ev") == 0);   /* a cleared channel stays cleared */
     int32_t v = 0;
-    CHECK(stored_i32("kvm", "notify_tg_ev", &v) == 0 && v == 127);
+    CHECK(stored_i32("kvm", "notify_hook_ev", &v) == 0 && v == 127);
     /* Once only: a box cleared after the migration stays cleared. */
-    CHECK(kvm_setting_set_int("notify_tg_ev", 63) == ESP_OK);
+    CHECK(kvm_setting_set_int("notify_hook_ev", 63) == ESP_OK);
 }
 
 static void release_row_again(void)
 {
-    CHECK(kvm_setting_int("notify_tg_ev") == 63);
-}
-
-/* A printable-ASCII setting (the VNC password) refuses anything else, over
- * the API and from code, and keeps what it had. */
-static void ascii_only(void)
-{
-    char err[96] = "";
-    CHECK(kvm_settings_apply_json("{\"vnc_pass\":\"Pa$s 9~\"}", err, sizeof(err)) == ESP_OK);
-    CHECK(strcmp(kvm_setting_str("vnc_pass"), "Pa$s 9~") == 0);
-    CHECK(kvm_settings_apply_json("{\"vnc_pass\":\"\u043f\u0430\u0440\"}", err, sizeof(err)) ==
-          ESP_ERR_INVALID_ARG);
-    CHECK(strstr(err, "printable ASCII") != NULL);
-    CHECK(kvm_setting_set_str("vnc_pass", "tab\there") == ESP_ERR_INVALID_ARG);
-    CHECK(strcmp(kvm_setting_str("vnc_pass"), "Pa$s 9~") == 0);
+    CHECK(kvm_setting_int("notify_hook_ev") == 63);
 }
 
 static bool ends_with(const char *s, const char *tail)
@@ -730,8 +712,6 @@ static void start_other_now(void)
 }
 
 /* Set while every state the store lets go of is checked for both VPNs on. */
-static _Atomic int s_both_on;
-static bool s_watch_gives;
 /* Set to start the other task once a save has written the USB network on. */
 static bool s_at_net_on;
 
@@ -742,9 +722,6 @@ void stub_mutex_given(void)
         return;
     }
     t_checking = true;
-    if (s_watch_gives) {
-        s_both_on += kvm_setting_int("wg_enable") && kvm_setting_int("ts_enable");
-    }
     const bool net_on = !t_is_other && s_at_net_on && kvm_setting_int("usb_net") == 1;
     t_checking = false;
     if (!t_is_other && (s_at_give || net_on) && s_other && !s_other_started) {
@@ -906,105 +883,6 @@ static void setter_across_switch(void)
     usb_slate();
 }
 
-/* The same for a string: a profile picked while the setter stores a value
- * waits for it, so the value lands in the profile it was set in. */
-static void str_setter_across_switch(void)
-{
-    char err[KVM_SETTINGS_ERR_LEN] = "";
-    bool reboot = false;
-    uint8_t first = 0;
-    CHECK(kvm_profiles_create("{\"from\":\"empty\"}", &first, &reboot, err, sizeof(err)) ==
-          ESP_OK);
-    CHECK(kvm_profiles_create("{\"from\":\"empty\",\"select\":false}", &s_switch_to, &reboot,
-                              err, sizeof(err)) == ESP_OK);
-    CHECK(kvm_profiles_active() == first);
-    s_other = select_switch_to;
-    s_at_give = true;
-    CHECK(kvm_setting_set_str("ui_hidden", "serial") == ESP_OK);
-    join_other();
-    CHECK(kvm_profiles_active() == s_switch_to && strcmp(kvm_setting_str("ui_hidden"), "") == 0);
-    CHECK(kvm_profiles_select(first, false, &reboot) == ESP_OK);
-    CHECK(strcmp(kvm_setting_str("ui_hidden"), "serial") == 0);
-}
-
-/* One WireGuard stack: a save that turns both on is refused, and one that
- * turns one on leaves the other to main.c to turn off. */
-static void both_vpns(void)
-{
-    char err[KVM_SETTINGS_ERR_LEN] = "";
-    CHECK(kvm_settings_apply_json("{\"wg_enable\":true,\"ts_enable\":true}", err, sizeof(err)) ==
-          ESP_ERR_INVALID_ARG);
-    CHECK(strstr(err, "WireGuard and Tailscale") != NULL);
-    CHECK(kvm_settings_apply_json("{\"wg_enable\":1,\"ts_enable\":1}", err, sizeof(err)) ==
-          ESP_ERR_INVALID_ARG);
-    CHECK(kvm_setting_int("wg_enable") == 0 && kvm_setting_int("ts_enable") == 0);
-    CHECK(kvm_settings_apply_json("{\"wg_enable\":false,\"ts_enable\":true}", err, sizeof(err)) ==
-          ESP_OK);
-    CHECK(kvm_setting_int("ts_enable") == 1);
-}
-
-/* What each VPN key's subscriber sees: never both VPNs stored as on. */
-static _Atomic int s_wg_told, s_ts_told;
-static char s_told[96];
-
-static void vpn_watch(const char *key, void *user)
-{
-    (void)user;
-    s_wg_told += strcmp(key, "wg_enable") == 0;
-    s_ts_told += strcmp(key, "ts_enable") == 0;
-    if (strlen(s_told) + strlen(key) + 2 < sizeof(s_told)) {
-        strcat(s_told, s_told[0] ? "," : "");
-        strcat(s_told, key);
-    }
-    if ((strncmp(key, "wg_", 3) == 0 || strncmp(key, "ts_", 3) == 0) &&
-        kvm_setting_int("wg_enable") && kvm_setting_int("ts_enable")) {
-        s_both_on++;
-    }
-}
-
-/* A save that hands the shared WireGuard stack over without naming the one
- * giving it up: that one is off before the other is on, for anyone reading
- * the settings meanwhile, and it is told after the keys the save names. */
-static void vpn_handover(void)
-{
-    char err[KVM_SETTINGS_ERR_LEN] = "";
-    CHECK(kvm_settings_subscribe(vpn_watch, NULL) == ESP_OK);
-    CHECK(kvm_setting_set_int("wg_enable", 1) == ESP_OK);
-    s_watch_gives = true;
-    s_wg_told = s_ts_told = 0;
-    s_told[0] = '\0';
-    CHECK(kvm_settings_apply_json("{\"ts_hostname\":\"new-host\",\"ts_enable\":true}", err,
-                                  sizeof(err)) == ESP_OK);
-    CHECK(kvm_setting_int("ts_enable") == 1 && kvm_setting_int("wg_enable") == 0);
-    CHECK(strcmp(s_told, "ts_hostname,ts_enable,wg_enable") == 0);
-
-    s_wg_told = s_ts_told = 0;
-    CHECK(kvm_settings_apply_json("{\"wg_address\":\"192.0.2.2/32\",\"wg_enable\":1}", err,
-                                  sizeof(err)) == ESP_OK);
-    CHECK(kvm_setting_int("wg_enable") == 1 && kvm_setting_int("ts_enable") == 0);
-    CHECK(s_wg_told == 1 && s_ts_told == 1);
-
-    /* Naming the one it turns off after the one it turns on. */
-    s_wg_told = s_ts_told = 0;
-    CHECK(kvm_settings_apply_json("{\"ts_enable\":true,\"wg_enable\":false}", err,
-                                  sizeof(err)) == ESP_OK);
-    CHECK(kvm_setting_int("ts_enable") == 1 && kvm_setting_int("wg_enable") == 0);
-    CHECK(s_wg_told == 1 && s_ts_told == 1);
-
-    s_wg_told = s_ts_told = 0;
-    CHECK(kvm_setting_set_int("wg_enable", 1) == ESP_OK);
-    CHECK(kvm_setting_int("wg_enable") == 1 && kvm_setting_int("ts_enable") == 0);
-    CHECK(s_wg_told == 1 && s_ts_told == 1);
-
-    /* Turning one off leaves the other as it is. */
-    s_wg_told = s_ts_told = 0;
-    CHECK(kvm_setting_set_int("wg_enable", 0) == ESP_OK);
-    CHECK(kvm_setting_int("wg_enable") == 0 && kvm_setting_int("ts_enable") == 0);
-    CHECK(s_wg_told == 1 && s_ts_told == 0);
-    s_watch_gives = false;
-    CHECK(s_both_on == 0);
-}
-
 int main(void)
 {
     fake_nvs_clear();
@@ -1022,7 +900,6 @@ int main(void)
     seed_old_table();
     bad += run(release_row);
     bad += run(release_row_again);
-    bad += run(ascii_only);
     fake_nvs_clear();
     bad += run(usb_net_room);
     fake_nvs_clear();
@@ -1034,9 +911,6 @@ int main(void)
     bad += run(switch_mid_save);
     bad += run(saves_at_once);
     bad += run(setter_across_switch);
-    bad += run(str_setter_across_switch);
-    bad += run(both_vpns);
-    bad += run(vpn_handover);
     if (bad) {
         printf("profiles: %d phase(s) failed\n", bad);
         return 1;

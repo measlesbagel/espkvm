@@ -51,29 +51,16 @@ typedef struct {
     const char *set; /* JSON; enums by choice name */
 } preset_t;
 
-/* Console buttons a games console or a TV box has no use for (ids from
-   web/src/ui/features.ts). A profile's own list also brings back what Default
-   hides - the remote and the gamepad on a computer-only setup. */
-#define UI_NO_COMPUTER "\"copy,netlog,select,serial\""
-
-/* The CEC names and vendor ids are what web/src/state/targetKind.ts knows.
-   "declined" keeps a bit per entry, by place: add new ones at the end. */
 static const preset_t k_presets[] = {
     {"steamdeck", "Steam Deck", "Steam Deck", "e0319e", "",
-     "{\"target_os\":\"linux\",\"mouse_mode\":\"relative\",\"ptr_desk_w\":0,\"ptr_desk_h\":0,"
-     "\"ui_hidden\":\"netlog,serial\"}"},
+     "{\"mouse_mode\":\"relative\",\"vid_codec\":\"h264\"}"},
     {"switch", "Nintendo Switch", "Nintendo", "0009bf", "",
      /* switch_alone shows it a gamepad only: no keys, no mouse to send. */
-     "{\"usb_pad\":\"switch_alone\","
-     "\"ui_hidden\":\"copy,keyboard,keylock,netlog,padmouse,select,serial\"}"},
+     "{\"usb_pad\":\"switch_alone\"}"},
     {"androidtv", "Android TV", "", "", "android",
-     "{\"target_os\":\"android\",\"mouse_mode\":\"relative\",\"ui_hidden\":" UI_NO_COMPUTER "}"},
-    /* A stick has no USB to us, only CEC: its micro-USB is power. So the
-       remote is all there is. By name: Xiaomi's vendor id is on other things
-       too. */
+     "{\"mouse_mode\":\"relative\"}"},
     {"mitvstick", "Mi TV Stick", "Mi TV Stick", "", "",
-     "{\"target_os\":\"android\",\"mouse_mode\":\"relative\",\"ui_hidden\":"
-     "\"copy,gamepad,keyboard,keylock,netlog,padmouse,select,serial,touch\"}"},
+     "{\"mouse_mode\":\"relative\"}"},
 };
 
 static profile_t s_p[KVM_PROFILES_MAX + 1] = {

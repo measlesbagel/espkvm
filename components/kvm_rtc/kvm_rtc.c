@@ -188,21 +188,7 @@ void kvm_rtc_init(i2c_master_bus_handle_t capture_bus)
         return;
     }
     if (choice == CHIP_AUTO) {
-        bool found = auto_attach(bus);
-        const int dsda = (int)kvm_setting_int("disp_sda");
-        const int dscl = (int)kvm_setting_int("disp_scl");
-        /* Only while the display is on: those pins may be a relay or a button
-           otherwise, and must not be turned into an I2C bus behind its back. */
-        if (!found && kvm_setting_int("rtc_bus") != 1 && kvm_setting_bool("disp_enable") &&
-            dsda >= 0 && dscl >= 0) {
-            i2c_master_bus_handle_t other = own_bus(dsda, dscl);
-            if (other && auto_attach(other)) {
-                found = true;
-                bus = other;
-                ESP_LOGI(TAG, "clock chip found on the display's bus (SDA %d / SCL %d)", dsda, dscl);
-            }
-        }
-        if (!found) {
+        if (!auto_attach(bus)) {
             if (i2c_master_probe(bus, 0x68, 50) == ESP_OK) {
                 ESP_LOGW(TAG, "something answers at 0x68 but it is not a DS3231 (a DS1307, a "
                               "PCF8523, a motion sensor?) - left alone; a PCF8523 can be named "

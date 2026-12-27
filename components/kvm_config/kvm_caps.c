@@ -48,31 +48,13 @@ static const cap_desc_t s_desc[KVM_CAP_COUNT] = {
 #endif
                      "msc_enable"},
     [KVM_CAP_WOL] = {"wol", true, NULL},
-    [KVM_CAP_CEC] = {"cec", true, "cec_enable"},
+    [KVM_CAP_CEC] = {"cec", false, NULL},
     [KVM_CAP_SERIAL] = {"serial", true, "ser_enable"},
-    [KVM_CAP_NETLOG] = {"netlog", true, "nc_enable"},
+    [KVM_CAP_NETLOG] = {"netlog", false, NULL},
     [KVM_CAP_EDID] = {"edid", true, NULL},
-    [KVM_CAP_ATX] = {"atx",
-#if CONFIG_KVM_ENABLE_ATX
-                     true,
-#else
-                     false,
-#endif
-                     "atx_enable"},
-    [KVM_CAP_AUDIO] = {"audio",
-#if CONFIG_KVM_ENABLE_AUDIO
-                       true,
-#else
-                       false,
-#endif
-                       "aud_enable", "aud_usb"},
-    [KVM_CAP_WIFI] = {"wifi",
-#if CONFIG_KVM_WIFI
-                      true,
-#else
-                      false,
-#endif
-                      NULL},
+    [KVM_CAP_ATX] = {"atx", false, NULL},
+    [KVM_CAP_AUDIO] = {"audio", false, NULL},
+    [KVM_CAP_WIFI] = {"wifi", false, NULL},
     [KVM_CAP_HTTPS] = {"https",
 #if CONFIG_KVM_ENABLE_HTTPS
                        true,
@@ -82,40 +64,16 @@ static const cap_desc_t s_desc[KVM_CAP_COUNT] = {
                        "sec_https"},
     [KVM_CAP_OTA] = {"ota", true, NULL},
     [KVM_CAP_NET_STATIC] = {"net_static", true, NULL},
-    [KVM_CAP_WG] = {"wireguard", true, NULL},
-    [KVM_CAP_TS] = {"tailscale", true, NULL},
-    [KVM_CAP_DISPLAY] = {"display",
-#if CONFIG_KVM_ENABLE_DISPLAY
-                         true,
-#else
-                         false,
-#endif
-                         "disp_enable"},
+    [KVM_CAP_WG] = {"wireguard", false, NULL},
+    [KVM_CAP_TS] = {"tailscale", false, NULL},
+    [KVM_CAP_DISPLAY] = {"display", false, NULL},
     [KVM_CAP_RUNBOOK] = {"runbooks", true, NULL},
     [KVM_CAP_GPIO] = {"gpio_header", true, NULL},
     [KVM_CAP_SCHED] = {"scheduler", true, NULL},
     [KVM_CAP_NOTIFY] = {"notify", true, NULL},
-    [KVM_CAP_WEBRTC] = {"webrtc",
-#if CONFIG_KVM_ENABLE_WEBRTC
-                        true,
-#else
-                        false,
-#endif
-                        "webrtc_enable"},
-    [KVM_CAP_SPEAKER] = {"speaker",
-#if CONFIG_KVM_ENABLE_SPEAKER
-                         true,
-#else
-                         false,
-#endif
-                         "spk_knock"},
-    [KVM_CAP_USB_VIDEO] = {"usb_video",
-#if CONFIG_KVM_ENABLE_USB_VIDEO
-                           true,
-#else
-                           false,
-#endif
-                           NULL},
+    [KVM_CAP_WEBRTC] = {"webrtc", false, NULL},
+    [KVM_CAP_SPEAKER] = {"speaker", false, NULL},
+    [KVM_CAP_USB_VIDEO] = {"usb_video", false, NULL},
     [KVM_CAP_LOCAL_FRAMES] = {"local_frames", true, NULL},
     [KVM_CAP_OIDC] = {"oidc",
 #if CONFIG_KVM_ENABLE_OIDC

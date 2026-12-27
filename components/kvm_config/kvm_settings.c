@@ -186,7 +186,7 @@ static void migrate_notify_routes(nvs_handle_t nvs)
         const char *key;
         int bit;
     } old[] = {{"notify_watch", 0}, {"notify_flat", 1}, {"notify_clip", 3}};
-    static const char *const masks[] = {"notify_tg_ev", "notify_hook_ev", "notify_push_ev"};
+    static const char *const masks[] = {"notify_hook_ev", "notify_ntfy_ev"};
     int32_t on = 0, off = 0;
     bool any = false;
     for (size_t i = 0; i < sizeof(old) / sizeof(old[0]); i++) {
@@ -231,7 +231,7 @@ static void migrate_notify_release(nvs_handle_t nvs)
     if (nvs_get_u8(nvs, "nev_release", &done) == ESP_OK) {
         return;
     }
-    static const char *const masks[] = {"notify_tg_ev", "notify_hook_ev", "notify_push_ev"};
+    static const char *const masks[] = {"notify_hook_ev", "notify_ntfy_ev"};
     for (size_t m = 0; m < sizeof(masks) / sizeof(masks[0]); m++) {
         const int idx = find_index(masks[m]);
         int32_t stored;
@@ -248,46 +248,7 @@ static void migrate_notify_release(nvs_handle_t nvs)
     (void)nvs_commit(nvs);
 }
 
-/*
- * The picture page had its own switch, disp_picture. It is bit 3 of the page
- * set now; a device that had it on gets that bit, once, and the old key goes.
- */
-static void migrate_disp_picture(nvs_handle_t nvs)
-{
-    int32_t on;
-    if (nvs_get_i32(nvs, "disp_picture", &on) != ESP_OK) {
-        return;
-    }
-    const int idx = find_index("disp_pages");
-    if (on && idx >= 0 && nvs_set_i32(nvs, "disp_pages", s_values[idx].i | (1 << 3)) == ESP_OK) {
-        s_values[idx].i |= 1 << 3;
-    }
-    (void)nvs_erase_key(nvs, "disp_picture");
-    (void)nvs_commit(nvs);
-    ESP_LOGI(TAG, "display: the picture switch moved into the page set");
-}
-
-/*
- * The colour panels turned over with disp_rotate_180. They turn in quarters
- * now, with disp_rotate; a device that had one upside down keeps it so. The
- * old key stays: it is still the OLEDs' switch.
- */
-static void migrate_disp_rotate(nvs_handle_t nvs)
-{
-    int32_t v;
-    if (nvs_get_i32(nvs, "disp_rotate", &v) == ESP_OK) {
-        return;
-    }
-    const int old = find_index("disp_rotate_180");
-    const int idx = find_index("disp_rotate");
-    if (old < 0 || idx < 0 || !s_values[old].i) {
-        return;
-    }
-    if (nvs_set_i32(nvs, "disp_rotate", 2) == ESP_OK && nvs_commit(nvs) == ESP_OK) {
-        s_values[idx].i = 2;
-        ESP_LOGI(TAG, "display: upside down moved to the quarter-turn setting");
-    }
-}
+/* Display migrations removed along with kvm_display on exp/blood-p4-slim. */
 
 /* JSON trees go to PSRAM. Each node is a small allocation, and the heap keeps
  * those in internal RAM: the settings schema alone, read every time a console
@@ -348,8 +309,6 @@ esp_err_t kvm_settings_init(void)
     migrate_update_url(nvs);
     migrate_notify_routes(nvs);
     migrate_notify_release(nvs);
-    migrate_disp_picture(nvs);
-    migrate_disp_rotate(nvs);
     nvs_close(nvs);
     ESP_LOGI(TAG, "%u settings loaded", (unsigned)s_count);
     profiles_init();
@@ -467,25 +426,6 @@ static esp_err_t store_int(size_t idx, int32_t value, bool *changed)
     return err;
 }
 
-/* WireGuard and Tailscale share one WireGuard stack, so only one may be on:
- * a write about to turn one on first turns the other off, under the same
- * apply lock, so nothing ever reads both as on. Returns the index of the one
- * turned off, or -1 when nothing else changed. */
-static int other_vpn_off(size_t idx, int32_t value)
-{
-    const char *key = s_table[idx].key;
-    const char *other = strcmp(key, "wg_enable") == 0   ? "ts_enable"
-                        : strcmp(key, "ts_enable") == 0 ? "wg_enable"
-                                                        : NULL;
-    if (!other || !value) {
-        return -1;
-    }
-    const int o = find_index(other);
-    bool off = false;
-    (void)store_int((size_t)o, 0, &off);
-    return off ? o : -1;
-}
-
 esp_err_t kvm_setting_set_int(const char *key, int32_t value)
 {
     ESP_RETURN_ON_FALSE(s_values, ESP_ERR_INVALID_STATE, TAG, "not initialised");
@@ -498,14 +438,10 @@ esp_err_t kvm_setting_set_int(const char *key, int32_t value)
 
     bool changed;
     settings_apply_lock(); /* the profile it goes to stays the one it is stored in */
-    const int off = other_vpn_off((size_t)idx, value);
     const esp_err_t err = store_int((size_t)idx, value, &changed);
     settings_apply_unlock();
     if (changed) {
         notify(key);
-    }
-    if (off >= 0) {
-        notify(s_table[off].key);
     }
     return err;
 }
@@ -1047,7 +983,7 @@ static esp_err_t check_usb_net(const cJSON *root, char *err, size_t err_len)
 static esp_err_t check_usb(const cJSON *root, char *err, size_t err_len)
 {
     static const char *const keys[] = {"usb_legacy", "usb_pad", "msc_enable", "usb_serial",
-                                       "aud_usb", "usb_net"};
+                                       "usb_net"};
     bool changing = false;
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
         changing |= cJSON_GetObjectItemCaseSensitive(root, keys[i]) != NULL;
@@ -1059,7 +995,7 @@ static esp_err_t check_usb(const cJSON *root, char *err, size_t err_len)
     const uint32_t fns = kvm_usb_fns_from_settings(
         resulting_by_key(root, "usb_legacy"), resulting_by_key(root, "usb_pad"),
         resulting_by_key(root, "msc_enable"), resulting_by_key(root, "usb_serial"),
-        resulting_by_key(root, "aud_usb"), false, resulting_by_key(root, "usb_net"), 0);
+        0, false, resulting_by_key(root, "usb_net"), 0);
     unlock();
     kvm_usb_budget_t b; /* either mouse costs the same, so the pointer mode does not count */
     kvm_usb_budget(fns, true, &b);
@@ -1101,26 +1037,6 @@ static esp_err_t check_usb_net_auth(const cJSON *root, char *err, size_t err_len
         return refuse("The USB network needs the console's login on: without it the target would "
                       "reach the console with no password.",
                       err, err_len);
-    }
-    return ESP_OK;
-}
-
-/*
- * WireGuard and Tailscale share one WireGuard stack, so one at a time: turning
- * one on turns the other off (other_vpn_off). A save that turns both on asks for
- * neither in particular, and is refused.
- */
-static bool turns_on(const cJSON *root, const char *key)
-{
-    const cJSON *it = cJSON_GetObjectItemCaseSensitive(root, key);
-    return cJSON_IsTrue(it) || (cJSON_IsNumber(it) && (int32_t)it->valuedouble != 0);
-}
-
-static esp_err_t check_vpn(const cJSON *root, char *err, size_t err_len)
-{
-    if (turns_on(root, "wg_enable") && turns_on(root, "ts_enable")) {
-        return refuse("WireGuard and Tailscale cannot both be on: turn on one of them.", err,
-                      err_len);
     }
     return ESP_OK;
 }
@@ -1213,7 +1129,6 @@ esp_err_t kvm_settings_apply_json(const char *json, char *err, size_t err_len)
     }
 
     bool *changed = calloc(s_count, sizeof(bool));
-    int implied = -1; /* a VPN turned off by the other being turned on */
     if (!changed) {
         cJSON_Delete(root);
         if (err) {
@@ -1234,9 +1149,6 @@ esp_err_t kvm_settings_apply_json(const char *json, char *err, size_t err_len)
         pin_err = check_usb_net_auth(root, err, err_len);
     }
     if (pin_err == ESP_OK) {
-        pin_err = check_vpn(root, err, err_len);
-    }
-    if (pin_err == ESP_OK) {
         for (cJSON *it = root->child; it; it = it->next) {
             const size_t idx = (size_t)find_index(it->string);
             bool c = false;
@@ -1245,13 +1157,6 @@ esp_err_t kvm_settings_apply_json(const char *json, char *err, size_t err_len)
             } else {
                 const int32_t v = cJSON_IsBool(it) ? (cJSON_IsTrue(it) ? 1 : 0)
                                                     : (int32_t)it->valuedouble;
-                const int off = other_vpn_off(idx, v);
-                if (off >= 0) {
-                    changed[off] = true;
-                    if (!cJSON_GetObjectItemCaseSensitive(root, s_table[off].key)) {
-                        implied = off;
-                    }
-                }
                 (void)store_int(idx, v, &c);
             }
             changed[idx] = changed[idx] || c;
@@ -1259,16 +1164,11 @@ esp_err_t kvm_settings_apply_json(const char *json, char *err, size_t err_len)
     }
     settings_apply_unlock();
 
-    /* Told once every value is written, in the order the save names them,
-     * then the VPN the save turned off without naming it. */
     for (cJSON *it = root->child; it && pin_err == ESP_OK; it = it->next) {
         const size_t idx = (size_t)find_index(it->string);
         if (changed[idx]) {
             notify(s_table[idx].key);
         }
-    }
-    if (pin_err == ESP_OK && implied >= 0) {
-        notify(s_table[implied].key);
     }
     free(changed);
     cJSON_Delete(root);
