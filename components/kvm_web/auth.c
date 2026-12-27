@@ -159,21 +159,6 @@ static void unlock(void)
     }
 }
 
-/* VNC and any other password login share the web login's lockout: the same
- * counter and the same time. They run on their own task, so they may wait. */
-void kvm_auth_attempt_wait(void)
-{
-    for (;;) {
-        lock();
-        const int64_t left_us = s_locked_until_us - esp_timer_get_time();
-        unlock();
-        if (left_us <= 0) {
-            return;
-        }
-        vTaskDelay(pdMS_TO_TICKS(left_us / 1000 + 1));
-    }
-}
-
 bool kvm_auth_attempt_locked(void)
 {
     lock();
@@ -592,27 +577,16 @@ static bool session_create(bool must_change, bool view_only, const oidc_identity
     }
 
     lock();
-    int slot = -1;
     const int64_t now = esp_timer_get_time();
+    uint32_t live_mask = 0;
+    int64_t used_arr[MAX_SESSIONS];
     for (int i = 0; i < MAX_SESSIONS; i++) {
-        if (!session_live(&s_sessions[i], now)) {
-            slot = i;
-            break;
+        if (session_live(&s_sessions[i], now)) {
+            live_mask |= (1u << i);
         }
+        used_arr[i] = s_sessions[i].used_us;
     }
-    if (slot < 0) {
-        /* All slots live: the one nobody has used for longest gives way, so a
-         * browser that never logs out cannot lock the operator out of their own
-         * device - and a console being used right now is never the victim. */
-        int64_t quietest = s_sessions[0].used_us;
-        slot = 0;
-        for (int i = 1; i < MAX_SESSIONS; i++) {
-            if (s_sessions[i].used_us < quietest) {
-                quietest = s_sessions[i].used_us;
-                slot = i;
-            }
-        }
-    }
+    const int slot = (int)kvm_blood_auth_session_pick_slot(live_mask, used_arr, MAX_SESSIONS);
     bool persist = !id || (!s_sessions[slot].oidc && s_sessions[slot].expires_us);
     session_drop(&s_sessions[slot]);
     s_sessions[slot].oidc = copy;
@@ -957,21 +931,24 @@ typedef enum {
 
 static write_verdict_t write_verdict(httpd_req_t *req)
 {
-    if (req->method != HTTP_POST && req->method != HTTP_PUT && req->method != HTTP_DELETE) {
+    const bool is_write =
+        req->method == HTTP_POST || req->method == HTTP_PUT || req->method == HTTP_DELETE;
+    if (!is_write) {
         return WRITE_MEANT;
     }
-    if (!kvm_auth_origin_ok(req)) {
-        return WRITE_FOREIGN_ORIGIN;
+    uint32_t flags = 1u;
+    if (kvm_auth_origin_ok(req)) {
+        flags |= 2u;
     }
     char v[64];
     if (httpd_req_get_hdr_value_str(req, KVM_CONSOLE_HEADER, v, sizeof(v)) == ESP_OK) {
-        return WRITE_MEANT;
+        flags |= 4u;
     }
     if (httpd_req_get_hdr_value_str(req, "Content-Type", v, sizeof(v)) == ESP_OK &&
         strncasecmp(v, "application/json", strlen("application/json")) == 0) {
-        return WRITE_MEANT;
+        flags |= 8u;
     }
-    return WRITE_UNMARKED;
+    return (write_verdict_t)kvm_blood_auth_write_verdict(flags);
 }
 
 static bool intentional_write(httpd_req_t *req)
@@ -1030,13 +1007,6 @@ static bool session_alive_locked(const uint8_t hash[32])
         }
     }
     return false;
-}
-
-/* The path of @p uri, without the query, equals @p path. */
-static bool path_is(const char *uri, const char *path)
-{
-    return kvm_blood_auth_path_eq((const uint8_t *)uri, strlen(uri), (const uint8_t *)path,
-                                  strlen(path));
 }
 
 static bool view_allowed(httpd_req_t *req)
@@ -1127,9 +1097,8 @@ bool kvm_auth_check(httpd_req_t *req)
      * so a direct API client - or the video/input WebSocket, whose upgrade also
      * runs through here - cannot skip it.
      */
-    if (must_change && !path_is(req->uri, "/api/v1/auth/session") &&
-        !path_is(req->uri, "/api/v1/auth/password") && !path_is(req->uri, "/api/v1/auth/logout") &&
-        !path_is(req->uri, "/api/v1/auth/login")) {
+    if (must_change && !kvm_blood_auth_must_change_allowed((const uint8_t *)req->uri,
+                                                           strlen(req->uri))) {
         return false; /* not the viewing token or 2FA either: those outlive the change */
     }
     if (view_only && !view_allowed(req)) {
@@ -1213,14 +1182,7 @@ esp_err_t kvm_auth_challenge(httpd_req_t *req)
    browser's, else 0 (then only a recovery code will do). */
 static uint64_t code_time(long long browser_time)
 {
-    const time_t now = time(NULL);
-    if ((long long)now >= 1735689600LL) {
-        return (uint64_t)now;
-    }
-    if (browser_time >= 1735689600LL && browser_time < 4102444800LL) {
-        return (uint64_t)browser_time;
-    }
-    return 0;
+    return kvm_blood_auth_code_time((int64_t)time(NULL), (int64_t)browser_time);
 }
 
 static esp_err_t nvs_put(const char *key, const void *blob, size_t len, const uint64_t *u64)
@@ -1280,14 +1242,8 @@ static bool second_factor_ok(const char *code, long long browser_time)
     if (sha256((const uint8_t *)norm, RC_CHARS, NULL, 0, h) != ESP_OK) {
         return false;
     }
-    static const uint8_t zero[RC_HASH] = {0};
-    int hit = -1;
     lock();
-    for (int i = 0; i < RC_COUNT; i++) {
-        if (!equal_ct(s_rcodes[i], zero, RC_HASH) && equal_ct(s_rcodes[i], h, RC_HASH) && hit < 0) {
-            hit = i;
-        }
-    }
+    const int hit = kvm_blood_auth_rc_find_match(&s_rcodes[0][0], sizeof(s_rcodes), h, RC_HASH);
     if (hit >= 0) {
         memset(s_rcodes[hit], 0, RC_HASH);
     }
@@ -1305,23 +1261,23 @@ static bool second_factor_ok(const char *code, long long browser_time)
    hashes stored. No 0/O/1/I, so they can be read off paper. */
 static esp_err_t rcodes_make(char *out, size_t cap)
 {
-    static const char abc[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     uint8_t hashes[RC_COUNT][RC_HASH];
     size_t o = (size_t)snprintf(out, cap, "[");
     for (int i = 0; i < RC_COUNT; i++) {
-        char c[RC_CHARS + 1];
+        char raw[RC_CHARS + 1];
+        char fmt[RC_CHARS + 2];
         uint8_t rnd[RC_CHARS];
         esp_fill_random(rnd, sizeof(rnd));
-        for (int k = 0; k < RC_CHARS; k++) {
-            c[k] = abc[rnd[k] & 31];
+        if (!kvm_blood_auth_rc_format_code(rnd, sizeof(rnd), (uint8_t *)raw, sizeof(raw),
+                                           (uint8_t *)fmt, sizeof(fmt))) {
+            return ESP_FAIL;
         }
-        c[RC_CHARS] = '\0';
         uint8_t h[HASH_LEN];
-        if (sha256((const uint8_t *)c, RC_CHARS, NULL, 0, h) != ESP_OK) {
+        if (sha256((const uint8_t *)raw, RC_CHARS, NULL, 0, h) != ESP_OK) {
             return ESP_FAIL;
         }
         memcpy(hashes[i], h, RC_HASH);
-        o += (size_t)snprintf(out + o, cap - o, "%s\"%.4s-%.4s\"", i ? "," : "", c, c + 4);
+        o += (size_t)snprintf(out + o, cap - o, "%s\"%s\"", i ? "," : "", fmt);
     }
     snprintf(out + o, cap - o, "]");
     const esp_err_t err = nvs_put(NVS_KEY_RCODES, hashes, sizeof(hashes), NULL);
@@ -2149,7 +2105,6 @@ void kvm_auth_check_reset_button(kvm_auth_reset_ui_cb_t ui)
                 ESP_LOGW(TAG, "button held at start-up: clearing the password, reverting to DHCP");
                 /* The format string of a log macro has to be a literal. */
                 const bool cleared = auth_clear() == ESP_OK;
-                bool link_reset = false;
                 if (cleared) {
                     ESP_LOGW(TAG, "password cleared - the default one works again");
                 } else {
@@ -2167,13 +2122,8 @@ void kvm_auth_check_reset_button(kvm_auth_reset_ui_cb_t ui)
                     (void)kvm_tls_byo_clear();
                     ESP_LOGW(TAG, "operator TLS certificate cleared");
                 }
-                /* One line, for a panel the size of a coin: the link is the
-                 * surprising half - that the password went back to the default
-                 * is what holding the button is for. */
                 if (ui) {
-                    ui(100, !cleared          ? "reset failed"
-                            : link_reset      ? "password + link"
-                                              : "password cleared");
+                    ui(100, cleared ? "password cleared" : "reset failed");
                 }
                 break;
             }
@@ -2201,16 +2151,7 @@ void kvm_auth_check_reset_button(kvm_auth_reset_ui_cb_t ui)
  */
 static bool self_test(void)
 {
-    static const uint8_t expected[32] = {
-        0xc5, 0xe4, 0x78, 0xd5, 0x92, 0x88, 0xc8, 0x41, 0xaa, 0x53, 0x0d,
-        0xb6, 0x84, 0x5c, 0x4c, 0x8d, 0x96, 0x28, 0x93, 0xa0, 0x01, 0xce,
-        0x4e, 0x11, 0xa4, 0x96, 0x38, 0x73, 0xaa, 0x98, 0x13, 0x4a,
-    };
-    uint8_t out[32];
-    if (kvm_auth_pbkdf2("password", (const uint8_t *)"salt", 4, 4096, out, sizeof(out)) != ESP_OK) {
-        return false;
-    }
-    return memcmp(out, expected, sizeof(expected)) == 0;
+    return kvm_blood_auth_pbkdf2_self_test();
 }
 
 esp_err_t kvm_auth_init(void)

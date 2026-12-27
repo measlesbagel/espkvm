@@ -1118,6 +1118,48 @@ pub fn auth_view_allowed(method: u8, uri: [u8]) -> bool {
     kvm_core.auth_view_allowed(method, uri)
 }
 
+@export("kvm_blood_auth_must_change_allowed")
+@budget(max_heap_allocs: 0)
+pub fn auth_must_change_allowed(uri: [u8]) -> bool {
+    kvm_core.auth_must_change_allowed(uri)
+}
+
+@export("kvm_blood_auth_write_verdict")
+@budget(max_heap_allocs: 0)
+pub fn auth_write_verdict(flags: u32) -> u8 {
+    kvm_core.auth_write_verdict(flags)
+}
+
+@export("kvm_blood_auth_code_time")
+@budget(max_heap_allocs: 0)
+pub fn auth_code_time(device_sec: i64, browser_sec: i64) -> u64 {
+    kvm_core.auth_code_time(device_sec, browser_sec)
+}
+
+@export("kvm_blood_auth_session_pick_slot")
+@budget(max_heap_allocs: 0)
+pub fn auth_session_pick_slot(live_mask: u32, used_us: [i64]) -> u32 {
+    kvm_core.auth_session_pick_slot(live_mask, used_us)
+}
+
+@export("kvm_blood_auth_rc_format_code")
+@budget(max_heap_allocs: 0)
+pub fn auth_rc_format_code(rnd8: [u8], mut out_raw: [u8], mut out_fmt: [u8]) -> bool {
+    kvm_core.auth_rc_format_code(rnd8, mut out_raw, mut out_fmt)
+}
+
+@export("kvm_blood_auth_rc_find_match")
+@budget(max_heap_allocs: 0)
+pub fn auth_rc_find_match(table: [u8], hash16: [u8]) -> i32 {
+    kvm_core.auth_rc_find_match(table, hash16)
+}
+
+@export("kvm_blood_auth_pbkdf2_self_test")
+@budget(max_heap_allocs: 0)
+pub fn auth_pbkdf2_self_test() -> bool {
+    kvm_core.auth_pbkdf2_self_test()
+}
+
 // --- Video pipeline real-time algorithms (fps_gate, flat, SPS, dirty) ------
 
 @export("kvm_blood_video_fps_gate_take")

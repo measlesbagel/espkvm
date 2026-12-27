@@ -53,11 +53,17 @@ int main(void)
     assert(kvm_blood_auth_lockout_ms(4) == 500);
     assert(kvm_blood_auth_lockout_ms(9) == 15000);
 
-    /* View-only policy */
+    /* View-only policy & must-change/write-verdict/self-test */
     assert(kvm_blood_auth_view_allowed(0, S("/api/v1/video/status?t=1")));
     assert(!kvm_blood_auth_view_allowed(0, S("/api/v1/system/log")));
     assert(kvm_blood_auth_view_allowed(1, S("/api/v1/auth/logout")));
     assert(kvm_blood_auth_path_eq(S("/api/v1/auth/login?next=1"), S("/api/v1/auth/login")));
+    assert(kvm_blood_auth_must_change_allowed(S("/api/v1/auth/password")));
+    assert(!kvm_blood_auth_must_change_allowed(S("/api/v1/settings")));
+    assert(kvm_blood_auth_write_verdict(1) == 1);
+    assert(kvm_blood_auth_write_verdict(3) == 2);
+    assert(kvm_blood_auth_write_verdict(7) == 0);
+    assert(kvm_blood_auth_pbkdf2_self_test());
 
     puts("auth_storage ffi: all passed");
     return 0;

@@ -53,7 +53,8 @@ static bool parse_native(const char *src, rb_script_t *out, char *err, size_t er
             case -1: fail(err, err_cap, line_no, "that line is too long"); break;
             case -2: fail(err, err_cap, line_no, "unknown command"); break;
             case -3:
-                snprintf(what, sizeof(what), "unknown command \"%s\"", arg);
+                snprintf(what, sizeof(what), "unknown command \"%.*s\"",
+                         (int)(meta[0] > 16u ? 16u : meta[0]), arg);
                 fail(err, err_cap, line_no, what);
                 break;
             case -4: fail(err, err_cap, line_no, "that chord is too long"); break;

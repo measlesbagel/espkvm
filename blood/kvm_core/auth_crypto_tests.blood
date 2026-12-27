@@ -70,22 +70,50 @@ test "auth policy and storage guards" {
     assert(auth_lockout_ms(9u32) == 15000u32)
     assert(auth_lockout_ms(99u32) == 15000u32)
 
-    // Login list
-    let list = std.bytes.of_str("alice@example.com, Bob@Example.com")
-    let u1 = std.bytes.of_str("bob@example.com")
-    let u2 = std.bytes.of_str("charlie@example.com")
-    assert(auth_login_listed(list.view_of(), u1.view_of()))
-    assert(!auth_login_listed(list.view_of(), u2.view_of()))
-
-    // View-only allowlist
+    // View-only allowlist (slim P4 routes)
     let u_ok = std.bytes.of_str("/api/v1/video/status?foo=1")
     let u_bad = std.bytes.of_str("/api/v1/system/log")
+    let u_out = std.bytes.of_str("/api/v1/auth/logout")
     let u_rtc = std.bytes.of_str("/api/v1/video/webrtc")
     assert(auth_view_allowed(AUTH_METHOD_GET, u_ok.view_of()))
     assert(!auth_view_allowed(AUTH_METHOD_GET, u_bad.view_of()))
-    assert(auth_view_allowed(AUTH_METHOD_POST, u_rtc.view_of()))
-    assert(auth_view_allowed(AUTH_METHOD_DELETE, u_rtc.view_of()))
+    assert(auth_view_allowed(AUTH_METHOD_POST, u_out.view_of()))
+    assert(!auth_view_allowed(AUTH_METHOD_POST, u_rtc.view_of()))
+    assert(!auth_view_allowed(AUTH_METHOD_DELETE, u_rtc.view_of()))
     assert(!auth_view_allowed(AUTH_METHOD_POST, u_ok.view_of()))
+
+    // Must-change allowlist, write verdict, code_time, session LRU, recovery codes, self-test
+    assert(auth_must_change_allowed(std.bytes.of_str("/api/v1/auth/password").view_of()))
+    assert(!auth_must_change_allowed(std.bytes.of_str("/api/v1/settings").view_of()))
+
+    assert(auth_write_verdict(0u32) == AUTH_WRITE_MEANT)
+    assert(auth_write_verdict(1u32) == AUTH_WRITE_FOREIGN_ORIGIN)
+    assert(auth_write_verdict(3u32) == AUTH_WRITE_UNMARKED)
+    assert(auth_write_verdict(7u32) == AUTH_WRITE_MEANT)
+    assert(auth_write_verdict(11u32) == AUTH_WRITE_MEANT)
+
+    assert(auth_code_time(1750000000i64, 1740000000i64) == 1750000000u64)
+    assert(auth_code_time(100i64, 1740000000i64) == 1740000000u64)
+    assert(auth_code_time(100i64, 100i64) == 0u64)
+
+    let used: [i64; 4] = [500i64, 100i64, 900i64, 200i64]
+    assert(auth_session_pick_slot(0b1011u32, used[..]) == 2u32)
+    assert(auth_session_pick_slot(0b1111u32, used[..]) == 1u32)
+
+    let rnd: [u8; 8] = [0u8, 1u8, 2u8, 3u8, 24u8, 25u8, 30u8, 31u8]
+    let raw: [u8; 9] = [0u8; 9]
+    let fmt: [u8; 10] = [0u8; 10]
+    assert(auth_rc_format_code(rnd[..], mut raw[..], mut fmt[..]))
+    assert(raw[0] == 65u8 && raw[7] == 57u8 && fmt[4] == 45u8 && fmt[9] == 0u8)
+
+    let tbl: [u8; 128] = [0u8; 128]
+    let needle: [u8; 16] = [0x42u8; 16]
+    for j in 0u64..16u64 { tbl[3u64 * 16u64 + j] = 0x42u8 }
+    assert(auth_rc_find_match(tbl[..], needle[..]) == 3i32)
+    let zeros: [u8; 16] = [0u8; 16]
+    assert(auth_rc_find_match(tbl[..], zeros[..]) == -1i32)
+
+    assert(auth_pbkdf2_self_test())
 
     // Storage image name gate & url decode
     let good_img = std.bytes.of_str("debian-12.5-amd64.iso")

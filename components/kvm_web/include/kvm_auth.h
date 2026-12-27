@@ -25,8 +25,7 @@ extern "C" {
 /** Load the stored credentials. Call once at start-up. */
 esp_err_t kvm_auth_init(void);
 
-/** Shared delay and result accounting for password-based network logins. */
-void kvm_auth_attempt_wait(void);
+/** Shared result accounting and lockout check for password-based logins. */
 void kvm_auth_attempt_failed(void);
 void kvm_auth_attempt_succeeded(void);
 /** True while the lockout runs: for logins on the web server's own task, which may not wait. */

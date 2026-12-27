@@ -12,7 +12,7 @@
 /// - Same-origin host authority check (`auth_origin_matches_host`)
 /// - 2FA recovery code normalizer (`auth_rc_normalize`)
 /// - Lockout backoff calculator (`auth_lockout_ms`)
-/// - Tailscale trust-list matcher (`auth_login_listed`)
+/// - Tailscale/session/2FA/write-verdict/self-test auth guards
 /// - View-only endpoint allowlist (`auth_path_is`, `auth_view_allowed`)
 /// - Virtual media filename gate (`storage_image_name_ok`) & `%XX` decoder (`storage_url_decode`)
 namespace kvm_core;
@@ -339,35 +339,6 @@ pub fn auth_lockout_ms(failures: u32) -> u32 {
     if ms > 15000u32 { 15000u32 } else { ms }
 }
 
-@budget(max_heap_allocs: 0)
-priv fn auth_to_lower(c: u8) -> u8 {
-    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
-}
-
-/// Case-insensitive check whether `login` appears in comma/space-separated `list`.
-@budget(max_heap_allocs: 0)
-pub fn auth_login_listed(list: [u8], login: [u8]) -> bool {
-    if list.len == 0u64 || login.len == 0u64 { return false }
-    let p: u64 = 0u64
-    while p < list.len {
-        while p < list.len && (list[p] == 44u8 || list[p] == 32u8) { p += 1u64 }
-        let e = p
-        while e < list.len && list[e] != 44u8 && list[e] != 32u8 { e += 1u64 }
-        if e - p == login.len {
-            let eq = for k in 0u64..login.len {
-                if auth_to_lower(list[p + k]) != auth_to_lower(login[k]) {
-                    break false
-                }
-            } else {
-                true
-            }
-            if eq { return true }
-        }
-        p = e
-    }
-    false
-}
-
 /// Exact URI path match stopping at end-of-string or '?'.
 @budget(max_heap_allocs: 0)
 pub fn auth_path_is(uri: [u8], path: str) -> bool {
@@ -390,7 +361,7 @@ pub fn auth_path_eq(uri: [u8], path: [u8]) -> bool {
     uri.len == plen || uri[plen] == 63u8
 }
 
-/// View-only session allowlist. `method`: 0=GET, 1=POST, 2=DELETE.
+/// View-only session allowlist (slim P4 Ethernet build). `method`: 0=GET, 1=POST, 2=DELETE.
 @budget(max_heap_allocs: 0)
 pub fn auth_view_allowed(method: u8, uri: [u8]) -> bool {
     if method == AUTH_METHOD_GET {
@@ -405,17 +376,9 @@ pub fn auth_view_allowed(method: u8, uri: [u8]) -> bool {
             || auth_path_is(uri, "/api/v1/settings")
             || auth_path_is(uri, "/api/v1/settings/schema")
             || auth_path_is(uri, "/api/v1/profiles")
-            || auth_path_is(uri, "/api/v1/record/status")
-            || auth_path_is(uri, "/api/v1/captures")
-            || auth_path_is(uri, "/api/v1/captures/file")
-            || auth_path_is(uri, "/api/v1/captures/search")
             || auth_path_is(uri, "/api/v1/screen/text")
-            || auth_path_is(uri, "/api/v1/audio")
-            || auth_path_is(uri, "/api/v1/audio/clip.wav")
-            || auth_path_is(uri, "/api/v1/cec")
             || auth_path_is(uri, "/api/v1/storage/images")
             || auth_path_is(uri, "/api/v1/storage/fetch")
-            || auth_path_is(uri, "/api/v1/regions")
             || auth_path_is(uri, "/api/v1/runbooks/status")
             || auth_path_is(uri, "/api/v1/schedules/status")
             || auth_path_is(uri, "/api/v1/notify/status")
@@ -423,27 +386,130 @@ pub fn auth_view_allowed(method: u8, uri: [u8]) -> bool {
             || auth_path_is(uri, "/api/v1/serial/log")
             || auth_path_is(uri, "/api/v1/netlog")
             || auth_path_is(uri, "/api/v1/netlog/log")
-            || auth_path_is(uri, "/api/v1/tools")
-            || auth_path_is(uri, "/api/v1/tools/info")
             || auth_path_is(uri, "/api/v1/tls")
             || auth_path_is(uri, "/api/v1/pins")
-            || auth_path_is(uri, "/api/v1/wifi/scan")
-            || auth_path_is(uri, "/api/v1/viewers")
             || auth_path_is(uri, "/ws")
             || auth_path_is(uri, "/video")
-            || auth_path_is(uri, "/audio")
             || auth_path_is(uri, "/serial")
             || auth_path_is(uri, "/stream")
     }
-    if method == AUTH_METHOD_DELETE {
-        return auth_path_is(uri, "/api/v1/video/webrtc")
-    }
     if method == AUTH_METHOD_POST {
         return auth_path_is(uri, "/api/v1/auth/logout")
-            || auth_path_is(uri, "/api/v1/video/webrtc")
-            || auth_path_is(uri, "/api/v1/video/webrtc/sound")
     }
     false
+}
+
+/// Routes reachable while the default password is still in force.
+@budget(max_heap_allocs: 0)
+pub fn auth_must_change_allowed(uri: [u8]) -> bool {
+    auth_path_is(uri, "/api/v1/auth/session")
+        || auth_path_is(uri, "/api/v1/auth/password")
+        || auth_path_is(uri, "/api/v1/auth/logout")
+        || auth_path_is(uri, "/api/v1/auth/login")
+}
+
+pub const AUTH_WRITE_MEANT: u8 = 0u8
+pub const AUTH_WRITE_FOREIGN_ORIGIN: u8 = 1u8
+pub const AUTH_WRITE_UNMARKED: u8 = 2u8
+
+/// CSRF / intentional-write verdict.
+/// `flags`: bit 0 = is_write_method (POST/PUT/DELETE), bit 1 = origin_ok,
+/// bit 2 = has_console_header, bit 3 = has_json_content_type.
+@budget(max_heap_allocs: 0)
+pub fn auth_write_verdict(flags: u32) -> u8 {
+    if (flags & 1u32) == 0u32 { return AUTH_WRITE_MEANT }
+    if (flags & 2u32) == 0u32 { return AUTH_WRITE_FOREIGN_ORIGIN }
+    if (flags & 12u32) != 0u32 { return AUTH_WRITE_MEANT }
+    AUTH_WRITE_UNMARKED
+}
+
+/// Resolve Unix clock for TOTP verification: prefer valid device clock
+/// (`>= 2025-01-01`), else browser clock in `[2025-01-01, 2100-01-01)`, else 0.
+@budget(max_heap_allocs: 0)
+pub fn auth_code_time(device_sec: i64, browser_sec: i64) -> u64 {
+    if device_sec >= 1735689600i64 { return device_sec.to_u64() }
+    if browser_sec >= 1735689600i64 && browser_sec < 4102444800i64 {
+        return browser_sec.to_u64()
+    }
+    0u64
+}
+
+/// Pick a session slot: first expired/free slot (`(live_mask & (1 << i)) == 0`),
+/// else the least-recently-used slot (minimum `used_us[i]`).
+@budget(max_heap_allocs: 0)
+pub fn auth_session_pick_slot(live_mask: u32, used_us: [i64]) -> u32 {
+    if used_us.len == 0u64 { return 0u32 }
+    for i in 0u64..used_us.len {
+        if ((live_mask >> i.to_u32()) & 1u32) == 0u32 {
+            return i.to_u32()
+        }
+    }
+    let best: u64 = 0u64
+    let quietest = used_us[0]
+    for i in 1u64..used_us.len {
+        if used_us[i] < quietest {
+            quietest = used_us[i]
+            best = i
+        }
+    }
+    best.to_u32()
+}
+
+/// Format 8 random bytes into one paper-safe recovery code (no 0/O/1/I):
+/// `out_raw[0..9]` = `"XXXXXXXX\0"`, `out_fmt[0..10]` = `"XXXX-XXXX\0"`.
+@budget(max_heap_allocs: 0)
+pub fn auth_rc_format_code(rnd8: [u8], mut out_raw: [u8], mut out_fmt: [u8]) -> bool {
+    if rnd8.len < 8u64 || out_raw.len < 9u64 || out_fmt.len < 10u64 { return false }
+    let abc = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    for k in 0u64..8u64 {
+        let ch = abc.byte((rnd8[k] & 31u8).to_u64())
+        out_raw[k] = ch
+        out_fmt[if k < 4u64 { k } else { k + 1u64 }] = ch
+    }
+    out_raw[8] = 0u8
+    out_fmt[4] = 45u8 // '-'
+    out_fmt[9] = 0u8
+    true
+}
+
+/// Constant-time scan of `table` (8 x 16-byte recovery-code hashes, all-zero = used)
+/// for `hash16`. Returns matching slot `0..7` or `-1` without short-circuiting.
+@budget(max_heap_allocs: 0)
+pub fn auth_rc_find_match(table: [u8], hash16: [u8]) -> i32 {
+    if table.len < 128u64 || hash16.len < 16u64 { return -1i32 }
+    let hit: i32 = -1i32
+    for slot in 0u64..8u64 {
+        let base = slot * 16u64
+        let nonzero: u8 = 0u8
+        let diff: u8 = 0u8
+        for j in 0u64..16u64 {
+            let tb = table[base + j]
+            nonzero |= tb
+            diff |= tb ^ hash16[j]
+        }
+        if nonzero != 0u8 && diff == 0u8 && hit < 0i32 {
+            hit = slot.to_i32()
+        }
+    }
+    hit
+}
+
+/// RFC 6070 PBKDF2-HMAC-SHA256 power-on self-test (`"password"`, `"salt"`, 4096 iters).
+@budget(max_heap_allocs: 0)
+pub fn auth_pbkdf2_self_test() -> bool {
+    let pw: [u8; 8] = [112u8, 97u8, 115u8, 115u8, 119u8, 111u8, 114u8, 100u8] // "password"
+    let salt: [u8; 4] = [115u8, 97u8, 108u8, 116u8] // "salt"
+    let expected: [u8; 32] = [
+        0xc5u8, 0xe4u8, 0x78u8, 0xd5u8, 0x92u8, 0x88u8, 0xc8u8, 0x41u8,
+        0xaau8, 0x53u8, 0x0du8, 0xb6u8, 0x84u8, 0x5cu8, 0x4cu8, 0x8du8,
+        0x96u8, 0x28u8, 0x93u8, 0xa0u8, 0x01u8, 0xceu8, 0x4eu8, 0x11u8,
+        0xa4u8, 0x96u8, 0x38u8, 0x73u8, 0xaau8, 0x98u8, 0x13u8, 0x4au8,
+    ]
+    let out: [u8; 32] = [0u8; 32]
+    if !auth_pbkdf2_sha256(pw[..], salt[..], 4096u32, mut out[..]) {
+        return false
+    }
+    auth_equal_ct(out[..], expected[..])
 }
 
 // --- Virtual media filename & URL-decode security guards -------------------
