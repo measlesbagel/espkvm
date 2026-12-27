@@ -23,6 +23,7 @@
 #include "esp_ota_ops.h"
 #include "esp_timer.h"
 #include "hal/wdt_hal.h"
+#include "kvm_blood.h"
 #include "nvs.h"
 #include "soc/rtc.h"
 #include "web_priv.h"
@@ -32,10 +33,6 @@ static const char *TAG = "ota_trial";
 #define NVS_NS "ota_trial"
 #define KEY_SECS "secs"
 #define KEY_SHA "sha"
-
-/* Well past the timer, so the watchdog only fires when the timer could not.
- * The RTC slow clock is a rough RC oscillator, hence the margin in proportion. */
-#define WATCHDOG_AFTER(s) ((s) + (s) / 4 + 60)
 
 static esp_timer_handle_t s_timer;
 static int64_t s_deadline_us; /* 0 when no trial runs */
@@ -57,7 +54,7 @@ esp_err_t kvm_ota_trial_arm(const esp_partition_t *target, uint32_t seconds)
         forget_request();
         return ESP_OK;
     }
-    if (seconds < KVM_OTA_TRIAL_MIN_S || seconds > KVM_OTA_TRIAL_MAX_S) {
+    if (!kvm_blood_ota_trial_secs_ok(seconds)) {
         return ESP_ERR_INVALID_ARG;
     }
     esp_app_desc_t d;
@@ -153,7 +150,7 @@ bool kvm_ota_trial_begin(void)
         ESP_LOGE(TAG, "could not start the trial timer; confirming the image instead");
         return false;
     }
-    watchdog_set(WATCHDOG_AFTER(secs));
+    watchdog_set(kvm_blood_ota_trial_watchdog_secs(secs));
     s_deadline_us = esp_timer_get_time() + (int64_t)secs * 1000000;
     ESP_LOGW(TAG, "update on trial: confirm it within %u s or it rolls back", (unsigned)secs);
     return true;
@@ -161,11 +158,7 @@ bool kvm_ota_trial_begin(void)
 
 uint32_t kvm_ota_trial_left(void)
 {
-    if (!s_deadline_us) {
-        return 0;
-    }
-    const int64_t left = s_deadline_us - esp_timer_get_time();
-    return left > 0 ? (uint32_t)((left + 999999) / 1000000) : 1;
+    return kvm_blood_ota_trial_left_secs(s_deadline_us, esp_timer_get_time());
 }
 
 esp_err_t kvm_ota_trial_keep(void)

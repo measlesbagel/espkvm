@@ -85,11 +85,9 @@
 
 static const char *TAG = "web";
 
-#define CLOCK_SET_EPOCH 1735689600LL
-
 void kvm_web_clock_from_browser(long long t)
 {
-    if ((long long)time(NULL) >= CLOCK_SET_EPOCH || t < CLOCK_SET_EPOCH || t > 4102444800LL) {
+    if (!kvm_blood_http_clock_accept((int64_t)time(NULL), (int64_t)t)) {
         return;
     }
     const struct timeval tv = {.tv_sec = (time_t)t};
@@ -361,19 +359,15 @@ static esp_err_t redirect_to_https(httpd_req_t *req, httpd_err_code_t err)
     if (httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) != ESP_OK || !host[0]) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "no Host header");
     }
-    /* The Host header carries the port this server answers on; the browser must
-     * be sent to the TLS one. */
-    char *colon = strchr(host, ':');
-    if (colon) {
-        *colon = '\0';
-    }
-
     char location[160];
-    const char *uri = req->uri[0] ? req->uri : "/";
-    int n = snprintf(location, sizeof(location), "https://%s%s", host, uri);
-    if (n <= 0 || n >= (int)sizeof(location)) {
+    const uint32_t n = kvm_blood_http_https_redirect(
+        (const uint8_t *)host, strlen(host),
+        (const uint8_t *)req->uri, strlen(req->uri),
+        (uint8_t *)location, sizeof(location) - 1);
+    if (n == 0) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "request too long to redirect");
     }
+    location[n] = '\0';
     httpd_resp_set_status(req, "308 Permanent Redirect");
     httpd_resp_set_hdr(req, "Location", location);
     return httpd_resp_send(req, NULL, 0);

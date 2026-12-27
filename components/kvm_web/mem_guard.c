@@ -21,23 +21,14 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
 #include "freertos/task.h"
+#include "kvm_blood.h"
 #include "lwip/sockets.h"
 
 #include "web_priv.h"
 
 static const char *TAG = "mem";
 
-/* Below this much free internal RAM, or after a small allocation failed, the
- * device is short. TLS needs a few KB at once to open a session. */
-#define LOW_FREE (16 * 1024)
-/* A failed allocation this small is a real shortage, not a probe for a big
- * buffer with a fallback behind it. */
 #define SMALL_ALLOC 4096
-/* Over for good: this much free, and nothing failing, for this long. */
-#define OK_FREE (24 * 1024)
-#define OK_FOR_US (30LL * 1000 * 1000)
-/* Connections are closed at most this often while it lasts. */
-#define SHED_EVERY_US (5LL * 1000 * 1000)
 
 /* From the allocator's failure hook: counts only, it may run anywhere. */
 static atomic_uint s_failed_small;
@@ -46,10 +37,6 @@ static volatile size_t s_last_size;
 static volatile uint32_t s_last_caps;
 static const char *volatile s_last_fn;
 
-/* When each socket last moved anything, in ms; indexed from LWIP_SOCKET_OFFSET.
- * Only a session quiet for IDLE_MS is closed: one in the middle of a request
- * would answer with a cut connection. */
-#define IDLE_MS 3000
 static volatile uint32_t s_io_ms[CONFIG_LWIP_MAX_SOCKETS];
 
 void web_io_note(int fd)
@@ -69,14 +56,11 @@ void web_io_forget(int fd)
     }
 }
 
-/* 0 is a socket not open yet: the server lists a session while its TLS
- * handshake runs, before anything is noted, and the number may still hold the
- * time of the connection that had it before. */
 static bool idle(int fd, uint32_t now_ms)
 {
     const int i = fd - LWIP_SOCKET_OFFSET;
-    return i >= 0 && i < CONFIG_LWIP_MAX_SOCKETS && s_io_ms[i] != 0 &&
-           now_ms - s_io_ms[i] >= IDLE_MS;
+    return i >= 0 && i < CONFIG_LWIP_MAX_SOCKETS &&
+           kvm_blood_mem_guard_socket_idle(s_io_ms[i], now_ms);
 }
 
 /* Sockets with a response being sent from a task of its own: never closed. */
@@ -84,13 +68,10 @@ static bool idle(int fd, uint32_t now_ms)
 static int s_async_fds[ASYNC_MAX] = {-1, -1, -1, -1, -1, -1, -1, -1};
 static portMUX_TYPE s_async_mux = portMUX_INITIALIZER_UNLOCKED;
 
-/* The episode in progress; s_low_since 0 = none. */
-static int64_t s_low_since;
-static int64_t s_ok_since;
-static int64_t s_last_shed;
+/* Blood mem_guard_step state: [0]=low_since, [1]=ok_since, [2]=last_shed,
+ * [3]=low_free, [4]=failed_at_start. */
+static int64_t s_mg[5];
 static uint32_t s_closed;
-static uint32_t s_failed_at_start;
-static uint32_t s_low_free;
 
 static void on_alloc_failed(size_t size, uint32_t caps, const char *function_name)
 {
@@ -182,7 +163,7 @@ static void guard_task(void *arg)
     int64_t last_shed_log = 0;
     uint32_t unlogged = 0;
     for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(s_low_since ? 250 : 500));
+        vTaskDelay(pdMS_TO_TICKS(s_mg[0] ? 250 : 500));
         web_auth_sweep(s_httpd);
         const int64_t now = esp_timer_get_time();
         const size_t free_now = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
@@ -202,46 +183,31 @@ static void guard_task(void *arg)
         }
         seen_small = small;
 
-        const bool short_now = free_now < LOW_FREE || new_small;
-        if (short_now) {
-            if (!s_low_since) {
-                s_low_since = now;
-                s_closed = 0;
-                s_failed_at_start = any;
-                s_low_free = (uint32_t)free_now;
-                ESP_LOGW(TAG, "internal RAM low: %u KB free; closing connections that only carry "
-                              "requests, streams stay",
-                         (unsigned)(free_now / 1024));
-            }
-            if (free_now < s_low_free) {
-                s_low_free = (uint32_t)free_now;
-            }
-            s_ok_since = 0;
-            if (now - s_last_shed >= SHED_EVERY_US) {
-                s_last_shed = now;
-                const uint32_t n = shed();
-                s_closed += n;
-                unlogged += n;
-            }
-            /* A summary, not a line per pass: the log ring is small. */
-            if (unlogged && now - last_shed_log >= 30LL * 1000 * 1000) {
-                ESP_LOGW(TAG, "closed %" PRIu32 " idle connection(s) to free memory; internal %u KB free",
-                         unlogged, (unsigned)(free_now / 1024));
-                unlogged = 0;
-                last_shed_log = now;
-            }
-        } else if (s_low_since) {
-            if (free_now < OK_FREE) {
-                s_ok_since = 0;
-            } else if (!s_ok_since) {
-                s_ok_since = now;
-            } else if (now - s_ok_since >= OK_FOR_US) {
-                ESP_LOGI(TAG, "internal RAM back: %u KB free after %" PRId64 " s; lowest %" PRIu32
-                              " KB, %" PRIu32 " connection(s) closed, %u allocation(s) failed",
-                         (unsigned)(free_now / 1024), (now - s_low_since) / 1000000,
-                         s_low_free / 1024, s_closed, (unsigned)(any - s_failed_at_start));
-                s_low_since = 0;
-            }
+        const uint32_t act = kvm_blood_mem_guard_step(
+            now, (uint32_t)free_now, (uint32_t)any, new_small, s_mg, 5);
+        if (act & 1u) {
+            s_closed = 0;
+            ESP_LOGW(TAG, "internal RAM low: %u KB free; closing connections that only carry "
+                          "requests, streams stay",
+                     (unsigned)(free_now / 1024));
+        }
+        if (act & 2u) {
+            const uint32_t n = shed();
+            s_closed += n;
+            unlogged += n;
+        }
+        if (s_mg[0] && unlogged && now - last_shed_log >= 30LL * 1000 * 1000) {
+            ESP_LOGW(TAG, "closed %" PRIu32 " idle connection(s) to free memory; internal %u KB free",
+                     unlogged, (unsigned)(free_now / 1024));
+            unlogged = 0;
+            last_shed_log = now;
+        }
+        if (act & 4u) {
+            ESP_LOGI(TAG, "internal RAM back: %u KB free after %" PRId64 " s; lowest %" PRIu32
+                          " KB, %" PRIu32 " connection(s) closed, %u allocation(s) failed",
+                     (unsigned)(free_now / 1024), (now - s_mg[0]) / 1000000,
+                     (uint32_t)(s_mg[3] / 1024), s_closed, (unsigned)(any - (unsigned)s_mg[4]));
+            s_mg[0] = 0;
         }
     }
 }
@@ -262,7 +228,7 @@ void web_mem_guard_start(void)
 
 int web_mem_guard_json(char *out, size_t cap)
 {
-    const int64_t since = s_low_since;
+    const int64_t since = s_mg[0];
     if (!since) {
         return snprintf(out, cap, "null");
     }
@@ -271,6 +237,6 @@ int web_mem_guard_json(char *out, size_t cap)
                     ",\"closed\":%" PRIu32 ",\"failed\":%u}",
                     (esp_timer_get_time() - since) / 1000000,
                     (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
-                    s_low_free / 1024, s_closed,
-                    (unsigned)(atomic_load(&s_failed_any) - s_failed_at_start));
+                    (uint32_t)(s_mg[3] / 1024), s_closed,
+                    (unsigned)(atomic_load(&s_failed_any) - (unsigned)s_mg[4]));
 }

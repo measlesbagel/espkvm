@@ -1187,4 +1187,66 @@ pub fn thermal_fps_limit(state: i32, configured_fps: i32) -> i32 {
     kvm_core.thermal_fps_limit(state, configured_fps)
 }
 
+// --- HTTP / TLS / OTA / RAM runtime guards ---------------------------------
+
+@export("kvm_blood_tls_guard_hello")
+@budget(max_heap_allocs: 0)
+pub fn tls_guard_hello(now_us: i64, mut st: [i64]) -> u32 {
+    kvm_core.tls_guard_hello(now_us, mut st)
+}
+
+@export("kvm_blood_tls_guard_finish")
+@budget(max_heap_allocs: 0)
+pub fn tls_guard_finish(now_us: i64, mut st: [i64]) {
+    kvm_core.tls_guard_finish(now_us, mut st)
+}
+
+@export("kvm_blood_mem_guard_step")
+@budget(max_heap_allocs: 0)
+pub fn mem_guard_step(
+    now_us: i64,
+    free_now: u32,
+    failed_any: u32,
+    new_small_fail: bool,
+    mut st: [i64],
+) -> u32 {
+    kvm_core.mem_guard_step(now_us, free_now, failed_any, new_small_fail, mut st)
+}
+
+@export("kvm_blood_mem_guard_socket_idle")
+@budget(max_heap_allocs: 0)
+pub fn mem_guard_socket_idle(last_ms: u32, now_ms: u32) -> bool {
+    kvm_core.mem_guard_socket_idle(last_ms, now_ms)
+}
+
+@export("kvm_blood_ota_trial_secs_ok")
+@budget(max_heap_allocs: 0)
+pub fn ota_trial_secs_ok(seconds: u32) -> bool {
+    kvm_core.ota_trial_secs_ok(seconds)
+}
+
+@export("kvm_blood_ota_trial_watchdog_secs")
+@budget(max_heap_allocs: 0)
+pub fn ota_trial_watchdog_secs(seconds: u32) -> u32 {
+    kvm_core.ota_trial_watchdog_secs(seconds)
+}
+
+@export("kvm_blood_ota_trial_left_secs")
+@budget(max_heap_allocs: 0)
+pub fn ota_trial_left_secs(deadline_us: i64, now_us: i64) -> u32 {
+    kvm_core.ota_trial_left_secs(deadline_us, now_us)
+}
+
+@export("kvm_blood_http_clock_accept")
+@budget(max_heap_allocs: 0)
+pub fn http_clock_accept(now_sec: i64, client_sec: i64) -> bool {
+    kvm_core.http_clock_accept(now_sec, client_sec)
+}
+
+@export("kvm_blood_http_https_redirect")
+@budget(max_heap_allocs: 0)
+pub fn http_https_redirect(host: [u8], uri: [u8], mut dst: [u8]) -> u32 {
+    kvm_core.http_https_redirect(host, uri, mut dst)
+}
+
 pub fn main() {}
