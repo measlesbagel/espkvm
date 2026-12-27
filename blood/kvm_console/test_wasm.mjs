@@ -31,7 +31,7 @@ const inst = await WebAssembly.instantiate(mod, {});
 const e = inst.exports;
 if (typeof e.__wasm_call_ctors === 'function') e.__wasm_call_ctors();
 
-assert((e.kvm_ui_abi_version() >>> 0) === 3, 'abi_version');
+assert((e.kvm_ui_abi_version() >>> 0) === 4, 'abi_version');
 assert((e.kvm_ui_usb_fn_count() >>> 0) === 9, 'fn_count');
 assert(e.kvm_ui_usb_in_max() === 7, 'in_max');
 assert(e.kvm_ui_usb_fifo_max_bytes() === 4096, 'fifo_max_bytes');
@@ -163,6 +163,22 @@ assert(e.kvm_ui_hid_ascii_usage(13, vfields, 2) === 0, 'ascii CR rejected');
 
 assert(e.kvm_ui_vnc_password_valid(vbuf, writeStr('secret12', vbuf)) === 1, 'vnc pass valid');
 assert(e.kvm_ui_vnc_password_valid(vbuf, writeStr('123456789', vbuf)) === 0, 'vnc pass too long');
+
+// v4 shared firmware validators (OIDC HTTPS origin, URL redaction, AWG range, RFC 6238 TOTP)
+assert((e.kvm_ui_oidc_https_origin_len(vbuf, writeStr('https://idp.example.com/auth', vbuf)) >>> 0) === 23, 'oidc https origin');
+assert((e.kvm_ui_oidc_https_origin_len(vbuf, writeStr('http://idp.example.com', vbuf)) >>> 0) === 0, 'oidc http rejected');
+
+const urlOut = e.blood_alloc(64, 8) >>> 0;
+const shownN = e.kvm_ui_url_media_shown(vbuf, writeStr('https://bob:secret@nas.lan/a.iso?tok=1', vbuf), urlOut, 64) >>> 0;
+const shownStr = new TextDecoder().decode(memU8().subarray(urlOut, urlOut + shownN));
+assert(shownStr === 'https://nas.lan/a.iso', `url_media_shown got ${shownStr}`);
+e.blood_free(urlOut, 64);
+
+assert(e.kvm_ui_awg_parse_range(vbuf, writeStr('1000-2000', vbuf), vfields, 2) === 1, 'awg range valid');
+assert((memI32()[vfields >> 2] >>> 0) === 1000 && (memI32()[(vfields >> 2) + 1] >>> 0) === 2000, 'awg range bounds');
+assert(e.kvm_ui_awg_parse_range(vbuf, writeStr('2000-1000', vbuf), vfields, 2) === 0, 'awg reversed rejected');
+
+assert((e.kvm_ui_totp_code(vbuf, writeStr('12345678901234567890', vbuf), 59n, 6) >>> 0) === 287082, 'totp rfc6238 t=59');
 
 e.blood_free(vbuf, 64);
 

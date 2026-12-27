@@ -52,13 +52,26 @@
   button.active { background: #1c3556; border-color: var(--accent); color: #d8ebff; }
   button.danger:hover { border-color: var(--bad); color: #ffb3b3; }
   button:disabled { opacity: 0.5; cursor: not-allowed; }
-  input[type="text"], textarea {
+  input[type="text"], input[type="password"], input[type="number"], select, textarea {
     width: 100%; background: #0b0f17; color: var(--text);
     border: 1px solid var(--border); border-radius: 7px;
-    padding: 7px 9px; font: 12.5px/1.4 var(--mono); outline: none;
+    padding: 6px 9px; font: 12.5px/1.4 var(--mono); outline: none;
   }
-  input[type="text"]:focus, textarea:focus { border-color: var(--accent); }
+  input[type="text"]:focus, input[type="password"]:focus, input[type="number"]:focus, select:focus, textarea:focus { border-color: var(--accent); }
   textarea { resize: vertical; min-height: 68px; }
+  .sec-pills { display: flex; flex-wrap: wrap; gap: 5px; }
+  .sec-pills button { padding: 3px 8px; font-size: 11.5px; }
+  .set-list { display: flex; flex-direction: column; gap: 8px; max-height: 440px; overflow: auto; padding-right: 2px; }
+  .set-row {
+    display: flex; flex-direction: column; gap: 4px;
+    padding: 8px 10px; border-radius: 7px; background: #10151f; border: 1px solid var(--border);
+  }
+  .set-row.dirty { border-color: var(--accent); }
+  .set-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12.5px; font-weight: 600; }
+  .set-key { font: 11px var(--mono); color: var(--muted); font-weight: 400; }
+  .set-help { font-size: 11.5px; color: var(--muted); }
+  .chk-row { display: flex; align-items: center; gap: 7px; font-size: 12.5px; cursor: pointer; }
+  .mask-grid { display: flex; flex-wrap: wrap; gap: 6px 12px; }
   main {
     display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(350px, 1fr);
     gap: 14px; padding: 14px; max-width: 1760px; margin: 0 auto;
@@ -194,6 +207,7 @@
     <div class="tabs" id="sidebar-tabs">
       <button type="button" class="active" data-tab="control">Control</button>
       <button type="button" data-tab="usb">USB &amp; Media</button>
+      <button type="button" data-tab="settings">Settings</button>
       <button type="button" data-tab="auto">Automation</button>
       <button type="button" data-tab="logs">Logs &amp; System</button>
     </div>
@@ -267,10 +281,34 @@
       <div class="note" id="trim-note">Loading kvm_console.wasm...</div>
 
       <div class="sub-hd">
-        <span>Virtual Media (SD Images)</span>
-        <button id="btn-media-refresh" type="button">Refresh</button>
+        <span>Virtual Media (SD / Rescue / URL)</span>
+        <div class="row">
+          <button id="btn-media-eject" type="button" class="danger">Eject</button>
+          <button id="btn-media-refresh" type="button">Refresh</button>
+        </div>
       </div>
-      <div class="list" id="media-list"><div class="note">Open tab or click Refresh to load images.</div></div>
+      <div class="row">
+        <input id="media-url-input" type="text" placeholder="https://host/image.iso (HTTP Range URL)" style="flex:1;min-width:150px;">
+        <button id="btn-media-url" type="button">Mount URL</button>
+      </div>
+      <div class="note" id="media-note">Open tab or click Refresh to inspect virtual media.</div>
+      <div class="list" id="media-list"></div>
+    </div>
+
+    <!-- Tab 3: Schema-Driven Settings (Network, Video, USB, Display, VNC, OIDC/MCP, AWG) -->
+    <div class="tab-pane" id="tab-settings">
+      <div class="sub-hd">
+        <span>Device Settings (Schema-Driven + Blood WASM)</span>
+        <div class="row">
+          <span class="pill" id="set-dirty-pill">0 unsaved</span>
+          <button id="btn-set-reload" type="button">Reload</button>
+          <button id="btn-set-save" type="button" class="active" disabled>Save</button>
+        </div>
+      </div>
+      <input id="set-search" type="text" placeholder="Filter settings (e.g. oidc, vnc, awg, disp, video, usb)...">
+      <div class="sec-pills" id="set-sections"></div>
+      <div class="note" id="set-note">Open tab to load /api/v1/settings/schema and current values.</div>
+      <div class="set-list" id="set-list"></div>
     </div>
 
     <!-- Tab 3: Automation (Runbook + Cron Blood Validators) -->
@@ -310,6 +348,22 @@ GUI r</textarea>
         <button id="btn-ota-keep" type="button">Keep Firmware</button>
         <button id="btn-ota-rollback" type="button" class="danger">Rollback</button>
       </div>
+
+      <div class="sub-hd">
+        <span>Firmware OTA Upload</span>
+        <label class="chk-row" style="text-transform:none;letter-spacing:0;font-weight:400;">
+          <input id="ota-trial-chk" type="checkbox" checked> Trial (180s rollback guard)
+        </label>
+      </div>
+      <div class="row">
+        <input id="ota-file" type="file" accept=".bin" style="flex:1;min-width:160px;font-size:12px;">
+        <button id="btn-ota-upload" type="button">Upload &amp; Flash</button>
+      </div>
+      <div class="meter" id="ota-prog-wrap" hidden>
+        <div class="meter-hd"><span id="ota-prog-label">Uploading...</span><span id="ota-prog-pct">0%</span></div>
+        <div class="bar"><i id="ota-prog-bar"></i></div>
+      </div>
+      <div class="note" id="ota-note" hidden></div>
 
       <div class="sub-hd">
         <span>System Log (/api/v1/system/log)</span>
@@ -371,6 +425,7 @@ GUI r</textarea>
   const stageMsg = $('stage-msg');
 
   const enc = new TextEncoder();
+  const dec = new TextDecoder();
 
   let wasm = null;
   let scratchPtr = 0;
@@ -379,6 +434,7 @@ GUI r</textarea>
   let codePtr = 0;    // 24 B: DOM KeyboardEvent.code
   let fieldsPtr = 0;  // 32 B: decoded fields / validator out
   let nalPtr = 0;     // 256 B: H.264 Annex-B header / text validation scratch
+  let urlOutPtr = 0;  // 128 B: redacted URL output buffer
 
   let ws = null;
   let wsRetryTimer = null;
@@ -406,6 +462,10 @@ GUI r</textarea>
   let liveMask = null;
   let fwSets = null;
   let cachedLogText = '';
+  let settingsSchema = null;
+  let settingsValues = {};
+  let settingsDirty = {};
+  let activeSection = 'all';
 
   const memU8 = () => new Uint8Array(wasm.memory.buffer);
   const memI32 = () => new Int32Array(wasm.memory.buffer);
@@ -444,6 +504,7 @@ GUI r</textarea>
       document.querySelectorAll('#sidebar-tabs button').forEach(b => b.classList.toggle('active', b === btn));
       document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === 'tab-' + target));
       if (target === 'usb') refreshMedia();
+      if (target === 'settings' && !settingsSchema) refreshSettings();
       if (target === 'auto') refreshAutomation();
       if (target === 'logs' && !cachedLogText) refreshLogs();
     });
@@ -926,12 +987,13 @@ GUI r</textarea>
       const { instance } = await WebAssembly.instantiate(bytes, {});
       wasm = instance.exports;
       if (typeof wasm.__wasm_call_ctors === 'function') wasm.__wasm_call_ctors();
-      scratchPtr = wasm.blood_alloc(384, 8) >>> 0;
+      scratchPtr = wasm.blood_alloc(512, 8) >>> 0;
       bufPtr = scratchPtr;
       kbdPtr = scratchPtr + 16;
       codePtr = scratchPtr + 24;
       fieldsPtr = scratchPtr + 48;
       nalPtr = scratchPtr + 80;
+      urlOutPtr = scratchPtr + 352;
       wasm.kvm_ui_kbd_clear(kbdPtr, 7);
 
       const abi = wasm.kvm_ui_abi_version() >>> 0;
@@ -1002,37 +1064,351 @@ GUI r</textarea>
     }
   }
 
+  async function putJson(url, bodyObj) {
+    const r = await fetch(url, {
+      method: 'PUT',
+      credentials: 'same-origin',
+      headers: { 'X-ESP-KVM': '1', 'Content-Type': 'application/json' },
+      body: JSON.stringify(bodyObj)
+    });
+    const txt = await r.text();
+    let parsed = null;
+    try { parsed = JSON.parse(txt); } catch (_) {}
+    if (!r.ok) throw new Error((parsed && parsed.error) || txt || `HTTP ${r.status}`);
+    return parsed || {};
+  }
+
+  function redactUrlWasm(url) {
+    if (!wasm || !url) return url || '';
+    const n = writeScratchStr(url, 250);
+    const outN = wasm.kvm_ui_url_media_shown(nalPtr, n, urlOutPtr, 128) >>> 0;
+    return dec.decode(memU8().subarray(urlOutPtr, urlOutPtr + outN));
+  }
+
+  function validateSettingWasm(key, val) {
+    if (!wasm || typeof val !== 'string' || !val) return null;
+    if (key === 'vnc_pass') {
+      const n = writeScratchStr(val, 64);
+      const ok = wasm.kvm_ui_vnc_password_valid(nalPtr, n) !== 0;
+      return { ok, msg: ok ? 'Blood WASM: valid RFB DES password (1-8 ASCII)' : 'Blood WASM: VNC password must be 1-8 ASCII bytes' };
+    }
+    if (key === 'oidc_issuer' || key === 'oidc_discovery') {
+      const n = writeScratchStr(val, 240);
+      const olen = wasm.kvm_ui_oidc_https_origin_len(nalPtr, n) >>> 0;
+      const ok = olen > 0;
+      return { ok, msg: ok ? `Blood WASM: valid HTTPS origin (${val.slice(0, olen)})` : 'Blood WASM: must be a strict https:// origin without credentials' };
+    }
+    if (key === 'msc_url') {
+      return { ok: true, msg: 'Blood WASM shown URL: ' + redactUrlWasm(val) };
+    }
+    if (/^wg_awg_h[1-4]$/.test(key)) {
+      const n = writeScratchStr(val, 48);
+      const ok = wasm.kvm_ui_awg_parse_range(nalPtr, n, fieldsPtr, 2) !== 0;
+      const f = memI32();
+      const base = fieldsPtr >> 2;
+      return { ok, msg: ok ? `Blood WASM: valid AWG range [${f[base] >>> 0}, ${f[base + 1] >>> 0}]` : 'Blood WASM: invalid u32 or lo-hi range' };
+    }
+    return null;
+  }
+
+  function updateDirtyBadge() {
+    const n = Object.keys(settingsDirty).length;
+    setPill($('set-dirty-pill'), `${n} unsaved`, n > 0 ? 'warn' : '');
+    $('btn-set-save').disabled = n === 0;
+  }
+
+  function renderSettingsList() {
+    const list = $('set-list');
+    list.textContent = '';
+    if (!settingsSchema || !Array.isArray(settingsSchema.settings)) return;
+    const q = $('set-search').value.trim().toLowerCase();
+    const items = settingsSchema.settings.filter(s => {
+      if (activeSection !== 'all' && s.section !== activeSection) return false;
+      if (!q) return true;
+      return (s.key || '').toLowerCase().includes(q)
+        || (s.title || '').toLowerCase().includes(q)
+        || (s.help || '').toLowerCase().includes(q)
+        || (s.section || '').toLowerCase().includes(q);
+    });
+    if (!items.length) {
+      const d = document.createElement('div');
+      d.className = 'note';
+      d.textContent = 'No matching settings.';
+      list.append(d);
+      return;
+    }
+    for (const s of items) {
+      const row = document.createElement('div');
+      const isDirty = Object.prototype.hasOwnProperty.call(settingsDirty, s.key);
+      row.className = 'set-row' + (isDirty ? ' dirty' : '');
+      const curVal = isDirty ? settingsDirty[s.key] : settingsValues[s.key];
+
+      const hd = document.createElement('div');
+      hd.className = 'set-hd';
+      const ttl = document.createElement('span');
+      ttl.textContent = s.title || s.key;
+      const keySpan = document.createElement('span');
+      keySpan.className = 'set-key';
+      keySpan.textContent = s.key + (s.reboot ? ' [reboot]' : '');
+      hd.append(ttl, keySpan);
+      row.append(hd);
+
+      const badge = document.createElement('div');
+      badge.className = 'set-help';
+      const applyValidation = v => {
+        const res = validateSettingWasm(s.key, v);
+        if (res) {
+          badge.textContent = res.msg;
+          badge.style.color = res.ok ? 'var(--ok)' : 'var(--bad)';
+        } else {
+          badge.textContent = s.help || '';
+          badge.style.color = 'var(--muted)';
+        }
+      };
+
+      const markChange = v => {
+        if (v === settingsValues[s.key]) delete settingsDirty[s.key];
+        else settingsDirty[s.key] = v;
+        row.classList.toggle('dirty', Object.prototype.hasOwnProperty.call(settingsDirty, s.key));
+        updateDirtyBadge();
+        applyValidation(v);
+      };
+
+      if (s.type === 'bool') {
+        const lbl = document.createElement('label');
+        lbl.className = 'chk-row';
+        const inp = document.createElement('input');
+        inp.type = 'checkbox';
+        inp.checked = Boolean(curVal);
+        inp.addEventListener('change', () => markChange(inp.checked));
+        const sp = document.createElement('span');
+        sp.textContent = inp.checked ? 'Enabled' : 'Disabled';
+        inp.addEventListener('change', () => { sp.textContent = inp.checked ? 'Enabled' : 'Disabled'; });
+        lbl.append(inp, sp);
+        row.append(lbl);
+      } else if (s.type === 'enum' && Array.isArray(s.choices)) {
+        const sel = document.createElement('select');
+        s.choices.forEach((ch, idx) => {
+          const opt = document.createElement('option');
+          opt.value = String(idx);
+          opt.textContent = (s.labels && s.labels[idx]) ? s.labels[idx] : ch;
+          if (Number(curVal) === idx || curVal === ch) opt.selected = true;
+          sel.append(opt);
+        });
+        sel.addEventListener('change', () => markChange(Number(sel.value)));
+        row.append(sel);
+      } else if (s.type === 'int' && s.mask && Array.isArray(s.choices)) {
+        const grid = document.createElement('div');
+        grid.className = 'mask-grid';
+        let bitVal = Number(curVal) || 0;
+        s.choices.forEach((ch, idx) => {
+          const lbl = document.createElement('label');
+          lbl.className = 'chk-row';
+          const inp = document.createElement('input');
+          inp.type = 'checkbox';
+          inp.checked = ((bitVal >> idx) & 1) !== 0;
+          inp.addEventListener('change', () => {
+            if (inp.checked) bitVal |= (1 << idx);
+            else bitVal &= ~(1 << idx);
+            markChange(bitVal);
+          });
+          lbl.append(inp, document.createTextNode((s.labels && s.labels[idx]) || ch));
+          grid.append(lbl);
+        });
+        row.append(grid);
+      } else if (s.type === 'int') {
+        const wrap = document.createElement('div');
+        wrap.className = 'row';
+        const inp = document.createElement('input');
+        inp.type = 'number';
+        inp.style.flex = '1';
+        if (s.min != null) inp.min = String(s.min);
+        if (s.max != null) inp.max = String(s.max);
+        inp.value = curVal != null ? String(curVal) : '0';
+        inp.addEventListener('input', () => markChange(Number(inp.value)));
+        wrap.append(inp);
+        if (s.unit) {
+          const u = document.createElement('span');
+          u.className = 'pill';
+          u.textContent = s.unit;
+          wrap.append(u);
+        }
+        row.append(wrap);
+      } else {
+        const inp = document.createElement('input');
+        inp.type = s.secret ? 'password' : 'text';
+        inp.value = curVal != null ? String(curVal) : '';
+        if (s.secret) inp.placeholder = '(secret - enter new value to replace)';
+        inp.addEventListener('input', () => markChange(inp.value));
+        row.append(inp);
+      }
+
+      applyValidation(curVal);
+      if (badge.textContent) row.append(badge);
+      list.append(row);
+    }
+  }
+
+  async function refreshSettings() {
+    try {
+      setNote($('set-note'), 'Loading /api/v1/settings/schema and current values...', '');
+      const [schema, vals] = await Promise.all([
+        fetchJson('/api/v1/settings/schema'),
+        fetchJson('/api/v1/settings')
+      ]);
+      if (schema._auth || vals._auth) {
+        setNote($('set-note'), 'Sign in at / first to view or edit settings.', 'warn');
+        return;
+      }
+      settingsSchema = schema;
+      settingsValues = vals || {};
+      settingsDirty = {};
+      updateDirtyBadge();
+
+      const secBox = $('set-sections');
+      secBox.textContent = '';
+      const mkSecBtn = (id, label) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = label;
+        b.className = activeSection === id ? 'active' : '';
+        b.addEventListener('click', () => {
+          activeSection = id;
+          secBox.querySelectorAll('button').forEach(x => x.classList.toggle('active', x === b));
+          renderSettingsList();
+        });
+        secBox.append(b);
+      };
+      mkSecBtn('all', `All (${(schema.settings || []).length})`);
+      for (const sec of (schema.sections || [])) mkSecBtn(sec.id, sec.title || sec.id);
+
+      setNote($('set-note'), `Loaded ${(schema.settings || []).length} settings across ${(schema.sections || []).length} sections.`, 'ok');
+      renderSettingsList();
+    } catch (err) {
+      setNote($('set-note'), 'Settings load failed: ' + err.message, 'bad');
+    }
+  }
+
+  async function saveSettings() {
+    const keys = Object.keys(settingsDirty);
+    if (!keys.length) return;
+    try {
+      setNote($('set-note'), `Saving ${keys.length} setting(s)...`, '');
+      const updated = await putJson('/api/v1/settings', settingsDirty);
+      settingsValues = updated && Object.keys(updated).length ? updated : { ...settingsValues, ...settingsDirty };
+      settingsDirty = {};
+      updateDirtyBadge();
+      setNote($('set-note'), `Saved ${keys.join(', ')} successfully.`, 'ok');
+      renderSettingsList();
+      refreshUsb();
+      refreshTelemetry();
+    } catch (err) {
+      setNote($('set-note'), 'Save rejected: ' + err.message, 'bad');
+    }
+  }
+
+  async function selectMedia(patch, label) {
+    try {
+      await putJson('/api/v1/settings', patch);
+      setNote($('media-note'), `Updated virtual media: ${label}`, 'ok');
+      refreshMedia();
+    } catch (err) {
+      setNote($('media-note'), `Media change failed: ${err.message}`, 'bad');
+    }
+  }
+
   async function refreshMedia() {
     const list = $('media-list');
     try {
       const data = await fetchJson('/api/v1/storage/images');
-      if (data._auth) { list.innerHTML = '<div class="note warn">Sign in at / first.</div>'; return; }
-      const imgs = Array.isArray(data.images) ? data.images : (Array.isArray(data) ? data : []);
+      if (data._auth) { setNote($('media-note'), 'Sign in at / first.', 'warn'); return; }
+      const imgs = Array.isArray(data.images) ? data.images : [];
+      const active = data.active || '';
+      const urlInfo = data.url || {};
+      const statusParts = [];
+      statusParts.push(active ? `Active: ${active}` : 'Drive: empty');
+      if (urlInfo.url) statusParts.push(`URL (${urlInfo.state || '?'}): ${redactUrlWasm(urlInfo.url)}`);
+      if (!data.mounted) statusParts.push('No microSD mounted');
+      setNote($('media-note'), statusParts.join(' | '), active ? 'ok' : '');
+
       list.textContent = '';
-      if (!imgs.length) {
-        const d = document.createElement('div');
-        d.className = 'note';
-        d.textContent = data.sdPresent === false ? 'No SD card inserted.' : 'No ISO/IMG files on SD card.';
-        list.append(d);
-        return;
+      if (data.rescue && data.rescue.hasImage) {
+        const row = document.createElement('div');
+        row.className = 'list-item';
+        const sp = document.createElement('span');
+        sp.textContent = `@rescue (Flash Rescue Image)${active === '@rescue' ? ' [MOUNTED]' : ''}`;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = active === '@rescue' ? 'Eject' : 'Mount';
+        btn.addEventListener('click', () => selectMedia({ msc_image: active === '@rescue' ? '' : '@rescue' }, active === '@rescue' ? 'ejected' : '@rescue'));
+        row.append(sp, btn);
+        list.append(row);
       }
       for (const img of imgs) {
         const row = document.createElement('div');
         row.className = 'list-item';
-        const name = typeof img === 'string' ? img : (img.name || img.path || '?');
+        const name = typeof img === 'string' ? img : (img.name || '?');
         const sz = img.size ? ` (${Math.round(img.size / (1024 * 1024))} MiB)` : '';
+        const isMounted = active === name;
         const span = document.createElement('span');
-        span.textContent = name + sz + (img.mounted ? ' [MOUNTED]' : '');
-        row.append(span);
+        span.textContent = name + sz + (isMounted ? ' [MOUNTED]' : '');
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = isMounted ? 'Eject' : 'Mount';
+        btn.addEventListener('click', () => selectMedia({ msc_image: isMounted ? '' : name, msc_url: '' }, isMounted ? 'ejected' : name));
+        row.append(span, btn);
         list.append(row);
       }
+      if (!list.childElementCount) {
+        const d = document.createElement('div');
+        d.className = 'note';
+        d.textContent = data.mounted ? 'No ISO/IMG files on microSD card.' : 'Insert a microSD card or enter an HTTP Range URL above.';
+        list.append(d);
+      }
     } catch (err) {
-      list.innerHTML = '';
-      const d = document.createElement('div');
-      d.className = 'note warn';
-      d.textContent = 'Storage API unavailable: ' + err.message;
-      list.append(d);
+      setNote($('media-note'), 'Storage API unavailable: ' + err.message, 'warn');
     }
+  }
+
+  function uploadOtaFirmware() {
+    const file = $('ota-file').files && $('ota-file').files[0];
+    if (!file) {
+      $('ota-note').hidden = false;
+      setNote($('ota-note'), 'Choose a .bin firmware image first.', 'warn');
+      return;
+    }
+    const trial = $('ota-trial-chk').checked;
+    const url = trial ? '/api/v1/system/update?trial=180' : '/api/v1/system/update';
+    if (!confirm(`Flash ${file.name} (${(file.size / (1024 * 1024)).toFixed(2)} MiB)${trial ? ' in 180s trial mode' : ''}?`)) return;
+    $('ota-prog-wrap').hidden = false;
+    $('ota-note').hidden = false;
+    $('btn-ota-upload').disabled = true;
+    setNote($('ota-note'), `Uploading ${file.name} to ${url}...`, 'warn');
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url, true);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader('X-ESP-KVM', '1');
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.upload.onprogress = ev => {
+      if (ev.lengthComputable) {
+        const pct = Math.round((ev.loaded * 100) / ev.total);
+        $('ota-prog-pct').textContent = pct + '%';
+        $('ota-prog-bar').style.width = pct + '%';
+      }
+    };
+    xhr.onload = () => {
+      $('btn-ota-upload').disabled = false;
+      if (xhr.status >= 200 && xhr.status < 300) {
+        setNote($('ota-note'), 'Firmware flashed! Device is rebooting into new slot (~15s)...', 'ok');
+      } else {
+        setNote($('ota-note'), `OTA failed (HTTP ${xhr.status}): ${xhr.responseText || ''}`, 'bad');
+      }
+    };
+    xhr.onerror = () => {
+      $('btn-ota-upload').disabled = false;
+      setNote($('ota-note'), 'Upload connection closed (device may already be rebooting).', 'warn');
+    };
+    xhr.send(file);
   }
 
   async function refreshAutomation() {
@@ -1168,6 +1544,17 @@ GUI r</textarea>
   $('btn-preset-hid').addEventListener('click', () => { mask = 3; renderPlanner(); });
   $('btn-preset-all').addEventListener('click', () => { mask = 0x1ff; renderPlanner(); });
   $('btn-media-refresh').addEventListener('click', refreshMedia);
+  $('btn-media-eject').addEventListener('click', () => selectMedia({ msc_image: '', msc_url: '' }, 'ejected'));
+  $('btn-media-url').addEventListener('click', () => {
+    const u = $('media-url-input').value.trim();
+    if (!u) return;
+    selectMedia({ msc_url: u, msc_image: '' }, redactUrlWasm(u));
+  });
+
+  $('set-search').addEventListener('input', renderSettingsList);
+  $('btn-set-reload').addEventListener('click', refreshSettings);
+  $('btn-set-save').addEventListener('click', saveSettings);
+  $('btn-ota-upload').addEventListener('click', uploadOtaFirmware);
 
   $('cron-input').addEventListener('input', validateCron);
   $('rb-input').addEventListener('input', inspectRunbook);

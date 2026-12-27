@@ -5,7 +5,7 @@
 /// Every computation delegates directly to `kvm_shared` and `kvm_core` - zero JS duplication.
 namespace kvm_console;
 
-pub const ABI_VERSION: u32 = 3u32
+pub const ABI_VERSION: u32 = 4u32
 
 @export("kvm_ui_abi_version")
 @budget(max_heap_allocs: 0)
@@ -282,6 +282,39 @@ pub fn kvm_ui_hid_ascii_usage(ch: u8, mut out_us: [u8]) -> bool {
 @budget(max_heap_allocs: 0)
 pub fn kvm_ui_vnc_password_valid(pass: [u8]) -> bool {
     kvm_core.vnc_password_valid(pass)
+}
+
+@export("kvm_ui_oidc_https_origin_len")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_oidc_https_origin_len(url: [u8]) -> u32 {
+    kvm_core.oidc_https_origin_len(url)
+}
+
+@export("kvm_ui_url_media_shown")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_url_media_shown(url: [u8], mut out: [u8]) -> u32 {
+    kvm_core.url_media_shown(url, mut out)
+}
+
+@export("kvm_ui_awg_parse_range")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_awg_parse_range(s: [u8], mut out_lh: [u32]) -> bool {
+    match kvm_core.awg_parse_range(s) {
+        Option.Some((lo, hi)) => {
+            if out_lh.len >= 2u64 {
+                out_lh[0] = lo
+                out_lh[1] = hi
+            }
+            true
+        }
+        Option.None => false,
+    }
+}
+
+@export("kvm_ui_totp_code")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_totp_code(secret: [u8], unix_s: u64, digits: i32) -> u32 {
+    kvm_core.totp_code(secret, unix_s / 30u64, digits)
 }
 
 pub fn main() -> () {}
