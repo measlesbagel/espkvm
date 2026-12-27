@@ -1,0 +1,68 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood SoC thermal protection state machine with hysteresis (zero heap).
+/// Temperatures are represented in tenths of a degree Celsius (decidegrees, e.g.
+/// `725` = `72.5 C`) so hysteresis comparisons are exact integer arithmetic.
+namespace kvm_core;
+
+pub const THERMAL_UNKNOWN: i32 = 0i32
+pub const THERMAL_NORMAL: i32 = 1i32
+pub const THERMAL_HOT: i32 = 2i32
+pub const THERMAL_CRITICAL: i32 = 3i32
+
+const THERMAL_HYSTERESIS_DC: i32 = 40i32 // 4.0 C
+
+/// Compute the next thermal state given current `state`, sensor reading in
+/// decidegrees (`temp_dc`), `guard_enabled`, and thresholds in whole degrees C
+/// (`warn_c`, `stop_c`).
+@budget(max_heap_allocs: 0)
+pub fn thermal_step(
+    state: i32,
+    temp_dc: i32,
+    guard_enabled: bool,
+    warn_c: i32,
+    stop_c: i32,
+) -> i32 {
+    if !guard_enabled {
+        return THERMAL_NORMAL
+    }
+    let stop_dc = stop_c * 10i32
+    let raw_warn_dc = warn_c * 10i32
+    let warn_dc = if raw_warn_dc >= stop_dc {
+        stop_dc - THERMAL_HYSTERESIS_DC
+    } else {
+        raw_warn_dc
+    }
+
+    if temp_dc >= stop_dc {
+        return THERMAL_CRITICAL
+    }
+    if temp_dc >= warn_dc {
+        if state == THERMAL_CRITICAL && temp_dc > stop_dc - THERMAL_HYSTERESIS_DC {
+            return THERMAL_CRITICAL
+        }
+        return THERMAL_HOT
+    }
+    if temp_dc < warn_dc - THERMAL_HYSTERESIS_DC {
+        if state != THERMAL_CRITICAL || temp_dc < stop_dc - THERMAL_HYSTERESIS_DC {
+            return THERMAL_NORMAL
+        }
+    }
+    state
+}
+
+/// Apply thermal throttling to `configured_fps`:
+/// - `THERMAL_HOT`: half rate (minimum 1 fps)
+/// - `THERMAL_CRITICAL`: 0 fps (encoding paused)
+/// - otherwise: unchanged
+@budget(max_heap_allocs: 0)
+pub fn thermal_fps_limit(state: i32, configured_fps: i32) -> i32 {
+    if state == THERMAL_HOT {
+        return if configured_fps > 1i32 { configured_fps / 2i32 } else { 1i32 }
+    }
+    if state == THERMAL_CRITICAL {
+        return 0i32
+    }
+    configured_fps
+}

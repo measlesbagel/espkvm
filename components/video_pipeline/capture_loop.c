@@ -314,8 +314,8 @@ bool capture_read_newest(capture_ctx_t *c, capture_frame_fn_t fn)
 
 static bool frames_idle(void)
 {
-    return video_frame_viewer_count() == 0 && !capture_thumb_wanted() && !screentext_streaming() &&
-           !capture_snapshot_wanted() && !capture_vnc_snapshot_wanted();
+    return video_frame_viewer_count() == 0 && !screentext_streaming() &&
+           !capture_snapshot_wanted();
 }
 
 void capture_loop_run(capture_ctx_t *c)
@@ -532,7 +532,6 @@ void capture_loop_run(capture_ctx_t *c)
             /* Nobody to encode for - but a watch set to look for words on the
              * screen exists for exactly this state, so give it the frame. */
             capture_screentext_idle(c);
-            capture_thumb_idle(c);
             continue;
         }
 
@@ -572,7 +571,6 @@ void capture_loop_run(capture_ctx_t *c)
             const int64_t lead_us = (int64_t)st.encode_us + (st.input_hz ? 1000000 / st.input_hz : 20000);
             if (now - last_mjpeg_us < 250000 && !video_frame_wanted(lead_us)) {
                 capture_screentext_idle(c);
-                capture_thumb_idle(c);
                 continue;
             }
             last_mjpeg_us = now;
@@ -583,9 +581,7 @@ void capture_loop_run(capture_ctx_t *c)
         int64_t early_at_us = 0;
         size_t early_lead_bytes = 0;
         early_gate(codec == capture_codec_h264() && early_gate_wanted());
-        /* A frame the VNC client waits for is taken once it has landed, so
-         * its JPEG can run beside the H.264 of the same buffer. */
-        if (codec == capture_codec_h264() && !capture_vnc_snapshot_wanted()) {
+        if (codec == capture_codec_h264()) {
             /* The frame the DMA is writing now, if it may be started on. */
             const int w = c->write_fb_idx;
             int64_t data_us = 0;
@@ -661,7 +657,6 @@ void capture_loop_run(capture_ctx_t *c)
             ESP_ERROR_CHECK(esp_cache_msync(src, c->frame_bytes, ESP_CACHE_MSYNC_FLAG_DIR_M2C));
             capture_screentext_tick(c, src);
             capture_flat_tick(c, src);
-            capture_thumb_tick(c, src);
         }
 
 #if CAPTURE_YUV_CODE
@@ -686,7 +681,7 @@ void capture_loop_run(capture_ctx_t *c)
 #endif
 
 #if CAPTURE_YUV_CODE
-        if (swapping && h264_running && (capture_snapshot_wanted() || capture_vnc_snapshot_wanted())) {
+        if (swapping && h264_running && capture_snapshot_wanted()) {
             void *ordered = capture_yuv_swap(c, src);
             if (ordered) {
                 capture_snapshot_tick(c, ordered);
@@ -715,7 +710,6 @@ void capture_loop_run(capture_ctx_t *c)
                 ESP_ERROR_CHECK(esp_cache_msync(src, c->frame_bytes, ESP_CACHE_MSYNC_FLAG_DIR_M2C));
                 capture_screentext_tick(c, src);
                 capture_flat_tick(c, src);
-                capture_thumb_tick(c, src);
                 capture_snapshot_tick(c, src);
             }
             early_next = true;
@@ -768,7 +762,6 @@ void capture_loop_run(capture_ctx_t *c)
             }
         }
 
-        capture_vnc_snapshot_wait(); /* it may still be reading the buffer */
         capture_park_frame_end();
         portENTER_CRITICAL(&c->fb_lock);
         c->held_fb_idx = -1;

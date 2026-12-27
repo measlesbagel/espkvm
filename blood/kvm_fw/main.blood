@@ -1167,6 +1167,24 @@ pub fn http_json_error_escape(src: [u8], mut dst: [u8]) -> u32 {
     kvm_core.http_json_error_escape(src, mut dst)
 }
 
-// --- SDMMC clock ladder & display panel geometry table ---------------------
+// --- Thermal guard state machine -------------------------------------------
+
+@export("kvm_blood_thermal_step")
+@budget(max_heap_allocs: 0)
+pub fn thermal_step(
+    state: i32,
+    temp_dc: i32,
+    guard_enabled: bool,
+    warn_c: i32,
+    stop_c: i32,
+) -> i32 {
+    kvm_core.thermal_step(state, temp_dc, guard_enabled, warn_c, stop_c)
+}
+
+@export("kvm_blood_thermal_fps_limit")
+@budget(max_heap_allocs: 0)
+pub fn thermal_fps_limit(state: i32, configured_fps: i32) -> i32 {
+    kvm_core.thermal_fps_limit(state, configured_fps)
+}
 
 pub fn main() {}

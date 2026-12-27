@@ -166,20 +166,10 @@ void capture_flat_tick(capture_ctx_t *c, const void *frame);
 typedef void (*capture_frame_fn_t)(capture_ctx_t *c, const void *frame);
 bool capture_read_newest(capture_ctx_t *c, capture_frame_fn_t fn);
 
-/* A small picture for a status display, scaled from this frame when one is
- * asked for. Capture task only. See capture_thumb.c. */
-void capture_thumb_tick(capture_ctx_t *c, const void *frame);
-/* The same with nobody watching: reads the newest frame itself. */
-void capture_thumb_idle(capture_ctx_t *c);
-/** A display picture is asked for and not answered yet, or the pictures
-    come as a stream and the next is near. */
-bool capture_thumb_wanted(void);
-
 /* A screenshot asked for while H.264 runs is encoded from this frame. Capture
  * task only; costs nothing unless one is waiting. See capture_snapshot.c. */
 void capture_snapshot_tick(capture_ctx_t *c, const void *frame);
 void capture_snapshot_usb_started(void);
-bool capture_vnc_snapshot_wanted(void);
 
 /** Is a still picture waiting to be taken from the next frame? */
 bool capture_snapshot_wanted(void);

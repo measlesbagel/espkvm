@@ -1,0 +1,34 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+namespace kvm_core;
+
+test "thermal state machine hysteresis and fps throttling" {
+    // Rising through warn (70 C) and stop (85 C)
+    assert(thermal_step(THERMAL_NORMAL, 550i32, true, 70i32, 85i32) == THERMAL_NORMAL)
+    assert(thermal_step(THERMAL_NORMAL, 700i32, true, 70i32, 85i32) == THERMAL_HOT)
+    assert(thermal_step(THERMAL_HOT, 850i32, true, 70i32, 85i32) == THERMAL_CRITICAL)
+
+    // Cooling from CRITICAL holds until below stop - 4 C (81 C)
+    assert(thermal_step(THERMAL_CRITICAL, 830i32, true, 70i32, 85i32) == THERMAL_CRITICAL)
+    assert(thermal_step(THERMAL_CRITICAL, 811i32, true, 70i32, 85i32) == THERMAL_CRITICAL)
+    assert(thermal_step(THERMAL_CRITICAL, 810i32, true, 70i32, 85i32) == THERMAL_HOT)
+
+    // Cooling from HOT holds until strictly below warn - 4 C (66 C)
+    assert(thermal_step(THERMAL_HOT, 680i32, true, 70i32, 85i32) == THERMAL_HOT)
+    assert(thermal_step(THERMAL_HOT, 660i32, true, 70i32, 85i32) == THERMAL_HOT)
+    assert(thermal_step(THERMAL_HOT, 659i32, true, 70i32, 85i32) == THERMAL_NORMAL)
+
+    // Misconfigured warn >= stop clamps warn to stop - 4 C
+    assert(thermal_step(THERMAL_NORMAL, 810i32, true, 90i32, 85i32) == THERMAL_HOT)
+    assert(thermal_step(THERMAL_NORMAL, 850i32, true, 90i32, 85i32) == THERMAL_CRITICAL)
+
+    // Guard disabled returns NORMAL immediately
+    assert(thermal_step(THERMAL_CRITICAL, 950i32, false, 70i32, 85i32) == THERMAL_NORMAL)
+
+    // FPS throttling
+    assert(thermal_fps_limit(THERMAL_NORMAL, 30i32) == 30i32)
+    assert(thermal_fps_limit(THERMAL_HOT, 30i32) == 15i32)
+    assert(thermal_fps_limit(THERMAL_HOT, 1i32) == 1i32)
+    assert(thermal_fps_limit(THERMAL_CRITICAL, 30i32) == 0i32)
+}
