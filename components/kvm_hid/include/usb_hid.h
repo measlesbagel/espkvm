@@ -91,6 +91,11 @@ typedef enum {
     USB_HID_POWER_NO_ANSWER, /**< wake signal sent, the target did not answer in 3 s */
 } usb_hid_power_t;
 
+#ifndef __cplusplus
+_Static_assert(USB_HID_POWER_NO_ANSWER == 2,
+               "USB_HID_POWER_NO_ANSWER must match Blood sched_mod.blood");
+#endif
+
 /**
  * Turn the target on over USB, the way a keyboard key does on a board whose
  * BIOS allows it. Sends the USB wake signal even when the target did not ask

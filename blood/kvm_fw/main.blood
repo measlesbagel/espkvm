@@ -619,27 +619,7 @@ pub fn jiggler_step(
     nxt.nudge
 }
 
-// --- Five-field cron scheduler parser & matcher ----------------------------
-
-@export("kvm_blood_cron_parse")
-@budget(max_heap_allocs: 0)
-pub fn cron_parse(spec: [u8], mut out_u64: [u64], mut out_u32: [u32]) -> i32 {
-    let r = kvm_core.cron_parse(spec)
-    if out_u32.len >= 7u64 {
-        out_u32[0] = r.bad_start
-        out_u32[1] = r.bad_len
-        out_u32[2] = r.spec.hour
-        out_u32[3] = r.spec.dom
-        out_u32[4] = r.spec.month.to_u32()
-        out_u32[5] = r.spec.dow.to_u32()
-        out_u32[6] = (if r.spec.dom_any { 1u32 } else { 0u32 })
-            | (if r.spec.dow_any { 2u32 } else { 0u32 })
-    }
-    if out_u64.len >= 1u64 {
-        out_u64[0] = r.spec.minute
-    }
-    r.err_code
-}
+// --- Five-field cron scheduler matcher -------------------------------------
 
 @export("kvm_blood_cron_match")
 @budget(max_heap_allocs: 0)
@@ -668,7 +648,7 @@ pub fn cron_match(
     kvm_core.cron_match(c, tm_min, tm_hour, tm_mday, tm_mon1, tm_wday)
 }
 
-// --- Runbook chord/key parser, DuckyScript detector & bounded int parser ---
+// --- Runbook chord/key parser ----------------------------------------------
 
 @export("kvm_blood_rb_parse_chord")
 @budget(max_heap_allocs: 0)
@@ -685,48 +665,12 @@ pub fn rb_parse_chord(chord: [u8], mut out_mc: [u8], mut out_span: [u32]) -> i32
     r.err_code
 }
 
-@export("kvm_blood_rb_is_ducky")
-@budget(max_heap_allocs: 0)
-pub fn rb_is_ducky(src: [u8]) -> bool {
-    kvm_core.rb_is_ducky(src)
-}
-
-@export("kvm_blood_rb_parse_u32_range")
-@budget(max_heap_allocs: 0)
-pub fn rb_parse_u32_range(s: [u8], lo: u32, hi: u32, mut out_val: [u32]) -> bool {
-    let slen: u64 = 0u64
-    while slen < s.len && s[slen] != 0u8 { slen += 1u64 }
-    match kvm_core.rb_parse_u32_range(s, 0u64, slen, lo, hi) {
-        Option.Some(v) => {
-            if out_val.len >= 1u64 { out_val[0] = v }
-            true
-        }
-        Option.None => false,
-    }
-}
-
 // --- Screen text OCR (kvm_screentext) --------------------------------------
 
 @export("kvm_blood_screentext_mode_ok")
 @budget(max_heap_allocs: 0)
 pub fn screentext_mode_ok(width: u32, height: u32, max_cols: u16) -> bool {
     kvm_core.screentext_mode_ok(width, height, max_cols)
-}
-
-@export("kvm_blood_screentext_scan_frame")
-@budget(max_heap_allocs: 0)
-pub fn screentext_scan_frame(
-    pixels: [u8],
-    frame_params: [u32],
-    font16: [u8],
-    font19: [u8],
-    mut cells: [u16],
-    mut marks: [u8],
-    mut out_meta: [u16],
-) -> bool {
-    kvm_core.screentext_scan_frame(
-        pixels, frame_params, font16, font19, mut cells, mut marks, mut out_meta,
-    )
 }
 
 @export("kvm_blood_screentext_to_utf8")
@@ -1415,19 +1359,7 @@ pub fn hid_ascii_sanitize(src: [u8], mut dst: [u8]) -> u32 {
     kvm_core.hid_ascii_sanitize(src, mut dst)
 }
 
-// --- DuckyScript -> native runbook transpiler & native line parser ---------
-
-@export("kvm_blood_rb_ducky_translate")
-@budget(max_heap_allocs: 0)
-pub fn rb_ducky_translate(src: [u8], mut out: [u8], mut err_info: [u32]) -> i32 {
-    kvm_core.rb_ducky_translate(src, mut out, mut err_info)
-}
-
-@export("kvm_blood_rb_parse_native_line")
-@budget(max_heap_allocs: 0)
-pub fn rb_parse_native_line(line: [u8], mut out_meta: [u32], mut out_arg: [u8]) -> i32 {
-    kvm_core.rb_parse_native_line(line, mut out_meta, mut out_arg)
-}
+// --- Runbook hotkeys parser ------------------------------------------------
 
 @export("kvm_blood_rb_parse_hotkeys")
 @budget(max_heap_allocs: 0)

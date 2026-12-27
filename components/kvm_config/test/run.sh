@@ -43,17 +43,17 @@ cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" \
 "$out/test_tc358743_ffi"
 
 cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_sched/include" \
-   "$here/../../kvm_sched/test/test_sched_cron.c" "$here/../../kvm_sched/sched_cron.c" \
+   "$here/../../kvm_sched/test/test_sched_cron.c" \
    "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_sched_cron"
 "$out/test_sched_cron"
 
 cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_runbook/include" \
-   "$here/../../kvm_runbook/test/test_runbook_script.c" "$here/../../kvm_runbook/runbook_script.c" \
+   "$here/../../kvm_runbook/test/test_runbook_script.c" \
    "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_runbook_script"
 "$out/test_runbook_script"
 
 cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_screentext/include" -I "$here/../../kvm_screentext" \
-   "$here/../../kvm_screentext/test/test_screentext.c" "$here/../../kvm_screentext/screentext.c" \
+   "$here/../../kvm_screentext/test/test_screentext.c" \
    "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_screentext"
 "$out/test_screentext" "$here/../../kvm_screentext/fonts/ibm_vga_8x16.bin" \
                        "$here/../../kvm_screentext/fonts/pcdos_cp437_8x16.bin" \

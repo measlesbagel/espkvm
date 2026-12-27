@@ -406,3 +406,34 @@ void __wrap_esp_restart(void)
     vTaskDelay(pdMS_TO_TICKS(20));
     __real_esp_restart();
 }
+
+/* Direct scalar helpers for Blood-native `notify_mod.blood` (avoids struct ABI). */
+bool capture_is_flat_over(uint32_t ms)
+{
+    kvm_video_status_t v;
+    capture_status_get(&v);
+    return v.signal && v.flat_ms >= ms;
+}
+
+uint64_t capture_snapshot_jpeg_alloc(uint32_t max_bytes, uint32_t *out_len)
+{
+    uint8_t *jpeg = NULL;
+    size_t len = 0;
+    if (capture_snapshot_jpeg(&jpeg, &len, 3000) != ESP_OK || !jpeg) {
+        if (out_len) {
+            *out_len = 0;
+        }
+        return 0;
+    }
+    if (len > max_bytes) {
+        free(jpeg);
+        if (out_len) {
+            *out_len = 0;
+        }
+        return 0;
+    }
+    if (out_len) {
+        *out_len = (uint32_t)len;
+    }
+    return (uint64_t)(uintptr_t)jpeg;
+}

@@ -1,0 +1,299 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood zero-heap JSON array-of-objects scanner and standard RFC 4648
+/// Base64 encoder. Eliminates `cJSON` and `mbedtls_base64` dependencies from
+/// `runbook`, `sched`, and `notify`.
+namespace kvm_core;
+
+@budget(max_heap_allocs: 0)
+priv fn js_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn js_hex(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i32() }
+    if b >= 97u8 && b <= 102u8 { return (b - 97u8).to_i32() + 10i32 }
+    if b >= 65u8 && b <= 70u8 { return (b - 65u8).to_i32() + 10i32 }
+    -1i32
+}
+
+/// Skip a JSON string starting at opening `"` (`pos`). Returns index after closing `"`,
+/// or `end` if unterminated.
+@budget(max_heap_allocs: 0)
+priv fn js_skip_str(buf: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos + 1u64
+    while i < end {
+        let c = buf[i]
+        if c == 92u8 { // '\\'
+            i += 2u64
+            continue
+        }
+        if c == 34u8 { // '"'
+            return i + 1u64
+        }
+        i += 1u64
+    }
+    end
+}
+
+/// Skip any JSON value starting at `pos` (whitespace already skipped).
+@budget(max_heap_allocs: 0)
+priv fn js_skip_val(buf: [u8], pos: u64, end: u64) -> u64 {
+    if pos >= end { return end }
+    let c = buf[pos]
+    if c == 34u8 { return js_skip_str(buf, pos, end) }
+    if c == 123u8 || c == 91u8 { // '{' or '['
+        let depth: i32 = 0i32
+        let i = pos
+        while i < end {
+            let b = buf[i]
+            if b == 34u8 {
+                i = js_skip_str(buf, i, end)
+                continue
+            }
+            if b == 123u8 || b == 91u8 {
+                depth += 1i32
+            } else if b == 125u8 || b == 93u8 {
+                depth -= 1i32
+                if depth == 0i32 { return i + 1u64 }
+            }
+            i += 1u64
+        }
+        return end
+    }
+    let i = pos
+    while i < end && !js_is_ws(buf[i]) && buf[i] != 44u8 && buf[i] != 125u8 && buf[i] != 93u8 {
+        i += 1u64
+    }
+    i
+}
+
+/// Find the next top-level `{ ... }` object inside a JSON array starting from `pos`.
+/// Pass `pos = 0` on the first call, then `pos = out_span[1].to_u64()` on subsequent calls.
+/// Writes `[start, end_excl]` into `out_span[0..2]` and returns `true`, or `false` when done.
+@budget(max_heap_allocs: 0)
+pub fn json_arr_next_obj(src: [u8], pos: u64, mut out_span: [u32]) -> bool {
+    if out_span.len < 2u64 { return false }
+    out_span[0] = 0u32
+    out_span[1] = 0u32
+    let n = src.len
+    let i = pos
+    if i == 0u64 {
+        while i < n && src[i] != 0u8 && js_is_ws(src[i]) { i += 1u64 }
+        if i >= n || src[i] != 91u8 { return false } // '['
+        i += 1u64
+    }
+    while i < n && src[i] != 0u8 {
+        while i < n && src[i] != 0u8 && (js_is_ws(src[i]) || src[i] == 44u8) { i += 1u64 }
+        if i >= n || src[i] == 0u8 || src[i] == 93u8 { return false } // ']'
+        let next_end = js_skip_val(src, i, n)
+        if src[i] == 123u8 && next_end > i && next_end <= n && src[next_end - 1u64] == 125u8 {
+            out_span[0] = i.to_u32()
+            out_span[1] = next_end.to_u32()
+            return true
+        }
+        if next_end <= i { return false }
+        i = next_end
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn js_key_matches(buf: [u8], qs: u64, qe: u64, key: [u8]) -> bool {
+    // Compare unescaped JSON key bytes in `[qs..qe)` (inside quotes) against `key`.
+    let klen: u64 = 0u64
+    while klen < key.len && key[klen] != 0u8 { klen += 1u64 }
+    let i = qs
+    let k: u64 = 0u64
+    while i < qe {
+        let c = buf[i]
+        if c == 92u8 && i + 1u64 < qe {
+            let esc = buf[i + 1u64]
+            c = if esc == 110u8 { 10u8 }
+                else if esc == 114u8 { 13u8 }
+                else if esc == 116u8 { 9u8 }
+                else { esc }
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+        if k >= klen || key[k] != c { return false }
+        k += 1u64
+    }
+    k == klen
+}
+
+/// Find the byte span `[val_start, val_end]` of a top-level key's raw value inside `{ ... }`.
+@budget(max_heap_allocs: 0)
+priv fn js_find_member(obj: [u8], key: [u8], mut out_val: [u32]) -> bool {
+    let n = obj.len
+    let i: u64 = 0u64
+    while i < n && obj[i] != 0u8 && js_is_ws(obj[i]) { i += 1u64 }
+    if i >= n || obj[i] != 123u8 { return false }
+    i += 1u64
+    while i < n && obj[i] != 0u8 {
+        while i < n && obj[i] != 0u8 && (js_is_ws(obj[i]) || obj[i] == 44u8) { i += 1u64 }
+        if i >= n || obj[i] == 125u8 || obj[i] == 0u8 { return false }
+        if obj[i] != 34u8 { return false }
+        let ke = js_skip_str(obj, i, n)
+        if ke <= i + 1u64 || obj[ke - 1u64] != 34u8 { return false }
+        let matched = js_key_matches(obj, i + 1u64, ke - 1u64, key)
+        i = ke
+        while i < n && obj[i] != 0u8 && js_is_ws(obj[i]) { i += 1u64 }
+        if i >= n || obj[i] != 58u8 { return false } // ':'
+        i += 1u64
+        while i < n && obj[i] != 0u8 && js_is_ws(obj[i]) { i += 1u64 }
+        let vs = i
+        let ve = js_skip_val(obj, vs, n)
+        if matched {
+            out_val[0] = vs.to_u32()
+            out_val[1] = ve.to_u32()
+            return true
+        }
+        if ve <= vs { return false }
+        i = ve
+    }
+    false
+}
+
+/// Extract and unescape a top-level JSON string field `key` from object `obj`
+/// into NUL-terminated `out`. Returns unescaped byte length (`>= 0`), or `-1`
+/// if absent, non-string, malformed, or larger than `out.len - 1`.
+@budget(max_heap_allocs: 0)
+pub fn json_obj_str(obj: [u8], key: [u8], mut out: [u8]) -> i32 {
+    if out.len == 0u64 { return -1i32 }
+    out[0] = 0u8
+    let span: [u32; 2] = [0u32; 2]
+    if !js_find_member(obj, key, mut span[..]) { return -1i32 }
+    let vs = span[0].to_u64()
+    let ve = span[1].to_u64()
+    if ve < vs + 2u64 || obj[vs] != 34u8 || obj[ve - 1u64] != 34u8 { return -1i32 }
+
+    let i = vs + 1u64
+    let end = ve - 1u64
+    let w: u64 = 0u64
+    let max_w = out.len - 1u64
+    while i < end {
+        let c = obj[i]
+        if c == 92u8 {
+            if i + 1u64 >= end { out[0] = 0u8; return -1i32 }
+            let esc = obj[i + 1u64]
+            if esc == 117u8 { // \uXXXX (including UTF-16 surrogate pairs)
+                if i + 5u64 >= end { out[0] = 0u8; return -1i32 }
+                let h0 = js_hex(obj[i + 2u64])
+                let h1 = js_hex(obj[i + 3u64])
+                let h2 = js_hex(obj[i + 4u64])
+                let h3 = js_hex(obj[i + 5u64])
+                if h0 < 0i32 || h1 < 0i32 || h2 < 0i32 || h3 < 0i32 { out[0] = 0u8; return -1i32 }
+                let cp = ((h0 << 12i32) | (h1 << 8i32) | (h2 << 4i32) | h3).to_u32()
+                let step: u64 = 6u64
+                if cp >= 0xd800u32 && cp <= 0xdbffu32
+                    && i + 11u64 < end
+                    && obj[i + 6u64] == 92u8
+                    && obj[i + 7u64] == 117u8
+                {
+                    let l0 = js_hex(obj[i + 8u64])
+                    let l1 = js_hex(obj[i + 9u64])
+                    let l2 = js_hex(obj[i + 10u64])
+                    let l3 = js_hex(obj[i + 11u64])
+                    if l0 >= 0i32 && l1 >= 0i32 && l2 >= 0i32 && l3 >= 0i32 {
+                        let lo = ((l0 << 12i32) | (l1 << 8i32) | (l2 << 4i32) | l3).to_u32()
+                        if lo >= 0xdc00u32 && lo <= 0xdfffu32 {
+                            cp = 0x10000u32 + ((cp - 0xd800u32) << 10u32) + (lo - 0xdc00u32)
+                            step = 12u64
+                        }
+                    }
+                }
+                if cp < 0x80u32 {
+                    if w + 1u64 > max_w { out[0] = 0u8; return -1i32 }
+                    out[w] = cp.to_u8()
+                    w += 1u64
+                } else if cp < 0x800u32 {
+                    if w + 2u64 > max_w { out[0] = 0u8; return -1i32 }
+                    out[w] = (0xc0u32 | (cp >> 6u32)).to_u8()
+                    out[w + 1u64] = (0x80u32 | (cp & 0x3fu32)).to_u8()
+                    w += 2u64
+                } else if cp < 0x10000u32 {
+                    if w + 3u64 > max_w { out[0] = 0u8; return -1i32 }
+                    out[w] = (0xe0u32 | (cp >> 12u32)).to_u8()
+                    out[w + 1u64] = (0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8()
+                    out[w + 2u64] = (0x80u32 | (cp & 0x3fu32)).to_u8()
+                    w += 3u64
+                } else {
+                    if w + 4u64 > max_w { out[0] = 0u8; return -1i32 }
+                    out[w] = (0xf0u32 | (cp >> 18u32)).to_u8()
+                    out[w + 1u64] = (0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8()
+                    out[w + 2u64] = (0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8()
+                    out[w + 3u64] = (0x80u32 | (cp & 0x3fu32)).to_u8()
+                    w += 4u64
+                }
+                i += step
+                continue
+            }
+            let out_b: u8 = if esc == 34u8 { 34u8 }
+                else if esc == 92u8 { 92u8 }
+                else if esc == 47u8 { 47u8 }
+                else if esc == 98u8 { 8u8 }
+                else if esc == 102u8 { 12u8 }
+                else if esc == 110u8 { 10u8 }
+                else if esc == 114u8 { 13u8 }
+                else if esc == 116u8 { 9u8 }
+                else { esc }
+            if w + 1u64 > max_w { out[0] = 0u8; return -1i32 }
+            out[w] = out_b
+            w += 1u64
+            i += 2u64
+        } else {
+            if w + 1u64 > max_w { out[0] = 0u8; return -1i32 }
+            out[w] = c
+            w += 1u64
+            i += 1u64
+        }
+    }
+    out[w] = 0u8
+    w.to_i32()
+}
+
+/// Check a top-level boolean field `key` inside `obj`.
+/// Returns `default_val` when `key` is absent; otherwise returns `true` iff the value is `true`.
+@budget(max_heap_allocs: 0)
+pub fn json_obj_bool_default(obj: [u8], key: [u8], default_val: bool) -> bool {
+    let span: [u32; 2] = [0u32; 2]
+    if !js_find_member(obj, key, mut span[..]) { return default_val }
+    let vs = span[0].to_u64()
+    let ve = span[1].to_u64()
+    (ve - vs) == 4u64
+        && obj[vs] == 116u8
+        && obj[vs + 1u64] == 114u8
+        && obj[vs + 2u64] == 117u8
+        && obj[vs + 3u64] == 101u8
+}
+
+/// Standard RFC 4648 Base64 encode with `=` padding and trailing NUL.
+/// Returns written length (excluding NUL), or `0` if `out` is too small.
+@budget(max_heap_allocs: 0)
+pub fn b64_std_encode(src: [u8], mut out: [u8]) -> u32 {
+    let need = ((src.len + 2u64) / 3u64) * 4u64
+    if out.len < need + 1u64 { return 0u32 }
+    let abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let i: u64 = 0u64
+    let o: u64 = 0u64
+    while i < src.len {
+        let a = src[i].to_u32()
+        let has_b = (i + 1u64) < src.len
+        let has_c = (i + 2u64) < src.len
+        let b = if has_b { src[i + 1u64].to_u32() } else { 0u32 }
+        let c = if has_c { src[i + 2u64].to_u32() } else { 0u32 }
+        let triple = (a << 16u32) | (b << 8u32) | c
+        out[o] = abc.byte(((triple >> 18u32) & 63u32).to_u64())
+        out[o + 1u64] = abc.byte(((triple >> 12u32) & 63u32).to_u64())
+        out[o + 2u64] = if has_b { abc.byte(((triple >> 6u32) & 63u32).to_u64()) } else { 61u8 }
+        out[o + 3u64] = if has_c { abc.byte((triple & 63u32).to_u64()) } else { 61u8 }
+        o += 4u64
+        i += 3u64
+    }
+    out[o] = 0u8
+    o.to_u32()
+}

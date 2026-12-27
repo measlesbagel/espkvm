@@ -9,7 +9,16 @@
 #   BLOOD_STD_STORE  path to the matching sealed stdlib store
 #   BLOOD_CC         path to Espressif's clang (`esp-clang/bin/clang`)
 
-idf_component_register(SRCS "kvm_blood_rt.c")
+idf_component_register(
+    SRCS "kvm_blood_rt.c"
+    PRIV_REQUIRES
+        esp_timer
+        esp_http_client
+        esp_driver_gpio
+        esp-tls
+        mbedtls
+        lwip
+)
 
 set(blood_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../blood")
 set(blood_out "${CMAKE_CURRENT_BINARY_DIR}/blood")
@@ -46,6 +55,9 @@ set_source_files_properties("${blood_out}/kvm_blood.h" PROPERTIES GENERATED TRUE
 target_sources(${COMPONENT_LIB} INTERFACE "${blood_out}/kvm_blood.h")
 
 # `esp_rom` supplies `longjmp` on Xtensa and keeps parity with Blood's ESP-IDF contract.
+# Link mutually with ${COMPONENT_LIB} so GNU ld resolves `kvm_rt_*` from `kvm_blood_rt.c`
+# when referenced by `blood/libkvm_blood.a`.
 add_prebuilt_library(kvm_blood_archive "${blood_out}/libkvm_blood.a" REQUIRES esp_rom)
 target_link_libraries(${COMPONENT_LIB} PUBLIC kvm_blood_archive)
+target_link_libraries(kvm_blood_archive INTERFACE ${COMPONENT_LIB})
 target_include_directories(${COMPONENT_LIB} PUBLIC "${blood_out}")

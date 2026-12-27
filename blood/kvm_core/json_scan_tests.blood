@@ -1,0 +1,54 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+namespace kvm_core;
+
+test "json_scan iterates array objects and extracts escaped strings and bools" {
+    let raw = std.bytes.of_str(
+        "[{\"name\":\"boot\",\"script\":\"key f2\\ntype \\\"root\\\"\\n\",\"enabled\":true},{\"name\":\"off\",\"cron\":\"0 3 * * *\",\"action\":\"wol\",\"enabled\":false}]",
+    )
+    let s = raw.view_of()
+    let sp: [u32; 2] = [0u32; 2]
+    assert(json_arr_next_obj(s, 0u64, mut sp[..]))
+    let obj0 = s[sp[0].to_u64()..sp[1].to_u64()]
+    let buf: [u8; 64] = [0u8; 64]
+    assert(json_obj_str(obj0, std.bytes.of_str("name").view_of(), mut buf[..]) == 4i32)
+    assert(buf[0] == 98u8 && buf[3] == 116u8 && buf[4] == 0u8)
+    let slen = json_obj_str(obj0, std.bytes.of_str("script").view_of(), mut buf[..])
+    assert(slen == 19i32)
+    assert(buf[6] == 10u8 && buf[12] == 34u8 && buf[18] == 10u8)
+    assert(json_obj_bool_default(obj0, std.bytes.of_str("enabled").view_of(), false))
+    assert(json_obj_bool_default(obj0, std.bytes.of_str("missing").view_of(), true))
+
+    assert(json_arr_next_obj(s, sp[1].to_u64(), mut sp[..]))
+    let obj1 = s[sp[0].to_u64()..sp[1].to_u64()]
+    assert(json_obj_str(obj1, std.bytes.of_str("action").view_of(), mut buf[..]) == 3i32)
+    assert(!json_obj_bool_default(obj1, std.bytes.of_str("enabled").view_of(), true))
+    assert(!json_arr_next_obj(s, sp[1].to_u64(), mut sp[..]))
+}
+
+test "b64_std_encode matches RFC 4648 vectors" {
+    let out: [u8; 32] = [0u8; 32]
+    assert(b64_std_encode(std.bytes.of_str("user:pass").view_of(), mut out[..]) == 12u32)
+    let want = std.bytes.of_str("dXNlcjpwYXNz").view_of()
+    for i in 0u64..12u64 { assert(out[i] == want[i]) }
+    assert(out[12] == 0u8)
+
+    assert(b64_std_encode(std.bytes.of_str("f").view_of(), mut out[..]) == 4u32)
+    assert(out[0] == 90u8 && out[1] == 103u8 && out[2] == 61u8 && out[3] == 61u8)
+}
+
+test "json_obj_str decodes UTF-16 surrogate pairs and clears output on overflow" {
+    let raw = std.bytes.of_str("{\"name\":\"a\\uD83D\\uDE80b\",\"long\":\"123456789\"}")
+    let obj = raw.view_of()
+    let buf: [u8; 16] = [0u8; 16]
+    let n = json_obj_str(obj, std.bytes.of_str("name").view_of(), mut buf[..])
+    assert(n == 6i32)
+    assert(buf[0] == 97u8)
+    assert(buf[1] == 0xf0u8 && buf[2] == 0x9fu8 && buf[3] == 0x9au8 && buf[4] == 0x80u8)
+    assert(buf[5] == 98u8 && buf[6] == 0u8)
+
+    let small: [u8; 4] = [88u8; 4]
+    assert(json_obj_str(obj, std.bytes.of_str("long").view_of(), mut small[..]) == -1i32)
+    assert(small[0] == 0u8)
+}

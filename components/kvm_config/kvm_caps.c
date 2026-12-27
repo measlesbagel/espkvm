@@ -102,6 +102,14 @@ static bool cap_valid(kvm_cap_t cap)
     return cap >= 0 && cap < KVM_CAP_COUNT;
 }
 
+_Static_assert(KVM_CAP_RUNBOOK == 15 && KVM_CAP_SCHED == 16 && KVM_CAP_NOTIFY == 17,
+               "KVM_CAP_* ordinals must match blood/kvm_fw/rt.blood");
+
+void kvm_cap_report_ok(uint32_t cap)
+{
+    kvm_cap_report((kvm_cap_t)cap, true, NULL);
+}
+
 void kvm_caps_init(void)
 {
     s_oidc_enabled = false;

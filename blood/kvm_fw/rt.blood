@@ -1,0 +1,124 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Shared Blood OS/runtime extern services (`Rt` and `SysDeps`) backing
+/// Blood-native ESP-KVM subsystems (screentext, runbook, scheduler, notify, ...).
+namespace kvm_fw;
+
+// Singleton handle slot IDs in `kvm_rt_slot_get/set` (0..31).
+pub const RT_SLOT_SCREENTEXT: u32 = 0u32
+pub const RT_SLOT_RUNBOOK: u32 = 1u32
+pub const RT_SLOT_SCHED: u32 = 2u32
+pub const RT_SLOT_NOTIFY: u32 = 3u32
+
+// Log levels matching `kvm_rt_log`.
+pub const RT_LOG_ERR: i32 = 1i32
+pub const RT_LOG_WARN: i32 = 2i32
+pub const RT_LOG_INFO: i32 = 3i32
+
+// Capability IDs matching `components/kvm_config/include/kvm_caps.h`.
+pub const CAP_RUNBOOK: u32 = 15u32
+pub const CAP_SCHED: u32 = 16u32
+pub const CAP_NOTIFY: u32 = 17u32
+
+// Common ESP-IDF error codes (`esp_err.h`).
+pub const ESP_OK: i32 = 0i32
+pub const ESP_FAIL: i32 = -1i32
+pub const ESP_ERR_NO_MEM: i32 = 0x101i32
+pub const ESP_ERR_INVALID_ARG: i32 = 0x102i32
+pub const ESP_ERR_INVALID_STATE: i32 = 0x103i32
+pub const ESP_ERR_NOT_FOUND: i32 = 0x105i32
+pub const ESP_ERR_NOT_SUPPORTED: i32 = 0x106i32
+
+shareable extern service Rt {
+    fn slot_get(id: u32) -> u64 = "kvm_rt_slot_get";
+    fn slot_set(id: u32, val: u64) = "kvm_rt_slot_set";
+
+    fn mutex_new() -> u64 = "kvm_rt_mutex_new";
+    fn mutex_lock(h: u64) = "kvm_rt_mutex_lock";
+    fn mutex_unlock(h: u64) = "kvm_rt_mutex_unlock";
+
+    fn psram_calloc(bytes: u64) -> u64 = "kvm_rt_psram_calloc";
+    fn free_mem(ptr: u64) = "kvm_rt_free";
+    fn psram_free_bytes() -> u64 = "kvm_rt_psram_free_bytes";
+    fn memcpy_raw(dst: u64, src: u64, len: u64) = "kvm_rt_memcpy";
+    fn memset_raw(dst: u64, val: u8, len: u64) = "kvm_rt_memset";
+    fn read_bytes(src: u64, mut dst: [u8]) = "kvm_rt_read_bytes";
+    fn write_bytes(dst: u64, src: [u8]) = "kvm_rt_write_bytes";
+    fn cstr_read(cstr_addr: u64, mut dst: [u8]) -> u32 = "kvm_rt_cstr_read";
+    fn cstr_write(dst_addr: u64, dst_cap: u64, src: [u8]) = "kvm_rt_cstr_write";
+
+    fn time_us() -> i64 = "kvm_rt_time_us";
+    fn unix_sec() -> i64 = "kvm_rt_unix_sec";
+    fn localtime(epoch: i64, mut out: [i32]) = "kvm_rt_localtime";
+    fn set_tz(tz: [u8]) = "kvm_rt_set_tz";
+    fn sleep_ms(ms: u32) = "kvm_rt_sleep_ms";
+
+    fn spawn_task(
+        fn_addr: u64,
+        arg: u64,
+        name: [u8],
+        stack: u32,
+        prio: i32,
+        psram: bool,
+    ) -> bool = "kvm_rt_spawn_task";
+
+    fn log(level: i32, tag: [u8], msg: [u8]) = "kvm_rt_log";
+    fn log_read(mut dst: [u8]) -> u32 = "kvm_rt_log_read";
+    fn rtc_noinit_read(slot: u32, mut out: [u32]) = "kvm_rt_rtc_noinit_read";
+    fn rtc_noinit_write(slot: u32, inp: [u32]) = "kvm_rt_rtc_noinit_write";
+    fn sntp_start(server: [u8]) -> bool = "kvm_rt_sntp_start";
+
+    fn gpio_config_in(pin: i32, active_high: bool) -> bool = "kvm_rt_gpio_config_in";
+    fn gpio_get(pin: i32) -> i32 = "kvm_rt_gpio_get";
+    fn gpio_reset(pin: i32) = "kvm_rt_gpio_reset";
+
+    fn http_request(
+        url: [u8],
+        method: i32,
+        ct: [u8],
+        auth: [u8],
+        body: [u8],
+        timeout_ms: i32,
+        tx_buf_sz: i32,
+    ) -> i32 = "kvm_rt_http_request";
+    fn http_request_raw_body(
+        url: [u8],
+        method: i32,
+        ct: [u8],
+        auth: [u8],
+        body_addr: u64,
+        body_len: u64,
+        timeout_ms: i32,
+        tx_buf_sz: i32,
+    ) -> i32 = "kvm_rt_http_request_raw_body";
+}
+
+shareable extern service SysDeps {
+    fn setting_int(key: std.ffi.CStr) -> i32 = "kvm_setting_int";
+    fn setting_bool(key: std.ffi.CStr) -> bool = "kvm_setting_bool";
+    fn setting_str(key: std.ffi.CStr) -> std.ffi.Ptr<u8> = "kvm_setting_str";
+    fn cap_report_ok(cap: u32) = "kvm_cap_report_ok";
+
+    fn hid_ready() -> bool = "usb_hid_ready";
+    fn hid_keyboard(mod_bits: u8, @ptr keys: [u8]) = "usb_hid_keyboard";
+    fn hid_release_all() = "usb_hid_release_all";
+    fn hid_power_on() -> i32 = "usb_hid_power_on";
+
+    fn wol_send(mac: std.ffi.Ptr<u8>) -> i32 = "kvm_wol_send";
+    fn restart() = "esp_restart";
+
+    fn capture_is_flat_over(ms: u32) -> bool = "capture_is_flat_over";
+    fn capture_snapshot_jpeg_alloc(max_bytes: u32, mut out_len: u32) -> u64 = "capture_snapshot_jpeg_alloc";
+}
+
+shareable extern service TaskSyms {
+    @c_symbol("kvm_blood_runbook_task")
+    fn runbook_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_sched_task")
+    fn sched_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_button_task")
+    fn button_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_notify_task")
+    fn notify_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+}

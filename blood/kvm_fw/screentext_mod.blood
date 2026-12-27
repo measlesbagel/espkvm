@@ -1,0 +1,471 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Blood-native screen-text scanner facade and PSRAM handover store.
+/// Replaces components/kvm_screentext/screentext.c and screentext_store.c.
+namespace kvm_fw;
+
+// Header block layout in PSRAM (pointed to by RT_SLOT_SCREENTEXT).
+const ST_OFF_LOCK: u64 = 0u64
+const ST_OFF_GRID_BYTES: u64 = 8u64
+const ST_OFF_SCRATCH_PTR: u64 = 16u64
+const ST_OFF_LATEST_PTR: u64 = 24u64
+const ST_OFF_LATEST_US: u64 = 32u64
+const ST_OFF_SEQ: u64 = 40u64
+const ST_OFF_STREAMING: u64 = 44u64
+const ST_OFF_REQUESTED_US: u64 = 48u64
+const ST_OFF_ALERT_SEQ: u64 = 56u64
+const ST_OFF_ALERT_LEN: u64 = 60u64
+const ST_OFF_ALERT_BUF: u64 = 64u64
+const ST_ALERT_MAX: u64 = 384u64
+const ST_HDR_SIZE: u64 = 448u64
+
+// Offsets inside C `screentext_grid_t` (verified by _Static_assert in screentext_store.h).
+const ST_GRID_OFF_COLS: u64 = 0u64
+const ST_GRID_OFF_ROWS: u64 = 2u64
+const ST_GRID_OFF_CELLS: u64 = 16u64
+
+const ST_REQUEST_HOLD_US: i64 = 6_000_000i64
+
+// "screentext"
+const ST_LOG_TAG: [u8; 10] = [
+    115u8, 99u8, 114u8, 101u8, 101u8, 110u8, 116u8, 101u8, 120u8, 116u8,
+]
+// "no memory for screen text buffers; the screen will not be read"
+const ST_MSG_NO_MEM: [u8; 62] = [
+    110u8, 111u8, 32u8, 109u8, 101u8, 109u8, 111u8, 114u8, 121u8, 32u8,
+    102u8, 111u8, 114u8, 32u8, 115u8, 99u8, 114u8, 101u8, 101u8, 110u8,
+    32u8, 116u8, 101u8, 120u8, 116u8, 32u8, 98u8, 117u8, 102u8, 102u8,
+    101u8, 114u8, 115u8, 59u8, 32u8, 116u8, 104u8, 101u8, 32u8, 115u8,
+    99u8, 114u8, 101u8, 101u8, 110u8, 32u8, 119u8, 105u8, 108u8, 108u8,
+    32u8, 110u8, 111u8, 116u8, 32u8, 98u8, 101u8, 32u8, 114u8, 101u8,
+    97u8, 100u8,
+]
+// "screen alert: "
+const ST_MSG_ALERT_PFX: [u8; 14] = [
+    115u8, 99u8, 114u8, 101u8, 101u8, 110u8, 32u8, 97u8, 108u8, 101u8,
+    114u8, 116u8, 58u8, 32u8,
+]
+// "screen alert cleared"
+const ST_MSG_ALERT_CLR: [u8; 20] = [
+    115u8, 99u8, 114u8, 101u8, 101u8, 110u8, 32u8, 97u8, 108u8, 101u8,
+    114u8, 116u8, 32u8, 99u8, 108u8, 101u8, 97u8, 114u8, 101u8, 100u8,
+]
+
+priv fn st_rd_u16(addr: u64) -> u16 needs { Rt } {
+    let b: [u8; 2] = [0u8; 2]
+    Rt.read_bytes(addr, mut b[..])
+    (b[0].to_u32() | (b[1].to_u32() << 8u32)).to_u16()
+}
+
+priv fn st_rd_u32(addr: u64) -> u32 needs { Rt } {
+    let b: [u8; 4] = [0u8; 4]
+    Rt.read_bytes(addr, mut b[..])
+    b[0].to_u32()
+        | (b[1].to_u32() << 8u32)
+        | (b[2].to_u32() << 16u32)
+        | (b[3].to_u32() << 24u32)
+}
+
+priv fn st_wr_u32(addr: u64, val: u32) needs { Rt } {
+    let b: [u8; 4] = [
+        (val & 0xffu32).to_u8(),
+        ((val >> 8u32) & 0xffu32).to_u8(),
+        ((val >> 16u32) & 0xffu32).to_u8(),
+        ((val >> 24u32) & 0xffu32).to_u8(),
+    ]
+    Rt.write_bytes(addr, b[..])
+}
+
+priv fn st_rd_i32(addr: u64) -> i32 needs { Rt } {
+    st_rd_u32(addr).to_i32()
+}
+
+priv fn st_wr_i32(addr: u64, val: i32) needs { Rt } {
+    st_wr_u32(addr, val.to_u32())
+}
+
+priv fn st_rd_u64(addr: u64) -> u64 needs { Rt } {
+    let b: [u8; 8] = [0u8; 8]
+    Rt.read_bytes(addr, mut b[..])
+    b[0].to_u64()
+        | (b[1].to_u64() << 8u64)
+        | (b[2].to_u64() << 16u64)
+        | (b[3].to_u64() << 24u64)
+        | (b[4].to_u64() << 32u64)
+        | (b[5].to_u64() << 40u64)
+        | (b[6].to_u64() << 48u64)
+        | (b[7].to_u64() << 56u64)
+}
+
+priv fn st_wr_u64(addr: u64, val: u64) needs { Rt } {
+    let b: [u8; 8] = [
+        (val & 0xffu64).to_u8(),
+        ((val >> 8u64) & 0xffu64).to_u8(),
+        ((val >> 16u64) & 0xffu64).to_u8(),
+        ((val >> 24u64) & 0xffu64).to_u8(),
+        ((val >> 32u64) & 0xffu64).to_u8(),
+        ((val >> 40u64) & 0xffu64).to_u8(),
+        ((val >> 48u64) & 0xffu64).to_u8(),
+        ((val >> 56u64) & 0xffu64).to_u8(),
+    ]
+    Rt.write_bytes(addr, b[..])
+}
+
+priv fn st_rd_i64(addr: u64) -> i64 needs { Rt } {
+    st_rd_u64(addr).to_i64()
+}
+
+priv fn st_wr_i64(addr: u64, val: i64) needs { Rt } {
+    st_wr_u64(addr, val.to_u64())
+}
+
+priv fn st_store_ptr() -> u64 needs { Rt } {
+    Rt.slot_get(RT_SLOT_SCREENTEXT)
+}
+
+priv fn st_store_ready(hdr: u64) -> bool needs { Rt } {
+    if hdr == 0u64 {
+        return false
+    }
+    let lock = st_rd_u64(hdr + ST_OFF_LOCK)
+    let gbytes = st_rd_u64(hdr + ST_OFF_GRID_BYTES)
+    let scratch = st_rd_u64(hdr + ST_OFF_SCRATCH_PTR)
+    let latest = st_rd_u64(hdr + ST_OFF_LATEST_PTR)
+    lock != 0u64 && gbytes != 0u64 && scratch != 0u64 && latest != 0u64
+}
+
+/// Scan a captured frame using the ROM font tables compiled into `kvm_core`.
+@export("kvm_blood_st_scan")
+@budget(max_heap_allocs: 0)
+pub fn st_scan(
+    pixels: [u8],
+    frame_params: [u32],
+    mut cells: [u16],
+    mut marks: [u8],
+    mut out_meta: [u16],
+) -> bool {
+    kvm_core.screentext_scan_frame(
+        pixels,
+        frame_params,
+        kvm_core.SCREENTEXT_FONT_H16[..],
+        kvm_core.SCREENTEXT_FONT_H19[..],
+        mut cells,
+        mut marks,
+        mut out_meta,
+    )
+}
+
+/// Allocate the screentext store header, mutex, and double PSRAM grid buffers.
+@export("kvm_blood_st_store_init")
+pub fn st_store_init(grid_bytes: u64) needs { Rt } {
+    if st_store_ptr() != 0u64 {
+        return
+    }
+    if grid_bytes == 0u64 {
+        return
+    }
+    let hdr = Rt.psram_calloc(ST_HDR_SIZE)
+    if hdr == 0u64 {
+        Rt.log(RT_LOG_WARN, ST_LOG_TAG[..], ST_MSG_NO_MEM[..])
+        return
+    }
+    let lock = Rt.mutex_new()
+    let scratch = Rt.psram_calloc(grid_bytes)
+    let latest = Rt.psram_calloc(grid_bytes)
+    st_wr_u64(hdr + ST_OFF_LOCK, lock)
+    st_wr_u64(hdr + ST_OFF_GRID_BYTES, grid_bytes)
+    st_wr_u64(hdr + ST_OFF_SCRATCH_PTR, scratch)
+    st_wr_u64(hdr + ST_OFF_LATEST_PTR, latest)
+    Rt.slot_set(RT_SLOT_SCREENTEXT, hdr)
+    if lock == 0u64 || scratch == 0u64 || latest == 0u64 {
+        Rt.log(RT_LOG_WARN, ST_LOG_TAG[..], ST_MSG_NO_MEM[..])
+    }
+}
+
+/// Return the capture task's PSRAM working buffer address, or 0 if unavailable.
+@export("kvm_blood_st_scratch")
+pub fn st_scratch() -> u64 needs { Rt } {
+    let hdr = st_store_ptr()
+    if !st_store_ready(hdr) {
+        return 0u64
+    }
+    st_rd_u64(hdr + ST_OFF_SCRATCH_PTR)
+}
+
+/// Publish a scanned grid from `grid_addr`, or clear `latest` when `grid_addr == 0`.
+@export("kvm_blood_st_publish")
+pub fn st_publish(grid_addr: u64) needs { Rt } {
+    let hdr = st_store_ptr()
+    if !st_store_ready(hdr) {
+        return
+    }
+    let lock = st_rd_u64(hdr + ST_OFF_LOCK)
+    let latest = st_rd_u64(hdr + ST_OFF_LATEST_PTR)
+    let gbytes = st_rd_u64(hdr + ST_OFF_GRID_BYTES)
+    Rt.mutex_lock(lock)
+    if grid_addr != 0u64 {
+        Rt.memcpy_raw(latest, grid_addr, gbytes)
+        st_wr_i64(hdr + ST_OFF_LATEST_US, Rt.time_us())
+        st_wr_u32(hdr + ST_OFF_SEQ, st_rd_u32(hdr + ST_OFF_SEQ) + 1u32)
+    } else {
+        let cols = st_rd_u16(latest + ST_GRID_OFF_COLS)
+        let rows = st_rd_u16(latest + ST_GRID_OFF_ROWS)
+        if rows != 0u16 || cols != 0u16 {
+            let zeros: [u8; 4] = [0u8; 4]
+            Rt.write_bytes(latest + ST_GRID_OFF_COLS, zeros[..])
+            st_wr_i64(hdr + ST_OFF_LATEST_US, 0i64)
+            st_wr_u32(hdr + ST_OFF_SEQ, st_rd_u32(hdr + ST_OFF_SEQ) + 1u32)
+        }
+    }
+    Rt.mutex_unlock(lock)
+}
+
+/// Copy the latest published grid to `out_addr` and optionally write its age in ms.
+@export("kvm_blood_st_latest")
+pub fn st_latest(out_addr: u64, mut out_age_ms: [u32]) -> bool needs { Rt } {
+    let hdr = st_store_ptr()
+    if out_addr == 0u64 || !st_store_ready(hdr) {
+        return false
+    }
+    let lock = st_rd_u64(hdr + ST_OFF_LOCK)
+    let latest = st_rd_u64(hdr + ST_OFF_LATEST_PTR)
+    let gbytes = st_rd_u64(hdr + ST_OFF_GRID_BYTES)
+    Rt.mutex_lock(lock)
+    let cols = st_rd_u16(latest + ST_GRID_OFF_COLS)
+    let rows = st_rd_u16(latest + ST_GRID_OFF_ROWS)
+    let have = rows != 0u16 && cols != 0u16
+    if have {
+        Rt.memcpy_raw(out_addr, latest, gbytes)
+        if out_age_ms.len > 0u64 {
+            let dt_us = Rt.time_us() - st_rd_i64(hdr + ST_OFF_LATEST_US)
+            out_age_ms[0] = (dt_us / 1000i64).to_u32()
+        }
+    }
+    Rt.mutex_unlock(lock)
+    have
+}
+
+/// Mark that a caller is asking for a screen-text reading right now.
+@export("kvm_blood_st_request")
+pub fn st_request() needs { Rt } {
+    let hdr = st_store_ptr()
+    if !st_store_ready(hdr) {
+        return
+    }
+    let lock = st_rd_u64(hdr + ST_OFF_LOCK)
+    Rt.mutex_lock(lock)
+    st_wr_i64(hdr + ST_OFF_REQUESTED_US, Rt.time_us())
+    Rt.mutex_unlock(lock)
+}
+
+/// Return true if a streaming subscriber is active or a request is still fresh.
+@export("kvm_blood_st_requested")
+pub fn st_requested() -> bool needs { Rt } {
+    let hdr = st_store_ptr()
+    if !st_store_ready(hdr) {
+        return false
+    }
+    let lock = st_rd_u64(hdr + ST_OFF_LOCK)
+    Rt.mutex_lock(lock)
+    let streaming = st_rd_i32(hdr + ST_OFF_STREAMING)
+    let asked = st_rd_i64(hdr + ST_OFF_REQUESTED_US)
+    Rt.mutex_unlock(lock)
+    if streaming > 0i32 {
+        return true
+    }
+    asked != 0i64 && (Rt.time_us() - asked) < ST_REQUEST_HOLD_US
+}
+
+/// Return the published reading sequence counter.
+@export("kvm_blood_st_seq")
+pub fn st_seq() -> u32 needs { Rt } {
+    let hdr = st_store_ptr()
+    if !st_store_ready(hdr) {
+        return 0u32
+    }
+    let lock = st_rd_u64(hdr + ST_OFF_LOCK)
+    Rt.mutex_lock(lock)
+    let seq = st_rd_u32(hdr + ST_OFF_SEQ)
+    Rt.mutex_unlock(lock)
+    seq
+}
+
+/// Register a streaming subscriber and refresh the request timestamp.
+@export("kvm_blood_st_stream_enter")
+pub fn st_stream_enter() needs { Rt } {
+    let hdr = st_store_ptr()
+    if !st_store_ready(hdr) {
+        return
+    }
+    let lock = st_rd_u64(hdr + ST_OFF_LOCK)
+    Rt.mutex_lock(lock)
+    let s = st_rd_i32(hdr + ST_OFF_STREAMING)
+    st_wr_i32(hdr + ST_OFF_STREAMING, s + 1i32)
+    st_wr_i64(hdr + ST_OFF_REQUESTED_US, Rt.time_us())
+    Rt.mutex_unlock(lock)
+}
+
+/// Unregister a streaming subscriber (clamped at 0).
+@export("kvm_blood_st_stream_leave")
+pub fn st_stream_leave() needs { Rt } {
+    let hdr = st_store_ptr()
+    if !st_store_ready(hdr) {
+        return
+    }
+    let lock = st_rd_u64(hdr + ST_OFF_LOCK)
+    Rt.mutex_lock(lock)
+    let s = st_rd_i32(hdr + ST_OFF_STREAMING)
+    if s > 0i32 {
+        st_wr_i32(hdr + ST_OFF_STREAMING, s - 1i32)
+    }
+    Rt.mutex_unlock(lock)
+}
+
+/// Return true if at least one streaming subscriber is active.
+@export("kvm_blood_st_streaming")
+pub fn st_streaming() -> bool needs { Rt } {
+    let hdr = st_store_ptr()
+    if !st_store_ready(hdr) {
+        return false
+    }
+    let lock = st_rd_u64(hdr + ST_OFF_LOCK)
+    Rt.mutex_lock(lock)
+    let s = st_rd_i32(hdr + ST_OFF_STREAMING)
+    Rt.mutex_unlock(lock)
+    s > 0i32
+}
+
+/// Check whether `phrase` appears on any row of the latest published grid.
+/// Scans one row at a time on the stack with zero heap allocation.
+pub fn st_latest_has_phrase(phrase: [u8]) -> bool needs { Rt } {
+    let nlen: u64 = 0u64
+    while nlen < phrase.len && phrase[nlen] != 0u8 {
+        nlen += 1u64
+    }
+    if nlen == 0u64 || nlen >= 64u64 {
+        return false
+    }
+    let hdr = st_store_ptr()
+    if !st_store_ready(hdr) {
+        return false
+    }
+    let lock = st_rd_u64(hdr + ST_OFF_LOCK)
+    let latest = st_rd_u64(hdr + ST_OFF_LATEST_PTR)
+    Rt.mutex_lock(lock)
+    let cols = st_rd_u16(latest + ST_GRID_OFF_COLS)
+    let rows = st_rd_u16(latest + ST_GRID_OFF_ROWS)
+    let found = false
+    if cols > 0u16 && rows > 0u16 && cols <= 240u16 && rows <= 68u16 {
+        let cu = cols.to_u64()
+        let nbytes = cu * 2u64
+        let row_bytes: [u8; 480] = [0u8; 480]
+        let row_cells: [u16; 240] = [0u16; 240]
+        for r in 0u16..rows {
+            Rt.read_bytes(
+                latest + ST_GRID_OFF_CELLS + r.to_u64() * nbytes,
+                mut row_bytes[0u64..nbytes],
+            )
+            for c in 0u64..cu {
+                let lo = row_bytes[c * 2u64].to_u32()
+                let hi = row_bytes[c * 2u64 + 1u64].to_u32()
+                row_cells[c] = (lo | (hi << 8u32)).to_u16()
+            }
+            if kvm_core.screentext_row_contains(
+                row_cells[0u64..cu], cols, 0u16, phrase[0u64..nlen],
+            ) {
+                found = true
+                break
+            }
+        }
+    }
+    Rt.mutex_unlock(lock)
+    found
+}
+
+/// Record the active screen-alert phrase, or clear it when `has_phrase` is false.
+@export("kvm_blood_st_alert_set")
+pub fn st_alert_set(phrase: [u8], has_phrase: bool) needs { Rt } {
+    let hdr = st_store_ptr()
+    if !st_store_ready(hdr) {
+        return
+    }
+    let lock = st_rd_u64(hdr + ST_OFF_LOCK)
+    Rt.mutex_lock(lock)
+    let cur_len = st_rd_u32(hdr + ST_OFF_ALERT_LEN)
+    let had = cur_len > 0u32
+    let plen: u64 = 0u64
+    if has_phrase {
+        let max_len = ST_ALERT_MAX - 1u64
+        while plen < phrase.len && plen < max_len && phrase[plen] != 0u8 {
+            plen += 1u64
+        }
+    }
+    if has_phrase && plen > 0u64 {
+        let buf: [u8; 398] = [0u8; 398]
+        let same = false
+        if had && plen == cur_len.to_u64() {
+            Rt.read_bytes(hdr + ST_OFF_ALERT_BUF, mut buf[0u64..plen])
+            same = for i in 0u64..plen {
+                if buf[i] != phrase[i] {
+                    break false
+                }
+            } else {
+                true
+            }
+        }
+        if !same {
+            let pfx_len = 14u64
+            for i in 0u64..pfx_len {
+                buf[i] = ST_MSG_ALERT_PFX[i]
+            }
+            for i in 0u64..plen {
+                buf[pfx_len + i] = phrase[i]
+            }
+            buf[pfx_len + plen] = 0u8
+            Rt.write_bytes(hdr + ST_OFF_ALERT_BUF, buf[pfx_len..(pfx_len + plen + 1u64)])
+            st_wr_u32(hdr + ST_OFF_ALERT_LEN, plen.to_u32())
+            st_wr_u32(hdr + ST_OFF_ALERT_SEQ, st_rd_u32(hdr + ST_OFF_ALERT_SEQ) + 1u32)
+            Rt.log(RT_LOG_WARN, ST_LOG_TAG[..], buf[0u64..(pfx_len + plen)])
+        }
+    } else if had {
+        let zero: [u8; 1] = [0u8; 1]
+        Rt.write_bytes(hdr + ST_OFF_ALERT_BUF, zero[..])
+        st_wr_u32(hdr + ST_OFF_ALERT_LEN, 0u32)
+        st_wr_u32(hdr + ST_OFF_ALERT_SEQ, st_rd_u32(hdr + ST_OFF_ALERT_SEQ) + 1u32)
+        Rt.log(RT_LOG_INFO, ST_LOG_TAG[..], ST_MSG_ALERT_CLR[..])
+    }
+    Rt.mutex_unlock(lock)
+}
+
+/// Read the active screen-alert phrase (NUL-terminated) and sequence counter.
+pub fn st_alert_get_buf(mut out: [u8], mut out_seq: [u32]) -> bool needs { Rt } {
+    let hdr = st_store_ptr()
+    if !st_store_ready(hdr) {
+        return false
+    }
+    let lock = st_rd_u64(hdr + ST_OFF_LOCK)
+    Rt.mutex_lock(lock)
+    let cur_len = st_rd_u32(hdr + ST_OFF_ALERT_LEN)
+    let cur_seq = st_rd_u32(hdr + ST_OFF_ALERT_SEQ)
+    if out.len > 0u64 {
+        let max_copy = out.len - 1u64
+        let n = if cur_len.to_u64() < max_copy { cur_len.to_u64() } else { max_copy }
+        if n > 0u64 {
+            Rt.read_bytes(hdr + ST_OFF_ALERT_BUF, mut out[0u64..n])
+        }
+        out[n] = 0u8
+    }
+    if out_seq.len > 0u64 {
+        out_seq[0] = cur_seq
+    }
+    let raised = cur_len > 0u32
+    Rt.mutex_unlock(lock)
+    raised
+}
+
+/// C FFI wrapper for `st_alert_get_buf`.
+@export("kvm_blood_st_alert_get")
+pub fn st_alert_get_ffi(mut out: [u8], mut out_seq: [u32]) -> bool needs { Rt } {
+    st_alert_get_buf(mut out, mut out_seq)
+}

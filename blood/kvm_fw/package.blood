@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ESP-KVM contributors
 // SPDX-License-Identifier: Apache-2.0
 
-/// Thin C FFI facade exporting `kvm_blood_*` into `libkvm_blood.a` + `kvm_blood.h`.
+/// Consolidated ESP-KVM Blood firmware package (`libkvm_blood.a` + `kvm_blood.h`).
 Package {
     name: "kvm_fw"
     version: "0.1.0"
@@ -13,5 +13,18 @@ Package {
         Dep { name: "kvm_core" }
         Dep { name: "kvm_drivers" }
     ]
-    ffi: Ffi { symbols: ["kvm_blood_*", "kvm_pal_*"] }
+    ffi: Ffi {
+        symbols: [
+            "kvm_blood_*",
+            "kvm_pal_*",
+            "kvm_rt_*",
+            "kvm_setting_*",
+            "kvm_cap_*",
+            "kvm_wol_*",
+            "kvm_log_*",
+            "usb_hid_*",
+            "capture_*",
+            "esp_restart",
+        ]
+    }
 }
