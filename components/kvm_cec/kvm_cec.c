@@ -509,7 +509,7 @@ void kvm_cec_init(void)
     }
     s_mu = xSemaphoreCreateMutex();
     s_txq = xQueueCreate(8, sizeof(tx_req_t));
-    xTaskCreate(cec_task, "cec", 4096, NULL, 3, NULL);
+    xTaskCreate(cec_task, "cec", 8192, NULL, 3, NULL);
 }
 
 void kvm_cec_status(kvm_cec_status_t *out)

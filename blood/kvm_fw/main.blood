@@ -21,6 +21,31 @@ layer EspI2cBus: kvm_drivers.I2cBus needs { HalI2c } {
     }
 }
 
+extern service HalI2c16 {
+    fn read_reg(reg: u16, mut dst: [u8]) -> bool = "kvm_blood_hal_i2c16_read";
+    fn write_reg(reg: u16, data: [u8]) -> bool = "kvm_blood_hal_i2c16_write";
+}
+
+extern service HalDelay {
+    fn delay_ms(ms: u32) = "kvm_blood_hal_delay_ms";
+}
+
+layer EspI2c16Bus: kvm_drivers.I2c16Bus needs { HalI2c16 } {
+    fn read_reg(reg: u16, mut dst: [u8]) fails { kvm_drivers.I2cError } {
+        if !HalI2c16.read_reg(reg, mut dst) { fail kvm_drivers.I2cError.Io }
+    }
+
+    fn write_reg(reg: u16, data: [u8]) fails { kvm_drivers.I2cError } {
+        if !HalI2c16.write_reg(reg, data) { fail kvm_drivers.I2cError.Io }
+    }
+}
+
+layer EspDelayMs: kvm_drivers.DelayMs needs { HalDelay } {
+    fn delay_ms(ms: u32) {
+        HalDelay.delay_ms(ms)
+    }
+}
+
 // --- USB endpoint / FIFO budget --------------------------------------------
 
 @export("kvm_blood_usb_fn_in_eps")
@@ -251,6 +276,249 @@ pub fn video_hdr_write(
         kvm_shared.VideoHdr { payload_type, width, height, seq, pts_ms },
         mut out,
     )
+}
+
+// --- Toshiba TC358743 HDMI -> MIPI CSI-2 bridge driver ---------------------
+
+@budget(max_heap_allocs: 0)
+priv fn unpack_tc_cfg(w: [u32]) -> kvm_drivers.Tc358743Cfg {
+    if w.len < 18u64 {
+        return kvm_drivers.Tc358743Cfg {
+            refclk_hz: 0u32, pll_prd: 0u16, pll_fbd: 0u16, fifo_level: 0u16,
+            lineinitcnt: 0u32, lptxtimecnt: 0u32, tclk_headercnt: 0u32, tclk_trailcnt: 0u32,
+            ths_headercnt: 0u32, twakeup: 0u32, tclk_postcnt: 0u32, ths_trailcnt: 0u32,
+            hstxvregcnt: 0u32, ddc5v_mode: 0u8, lanes: 0u32, hdmi_detection_delay: 0u8,
+            phy_flags: 0u8, mipi_lane_mbps: 0u32,
+        }
+    }
+    kvm_drivers.Tc358743Cfg {
+        refclk_hz: w[0],
+        pll_prd: w[1].to_u16(),
+        pll_fbd: w[2].to_u16(),
+        fifo_level: w[3].to_u16(),
+        lineinitcnt: w[4],
+        lptxtimecnt: w[5],
+        tclk_headercnt: w[6],
+        tclk_trailcnt: w[7],
+        ths_headercnt: w[8],
+        twakeup: w[9],
+        tclk_postcnt: w[10],
+        ths_trailcnt: w[11],
+        hstxvregcnt: w[12],
+        ddc5v_mode: w[13].to_u8(),
+        lanes: w[14],
+        hdmi_detection_delay: w[15].to_u8(),
+        phy_flags: w[16].to_u8(),
+        mipi_lane_mbps: w[17],
+    }
+}
+
+@export("kvm_blood_tc358743_chip_id_valid")
+@budget(max_heap_allocs: 0)
+pub fn tc358743_chip_id_valid(id: u16) -> bool {
+    kvm_drivers.tc358743_chip_id_valid(id)
+}
+
+@export("kvm_blood_tc358743_init_streaming")
+@budget(max_heap_allocs: 0)
+pub fn tc358743_init_streaming(
+    cfg_words: [u32],
+    edid: [u8],
+    cec_on: bool,
+    mut out_chip_id: [u16],
+) -> bool {
+    let cfg = unpack_tc_cfg(cfg_words)
+    provide { HalI2c16, EspI2c16Bus, HalDelay, EspDelayMs } {
+        try {
+            let id = kvm_drivers.tc358743_init_streaming(cfg, edid, cec_on)?
+            if out_chip_id.len >= 1u64 { out_chip_id[0] = id }
+            true
+        } catch {
+            kvm_drivers.I2cError.Io => false
+        }
+    }
+}
+
+@export("kvm_blood_tc358743_set_csi_uyvy422")
+@budget(max_heap_allocs: 0)
+pub fn tc358743_set_csi_uyvy422(uyvy422: bool) -> bool {
+    provide { HalI2c16, EspI2c16Bus } {
+        try {
+            kvm_drivers.tc358743_set_csi_color_space(uyvy422)?
+            true
+        } catch {
+            kvm_drivers.I2cError.Io => false
+        }
+    }
+}
+
+@export("kvm_blood_tc358743_enable_hdmi_output")
+@budget(max_heap_allocs: 0)
+pub fn tc358743_enable_hdmi_output() -> bool {
+    provide { HalI2c16, EspI2c16Bus, HalDelay, EspDelayMs } {
+        try {
+            kvm_drivers.tc358743_enable_hdmi_output()?
+            true
+        } catch {
+            kvm_drivers.I2cError.Io => false
+        }
+    }
+}
+
+@export("kvm_blood_tc358743_hdmi_hotplug_reset")
+@budget(max_heap_allocs: 0)
+pub fn tc358743_hdmi_hotplug_reset() -> bool {
+    provide { HalI2c16, EspI2c16Bus, HalDelay, EspDelayMs } {
+        try {
+            kvm_drivers.tc358743_hdmi_hotplug_reset()?
+            true
+        } catch {
+            kvm_drivers.I2cError.Io => false
+        }
+    }
+}
+
+@export("kvm_blood_tc358743_reapply_csi_path")
+@budget(max_heap_allocs: 0)
+pub fn tc358743_reapply_csi_path(cfg_words: [u32], uyvy422: bool) -> bool {
+    let cfg = unpack_tc_cfg(cfg_words)
+    provide { HalI2c16, EspI2c16Bus } {
+        try {
+            kvm_drivers.tc358743_reapply_csi_path(cfg, uyvy422)?
+            true
+        } catch {
+            kvm_drivers.I2cError.Io => false
+        }
+    }
+}
+
+@export("kvm_blood_tc358743_set_streaming")
+@budget(max_heap_allocs: 0)
+pub fn tc358743_set_streaming(cfg_words: [u32], on: bool) -> bool {
+    let cfg = unpack_tc_cfg(cfg_words)
+    provide { HalI2c16, EspI2c16Bus } {
+        try {
+            kvm_drivers.tc358743_set_streaming(cfg, on)?
+            true
+        } catch {
+            kvm_drivers.I2cError.Io => false
+        }
+    }
+}
+
+@export("kvm_blood_tc358743_read_timings")
+@budget(max_heap_allocs: 0)
+pub fn tc358743_read_timings(
+    cfg_words: [u32],
+    state_flags: u8,
+    fifo_set: u16,
+    mut out_fields: [u32],
+) -> bool {
+    let cfg = unpack_tc_cfg(cfg_words)
+    let st_in = kvm_drivers.Tc358743State {
+        uyvy422: (state_flags & 1u8) != 0u8,
+        fifo_set,
+        analog_on: (state_flags & 2u8) != 0u8,
+    }
+    provide { HalI2c16, EspI2c16Bus } {
+        try {
+            let t = kvm_drivers.tc358743_read_timings(cfg, st_in)?
+            if out_fields.len >= 11u64 {
+                out_fields[0] = if t.lost_setup { 1u32 } else { 0u32 }
+                out_fields[1] = t.hact.to_u32()
+                out_fields[2] = t.vact.to_u32()
+                out_fields[3] = t.htotal.to_u32()
+                out_fields[4] = t.vtotal.to_u32()
+                out_fields[5] = t.sys_status.to_u32()
+                let flags: u32 = (if t.ddc5v { 1u32 } else { 0u32 })
+                    | (if t.tmds { 2u32 } else { 0u32 })
+                    | (if t.hdmi_mode { 4u32 } else { 0u32 })
+                    | (if t.sync { 8u32 } else { 0u32 })
+                    | (if t.interlaced { 16u32 } else { 0u32 })
+                out_fields[6] = flags
+                out_fields[7] = t.hz.to_u32()
+                out_fields[8] = t.audio_hz
+                out_fields[9] = t.new_fifo_set.to_u32()
+                out_fields[10] = if t.new_analog_on { 1u32 } else { 0u32 }
+            }
+            true
+        } catch {
+            kvm_drivers.I2cError.Io => false
+        }
+    }
+}
+
+@export("kvm_blood_tc358743_get_avi_color_format")
+@budget(max_heap_allocs: 0)
+pub fn tc358743_get_avi_color_format(mut out_y: [i32]) -> bool {
+    provide { HalI2c16, EspI2c16Bus } {
+        try {
+            let y = kvm_drivers.tc358743_get_avi_color_format()?
+            if out_y.len >= 1u64 { out_y[0] = y }
+            true
+        } catch {
+            kvm_drivers.I2cError.Io => false
+        }
+    }
+}
+
+@export("kvm_blood_tc358743_csi_tx_status")
+@budget(max_heap_allocs: 0)
+pub fn tc358743_csi_tx_status(mut out_st_err: [u16]) -> bool {
+    provide { HalI2c16, EspI2c16Bus } {
+        try {
+            let (st, err) = kvm_drivers.tc358743_csi_tx_status()?
+            if out_st_err.len >= 2u64 {
+                out_st_err[0] = st
+                out_st_err[1] = err
+            }
+            true
+        } catch {
+            kvm_drivers.I2cError.Io => false
+        }
+    }
+}
+
+@export("kvm_blood_tc358743_cec_enable")
+@budget(max_heap_allocs: 0)
+pub fn tc358743_cec_enable(on: bool, logical_addr: u8) -> bool {
+    provide { HalI2c16, EspI2c16Bus } {
+        try {
+            kvm_drivers.tc358743_cec_enable(on, logical_addr)?
+            true
+        } catch {
+            kvm_drivers.I2cError.Io => false
+        }
+    }
+}
+
+@export("kvm_blood_tc358743_cec_transmit")
+@budget(max_heap_allocs: 0)
+pub fn tc358743_cec_transmit(msg: [u8], free_bits: u8) -> bool {
+    provide { HalI2c16, EspI2c16Bus } {
+        try {
+            kvm_drivers.tc358743_cec_transmit(msg, free_bits)?
+        } catch {
+            kvm_drivers.I2cError.Io => false
+        }
+    }
+}
+
+@export("kvm_blood_tc358743_cec_poll")
+@budget(max_heap_allocs: 0)
+pub fn tc358743_cec_poll(mut rx: [u8], mut out_len_tx: [i32]) -> bool {
+    provide { HalI2c16, EspI2c16Bus } {
+        try {
+            let (rx_len, tx_res) = kvm_drivers.tc358743_cec_poll(mut rx)?
+            if out_len_tx.len >= 2u64 {
+                out_len_tx[0] = rx_len.to_i32()
+                out_len_tx[1] = tx_res
+            }
+            true
+        } catch {
+            kvm_drivers.I2cError.Io => false
+        }
+    }
 }
 
 pub fn main() {}

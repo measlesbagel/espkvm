@@ -30,7 +30,7 @@ cc -std=c11 -Wall -Wextra -O2 -I "$here/../include" -I "$out/blood" \
 "$out/test_usb_budget"
 
 cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" \
-   "$here/test_rtc_ffi.c" "$out/blood/libkvm_blood.a" \
+   "$here/test_rtc_ffi.c" "$rt_c" "$out/blood/libkvm_blood.a" \
    -lpthread -lm -o "$out/test_rtc_ffi"
 "$out/test_rtc_ffi"
 
@@ -38,6 +38,11 @@ cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_proto/include"
    "$here/test_proto_ffi.c" "$rt_c" "$out/blood/libkvm_blood.a" \
    -lpthread -lm -o "$out/test_proto_ffi"
 "$out/test_proto_ffi"
+
+cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" \
+   "$here/test_tc358743_ffi.c" "$rt_c" "$out/blood/libkvm_blood.a" \
+   -lpthread -lm -o "$out/test_tc358743_ffi"
+"$out/test_tc358743_ffi"
 
 # Set means meant: a job that names a cJSON must not skip these quietly, nor
 # compile any other cJSON than the one the firmware ships.

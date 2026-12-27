@@ -1,0 +1,143 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Simulated 16-bit-register I2C bus and virtual clock for testing TC358743 on Linux.
+namespace kvm_drivers;
+
+pub struct SimI2c16State {
+    pub regs: Vec<u16>,
+    pub vals: Vec<u8>,
+    pub count: u64,
+    pub fail_io: bool,
+    pub total_delay_ms: u32,
+    pub write_count: u32,
+}
+
+pub fn SimI2c16State.new() -> SimI2c16State {
+    SimI2c16State {
+        regs: Vec.filled(1024u64, 0u16),
+        vals: Vec.filled(1024u64, 0u8),
+        count: 0u64,
+        fail_io: false,
+        total_delay_ms: 0u32,
+        write_count: 0u32,
+    }
+}
+
+priv fn sim16_put(mut s: SimI2c16State, reg: u16, val: u8) {
+    for i in 0u64..s.count {
+        if s.regs[i] == reg {
+            s.vals[i] = val
+            return
+        }
+    }
+    if s.count < 1024u64 {
+        let idx = s.count
+        s.regs[idx] = reg
+        s.vals[idx] = val
+        s.count = idx + 1u64
+    }
+}
+
+priv fn sim16_get(s: SimI2c16State, reg: u16) -> u8 {
+    for i in 0u64..s.count {
+        if s.regs[i] == reg {
+            return s.vals[i]
+        }
+    }
+    0u8
+}
+
+pub service SimI2c16Ctl {
+    fn set_byte(reg: u16, val: u8);
+    fn get_byte(reg: u16) -> u8;
+    fn set_u16(reg: u16, val: u16);
+    fn get_u16(reg: u16) -> u16;
+    fn set_u32(reg: u16, val: u32);
+    fn get_u32(reg: u16) -> u32;
+    fn set_fail(fail: bool);
+    fn delay_total() -> u32;
+    fn writes() -> u32;
+}
+
+pub layer SimI2c16: I2c16Bus, DelayMs, SimI2c16Ctl {
+    let state: Shared<Mutex<SimI2c16State>> = Shared.new_mutex(SimI2c16State.new())
+
+    fn read_reg(reg: u16, mut dst: [u8]) fails { I2cError } {
+        let ok: bool = state.with_mutex { s =>
+            if s.fail_io { return false }
+            for i in 0u64..dst.len {
+                dst[i] = sim16_get(s, reg + i.to_u16())
+            }
+            true
+        }
+        if !ok { fail I2cError.Io }
+    }
+
+    fn write_reg(reg: u16, data: [u8]) fails { I2cError } {
+        let ok: bool = state.with_mutex { mut s =>
+            if s.fail_io { return false }
+            for i in 0u64..data.len {
+                sim16_put(mut s, reg + i.to_u16(), data[i])
+            }
+            s.write_count += 1u32
+            true
+        }
+        if !ok { fail I2cError.Io }
+    }
+
+    fn delay_ms(ms: u32) {
+        state.with_mutex { mut s => s.total_delay_ms += ms }
+    }
+
+    fn set_byte(reg: u16, val: u8) {
+        state.with_mutex { mut s => sim16_put(mut s, reg, val) }
+    }
+
+    fn get_byte(reg: u16) -> u8 {
+        state.with_mutex { s => sim16_get(s, reg) }
+    }
+
+    fn set_u16(reg: u16, val: u16) {
+        state.with_mutex { mut s =>
+            sim16_put(mut s, reg, (val & 0xffu16).to_u8())
+            sim16_put(mut s, reg + 1u16, ((val >> 8u16) & 0xffu16).to_u8())
+        }
+    }
+
+    fn get_u16(reg: u16) -> u16 {
+        state.with_mutex { s =>
+            sim16_get(s, reg).to_u16() | (sim16_get(s, reg + 1u16).to_u16() << 8u16)
+        }
+    }
+
+    fn set_u32(reg: u16, val: u32) {
+        state.with_mutex { mut s =>
+            sim16_put(mut s, reg, (val & 0xffu32).to_u8())
+            sim16_put(mut s, reg + 1u16, ((val >> 8u32) & 0xffu32).to_u8())
+            sim16_put(mut s, reg + 2u16, ((val >> 16u32) & 0xffu32).to_u8())
+            sim16_put(mut s, reg + 3u16, ((val >> 24u32) & 0xffu32).to_u8())
+        }
+    }
+
+    fn get_u32(reg: u16) -> u32 {
+        state.with_mutex { s =>
+            sim16_get(s, reg).to_u32()
+                | (sim16_get(s, reg + 1u16).to_u32() << 8u32)
+                | (sim16_get(s, reg + 2u16).to_u32() << 16u32)
+                | (sim16_get(s, reg + 3u16).to_u32() << 24u32)
+        }
+    }
+
+    fn set_fail(fail: bool) {
+        state.with_mutex { mut s => s.fail_io = fail }
+    }
+
+    fn delay_total() -> u32 {
+        state.with_mutex { s => s.total_delay_ms }
+    }
+
+    fn writes() -> u32 {
+        state.with_mutex { s => s.write_count }
+    }
+}

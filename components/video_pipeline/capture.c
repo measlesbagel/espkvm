@@ -364,8 +364,8 @@ void capture_start(void)
     capture_screentext_init();
     capture_mjpeg_bind_settings();
     kvm_cap_report(KVM_CAP_LOCAL_FRAMES, true, NULL);
-    /* Peak 1.4 KB measured; the rest was internal RAM for nothing. */
-    const uint32_t cam_stack = 6144;
+    /* 8 KiB gives Blood FFI calls (TC358743 HDMI bridge) clean stack headroom. */
+    const uint32_t cam_stack = 8192;
     xTaskCreatePinnedToCore(camera_task, "cam", cam_stack, NULL, 5, NULL, 0);
 }
 

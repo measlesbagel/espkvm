@@ -1342,7 +1342,7 @@ void capture_monitor_start(capture_ctx_t *c)
      * core timed out waiting for it, dozens of times a minute. It spends its
      * time waiting on I2C, not computing, so it costs an encode nothing.
      */
-    xTaskCreatePinnedToCore(capture_monitor_task, "cam_mon", 4096, c, 6, NULL, 0);
+    xTaskCreatePinnedToCore(capture_monitor_task, "cam_mon", 8192, c, 6, NULL, 0);
 }
 void capture_frame_counter(uint32_t *frames, int64_t *last_us)
 {

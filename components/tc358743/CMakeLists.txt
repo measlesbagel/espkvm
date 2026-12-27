@@ -7,6 +7,7 @@ idf_component_register(
         kvm_bridge
     PRIV_REQUIRES
         kvm_board
+        kvm_blood
 )
 
 # Nothing calls into this component by name any more - the capture path asks
