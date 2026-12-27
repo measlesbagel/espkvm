@@ -7,8 +7,8 @@
  */
 #include "screentext.h"
 #include "screentext_font.h"
+#include "kvm_blood.h"
 
-#include <ctype.h>
 #include <string.h>
 
 /*
@@ -51,11 +51,7 @@ static const uint8_t k_cell_heights[] = SCREENTEXT_CELL_HEIGHTS;
 
 static uint32_t fnv1a(const uint8_t *data, size_t len)
 {
-    uint32_t h = 0x811C9DC5u;
-    for (size_t i = 0; i < len; i++) {
-        h = (h ^ data[i]) * 0x01000193u;
-    }
-    return h;
+    return kvm_blood_screentext_fnv1a(data, len);
 }
 
 /** The table is sorted by hash, so this is a binary search. 0 = no such glyph. */
@@ -84,67 +80,13 @@ static uint32_t frame_stride(const screentext_frame_t *f)
     return f->width * (f->fmt == SCREENTEXT_FMT_RGB888 ? 3 : 2);
 }
 
-/** Luma of one pixel. Either 4:2:2 order carries it directly - which byte of
- *  the pair it is depends on the bridge; BGR888 needs the usual mix. */
-static inline uint8_t luma_at(const screentext_frame_t *f, const uint8_t *row, uint32_t x)
-{
-    if (f->fmt == SCREENTEXT_FMT_UYVY) {
-        return row[x * 2 + 1];
-    }
-    if (f->fmt == SCREENTEXT_FMT_YUYV) {
-        return row[x * 2];
-    }
-    /* Weighted towards the middle byte, which is green either way round: the
-       capture hardware's three-byte order is not worth depending on for a
-       threshold, and a symmetric mix gives the same answer for RGB and BGR. */
-    const uint8_t a = row[x * 3], g = row[x * 3 + 1], b = row[x * 3 + 2];
-    return (uint8_t)((a + 2 * g + b) >> 2);
-}
-
-/**
- * Read one cell's 8 by @p cell_h pixels, threshold them against that cell's own
- * range and return the bitmap, or report the cell as blank.
- *
- * The threshold is per cell on purpose. A text screen picks its two colours per
- * character - grey on blue here, black on grey in the highlighted menu row there
- * - and one threshold for the whole frame gets the second case wrong.
- */
 static bool cell_bitmap(const screentext_frame_t *f, uint32_t px, uint32_t py, uint8_t cell_h,
                         uint8_t out[SCREENTEXT_CELL_H_MAX])
 {
     const uint32_t stride = frame_stride(f);
-    uint8_t pix[SCREENTEXT_CELL_H_MAX][CELL_W];
-    uint8_t lo = 255, hi = 0;
-
-    for (uint32_t y = 0; y < cell_h; y++) {
-        const uint8_t *row = f->pixels + (size_t)(py + y) * stride;
-        for (uint32_t x = 0; x < CELL_W; x++) {
-            const uint8_t v = luma_at(f, row, px + x);
-            pix[y][x] = v;
-            if (v < lo) {
-                lo = v;
-            }
-            if (v > hi) {
-                hi = v;
-            }
-        }
-    }
-
-    if (hi - lo < INK_CONTRAST) {
-        return false; /* one flat colour: a blank cell */
-    }
-
-    const uint8_t mid = (uint8_t)((lo + hi) / 2);
-    for (uint32_t y = 0; y < cell_h; y++) {
-        uint8_t bits = 0;
-        for (uint32_t x = 0; x < CELL_W; x++) {
-            if (pix[y][x] > mid) {
-                bits |= (uint8_t)(0x80u >> x);
-            }
-        }
-        out[y] = bits;
-    }
-    return true;
+    const size_t total = (size_t)stride * (size_t)f->height;
+    return kvm_blood_screentext_cell_bitmap(f->pixels, total, stride, (uint8_t)f->fmt,
+                                            px, py, cell_h, out, SCREENTEXT_CELL_H_MAX);
 }
 
 /**
@@ -304,35 +246,6 @@ static bool layout_probes_ok(const screentext_frame_t *frame, const layout_t *la
     return ink == 0 || hit * 100 >= ink * PROBE_MIN_PERCENT;
 }
 
-/**
- * Join up a row's marks.
- *
- * A highlighted label is inverted across its whole width, spaces included, but a
- * blank cell is one flat colour and has no glyph to take a polarity from. The
- * blanks that sit between two marked cells on a row are part of the same bar,
- * so they are marked with it; padding past the last character is left alone,
- * because there is nothing to say how far it went.
- */
-static void join_row_marks(screentext_grid_t *out, uint16_t cols, uint16_t rows)
-{
-    for (uint16_t r = 0; r < rows; r++) {
-        const size_t base = (size_t)r * cols;
-        int first = -1, last = -1;
-        for (uint16_t c = 0; c < cols; c++) {
-            if (screentext_marked(out, base + c)) {
-                if (first < 0) {
-                    first = c;
-                }
-                last = c;
-            }
-        }
-        for (int c = first + 1; c < last; c++) {
-            const size_t i = base + (size_t)c;
-            out->marks[i >> 3] |= (uint8_t)(1u << (i & 7));
-        }
-    }
-}
-
 /** Read the whole screen with one layout. False if it does not hold up. */
 static bool scan_with(const screentext_frame_t *frame, const layout_t *lay,
                       screentext_grid_t *out)
@@ -357,29 +270,9 @@ static bool scan_with(const screentext_frame_t *frame, const layout_t *lay,
             out->cells[i] = cp ? cp : SCREENTEXT_UNREADABLE;
         }
     }
-    /*
-     * Which way round the screen itself is drawn is a question only the whole
-     * screen can answer - the sample above sees too few characters on a sparse
-     * one to be trusted with it. So the marks start out as "inverted", and if
-     * that turned out to be most of the screen, the meaning is turned around
-     * here: what is marked is always the minority.
-     *
-     * Only cells that matched a glyph take part. A blank has one flat colour
-     * and no polarity to speak of, and turning the meaning around must not
-     * sweep whole empty rows into the selection.
-     */
-    if (inverted_cells * 2 > hit) {
-        for (uint16_t r = 0; r < lay->rows; r++) {
-            for (uint16_t c = 0; c < lay->cols; c++) {
-                const size_t i = (size_t)r * lay->cols + c;
-                const uint16_t cp = out->cells[i];
-                if (cp != ' ' && cp != SCREENTEXT_UNREADABLE) {
-                    out->marks[i >> 3] ^= (uint8_t)(1u << (i & 7));
-                }
-            }
-        }
-    }
-    join_row_marks(out, lay->cols, lay->rows);
+    kvm_blood_screentext_finalize_marks(out->cells, (size_t)lay->cols * lay->rows,
+                                        out->marks, sizeof(out->marks),
+                                        lay->cols, lay->rows, inverted_cells, hit);
 
     if (ink < MIN_INK_CELLS) {
         return false;
@@ -426,82 +319,31 @@ bool screentext_scan(const screentext_frame_t *frame, screentext_grid_t *out)
     return false;
 }
 
-/** One code point as UTF-8. Everything in code page 437 fits in three bytes. */
-static size_t utf8_put(uint16_t cp, char *buf)
-{
-    if (cp < 0x80) {
-        buf[0] = (char)cp;
-        return 1;
-    }
-    if (cp < 0x800) {
-        buf[0] = (char)(0xC0 | (cp >> 6));
-        buf[1] = (char)(0x80 | (cp & 0x3F));
-        return 2;
-    }
-    buf[0] = (char)(0xE0 | (cp >> 12));
-    buf[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
-    buf[2] = (char)(0x80 | (cp & 0x3F));
-    return 3;
-}
-
 size_t screentext_to_utf8(const screentext_grid_t *grid, char *buf, size_t cap)
 {
     if (!grid || !buf || cap == 0) {
         return 0;
     }
-    size_t n = 0;
-    for (uint16_t r = 0; r < grid->rows; r++) {
-        const uint16_t *row = &grid->cells[(size_t)r * grid->cols];
-        uint16_t end = grid->cols;
-        while (end > 0 && row[end - 1] == ' ') {
-            end--; /* trailing blanks are padding, not content */
-        }
-        for (uint16_t c = 0; c < end; c++) {
-            if (n + 4 > cap) {
-                buf[n] = '\0';
-                return n;
-            }
-            n += utf8_put(row[c], buf + n);
-        }
-        if (n + 2 > cap) {
-            break;
-        }
-        buf[n++] = '\n';
-    }
-    buf[n] = '\0';
-    return n;
+    return kvm_blood_screentext_to_utf8(grid->cells, (size_t)grid->cols * grid->rows,
+                                        grid->cols, grid->rows, (uint8_t *)buf, cap);
 }
 
 bool screentext_row_contains(const screentext_grid_t *g, uint16_t row, const char *needle)
 {
-    char line[SCREENTEXT_MAX_COLS + 1];
-    uint16_t n = 0;
-    for (uint16_t col = 0; col < g->cols && n < sizeof(line) - 1; col++) {
-        const uint16_t cp = g->cells[(size_t)row * g->cols + col];
-        line[n++] = (cp < 0x80) ? (char)tolower((int)cp) : '\x01';
+    if (!g || !needle) {
+        return false;
     }
-    line[n] = '\0';
-    return strstr(line, needle) != NULL;
+    return kvm_blood_screentext_row_contains(g->cells, (size_t)g->cols * g->rows,
+                                             g->cols, row,
+                                             (const uint8_t *)needle, strlen(needle));
 }
 
 bool screentext_has(const screentext_grid_t *g, const char *phrase)
 {
-    char lower[SCREENTEXT_PHRASE_MAX];
-    size_t i = 0;
-    for (; phrase[i]; i++) {
-        if (i >= sizeof(lower) - 1) {
-            return false;
-        }
-        lower[i] = (char)tolower((unsigned char)phrase[i]);
-    }
-    lower[i] = '\0';
-    if (!i) {
+    if (!g || !phrase) {
         return false;
     }
-    for (uint16_t r = 0; r < g->rows; r++) {
-        if (screentext_row_contains(g, r, lower)) {
-            return true;
-        }
-    }
-    return false;
+    return kvm_blood_screentext_has(g->cells, (size_t)g->cols * g->rows,
+                                    g->cols, g->rows,
+                                    (const uint8_t *)phrase, strlen(phrase));
 }

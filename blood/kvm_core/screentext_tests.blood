@@ -1,0 +1,39 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Unit tests for pure-Blood screen text thresholding, hashing, mark joining, UTF-8, and search.
+namespace kvm_core;
+
+test "screentext fnv1a, cell bitmap thresholding, utf8 serialization, and case-insensitive search" {
+    let pat: [u8; 4] = [0x00u8, 0xffu8, 0xaau8, 0x55u8]
+    assert screentext_fnv1a(pat[..]) != 0u32
+
+    // Build an 8x4 UYVY cell with dark top half (luma 20) and bright bottom half (luma 220).
+    let px: [u8; 64] = [128u8; 64]
+    for y in 0u64..4u64 {
+        let luma: u8 = if y < 2u64 { 20u8 } else { 220u8 }
+        for x in 0u64..8u64 {
+            px[y * 16u64 + x * 2u64 + 1u64] = luma
+        }
+    }
+    let bm: [u8; 4] = [0u8; 4]
+    assert screentext_cell_bitmap(px[..], 16u32, ST_FMT_UYVY, 0u32, 0u32, 4u8, mut bm[..])
+    assert bm[0] == 0x00u8 && bm[1] == 0x00u8 && bm[2] == 0xffu8 && bm[3] == 0xffu8
+
+    // Grid UTF-8 + search: "BIOS  \n" + "F2─OK \n"
+    let cells: [u16; 12] = [
+        66u16, 73u16, 79u16, 83u16, 32u16, 32u16,
+        70u16, 50u16, 0x2500u16, 79u16, 75u16, 32u16,
+    ]
+    let utf8: [u8; 32] = [0u8; 32]
+    let n = screentext_to_utf8(cells[..], 6u16, 2u16, mut utf8[..])
+    assert n == 13u32 // "BIOS\n" (5) + "F2" (2) + 0x2500 (3) + "OK\n" (3)
+    assert utf8[0] == 66u8 && utf8[4] == 10u8 && utf8[7] == 0xe2u8
+    assert screentext_has(cells[..], 6u16, 2u16, std.bytes.of_str("bios").view_of())
+    assert !screentext_has(cells[..], 6u16, 2u16, std.bytes.of_str("uefi").view_of())
+
+    // Mark joining: mark col 1 and col 4 -> cols 2,3 get filled too.
+    let marks: [u8; 2] = [0x12u8, 0u8] // bits 1 and 4
+    screentext_finalize_marks(cells[..], mut marks[..], 6u16, 2u16, 2u32, 9u32)
+    assert marks[0] == 0x1eu8
+}

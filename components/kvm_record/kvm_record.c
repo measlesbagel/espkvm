@@ -1683,7 +1683,7 @@ static esp_err_t start(uint32_t max_seconds, const char *event_title, uint32_t p
     /* A writer that finished after its stop gave up left a "done" behind; it
      * must not stand in for this writer's. */
     (void)xSemaphoreTake(s_writer_done, 0);
-    if (xTaskCreate(writer_task, "kvm_rec_wr", 4096, NULL, WRITER_PRIO, NULL) != pdPASS) {
+    if (xTaskCreate(writer_task, "kvm_rec_wr", 8192, NULL, WRITER_PRIO, NULL) != pdPASS) {
         fclose(s_file);
         s_file = NULL;
         heap_caps_free(s_chunk);

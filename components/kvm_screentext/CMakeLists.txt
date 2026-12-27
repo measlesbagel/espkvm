@@ -4,4 +4,5 @@ idf_component_register(
     PRIV_INCLUDE_DIRS "."
     PRIV_REQUIRES
         esp_timer
+        kvm_blood
 )

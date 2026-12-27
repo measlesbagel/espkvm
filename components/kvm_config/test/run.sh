@@ -69,6 +69,19 @@ cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_runbook/includ
    "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_runbook_script"
 "$out/test_runbook_script"
 
+cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_regions/include" \
+   "$here/../../kvm_regions/test/test_regions.c" "$here/../../kvm_regions/region_core.c" \
+   "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_regions"
+"$out/test_regions"
+
+cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_screentext/include" -I "$here/../../kvm_screentext" \
+   "$here/../../kvm_screentext/test/test_screentext.c" "$here/../../kvm_screentext/screentext.c" \
+   "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_screentext"
+"$out/test_screentext" "$here/../../kvm_screentext/fonts/ibm_vga_8x16.bin" \
+                       "$here/../../kvm_screentext/fonts/pcdos_cp437_8x16.bin" \
+                       "$here/../../kvm_screentext/fonts/uefi_hii_8x19.txt" \
+                       "$here/../../kvm_screentext/test/linux_console_1080p.txt"
+
 cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_atx/include" \
    "$here/../../kvm_atx/test/test_kvmsw_expand.c" "$here/../../kvm_atx/kvmsw_expand.c" \
    "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_kvmsw_expand"

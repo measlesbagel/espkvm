@@ -4,6 +4,7 @@ idf_component_register(
     PRIV_REQUIRES
         esp_timer
         kvm_config
+        kvm_blood
         nvs_flash
         espressif__cjson
 )

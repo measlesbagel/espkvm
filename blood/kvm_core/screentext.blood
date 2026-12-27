@@ -1,0 +1,221 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood screen text OCR helpers:
+/// - Per-cell adaptive thresholding (UYVY / YUYV / RGB888)
+/// - FNV-1a 32-bit cell bitmap hashing
+/// - Row highlight polarity normalization & gap joining
+/// - Code-page-437 UTF-8 grid serializer (trailing space trimmed)
+/// - Case-insensitive ASCII phrase matcher across text rows
+namespace kvm_core;
+
+pub const ST_FMT_UYVY: u8 = 0u8
+pub const ST_FMT_YUYV: u8 = 1u8
+pub const ST_FMT_RGB888: u8 = 2u8
+pub const ST_INK_CONTRAST: u8 = 40u8
+pub const ST_UNREADABLE: u16 = 0xfffdu16
+
+/// Compute FNV-1a 32-bit hash of a cell bitmap.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn screentext_fnv1a(data: [u8]) -> u32 {
+    let h: u32 = 0x811c_9dc5u32
+    for i in 0u64..data.len {
+        h = (h ^ data[i].to_u32()) * 0x0100_0193u32
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn st_luma_at(pixels: [u8], row_off: u64, fmt: u8, x: u32) -> u8 {
+    let xu = x.to_u64()
+    if fmt == ST_FMT_UYVY {
+        return pixels[row_off + xu * 2u64 + 1u64]
+    }
+    if fmt == ST_FMT_YUYV {
+        return pixels[row_off + xu * 2u64]
+    }
+    let a = pixels[row_off + xu * 3u64].to_u32()
+    let g = pixels[row_off + xu * 3u64 + 1u64].to_u32()
+    let b = pixels[row_off + xu * 3u64 + 2u64].to_u32()
+    ((a + 2u32 * g + b) >> 2u32).to_u8()
+}
+
+/// Threshold an 8 x `cell_h` pixel cell into a 1-bit-per-pixel bitmap (`out[0..cell_h]`).
+/// Returns `false` if contrast `< 40` (blank cell).
+@budget(max_heap_allocs: 0)
+pub fn screentext_cell_bitmap(
+    pixels: [u8],
+    stride: u32,
+    fmt: u8,
+    px: u32,
+    py: u32,
+    cell_h: u8,
+    mut out: [u8],
+) -> bool {
+    let ch = cell_h.to_u64()
+    if ch == 0u64 || ch > 24u64 || out.len < ch { return false }
+    let pix: [u8; 192] = [0u8; 192]
+    let lo: u8 = 255u8
+    let hi: u8 = 0u8
+    for y in 0u64..ch {
+        let row_off = (py.to_u64() + y) * stride.to_u64()
+        for x in 0u32..8u32 {
+            let v = st_luma_at(pixels, row_off, fmt, px + x)
+            pix[y * 8u64 + x.to_u64()] = v
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+        }
+    }
+    if (hi - lo) < ST_INK_CONTRAST { return false }
+    let mid: u8 = ((lo.to_u32() + hi.to_u32()) / 2u32).to_u8()
+    for y in 0u64..ch {
+        let bits: u8 = 0u8
+        for x in 0u32..8u32 {
+            if pix[y * 8u64 + x.to_u64()] > mid {
+                bits |= (0x80u32 >> x).to_u8()
+            }
+        }
+        out[y] = bits
+    }
+    true
+}
+
+/// Normalize inverted-screen highlight marks (minority-wins polarity flip)
+/// and fill space gaps between first and last marked cell on each row.
+@budget(max_heap_allocs: 0)
+pub fn screentext_finalize_marks(
+    cells: [u16],
+    mut marks: [u8],
+    cols: u16,
+    rows: u16,
+    inverted_cells: u32,
+    hit: u32,
+) {
+    let cu = cols.to_u64()
+    let ru = rows.to_u64()
+    if cu * ru > cells.len { return }
+    if (inverted_cells * 2u32) > hit {
+        for r in 0u64..ru {
+            let base = r * cu
+            for c in 0u64..cu {
+                let i = base + c
+                let cp = cells[i]
+                if cp != 32u16 && cp != ST_UNREADABLE && (i >> 3u64) < marks.len {
+                    marks[i >> 3u64] ^= (1u32 << (i & 7u64).to_u32()).to_u8()
+                }
+            }
+        }
+    }
+    for r in 0u64..ru {
+        let base = r * cu
+        let first: i64 = -1i64
+        let last: i64 = -1i64
+        for c in 0u64..cu {
+            let i = base + c
+            if (i >> 3u64) < marks.len && ((marks[i >> 3u64] >> (i & 7u64).to_u8()) & 1u8) != 0u8 {
+                if first < 0i64 { first = c.to_i64() }
+                last = c.to_i64()
+            }
+        }
+        if first >= 0i64 && last > first + 1i64 {
+            let c = (first + 1i64).to_u64()
+            let end_c = last.to_u64()
+            while c < end_c {
+                let i = base + c
+                if (i >> 3u64) < marks.len {
+                    marks[i >> 3u64] |= (1u32 << (i & 7u64).to_u32()).to_u8()
+                }
+                c += 1u64
+            }
+        }
+    }
+}
+
+/// Serialize a grid of UTF-16 codepoints (`rows x cols`) to UTF-8 in `buf`,
+/// trimming trailing spaces per row and NUL-terminating if `buf.len > 0`.
+@budget(max_heap_allocs: 0)
+pub fn screentext_to_utf8(cells: [u16], cols: u16, rows: u16, mut buf: [u8]) -> u32 {
+    if buf.len == 0u64 { return 0u32 }
+    let cu = cols.to_u64()
+    let ru = rows.to_u64()
+    if cu * ru > cells.len {
+        buf[0] = 0u8
+        return 0u32
+    }
+    let n: u64 = 0u64
+    let cap = buf.len
+    for r in 0u64..ru {
+        let base = r * cu
+        let end_c = cu
+        while end_c > 0u64 && cells[base + end_c - 1u64] == 32u16 {
+            end_c -= 1u64
+        }
+        for c in 0u64..end_c {
+            if n + 4u64 > cap {
+                buf[n] = 0u8
+                return n.to_u32()
+            }
+            let cp = cells[base + c]
+            if cp < 0x80u16 {
+                buf[n] = cp.to_u8()
+                n += 1u64
+            } else if cp < 0x800u16 {
+                buf[n] = (0xc0u16 | (cp >> 6u16)).to_u8()
+                buf[n + 1u64] = (0x80u16 | (cp & 0x3fu16)).to_u8()
+                n += 2u64
+            } else {
+                buf[n] = (0xe0u16 | (cp >> 12u16)).to_u8()
+                buf[n + 1u64] = (0x80u16 | ((cp >> 6u16) & 0x3fu16)).to_u8()
+                buf[n + 2u64] = (0x80u16 | (cp & 0x3fu16)).to_u8()
+                n += 3u64
+            }
+        }
+        if n + 2u64 > cap { break }
+        buf[n] = 10u8
+        n += 1u64
+    }
+    buf[n] = 0u8
+    n.to_u32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn st_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Case-insensitive substring check of `needle` (already lower-cased or mixed) in one row.
+@budget(max_heap_allocs: 0)
+pub fn screentext_row_contains(cells: [u16], cols: u16, row: u16, needle: [u8]) -> bool {
+    let nlen: u64 = 0u64
+    while nlen < needle.len && needle[nlen] != 0u8 { nlen += 1u64 }
+    let cu = cols.to_u64()
+    let base = row.to_u64() * cu
+    if base + cu > cells.len { return false }
+    if nlen == 0u64 { return true }
+    if nlen > cu { return false }
+    let lim = cu - nlen + 1u64
+    for start in 0u64..lim {
+        let matched = for j in 0u64..nlen {
+            let cp = cells[base + start + j]
+            let ch: u8 = if cp < 0x80u16 { st_lower(cp.to_u8()) } else { 1u8 }
+            if ch != st_lower(needle[j]) { break false }
+        } else {
+            true
+        }
+        if matched { return true }
+    }
+    false
+}
+
+/// Case-insensitive phrase check across all rows of a scanned text screen.
+@budget(max_heap_allocs: 0)
+pub fn screentext_has(cells: [u16], cols: u16, rows: u16, phrase: [u8]) -> bool {
+    let nlen: u64 = 0u64
+    while nlen < phrase.len && phrase[nlen] != 0u8 { nlen += 1u64 }
+    if nlen == 0u64 || nlen >= 64u64 { return false }
+    for r in 0u16..rows {
+        if screentext_row_contains(cells, cols, r, phrase[0u64..nlen]) { return true }
+    }
+    false
+}

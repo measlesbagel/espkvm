@@ -1244,4 +1244,150 @@ pub fn vnc_encode_tight_jpeg_hdr(w: u16, h: u16, jpeg_len: u32, mut out: [u8]) -
     kvm_core.vnc_encode_tight_jpeg_hdr(w, h, jpeg_len, mut out)
 }
 
+// --- Screen region watcher (kvm_regions) -----------------------------------
+
+@export("kvm_blood_region_classify")
+@budget(max_heap_allocs: 0)
+pub fn region_classify(r: u8, g: u8, b: u8) -> u8 {
+    kvm_core.region_classify(r, g, b)
+}
+
+@export("kvm_blood_region_look")
+@budget(max_heap_allocs: 0)
+pub fn region_look(
+    px: [u8],
+    frame_meta: [u16],
+    rect: [u16],
+    mut out_sig: [u8],
+    mut out_meta: [u8],
+) -> bool {
+    if frame_meta.len < 5u64 || rect.len < 4u64 { return false }
+    let fm = kvm_core.RegionFrameMeta {
+        w: frame_meta[0],
+        h: frame_meta[1],
+        bytes_per_px: frame_meta[2].to_u8(),
+        luma_off: frame_meta[3].to_u8(),
+        bgr: frame_meta[4] != 0u16,
+    }
+    let rr = kvm_core.RegionRect { x: rect[0], y: rect[1], w: rect[2], h: rect[3] }
+    kvm_core.region_look(px, fm, rr, mut out_sig, mut out_meta)
+}
+
+@export("kvm_blood_region_diff")
+@budget(max_heap_allocs: 0)
+pub fn region_diff(a: [u8], b: [u8]) -> u8 {
+    kvm_core.region_diff(a, b)
+}
+
+@export("kvm_blood_region_step")
+@budget(max_heap_allocs: 0)
+pub fn region_step(
+    cfg_u32: [u32],
+    mut st_u32: [u32],
+    mut base: [u8],
+    ref_sig: [u8],
+    look_sig: [u8],
+    look_colour: u8,
+    now_ms: u32,
+) -> bool {
+    if cfg_u32.len < 5u64 || st_u32.len < 8u64 { return false }
+    let cfg = kvm_core.RegionStepCfg {
+        mode: cfg_u32[0].to_u8(),
+        threshold: cfg_u32[1].to_u8(),
+        hold_s: cfg_u32[2].to_u16(),
+        colour: cfg_u32[3].to_u8(),
+        has_ref: cfg_u32[4] != 0u32,
+    }
+    let flags = st_u32[0]
+    let cur = kvm_core.RegionStepState {
+        have_base: (flags & 1u32) != 0u32,
+        settling: (flags & 2u32) != 0u32,
+        active: (flags & 4u32) != 0u32,
+        base_colour: st_u32[1].to_u8(),
+        cond_since_ms: st_u32[2],
+        moved_ms: st_u32[3],
+        active_since_ms: st_u32[4],
+        pulse_until_ms: st_u32[5],
+        diff: st_u32[6].to_u8(),
+        events: st_u32[7],
+    }
+    let (nxt, ev) = kvm_core.region_step(cfg, cur, mut base, ref_sig, look_sig, look_colour, now_ms)
+    st_u32[0] = (if nxt.have_base { 1u32 } else { 0u32 })
+        | (if nxt.settling { 2u32 } else { 0u32 })
+        | (if nxt.active { 4u32 } else { 0u32 })
+    st_u32[1] = nxt.base_colour.to_u32()
+    st_u32[2] = nxt.cond_since_ms
+    st_u32[3] = nxt.moved_ms
+    st_u32[4] = nxt.active_since_ms
+    st_u32[5] = nxt.pulse_until_ms
+    st_u32[6] = nxt.diff.to_u32()
+    st_u32[7] = nxt.events
+    ev
+}
+
+@export("kvm_blood_region_mode_parse")
+@budget(max_heap_allocs: 0)
+pub fn region_mode_parse(s: [u8]) -> i32 {
+    kvm_core.region_mode_parse(s)
+}
+
+@export("kvm_blood_region_colour_parse")
+@budget(max_heap_allocs: 0)
+pub fn region_colour_parse(s: [u8]) -> i32 {
+    kvm_core.region_colour_parse(s)
+}
+
+// --- Screen text OCR (kvm_screentext) --------------------------------------
+
+@export("kvm_blood_screentext_fnv1a")
+@budget(max_heap_allocs: 0)
+pub fn screentext_fnv1a(data: [u8]) -> u32 {
+    kvm_core.screentext_fnv1a(data)
+}
+
+@export("kvm_blood_screentext_cell_bitmap")
+@budget(max_heap_allocs: 0)
+pub fn screentext_cell_bitmap(
+    pixels: [u8],
+    stride: u32,
+    fmt: u8,
+    px: u32,
+    py: u32,
+    cell_h: u8,
+    mut out: [u8],
+) -> bool {
+    kvm_core.screentext_cell_bitmap(pixels, stride, fmt, px, py, cell_h, mut out)
+}
+
+@export("kvm_blood_screentext_finalize_marks")
+@budget(max_heap_allocs: 0)
+pub fn screentext_finalize_marks(
+    cells: [u16],
+    mut marks: [u8],
+    cols: u16,
+    rows: u16,
+    inverted_cells: u32,
+    hit: u32,
+) {
+    kvm_core.screentext_finalize_marks(cells, mut marks, cols, rows, inverted_cells, hit)
+}
+
+@export("kvm_blood_screentext_to_utf8")
+@budget(max_heap_allocs: 0)
+pub fn screentext_to_utf8(cells: [u16], cols: u16, rows: u16, mut buf: [u8]) -> u32 {
+    kvm_core.screentext_to_utf8(cells, cols, rows, mut buf)
+}
+
+@export("kvm_blood_screentext_row_contains")
+@budget(max_heap_allocs: 0)
+pub fn screentext_row_contains(cells: [u16], cols: u16, row: u16, needle: [u8]) -> bool {
+    kvm_core.screentext_row_contains(cells, cols, row, needle)
+}
+
+@export("kvm_blood_screentext_has")
+@budget(max_heap_allocs: 0)
+pub fn screentext_has(cells: [u16], cols: u16, rows: u16, phrase: [u8]) -> bool {
+    kvm_core.screentext_has(cells, cols, rows, phrase)
+}
+
 pub fn main() {}

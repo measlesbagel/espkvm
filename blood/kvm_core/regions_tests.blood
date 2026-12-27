@@ -1,0 +1,30 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Unit and property tests for pure-Blood screen region watcher.
+namespace kvm_core;
+
+test "region colour classification and mode/colour parsing" {
+    assert region_classify(10u8, 10u8, 10u8) == REGION_COL_BLACK
+    assert region_classify(120u8, 122u8, 118u8) == REGION_COL_GREY
+    assert region_classify(240u8, 240u8, 240u8) == REGION_COL_WHITE
+    assert region_classify(220u8, 20u8, 20u8) == REGION_COL_RED
+    assert region_classify(240u8, 140u8, 10u8) == REGION_COL_ORANGE
+    assert region_classify(240u8, 240u8, 10u8) == REGION_COL_YELLOW
+    assert region_classify(20u8, 200u8, 20u8) == REGION_COL_GREEN
+    assert region_classify(10u8, 220u8, 220u8) == REGION_COL_CYAN
+    assert region_classify(20u8, 20u8, 220u8) == REGION_COL_BLUE
+    assert region_classify(220u8, 20u8, 220u8) == REGION_COL_MAGENTA
+
+    assert region_mode_parse(std.bytes.of_str("COLOR").view_of()) == 4i32
+    assert region_colour_parse(std.bytes.of_str("Gray").view_of()) == 2i32
+    assert region_mode_parse(std.bytes.of_str("bogus").view_of()) == -1i32
+}
+
+test "region_classify always returns a valid concrete colour 1..=10" (seed: u64, mut random: std.Tape) {
+    let r = random.pick(256u64).to_u8()
+    let g = random.pick(256u64).to_u8()
+    let b = random.pick(256u64).to_u8()
+    let c = region_classify(r, g, b)
+    assert c >= REGION_COL_BLACK && c <= REGION_COL_MAGENTA
+}
