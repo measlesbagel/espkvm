@@ -244,327 +244,48 @@ static bool parse_native(const char *src, rb_script_t *out, char *err, size_t er
     return true;
 }
 
-/* ------------------------------------------------------------------------ *
- * DuckyScript
- *
- * A second way in, so the payloads people already have run here. Hak5's
- * DuckyScript is UPPERCASE verbs, one per line: STRING types, DELAY waits,
- * REM is a comment, and a line of modifiers and a key (GUI r, CTRL ALT DELETE)
- * is a chord. It has no way to wait for the screen, so it maps cleanly onto
- * the macro half of our language and never onto wait/gone.
- *
- * The whole thing is translated to our native lines and then parsed as those,
- * so there is one engine and one set of limits. Detection is by case: our
- * verbs are lower case, DuckyScript's are upper, so a script is DuckyScript
- * when its first real line begins with a DuckyScript keyword.
- * ------------------------------------------------------------------------ */
-
-typedef struct {
-    const char *ducky;
-    const char *native;
-} keymap_t;
-
-/* DuckyScript modifier -> our modifier name. */
-static const keymap_t k_ducky_mods[] = {
-    {"CTRL", "ctrl"}, {"CONTROL", "ctrl"}, {"SHIFT", "shift"}, {"ALT", "alt"},
-    {"GUI", "gui"},   {"WINDOWS", "gui"},  {"COMMAND", "gui"},
-};
-
-/* DuckyScript named key -> our key name. Single letters and digits are handled
-   by rule, and F1..F12 too, so only the named keys are here. */
-static const keymap_t k_ducky_keys[] = {
-    {"ENTER", "enter"},         {"ESCAPE", "esc"},      {"ESC", "esc"},
-    {"TAB", "tab"},             {"SPACE", "space"},     {"BACKSPACE", "backspace"},
-    {"DELETE", "delete"},       {"DEL", "delete"},      {"INSERT", "insert"},
-    {"HOME", "home"},           {"END", "end"},         {"PAGEUP", "pageup"},
-    {"PAGEDOWN", "pagedown"},   {"UP", "up"},           {"UPARROW", "up"},
-    {"DOWN", "down"},           {"DOWNARROW", "down"},  {"LEFT", "left"},
-    {"LEFTARROW", "left"},      {"RIGHT", "right"},     {"RIGHTARROW", "right"},
-    {"CAPSLOCK", "capslock"},   {"SCROLLLOCK", "scrolllock"},
-    {"PRINTSCREEN", "printscreen"}, {"PAUSE", "pause"}, {"BREAK", "pause"},
-};
-
-static const char *map_lookup(const keymap_t *t, size_t n, const char *word)
+/* Translate a whole DuckyScript into native text via Blood, malloc'd (caller frees). */
+static char *ducky_to_native(const char *src, char *err, size_t err_cap)
 {
-    for (size_t i = 0; i < n; i++) {
-        if (strcmp(t[i].ducky, word) == 0) {
-            return t[i].native;
-        }
+    const size_t slen = strlen(src);
+    const size_t cap = slen * 3 + 256;
+    char *buf = malloc(cap);
+    if (!buf) {
+        fail(err, err_cap, 0, "out of memory");
+        return NULL;
+    }
+    uint32_t info[3] = {0, 0, 0};
+    const int32_t n = kvm_blood_rb_ducky_translate(
+        (const uint8_t *)src, slen, (uint8_t *)buf, cap - 1, info, 3);
+    if (n >= 0) {
+        buf[n] = '\0';
+        return buf;
+    }
+    free(buf);
+    const uint16_t line = (uint16_t)info[0];
+    switch (n) {
+    case -1: fail(err, err_cap, 0, "the script is too long once expanded"); break;
+    case -2: fail(err, err_cap, line, "DEFAULT_DELAY wants 0..60000 milliseconds"); break;
+    case -3: fail(err, err_cap, line, "REPEAT wants 1..1000"); break;
+    case -4: fail(err, err_cap, line, "REPEAT with nothing before it"); break;
+    case -5: fail(err, err_cap, line, "STRING is US layout, ASCII only"); break;
+    case -6: fail(err, err_cap, line, "DELAY wants 1..60000 milliseconds"); break;
+    case -7: fail(err, err_cap, line, "more than one key in the line"); break;
+    case -8: {
+        char what[RB_ERR_MAX];
+        const int show = info[2] > 60u ? 60 : (int)info[2];
+        snprintf(what, sizeof(what), "unknown key \"%.*s\"", show, src + info[1]);
+        fail(err, err_cap, line, what);
+        break;
+    }
+    default: fail(err, err_cap, line, "empty line reached the key handler"); break;
     }
     return NULL;
 }
 
-static const char *ducky_mod(const char *word)
-{
-    return map_lookup(k_ducky_mods, sizeof(k_ducky_mods) / sizeof(k_ducky_mods[0]), word);
-}
-
-/* A DuckyScript key token -> our native name, into @p out. A single letter or
-   digit becomes itself lower-cased; F1..F12 pass through lower-cased. */
-static bool ducky_key(const char *word, char *out, size_t cap)
-{
-    const size_t len = strlen(word);
-    if (len == 1 && (isalpha((unsigned char)word[0]) || isdigit((unsigned char)word[0]))) {
-        out[0] = (char)tolower((unsigned char)word[0]);
-        out[1] = '\0';
-        return true;
-    }
-    if ((word[0] == 'F' || word[0] == 'f') && (len == 2 || len == 3)) {
-        char *end;
-        const long f = strtol(word + 1, &end, 10);
-        if (*end == '\0' && f >= 1 && f <= 12) {
-            snprintf(out, cap, "f%ld", f);
-            return true;
-        }
-    }
-    const char *n = map_lookup(k_ducky_keys, sizeof(k_ducky_keys) / sizeof(k_ducky_keys[0]), word);
-    if (n) {
-        snprintf(out, cap, "%s", n);
-        return true;
-    }
-    return false;
-}
-
-/* Split a line into its first word and the rest (both trimmed). */
-static void first_word(const char *line, char *word, size_t word_cap, const char **rest)
-{
-    size_t i = 0;
-    while (line[i] && line[i] != ' ' && line[i] != '\t') {
-        if (i < word_cap - 1) {
-            word[i] = line[i];
-        }
-        i++;
-    }
-    word[i < word_cap ? i : word_cap - 1] = '\0';
-    const char *r = line + i;
-    while (*r == ' ' || *r == '\t') {
-        r++;
-    }
-    *rest = r;
-}
-
-/* Whether @p src should be read as DuckyScript (delegated to pure Blood). */
-static bool is_ducky(const char *src)
-{
-    return kvm_blood_rb_is_ducky((const uint8_t *)src, strlen(src));
-}
-
-/* A growing native-text buffer with an overflow flag, so one length check at
-   the end covers every append. */
-typedef struct {
-    char *buf;
-    size_t cap;
-    size_t len;
-    bool ovf;
-} sink_t;
-
-static void emit(sink_t *s, const char *line)
-{
-    const size_t n = strlen(line);
-    if (s->len + n + 2 > s->cap) {
-        s->ovf = true;
-        return;
-    }
-    memcpy(s->buf + s->len, line, n);
-    s->len += n;
-    s->buf[s->len++] = '\n';
-    s->buf[s->len] = '\0';
-}
-
-/* Turn one DuckyScript line into native lines. @p def_delay, when set, is
-   emitted as a `delay` after a key or a string, the way DEFAULT_DELAY works. */
-static bool ducky_line(const char *line, sink_t *s, uint32_t def_delay, char *err, size_t err_cap,
-                       uint16_t no)
-{
-    char verb[16];
-    const char *rest;
-    first_word(line, verb, sizeof(verb), &rest);
-
-    if (strcmp(verb, "REM") == 0 || strcmp(verb, "DEFAULT_DELAY") == 0 ||
-        strcmp(verb, "DEFAULTDELAY") == 0) {
-        return true; /* handled by the caller, or a comment */
-    }
-    if (strcmp(verb, "STRING") == 0 || strcmp(verb, "STRINGLN") == 0) {
-        if (*rest) {
-            for (const char *c = rest; *c; c++) {
-                if ((unsigned char)*c < 0x20 || (unsigned char)*c > 0x7e) {
-                    fail(err, err_cap, no, "STRING is US layout, ASCII only");
-                    return false;
-                }
-            }
-            char out[RB_ARG_MAX + 8];
-            snprintf(out, sizeof(out), "type %s", rest);
-            emit(s, out);
-        }
-        if (strcmp(verb, "STRINGLN") == 0) {
-            emit(s, "key enter");
-        }
-        if (def_delay) {
-            char d[24];
-            snprintf(d, sizeof(d), "delay %u", (unsigned)def_delay);
-            emit(s, d);
-        }
-        return true;
-    }
-    if (strcmp(verb, "DELAY") == 0) {
-        uint32_t ms;
-        if (!parse_number(rest, 1, 60000, &ms)) {
-            fail(err, err_cap, no, "DELAY wants 1..60000 milliseconds");
-            return false;
-        }
-        char d[24];
-        snprintf(d, sizeof(d), "delay %u", (unsigned)ms);
-        emit(s, d);
-        return true;
-    }
-
-    /* Anything else is a key or a chord: modifiers and at most one key. */
-    char chord[96];
-    size_t clen = 0;
-    chord[0] = '\0';
-    char key[16] = {0};
-    char tokbuf[96];
-    snprintf(tokbuf, sizeof(tokbuf), "%s", line);
-    char *cur = tokbuf;
-    while (*cur) {
-        while (*cur == ' ' || *cur == '\t') {
-            cur++;
-        }
-        if (!*cur) {
-            break;
-        }
-        char *tok = cur;
-        while (*cur && *cur != ' ' && *cur != '\t') {
-            cur++;
-        }
-        if (*cur) {
-            *cur++ = '\0';
-        }
-        const char *m = ducky_mod(tok);
-        if (m) {
-            clen += (size_t)snprintf(chord + clen, sizeof(chord) - clen, "%s%s", clen ? "+" : "", m);
-            continue;
-        }
-        if (key[0]) {
-            fail(err, err_cap, no, "more than one key in the line");
-            return false;
-        }
-        if (!ducky_key(tok, key, sizeof(key))) {
-            char what[RB_ERR_MAX];
-            snprintf(what, sizeof(what), "unknown key \"%.60s\"", tok);
-            fail(err, err_cap, no, what);
-            return false;
-        }
-    }
-    char out[128];
-    if (key[0]) {
-        snprintf(out, sizeof(out), "key %s%s%s", chord, clen ? "+" : "", key);
-    } else if (clen) {
-        snprintf(out, sizeof(out), "key %s", chord); /* a lone modifier, e.g. GUI */
-    } else {
-        fail(err, err_cap, no, "empty line reached the key handler");
-        return false;
-    }
-    emit(s, out);
-    if (def_delay) {
-        char d[24];
-        snprintf(d, sizeof(d), "delay %u", (unsigned)def_delay);
-        emit(s, d);
-    }
-    return true;
-}
-
-/* Translate a whole DuckyScript into native text, malloc'd (caller frees). */
-static char *ducky_to_native(const char *src, char *err, size_t err_cap)
-{
-    const size_t cap = strlen(src) * 3 + 256;
-    sink_t s = {.buf = malloc(cap), .cap = cap};
-    if (!s.buf) {
-        fail(err, err_cap, 0, "out of memory");
-        return NULL;
-    }
-    s.buf[0] = '\0';
-
-    uint32_t def_delay = 0;
-    char prev[RB_ARG_MAX + 16] = {0}; /* the last real line, for REPEAT */
-    uint16_t no = 0;
-    const char *p = src;
-    while (*p) {
-        no++;
-        const char *nl = strchr(p, '\n');
-        size_t len = nl ? (size_t)(nl - p) : strlen(p);
-        char line[RB_ARG_MAX + 16];
-        size_t n = len < sizeof(line) - 1 ? len : sizeof(line) - 1;
-        memcpy(line, p, n);
-        line[n] = '\0';
-        p = nl ? nl + 1 : p + len;
-
-        char *l = line;
-        while (*l == ' ' || *l == '\t' || *l == '\r') {
-            l++;
-        }
-        size_t e = strlen(l);
-        while (e && (l[e - 1] == ' ' || l[e - 1] == '\t' || l[e - 1] == '\r')) {
-            l[--e] = '\0';
-        }
-        if (!e) {
-            continue;
-        }
-
-        char verb[16];
-        const char *rest;
-        first_word(l, verb, sizeof(verb), &rest);
-
-        if (strcmp(verb, "REM") == 0) {
-            continue;
-        }
-        if (strcmp(verb, "DEFAULT_DELAY") == 0 || strcmp(verb, "DEFAULTDELAY") == 0) {
-            if (!parse_number(rest, 0, 60000, &def_delay)) {
-                fail(err, err_cap, no, "DEFAULT_DELAY wants 0..60000 milliseconds");
-                free(s.buf);
-                return NULL;
-            }
-            continue;
-        }
-        if (strcmp(verb, "REPEAT") == 0) {
-            uint32_t times;
-            if (!parse_number(rest, 1, 1000, &times)) {
-                fail(err, err_cap, no, "REPEAT wants 1..1000");
-                free(s.buf);
-                return NULL;
-            }
-            if (!prev[0]) {
-                fail(err, err_cap, no, "REPEAT with nothing before it");
-                free(s.buf);
-                return NULL;
-            }
-            for (uint32_t i = 0; i < times; i++) {
-                if (!ducky_line(prev, &s, def_delay, err, err_cap, no)) {
-                    free(s.buf);
-                    return NULL;
-                }
-            }
-            continue;
-        }
-
-        if (!ducky_line(l, &s, def_delay, err, err_cap, no)) {
-            free(s.buf);
-            return NULL;
-        }
-        snprintf(prev, sizeof(prev), "%s", l);
-    }
-
-    if (s.ovf) {
-        fail(err, err_cap, 0, "the script is too long once expanded");
-        free(s.buf);
-        return NULL;
-    }
-    return s.buf;
-}
-
 bool rb_parse(const char *src, rb_script_t *out, char *err, size_t err_cap)
 {
-    if (is_ducky(src)) {
+    if (kvm_blood_rb_is_ducky((const uint8_t *)src, strlen(src))) {
         char *native = ducky_to_native(src, err, err_cap);
         if (!native) {
             out->count = 0;

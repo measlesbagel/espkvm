@@ -1331,4 +1331,12 @@ pub fn hid_ascii_sanitize(src: [u8], mut dst: [u8]) -> u32 {
     kvm_core.hid_ascii_sanitize(src, mut dst)
 }
 
+// --- DuckyScript -> native runbook transpiler ------------------------------
+
+@export("kvm_blood_rb_ducky_translate")
+@budget(max_heap_allocs: 0)
+pub fn rb_ducky_translate(src: [u8], mut out: [u8], mut err_info: [u32]) -> i32 {
+    kvm_core.rb_ducky_translate(src, mut out, mut err_info)
+}
+
 pub fn main() {}

@@ -1,0 +1,31 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+namespace kvm_core;
+
+test "duckyscript transpiler handles chords, stringln, default_delay, repeat, and errors" {
+    let script = std.bytes.of_str("DEFAULT_DELAY 100\nREM comment\nGUI r\nSTRINGLN hi\nDOWN\nREPEAT 2\n")
+    let out: [u8; 256] = [0u8; 256]
+    let info: [u32; 3] = [0u32, 0u32, 0u32]
+    let n = rb_ducky_translate(script.view_of(), mut out[..], mut info[..])
+    assert(n > 0i32)
+    let want = "key gui+r\ndelay 100\ntype hi\nkey enter\ndelay 100\nkey down\ndelay 100\nkey down\ndelay 100\nkey down\ndelay 100\n"
+    assert(n.to_u64() == want.len)
+    for i in 0u64..want.len {
+        assert(out[i] == want.byte(i))
+    }
+
+    // Error: unknown key preserves line number and token span
+    let bad_k = std.bytes.of_str("STRING ok\nWiggle now\n")
+    assert(rb_ducky_translate(bad_k.view_of(), mut out[..], mut info[..]) == DUCKY_ERR_UNKNOWN_KEY)
+    assert(info[0] == 2u32 && info[1] == 10u32 && info[2] == 6u32)
+
+    // Error: REPEAT with nothing before it
+    let bad_r = std.bytes.of_str("REPEAT 2\n")
+    assert(rb_ducky_translate(bad_r.view_of(), mut out[..], mut info[..]) == DUCKY_ERR_REPEAT_EMPTY)
+    assert(info[0] == 1u32)
+
+    // Error: overflow
+    let tiny: [u8; 8] = [0u8; 8]
+    assert(rb_ducky_translate(script.view_of(), mut tiny[..], mut info[..]) == DUCKY_ERR_OVERFLOW)
+}
