@@ -22,6 +22,7 @@ idf_component_register(
         video_pipeline
         kvm_net
         kvm_config
+        kvm_blood
         kvm_hid
         kvm_cec
         kvm_media

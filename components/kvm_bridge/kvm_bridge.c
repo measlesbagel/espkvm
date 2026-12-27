@@ -4,6 +4,7 @@
  */
 #include "kvm_bridge.h"
 #include "kvm_bridge_edid_data.h"
+#include "kvm_blood.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -200,58 +201,25 @@ esp_err_t kvm_bridge_detect(i2c_master_bus_handle_t bus, kvm_bridge_t *out)
 
 bool kvm_bridge_timings_valid(const kvm_bridge_timings_t *t)
 {
-    if (!t || !t->tmds || !t->sync) {
+    if (!t) {
         return false;
     }
-    /* Guard against half-latched counters while the source retrains: a mode is
-     * only believable if the active area fits inside the total. */
-    return t->hact >= 320u && t->vact >= 200u && t->htotal > t->hact && t->vtotal > t->vact;
+    const uint8_t lock = (t->tmds ? 1u : 0u) | (t->sync ? 2u : 0u);
+    return kvm_blood_bridge_timings_valid(lock, t->hact, t->vact, t->htotal, t->vtotal);
 }
 
 /* ---- EDID ------------------------------------------------------------------ */
 
 _Static_assert(KVM_EDID_TOTAL_LEN == KVM_BRIDGE_EDID_LEN, "regenerate kvm_bridge_edid_data.h");
 
-/* The operator's monitor name and IDs over the built-in ones, in block 0,
- * then its checksum again. The layout is EDID 1.3/1.4: maker at 8-9,
- * product 10-11 and serial 12-15 little-endian, the name in the 0xFC
- * descriptor (gen_edid.py puts one in every profile). */
 static void edid_apply_id(uint8_t *e, const kvm_bridge_edid_id_t *id)
 {
-    if (id->mfr[0]) {
-        const uint16_t m = (uint16_t)(((id->mfr[0] - '@') & 31) << 10 |
-                                      ((id->mfr[1] - '@') & 31) << 5 | ((id->mfr[2] - '@') & 31));
-        e[8] = (uint8_t)(m >> 8);
-        e[9] = (uint8_t)m;
-    }
-    if (id->has_product) {
-        e[10] = (uint8_t)id->product;
-        e[11] = (uint8_t)(id->product >> 8);
-    }
-    if (id->has_serial) {
-        for (int i = 0; i < 4; i++) {
-            e[12 + i] = (uint8_t)(id->serial >> (8 * i));
-        }
-    }
-    if (id->name[0]) {
-        for (int off = 54; off <= 108; off += 18) {
-            if (e[off] == 0 && e[off + 1] == 0 && e[off + 2] == 0 && e[off + 3] == 0xFC) {
-                /* 13 bytes: the name, 0x0A after a short one, spaces after that. */
-                const size_t n = strnlen(id->name, 13);
-                memset(e + off + 5, ' ', 13);
-                memcpy(e + off + 5, id->name, n);
-                if (n < 13) {
-                    e[off + 5 + n] = 0x0A;
-                }
-                break;
-            }
-        }
-    }
-    uint8_t sum = 0;
-    for (int i = 0; i < 127; i++) {
-        sum += e[i];
-    }
-    e[127] = (uint8_t)(0x100 - sum);
+    const uint8_t flags = (id->has_product ? 1u : 0u) | (id->has_serial ? 2u : 0u);
+    const size_t mfr_len = id->mfr[0] ? 3u : 0u;
+    const size_t name_len = strnlen(id->name, 13);
+    (void)kvm_blood_edid_apply_id(e, KVM_BRIDGE_EDID_LEN, (const uint8_t *)id->mfr, mfr_len,
+                                  flags, id->product, id->serial,
+                                  (const uint8_t *)id->name, name_len);
 }
 
 void kvm_bridge_edid_build(kvm_bridge_edid_profile_t profile, const kvm_bridge_edid_id_t *id,

@@ -46,6 +46,16 @@ layer EspDelayMs: kvm_drivers.DelayMs needs { HalDelay } {
     }
 }
 
+extern service HalOledI2c {
+    fn write_stream(ctrl: u8, payload: [u8]) -> bool = "kvm_blood_hal_oled_write";
+}
+
+layer EspOledI2c: kvm_drivers.OledI2c needs { HalOledI2c } {
+    fn write_stream(ctrl: u8, payload: [u8]) fails { kvm_drivers.I2cError } {
+        if !HalOledI2c.write_stream(ctrl, payload) { fail kvm_drivers.I2cError.Io }
+    }
+}
+
 // --- USB endpoint / FIFO budget --------------------------------------------
 
 @export("kvm_blood_usb_fn_in_eps")
@@ -519,6 +529,112 @@ pub fn tc358743_cec_poll(mut rx: [u8], mut out_len_tx: [i32]) -> bool {
             kvm_drivers.I2cError.Io => false
         }
     }
+}
+
+// --- HDMI bridge EDID & timing validation ----------------------------------
+
+@export("kvm_blood_bridge_timings_valid")
+@budget(max_heap_allocs: 0)
+pub fn bridge_timings_valid(
+    lock_flags: u8,
+    hact: u16,
+    vact: u16,
+    htotal: u16,
+    vtotal: u16,
+) -> bool {
+    let lock = kvm_drivers.BridgeLock {
+        tmds: (lock_flags & 1u8) != 0u8,
+        sync: (lock_flags & 2u8) != 0u8,
+    }
+    kvm_drivers.bridge_timings_valid(lock, hact, vact, htotal, vtotal)
+}
+
+@export("kvm_blood_edid_apply_id")
+@budget(max_heap_allocs: 0)
+pub fn edid_apply_id(
+    mut edid: [u8],
+    mfr: [u8],
+    flags: u8,
+    product: u16,
+    serial: u32,
+    name: [u8],
+) -> bool {
+    let ov = kvm_drivers.EdidOverride {
+        has_product: (flags & 1u8) != 0u8,
+        product,
+        has_serial: (flags & 2u8) != 0u8,
+        serial,
+    }
+    kvm_drivers.edid_apply_id(mut edid, mfr, ov, name)
+}
+
+// --- Monochrome OLED I2C drivers (SSD1306 / SH1106 / SH1107 / SSD1315) -----
+
+@export("kvm_blood_oled_init")
+@budget(max_heap_allocs: 0)
+pub fn oled_init(init_cmds: [u8], w: u8, h: u8, col_offset: u8, flags: u8) -> bool {
+    let geom = kvm_drivers.OledGeometry {
+        w,
+        h,
+        col_offset,
+        portrait: (flags & 1u8) != 0u8,
+        rotate_180: (flags & 2u8) != 0u8,
+    }
+    provide { HalOledI2c, EspOledI2c } {
+        try {
+            kvm_drivers.oled_init_panel(init_cmds, geom)?
+            true
+        } catch {
+            kvm_drivers.I2cError.Io => false
+        }
+    }
+}
+
+@export("kvm_blood_oled_flush")
+@budget(max_heap_allocs: 0)
+pub fn oled_flush(fb: [u8], w: u8, h: u8, col_offset: u8, flags: u8) -> bool {
+    let geom = kvm_drivers.OledGeometry {
+        w,
+        h,
+        col_offset,
+        portrait: (flags & 1u8) != 0u8,
+        rotate_180: (flags & 2u8) != 0u8,
+    }
+    provide { HalOledI2c, EspOledI2c } {
+        try {
+            kvm_drivers.oled_flush(fb, geom)?
+            true
+        } catch {
+            kvm_drivers.I2cError.Io => false
+        }
+    }
+}
+
+@export("kvm_blood_oled_sleep")
+@budget(max_heap_allocs: 0)
+pub fn oled_sleep(asleep: bool) -> bool {
+    provide { HalOledI2c, EspOledI2c } {
+        try {
+            kvm_drivers.oled_set_sleep(asleep)?
+            true
+        } catch {
+            kvm_drivers.I2cError.Io => false
+        }
+    }
+}
+
+// --- KVM switch command expansion & press stepping -------------------------
+
+@export("kvm_blood_kvmsw_expand")
+@budget(max_heap_allocs: 0)
+pub fn kvmsw_expand(tmpl: [u8], machine: i32, mut out: [u8]) -> i32 {
+    kvm_drivers.kvmsw_expand(tmpl, machine, mut out)
+}
+
+@export("kvm_blood_kvmsw_presses_needed")
+@budget(max_heap_allocs: 0)
+pub fn kvmsw_presses_needed(cur: i32, target: i32, ports: i32) -> i32 {
+    kvm_drivers.kvmsw_presses_needed(cur, target, ports)
 }
 
 pub fn main() {}

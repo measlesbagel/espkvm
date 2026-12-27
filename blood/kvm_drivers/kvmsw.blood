@@ -1,0 +1,126 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood KVM switch command template expander and ATX GPIO level/switch helpers.
+/// Matches `components/kvm_atx/kvmsw_expand.c` and `components/kvm_atx/kvm_atx.c`.
+namespace kvm_drivers;
+
+@budget(max_heap_allocs: 0)
+priv fn hex_nibble(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { return b.to_i32() - 48i32 }
+    if b >= 97u8 && b <= 102u8 { return b.to_i32() - 97i32 + 10i32 }
+    if b >= 65u8 && b <= 70u8 { return b.to_i32() - 65i32 + 10i32 }
+    -1i32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn starts_with_bytes(s: [u8], pos: u64, lit: str) -> bool {
+    if pos + lit.len > s.len { return false }
+    for i in 0u64..lit.len {
+        if s[pos + i] != lit.byte(i) { return false }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_decimal(val: i32, min_digits: i32, mut out: [u8], pos: u64) -> i64 {
+    let neg = val < 0i32
+    let mag: i64 = if neg { -val.to_i64() } else { val.to_i64() }
+    let digits: [u8; 12] = [0u8; 12]
+    let nd: i32 = 0i32
+    if mag == 0i64 {
+        digits[0] = 48u8
+        nd = 1i32
+    } else {
+        let cur = mag
+        while cur > 0i64 && nd < 12i32 {
+            digits[nd.to_u64()] = (48i64 + (cur % 10i64)).to_u8()
+            cur = cur / 10i64
+            nd += 1i32
+        }
+    }
+    while nd < min_digits && nd < 12i32 {
+        digits[nd.to_u64()] = 48u8
+        nd += 1i32
+    }
+    let need: u64 = nd.to_u64() + (if neg { 1u64 } else { 0u64 })
+    if pos + need > out.len { return -1i64 }
+    let wr = pos
+    if neg {
+        out[wr] = 45u8 // '-'
+        wr += 1u64
+    }
+    let k = nd - 1i32
+    while k >= 0i32 {
+        out[wr] = digits[k.to_u64()]
+        wr += 1u64
+        k -= 1i32
+    }
+    wr.to_i64()
+}
+
+/// Expand a KVM-switch template (`{n}`, `{n0}`, `{nn}`, `\r`, `\n`, `\t`, `\xHH`, `\\`)
+/// for 0-based `machine` into `out`. Returns output byte count, or `-1` on invalid escape / overflow.
+@budget(max_heap_allocs: 0)
+pub fn kvmsw_expand(tmpl: [u8], machine: i32, mut out: [u8]) -> i32 {
+    let p: u64 = 0u64
+    let n: u64 = 0u64
+    while p < tmpl.len && tmpl[p] != 0u8 {
+        if starts_with_bytes(tmpl, p, "{nn}") {
+            let next = write_decimal(machine + 1i32, 2i32, mut out, n)
+            if next < 0i64 { return -1i32 }
+            n = next.to_u64()
+            p += 4u64
+        } else if starts_with_bytes(tmpl, p, "{n0}") {
+            let next = write_decimal(machine, 1i32, mut out, n)
+            if next < 0i64 { return -1i32 }
+            n = next.to_u64()
+            p += 4u64
+        } else if starts_with_bytes(tmpl, p, "{n}") {
+            let next = write_decimal(machine + 1i32, 1i32, mut out, n)
+            if next < 0i64 { return -1i32 }
+            n = next.to_u64()
+            p += 3u64
+        } else if tmpl[p] == 92u8 && p + 1u64 < tmpl.len && tmpl[p + 1u64] != 0u8 {
+            let esc = tmpl[p + 1u64]
+            let ch: u8 = 0u8
+            if esc == 114u8 { // 'r'
+                ch = 13u8
+                p += 2u64
+            } else if esc == 110u8 { // 'n'
+                ch = 10u8
+                p += 2u64
+            } else if esc == 116u8 { // 't'
+                ch = 9u8
+                p += 2u64
+            } else if esc == 120u8 { // 'x'
+                if p + 3u64 >= tmpl.len { return -1i32 }
+                let hi = hex_nibble(tmpl[p + 2u64])
+                let lo = hex_nibble(tmpl[p + 3u64])
+                if hi < 0i32 || lo < 0i32 { return -1i32 }
+                ch = ((hi << 4i32) | lo).to_u8()
+                p += 4u64
+            } else {
+                ch = esc
+                p += 2u64
+            }
+            if n + 1u64 > out.len { return -1i32 }
+            out[n] = ch
+            n += 1u64
+        } else {
+            if n + 1u64 > out.len { return -1i32 }
+            out[n] = tmpl[p]
+            n += 1u64
+            p += 1u64
+        }
+    }
+    n.to_i32()
+}
+
+/// Number of forward button presses required to step a cycling KVM switch from `cur` to `target`.
+@budget(max_heap_allocs: 0)
+pub fn kvmsw_presses_needed(cur: i32, target: i32, ports: i32) -> i32 {
+    if ports <= 0i32 || target < 0i32 || target >= ports { return 0i32 }
+    let c = ((cur % ports) + ports) % ports
+    (target - c + ports) % ports
+}

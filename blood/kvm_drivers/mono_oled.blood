@@ -1,0 +1,119 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood monochrome OLED I2C wire driver supporting SSD1306, SH1106, SH1107, and SSD1315.
+/// Handles controller initialization, 180-degree rotation, panel geometry, sleep/wake,
+/// landscape page flush, and SH1107 90-degree bit-transposed portrait flush over `OledI2c`.
+namespace kvm_drivers;
+
+pub const OLED_MAX_W: u8 = 128u8
+pub const OLED_MAX_H: u8 = 64u8
+
+pub const OLED_CTRL_CMD: u8 = 0x00u8
+pub const OLED_CTRL_DATA: u8 = 0x40u8
+
+pub const OLED_CMD_DISPLAY_OFF: u8 = 0xaeu8
+pub const OLED_CMD_DISPLAY_ON: u8 = 0xafu8
+
+/// Monochrome OLED I2C transport (`ctrl` is `0x00` for commands or `0x40` for pixel data).
+pub service OledI2c {
+    fn write_stream(ctrl: u8, payload: [u8]) fails { I2cError };
+}
+
+@derive(Copy, Eq)
+pub struct OledGeometry {
+    pub w: u8,
+    pub h: u8,
+    pub col_offset: u8,
+    pub portrait: bool,
+    pub rotate_180: bool,
+}
+
+/// Initialize a monochrome OLED panel with its controller-specific command table,
+/// optional 180-degree flip, glass geometry (multiplex + COM pins), and display-on.
+@budget(max_heap_allocs: 0)
+pub fn oled_init_panel(init_cmds: [u8], geom: OledGeometry) needs { OledI2c } fails { I2cError } {
+    OledI2c.write_stream(OLED_CTRL_CMD, init_cmds)?
+    if geom.rotate_180 {
+        let flip: [u8; 2] = [0xa0u8, 0xc0u8]
+        OledI2c.write_stream(OLED_CTRL_CMD, flip[..])?
+    }
+    if geom.portrait {
+        let g_port: [u8; 5] = [0xa8u8, geom.w - 1u8, 0xd3u8, 0x00u8, OLED_CMD_DISPLAY_ON]
+        OledI2c.write_stream(OLED_CTRL_CMD, g_port[..])?
+    } else {
+        let com_pins: u8 = if geom.h > 32u8 { 0x12u8 } else { 0x02u8 }
+        let g_land: [u8; 7] = [0xa8u8, geom.h - 1u8, 0xdau8, com_pins, 0xd3u8, 0x00u8, OLED_CMD_DISPLAY_ON]
+        OledI2c.write_stream(OLED_CTRL_CMD, g_land[..])?
+    }
+}
+
+/// Put the OLED glass to sleep (`0xAE`) or wake it (`0xAF`).
+@budget(max_heap_allocs: 0)
+pub fn oled_set_sleep(asleep: bool) needs { OledI2c } fails { I2cError } {
+    let cmd: [u8; 1] = [if asleep { OLED_CMD_DISPLAY_OFF } else { OLED_CMD_DISPLAY_ON }]
+    OledI2c.write_stream(OLED_CTRL_CMD, cmd[..])?
+}
+
+/// Transpose one 8-column vertical band of a landscape 1bpp page framebuffer into
+/// an SH1107 portrait page row (quarter turn: controller row = x, controller col = h-1-y).
+@budget(max_heap_allocs: 0)
+pub fn oled_transpose_portrait_band(
+    fb: [u8],
+    w: u8,
+    h: u8,
+    page: u8,
+    mut band: [u8],
+) -> u64 {
+    let w64: u64 = w.to_u64()
+    let h64: u64 = h.to_u64()
+    let x_base: u64 = page.to_u64() * 8u64
+    if w64 == 0u64 || h64 == 0u64 || band.len < h64 || x_base + 8u64 > w64 {
+        return 0u64
+    }
+    for c in 0u64..h64 {
+        let y: u64 = h64 - 1u64 - c
+        let row_off: u64 = (y >> 3u64) * w64 + x_base
+        let bit_shift: u8 = (y & 7u64).to_u8()
+        let out_byte: u8 = 0u8
+        if row_off + 8u64 <= fb.len {
+            for b in 0u64..8u64 {
+                let px: u8 = (fb[row_off + b] >> bit_shift) & 1u8
+                out_byte = out_byte | (px << b.to_u8())
+            }
+        }
+        band[c] = out_byte
+    }
+    h64
+}
+
+/// Flush a 1bpp page-addressed framebuffer to the OLED over `OledI2c`.
+@budget(max_heap_allocs: 0)
+pub fn oled_flush(fb: [u8], geom: OledGeometry) needs { OledI2c } fails { I2cError } {
+    let w64: u64 = geom.w.to_u64()
+    let h64: u64 = geom.h.to_u64()
+    let col_lo: u8 = geom.col_offset & 0x0fu8
+    let col_hi: u8 = 0x10u8 | (geom.col_offset >> 4u8)
+
+    if geom.portrait {
+        let pages: u64 = w64 / 8u64
+        let band: [u8; 64] = [0u8; 64]
+        let lim_h: u64 = if h64 > 64u64 { 64u64 } else { h64 }
+        for page in 0u64..pages {
+            let n = oled_transpose_portrait_band(fb, geom.w, lim_h.to_u8(), page.to_u8(), mut band[..])
+            let set_cmd: [u8; 3] = [(0xb0u8 | page.to_u8()), col_lo, col_hi]
+            OledI2c.write_stream(OLED_CTRL_CMD, set_cmd[..])?
+            OledI2c.write_stream(OLED_CTRL_DATA, band[0u64..n])?
+        }
+        return
+    }
+
+    let pages: u64 = h64 / 8u64
+    for page in 0u64..pages {
+        let off: u64 = page * w64
+        if off + w64 > fb.len { break }
+        let set_cmd: [u8; 3] = [(0xb0u8 | page.to_u8()), col_lo, col_hi]
+        OledI2c.write_stream(OLED_CTRL_CMD, set_cmd[..])?
+        OledI2c.write_stream(OLED_CTRL_DATA, fb[off..(off + w64)])?
+    }
+}

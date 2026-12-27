@@ -54,3 +54,11 @@ __attribute__((weak)) void kvm_blood_hal_delay_ms(uint32_t ms)
 {
     (void)ms;
 }
+
+__attribute__((weak)) bool kvm_blood_hal_oled_write(uint8_t ctrl, const uint8_t *payload, size_t len)
+{
+    (void)ctrl;
+    (void)payload;
+    (void)len;
+    return false;
+}

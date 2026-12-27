@@ -14,6 +14,7 @@
 #include "esp_log.h"
 
 #include "capture.h" /* capture_i2c_bus() - the shared bus */
+#include "kvm_blood.h"
 #include "font5x7.h"
 #include "icons.h"
 #include "kvm_panels.h"
@@ -96,23 +97,20 @@ static uint8_t rows_that_fit(const mono_oled_t *m, uint8_t step)
  * the version card, the second half the espkvm logo. */
 #define SPLASH_TICKS 4
 
-static esp_err_t send_cmds(i2c_master_dev_handle_t dev, const uint8_t *cmds, size_t n)
-{
-    uint8_t buf[48];
-    if (n + 1 > sizeof(buf)) {
-        return ESP_ERR_INVALID_SIZE;
-    }
-    buf[0] = 0x00; /* Co=0, D/C#=0: the rest of the stream is commands */
-    memcpy(buf + 1, cmds, n);
-    return i2c_master_transmit(dev, buf, n + 1, I2C_TIMEOUT_MS);
-}
+/* Active OLED I2C device used by Blood's `HalOledI2c` callback (single display task). */
+static i2c_master_dev_handle_t s_oled_dev;
 
-static esp_err_t send_page(i2c_master_dev_handle_t dev, const uint8_t *row, uint8_t w)
+bool kvm_blood_hal_oled_write(uint8_t ctrl, const uint8_t *payload, size_t len)
 {
+    if (!s_oled_dev || len > MONO_OLED_MAX_W) {
+        return false;
+    }
     uint8_t buf[1 + MONO_OLED_MAX_W];
-    buf[0] = 0x40; /* D/C#=1: pixel data follows */
-    memcpy(buf + 1, row, w);
-    return i2c_master_transmit(dev, buf, (size_t)w + 1, I2C_TIMEOUT_MS);
+    buf[0] = ctrl;
+    if (len > 0 && payload) {
+        memcpy(buf + 1, payload, len);
+    }
+    return i2c_master_transmit(s_oled_dev, buf, len + 1, I2C_TIMEOUT_MS) == ESP_OK;
 }
 
 static void fb_char(mono_oled_t *m, int x, int page, char c)
@@ -600,59 +598,13 @@ static i2c_master_bus_handle_t oled_bus(void)
     return s_own_bus;
 }
 
-/* The SH1107's way: sixteen bands of eight rows of the controller, each a
- * column of eight pixels of ours. Its row r is our x, its column c our y
- * counted from the bottom - a quarter turn; disp_rotate_180 gives the other. */
-static esp_err_t flush_portrait(mono_oled_t *m)
-{
-    uint8_t band[MONO_OLED_MAX_H];
-    for (uint8_t page = 0; page < m->w / 8; page++) {
-        for (uint8_t c = 0; c < m->h; c++) {
-            const uint8_t y = (uint8_t)(m->h - 1 - c);
-            const uint8_t *src = m->fb + (size_t)(y >> 3) * m->w + page * 8;
-            uint8_t byte = 0;
-            for (uint8_t b = 0; b < 8; b++) {
-                byte |= (uint8_t)(((src[b] >> (y & 7)) & 1) << b);
-            }
-            band[c] = byte;
-        }
-        const uint8_t set[] = {
-            (uint8_t)(0xB0 | page),
-            (uint8_t)(0x00 | (m->col_offset & 0x0F)),
-            (uint8_t)(0x10 | (m->col_offset >> 4)),
-        };
-        esp_err_t err = send_cmds(m->dev, set, sizeof(set));
-        if (err == ESP_OK) {
-            err = send_page(m->dev, band, m->h);
-        }
-        if (err != ESP_OK) {
-            return err;
-        }
-    }
-    return ESP_OK;
-}
-
 static esp_err_t flush(mono_oled_t *m)
 {
-    if (m->portrait) {
-        return flush_portrait(m);
-    }
-    for (uint8_t page = 0; page < m->pages; page++) {
-        const uint8_t set[] = {
-            (uint8_t)(0xB0 | page),
-            (uint8_t)(0x00 | (m->col_offset & 0x0F)),
-            (uint8_t)(0x10 | (m->col_offset >> 4)),
-        };
-        esp_err_t err = send_cmds(m->dev, set, sizeof(set));
-        if (err != ESP_OK) {
-            return err;
-        }
-        err = send_page(m->dev, m->fb + (size_t)page * m->w, m->w);
-        if (err != ESP_OK) {
-            return err;
-        }
-    }
-    return ESP_OK;
+    s_oled_dev = m->dev;
+    const uint8_t flags = m->portrait ? 1u : 0u;
+    return kvm_blood_oled_flush(m->fb, fb_bytes(m), m->w, m->h, m->col_offset, flags)
+               ? ESP_OK
+               : ESP_FAIL;
 }
 
 esp_err_t mono_oled_attach(mono_oled_t **out, const uint8_t *init_cmds, size_t init_len,
@@ -701,38 +653,14 @@ esp_err_t mono_oled_attach_ex(mono_oled_t **out, const uint8_t *init_cmds, size_
         free(m);
         return err;
     }
-    err = send_cmds(m->dev, init_cmds, init_len);
-    if (err == ESP_OK && kvm_setting_bool("disp_rotate_180")) {
-        /* Every driver's own sequence sets 0xA1 and 0xC8; these are the same two
-           the other way round, which turns the panel over. Sent before the glass
-           commands below, so those still have the last word. */
-        const uint8_t upside_down[] = {0xA0, 0xC0};
-        err = send_cmds(m->dev, upside_down, sizeof(upside_down));
-    }
-    if (err == ESP_OK) {
-        /*
-         * The three commands that depend on the glass rather than the
-         * controller, sent after the driver's own sequence and before the panel
-         * is switched on. Multiplex ratio is simply the last row. The COM pin
-         * layout is the one real fork: panels taller than 32 pixels wire their
-         * COM lines alternately (0x12), shorter ones sequentially (0x02), and
-         * getting it wrong shows every other row of pixels doubled or missing.
-         */
-        const uint8_t geom[] = {
-            0xA8, (uint8_t)(m->h - 1),
-            0xDA, (uint8_t)(m->h > 32 ? 0x12 : 0x02),
-            0xD3, 0x00, /* no display offset - the glass is centred by column */
-            0xAF,       /* display on */
-        };
-        /* On its side the controller scans our width: all 128 rows. */
-        const uint8_t geom_portrait[] = {0xA8, (uint8_t)(m->w - 1), 0xD3, 0x00, 0xAF};
-        err = portrait ? send_cmds(m->dev, geom_portrait, sizeof(geom_portrait))
-                       : send_cmds(m->dev, geom, sizeof(geom));
-    }
-    if (err != ESP_OK) {
+    s_oled_dev = m->dev;
+    const uint8_t init_flags = (portrait ? 1u : 0u) |
+                               (kvm_setting_bool("disp_rotate_180") ? 2u : 0u);
+    if (!kvm_blood_oled_init(init_cmds, init_len, m->w, m->h, m->col_offset, init_flags)) {
+        s_oled_dev = NULL;
         i2c_master_bus_rm_device(m->dev);
         free(m);
-        return err;
+        return ESP_FAIL;
     }
     ESP_LOGI(TAG, "OLED at 0x%02x, %ux%u, column offset %u, %u status rows", addr,
              (unsigned)m->w, (unsigned)m->h, (unsigned)m->col_offset,
@@ -856,8 +784,8 @@ void mono_oled_sleep(mono_oled_t *m, bool asleep)
     if (!m) {
         return;
     }
-    const uint8_t cmd = asleep ? 0xAE : 0xAF;
-    (void)send_cmds(m->dev, &cmd, 1);
+    s_oled_dev = m->dev;
+    (void)kvm_blood_oled_sleep(asleep);
 }
 
 void mono_oled_detach(mono_oled_t *m)
@@ -867,8 +795,9 @@ void mono_oled_detach(mono_oled_t *m)
     }
     memset(m->fb, 0, fb_bytes(m));
     (void)flush(m);
-    const uint8_t off = 0xAE; /* display off */
-    (void)send_cmds(m->dev, &off, 1);
+    s_oled_dev = m->dev;
+    (void)kvm_blood_oled_sleep(true);
+    s_oled_dev = NULL;
     i2c_master_bus_rm_device(m->dev);
     free(m);
 }

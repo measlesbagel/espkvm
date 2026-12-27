@@ -7,4 +7,5 @@ idf_component_register(
         esp_timer
         lwip
         kvm_config
+        kvm_blood
 )

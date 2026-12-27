@@ -645,7 +645,7 @@ void kvm_display_init(void)
     if (!s_notice_lock) {
         ESP_LOGW(TAG, "no memory for the notice lock; notices will be dropped");
     }
-    if (xTaskCreatePinnedToCore(display_task, "kvm_disp", 4096, NULL, tskIDLE_PRIORITY + 2, &s_task,
+    if (xTaskCreatePinnedToCore(display_task, "kvm_disp", 8192, NULL, tskIDLE_PRIORITY + 2, &s_task,
                                 1) != pdPASS) {
         ESP_LOGW(TAG, "could not start the display task");
         s_task = NULL;
