@@ -1,0 +1,92 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+namespace kvm_drivers;
+
+test "font5x7 and ESP-KVM 17x11 wordmark match exact pixel patterns" {
+    // Space (0x20) is blank; '!' (0x21) has 0x5F in column 2; 'A' (0x41) has 0x7E in col 0 and 4
+    assert disp_font5x7_col(0x20u8, 2u8) == 0x00u8
+    assert disp_font5x7_col(0x21u8, 2u8) == 0x5Fu8
+    assert disp_font5x7_col(0x41u8, 0u8) == 0x7Eu8
+    assert disp_font5x7_col(0x41u8, 2u8) == 0x11u8
+    assert disp_font5x7_col(0x41u8, 4u8) == 0x7Eu8
+    // Out-of-range chars fall back to space
+    assert disp_font5x7_col(0x01u8, 2u8) == 0x00u8
+    assert disp_font5x7_col(0x90u8, 2u8) == 0x00u8
+    assert disp_font5x7_col(0x41u8, 5u8) == 0x00u8
+
+    // Logo 'E' top row (0..4) is lit; col 5 is gap; row 5 is gap
+    assert disp_logo_px(0i32, 0i32)
+    assert disp_logo_px(4i32, 0i32)
+    assert !disp_logo_px(5i32, 0i32)
+    assert !disp_logo_px(0i32, 5i32)
+    // Bottom-right 'M' (col 12..16, row 6..10) corners are lit
+    assert disp_logo_px(12i32, 6i32)
+    assert disp_logo_px(16i32, 10i32)
+    assert !disp_logo_px(-1i32, 0i32)
+    assert !disp_logo_px(17i32, 0i32)
+}
+
+test "mono OLED framebuffer primitives draw text, progress bars, logo, and rank-select rows" {
+    let fb: [u8; 1024] = [0u8; 1024] // 128x64
+    let msg = std.bytes.of_str("A!")
+    mono_fb_text(mut fb[..], 128u8, 8u8, 0i32, 0i32, msg.view_of())
+    assert fb[0] == 0x7Eu8 && fb[4] == 0x7Eu8 && fb[5] == 0x00u8
+    assert fb[8] == 0x5Fu8 // '!' at x=6, col 2 -> x=8
+
+    // Bordered bar at (10, 16) 20x8, 50% filled
+    mono_fb_bar(mut fb[..], 128u8, 64u8, 10i32, 16i32, 20i32, 8i32, 500u16)
+    // Top and bottom border bits (bit 0 and bit 7 of page 2 = y 16..23)
+    assert (fb[2u64 * 128u64 + 10u64] & 0xFFu8) == 0xFFu8
+    assert (fb[2u64 * 128u64 + 15u64] & 0x81u8) == 0x81u8
+    // Interior fill at x=12 (bit 2..5 = 0x3C)
+    assert (fb[2u64 * 128u64 + 12u64] & 0x3Cu8) == 0x3Cu8
+
+    // Logo on 128x64 fits at 3x scale and sets border pixels
+    let logo_fb: [u8; 1024] = [0u8; 1024]
+    mono_fb_draw_logo(mut logo_fb[..], 128u8, 64u8)
+    let lit: u32 = 0u32
+    let k: u64 = 0u64
+    while k < 1024u64 {
+        if logo_fb[k] != 0u8 { lit = lit + 1u32 }
+        k = k + 1u64
+    }
+    assert lit > 200u32
+
+    // Priority row selection keeps rank 0 & 1 and restores original screen order
+    let ranks: [u8; 5] = [2u8, 0u8, 1u8, 2u8, 0u8]
+    let keep: [u8; 3] = [0u8; 3]
+    let n = mono_rows_select(ranks[..], 3u8, mut keep[..])
+    assert n == 3u8 && keep[0] == 1u8 && keep[1] == 2u8 && keep[2] == 4u8
+}
+
+test "RGB565 SPI LCD and DSI primitives encode colors, chords, blending, and rounded corners" {
+    // Pure red (255,0,0) -> RGB565 0xF800 -> byte-swapped 0x00F8
+    assert rgb565_be(255u8, 0u8, 0u8) == 0x00F8u16
+    assert rgb565_be(0u8, 255u8, 0u8) == 0xE007u16
+    assert rgb565_be(0u8, 0u8, 255u8) == 0x1F00u16
+
+    // Round LCD chord fitting: 15-char IP at center row y=110 cannot fit at 3x (270px > 216px), fits at 2x (180px)
+    assert rgb565_text_scale_for(110i32, 15i32, 3i32, 120i32, 108i32) == 2i32
+    assert rgb565_text_scale_for(110i32, 6i32, 3i32, 120i32, 108i32) == 3i32
+
+    // DSI alpha blend endpoints and midpoint
+    assert dsi_rgb565_blend(0x0000u16, 0xFFFFu16, 0i32) == 0x0000u16
+    assert dsi_rgb565_blend(0x0000u16, 0xFFFFu16, 16i32) == 0xFFFFu16
+    let mid = dsi_rgb565_blend(0x0000u16, 0xF800u16, 8i32)
+    assert (mid >> 11u16) == 15u16
+
+    // Rounded corner inset is symmetric top/bottom and 0 in middle
+    assert dsi_corner_inset(0i32, 40i32, 8i32) > 0i32
+    assert dsi_corner_inset(0i32, 40i32, 8i32) == dsi_corner_inset(39i32, 40i32, 8i32)
+    assert dsi_corner_inset(20i32, 40i32, 8i32) == 0i32
+
+    // Small RGB565 surface draw + turned DSI rect
+    let fb: [u16; 400] = [0u16; 400] // 20x20
+    rgb565_disc(mut fb[..], 20i32, 20i32, 10i32, 10i32, 3i32, 0x1234u16)
+    assert fb[10u64 * 20u64 + 10u64] == 0x1234u16
+    assert fb[0] == 0u16
+
+    dsi_fill_rect(mut fb[..], 20i32, 20i32, 0i32, 0i32, 2i32, 2i32, 0xABCDu16, true)
+    assert fb[19u64 * 20u64 + 19u64] == 0xABCDu16
+}

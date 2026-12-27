@@ -15,12 +15,10 @@
 
 #include "capture.h" /* capture_i2c_bus() - the shared bus */
 #include "kvm_blood.h"
-#include "font5x7.h"
 #include "icons.h"
 #include "kvm_panels.h"
 #include "kvm_settings.h"
 #include "qrcode.h"
-#include "logo.h"
 
 #define TAG "mono_oled"
 
@@ -113,22 +111,13 @@ bool kvm_blood_hal_oled_write(uint8_t ctrl, const uint8_t *payload, size_t len)
     return i2c_master_transmit(s_oled_dev, buf, len + 1, I2C_TIMEOUT_MS) == ESP_OK;
 }
 
-static void fb_char(mono_oled_t *m, int x, int page, char c)
-{
-    if (x < 0 || x > m->w - 5 || page < 0 || page >= m->pages) {
-        return;
-    }
-    const uint8_t *g = font5x7[(c < 0x20 || c > 0x7F) ? 0 : (c - 0x20)];
-    for (int i = 0; i < 5; i++) {
-        m->fb[page * m->w + x + i] = g[i];
-    }
-}
-
 static void fb_text_at(mono_oled_t *m, int x, int page, const char *s)
 {
-    for (; *s && x <= m->w - 5; s++, x += 6) {
-        fb_char(m, x, page, *s);
+    if (!s) {
+        return;
     }
+    kvm_blood_mono_fb_text(m->fb, fb_bytes(m), m->w, m->pages, x, page,
+                           (const uint8_t *)s, strlen(s));
 }
 
 static void fb_text(mono_oled_t *m, int page, const char *s)
@@ -150,9 +139,7 @@ static void fb_icon(mono_oled_t *m, int x, int page, const uint8_t g[8])
 /* Set one pixel - for scaled text (the splash), which is not page-aligned. */
 static void fb_px(mono_oled_t *m, int x, int y)
 {
-    if (x >= 0 && x < m->w && y >= 0 && y < m->h) {
-        m->fb[(y / 8) * m->w + x] |= (uint8_t)(1u << (y % 8));
-    }
+    kvm_blood_mono_fb_px_set(m->fb, fb_bytes(m), m->w, m->h, x, y, true);
 }
 
 /* A 1x string centred on a page row. */
@@ -165,78 +152,26 @@ static void fb_text_center(mono_oled_t *m, int page, const char *s)
 /* A bordered progress bar at (x, y) in pixels, filled to @p frac (0..1). */
 static void fb_bar(mono_oled_t *m, int x, int y, int w, int h, float frac)
 {
-    for (int i = 0; i < w; i++) {
-        fb_px(m, x + i, y);
-        fb_px(m, x + i, y + h - 1);
+    if (frac < 0.0f) {
+        frac = 0.0f;
+    } else if (frac > 1.0f) {
+        frac = 1.0f;
     }
-    for (int j = 0; j < h; j++) {
-        fb_px(m, x, y + j);
-        fb_px(m, x + w - 1, y + j);
-    }
-    if (frac < 0) {
-        frac = 0;
-    } else if (frac > 1) {
-        frac = 1;
-    }
-    const int fw = (int)((w - 2) * frac + 0.5f);
-    for (int i = 0; i < fw; i++) {
-        for (int j = 2; j < h - 2; j++) {
-            fb_px(m, x + 2 + i, y + j);
-        }
-    }
+    const uint16_t permille = (uint16_t)(frac * 1000.0f + 0.5f);
+    kvm_blood_mono_fb_bar(m->fb, fb_bytes(m), m->w, m->h, x, y, w, h, permille);
 }
 
 /* Set (on=1) or clear (on=0) one pixel - the logo cuts dark letters out of a
  * white square. */
 static void fb_px_set(mono_oled_t *m, int x, int y, int on)
 {
-    if (x < 0 || x >= m->w || y < 0 || y >= m->h) {
-        return;
-    }
-    const int idx = (y / 8) * m->w + x;
-    const uint8_t bit = (uint8_t)(1u << (y % 8));
-    if (on) {
-        m->fb[idx] |= bit;
-    } else {
-        m->fb[idx] &= (uint8_t)~bit;
-    }
+    kvm_blood_mono_fb_px_set(m->fb, fb_bytes(m), m->w, m->h, x, y, on != 0);
 }
 
 /* The ESP-KVM logo from icon.svg: light ESP/KVM pixels, framed as a tile. */
 static void draw_logo(mono_oled_t *m)
 {
-    /* Scale to fit, frame included: 3x on a full 128x64, less on smaller glass,
-       and nothing at all where even 1x plus its border will not go. */
-    int s = 3;
-    while (s > 1 && (LOGO_COLS * s + 12 > m->w || LOGO_ROWS * s + 10 > m->h)) {
-        s--;
-    }
-    if (LOGO_COLS * s + 12 > m->w || LOGO_ROWS * s + 10 > m->h) {
-        return;
-    }
-    const int lw = LOGO_COLS * s, lh = LOGO_ROWS * s;
-    const int x0 = (m->w - lw) / 2, y0 = (m->h - lh) / 2;
-    for (int row = 0; row < LOGO_ROWS; row++) {
-        for (int col = 0; col < LOGO_COLS; col++) {
-            if (logo_px(col, row)) {
-                for (int a = 0; a < s; a++) {
-                    for (int b = 0; b < s; b++) {
-                        fb_px_set(m, x0 + col * s + a, y0 + row * s + b, 1);
-                    }
-                }
-            }
-        }
-    }
-    /* Frame it as the icon's tile. */
-    const int bx = x0 - 6, by = y0 - 5, bw = lw + 12, bh = lh + 10;
-    for (int i = 0; i < bw; i++) {
-        fb_px_set(m, bx + i, by, 1);
-        fb_px_set(m, bx + i, by + bh - 1, 1);
-    }
-    for (int j = 0; j < bh; j++) {
-        fb_px_set(m, bx, by + j, 1);
-        fb_px_set(m, bx + bw - 1, by + j, 1);
-    }
+    kvm_blood_mono_fb_draw_logo(m->fb, fb_bytes(m), m->w, m->h);
 }
 
 /*
@@ -288,25 +223,12 @@ static void row_add_kv(rows_t *r, uint8_t rank, const char *label, const char *v
 static void rows_draw(mono_oled_t *m, const rows_t *r, uint8_t step)
 {
     const uint8_t cap = rows_that_fit(m, step);
+    uint8_t ranks[STATUS_ROWS_MAX * 2];
+    for (uint8_t i = 0; i < r->n; i++) {
+        ranks[i] = r->v[i].rank;
+    }
     uint8_t keep[STATUS_ROWS_MAX * 2];
-    uint8_t n = 0;
-    for (uint8_t rank = 0; rank <= 2 && n < cap; rank++) {
-        for (uint8_t i = 0; i < r->n && n < cap; i++) {
-            if (r->v[i].rank == rank) {
-                keep[n++] = i;
-            }
-        }
-    }
-    /* Back into screen order - insertion sort, at most six items. */
-    for (uint8_t i = 1; i < n; i++) {
-        const uint8_t v = keep[i];
-        int8_t j = (int8_t)i - 1;
-        while (j >= 0 && keep[j] > v) {
-            keep[j + 1] = keep[j];
-            j--;
-        }
-        keep[j + 1] = v;
-    }
+    const uint8_t n = kvm_blood_mono_rows_select(ranks, r->n, cap, keep, sizeof(keep));
     for (uint8_t i = 0; i < n; i++) {
         const char *text = r->v[keep[i]].text;
         /* A row wider than the glass steps along a character at a time instead

@@ -38,13 +38,15 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-#include "font5x7.h"
 #include "icons.h"
 #include "icons16.h"
+#include "kvm_blood.h"
 #include "kvm_display_driver.h"
-#include "logo.h"
 #include "kvm_settings.h"
 #include "qrcode.h"
+
+#define LOGO_COLS 17
+#define LOGO_ROWS 11
 
 #define TAG "spi_lcd"
 
@@ -92,8 +94,7 @@ typedef struct {
  * the high byte first). */
 static inline uint16_t rgb(uint8_t r, uint8_t g, uint8_t b)
 {
-    uint16_t v = (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
-    return (uint16_t)((v >> 8) | (v << 8));
+    return kvm_blood_rgb565_be(r, g, b);
 }
 
 static void put_px(uint16_t *fb, int x, int y, uint16_t c)
@@ -105,18 +106,12 @@ static void put_px(uint16_t *fb, int x, int y, uint16_t c)
 
 static void fill(uint16_t *fb, uint16_t c)
 {
-    for (int i = 0; i < FB_PIXELS; i++) {
-        fb[i] = c;
-    }
+    kvm_blood_rgb565_fill_rect(fb, FB_PIXELS, LCD_W, LCD_H, 0, 0, LCD_W, LCD_H, c);
 }
 
 static void fill_rect(uint16_t *fb, int x, int y, int w, int h, uint16_t c)
 {
-    for (int j = 0; j < h; j++) {
-        for (int i = 0; i < w; i++) {
-            put_px(fb, x + i, y + j, c);
-        }
-    }
+    kvm_blood_rgb565_fill_rect(fb, FB_PIXELS, LCD_W, LCD_H, x, y, w, h, c);
 }
 
 /* A rounded-ish progress bar: track @p bg, fill @p fg to @p frac (0..1). */
@@ -134,39 +129,13 @@ static void bar(uint16_t *fb, int x, int y, int w, int h, float frac, uint16_t f
 /* A thick ring near the rim, in the given colour - a status halo around the data. */
 static void ring(uint16_t *fb, int outer, int thick, uint16_t c)
 {
-    const int inner = outer - thick;
-    const int o2 = outer * outer, i2 = inner * inner;
-    for (int y = LCD_CENTER - outer; y <= LCD_CENTER + outer; y++) {
-        for (int x = LCD_CENTER - outer; x <= LCD_CENTER + outer; x++) {
-            const int dx = x - LCD_CENTER, dy = y - LCD_CENTER;
-            const int d2 = dx * dx + dy * dy;
-            if (d2 <= o2 && d2 >= i2) {
-                put_px(fb, x, y, c);
-            }
-        }
-    }
+    kvm_blood_rgb565_ring(fb, FB_PIXELS, LCD_W, LCD_H, LCD_CENTER, LCD_CENTER, outer, thick, c);
 }
 
-/*
- * The same ring drawn as a gauge: filled @p fg clockwise from twelve o'clock to
- * @p frac of a turn, the rest left as @p bg.
- *
- * This is the one thing a round panel does better than a rectangular one - a
- * hold-to-confirm gesture has a natural home on the rim, where it reads as
- * "keep going" from across a room without a single word.
- */
 /* A filled disc at the centre. */
 static void disc(uint16_t *fb, int r, uint16_t c)
 {
-    const int r2 = r * r;
-    for (int y = LCD_CENTER - r; y <= LCD_CENTER + r; y++) {
-        for (int x = LCD_CENTER - r; x <= LCD_CENTER + r; x++) {
-            const int dx = x - LCD_CENTER, dy = y - LCD_CENTER;
-            if (dx * dx + dy * dy <= r2) {
-                put_px(fb, x, y, c);
-            }
-        }
-    }
+    kvm_blood_rgb565_disc(fb, FB_PIXELS, LCD_W, LCD_H, LCD_CENTER, LCD_CENTER, r, c);
 }
 
 static void arc(uint16_t *fb, int outer, int thick, float frac, uint16_t fg, uint16_t bg)
@@ -194,68 +163,22 @@ static void arc(uint16_t *fb, int outer, int thick, float frac, uint16_t fg, uin
 /* One 5x7 glyph scaled by @p s, top-left at (x, y). */
 static void draw_char(uint16_t *fb, int x, int y, char ch, int s, uint16_t c)
 {
-    const uint8_t *g = font5x7[(ch < 0x20 || ch > 0x7F) ? 0 : (ch - 0x20)];
-    for (int col = 0; col < 5; col++) {
-        for (int row = 0; row < 7; row++) {
-            if (g[col] & (1 << row)) {
-                for (int a = 0; a < s; a++) {
-                    for (int b = 0; b < s; b++) {
-                        put_px(fb, x + col * s + a, y + row * s + b, c);
-                    }
-                }
-            }
-        }
-    }
+    kvm_blood_rgb565_draw_char(fb, FB_PIXELS, LCD_W, LCD_H, x, y, (uint8_t)ch, s, c);
 }
 
 /* A horizontally-centred string at row @p y, scale @p s. */
 static void text_centered(uint16_t *fb, int y, const char *str, int s, uint16_t c)
 {
-    const int glyph = 6 * s; /* 5 columns + 1 gap */
-    const int w = (int)strlen(str) * glyph;
-    int x = LCD_CENTER - w / 2;
-    for (const char *p = str; *p; p++, x += glyph) {
-        draw_char(fb, x, y, *p, s, c);
-    }
+    const size_t len = strlen(str);
+    const int x = LCD_CENTER - ((int)len * 6 * s) / 2;
+    kvm_blood_rgb565_draw_text(fb, FB_PIXELS, LCD_W, LCD_H, x, y, (const uint8_t *)str, len, s, c);
 }
 
-/*
- * The largest scale at which @p str fits on row @p y, down to 1.
- *
- * Two things make a fixed scale wrong here. The face is round, so the usable
- * width is a chord rather than the full 240 px - a row near the rim is much
- * narrower than one across the middle. And the strings vary: an IPv4 address
- * with three-digit octets is 15 characters, which at scale 3 wants 270 px, and
- * "<hostname>.local" can be far longer still. Overflow was invisible rather than
- * ugly, because put_px() clips - the ends simply disappeared off both edges.
- */
 #define TEXT_R 108 /* usable radius, inside the status ring */
 
 static int text_scale_for(int y, const char *str, int max_s)
 {
-    const int len = (int)strlen(str);
-    if (len <= 0) {
-        return max_s;
-    }
-    for (int s = max_s; s > 1; s--) {
-        /* The corner of the text box furthest from the centre row decides the
-         * chord: a tall line sitting low is limited by its bottom edge. */
-        int top = y - LCD_CENTER, bot = y + 7 * s - LCD_CENTER;
-        if (top < 0) top = -top;
-        if (bot < 0) bot = -bot;
-        const int dy = top > bot ? top : bot;
-        if (dy >= TEXT_R) {
-            continue;
-        }
-        int half = TEXT_R; /* integer sqrt of TEXT_R^2 - dy^2 */
-        while (half > 0 && half * half > TEXT_R * TEXT_R - dy * dy) {
-            half--;
-        }
-        if (len * 6 * s <= 2 * half) {
-            return s;
-        }
-    }
-    return 1;
+    return kvm_blood_rgb565_text_scale_for(y, (int)strlen(str), max_s, LCD_CENTER, TEXT_R);
 }
 
 /* Centred text that shrinks to fit the round face rather than running off it. */
@@ -267,17 +190,7 @@ static void text_fit(uint16_t *fb, int y, const char *str, int max_s, uint16_t c
 /* An 8x8 icon (column-major, bit 0 = top) scaled by @p s, top-left (x, y), tint c. */
 static void draw_icon(uint16_t *fb, int x, int y, const uint8_t g[8], int s, uint16_t c)
 {
-    for (int col = 0; col < 8; col++) {
-        for (int row = 0; row < 8; row++) {
-            if (g[col] & (1u << row)) {
-                for (int a = 0; a < s; a++) {
-                    for (int b = 0; b < s; b++) {
-                        put_px(fb, x + col * s + a, y + row * s + b, c);
-                    }
-                }
-            }
-        }
-    }
+    kvm_blood_rgb565_draw_icon8(fb, FB_PIXELS, LCD_W, LCD_H, x, y, g, 8, s, c);
 }
 
 /* The colours of the 16x16 marks (icons16.h), one letter each. */
@@ -341,7 +254,7 @@ static void render_logo(gc9a01_ctx_t *g)
     const uint16_t fg = rgb(230, 237, 243);
     for (int row = 0; row < LOGO_ROWS; row++) {
         for (int col = 0; col < LOGO_COLS; col++) {
-            if (logo_px(col, row)) {
+            if (kvm_blood_disp_logo_px(col, row)) {
                 fill_rect(g->fb, x0 + col * s, y0 + row * s, s, s, fg);
             }
         }
@@ -550,10 +463,10 @@ static void arc_text(uint16_t *fb, int r, const char *str, uint16_t c)
     const float total = (float)(n * ARC_ADV - 3);
     for (int i = 0; i < n; i++) {
         const unsigned char ch = (unsigned char)str[i];
-        const uint8_t *gl = font5x7[(ch < 0x20 || ch > 0x7F) ? 0 : (ch - 0x20)];
         for (int col = 0; col < 5; col++) {
+            const uint8_t bits = kvm_blood_disp_font5x7_col(ch, (uint8_t)col);
             for (int row = 0; row < 7; row++) {
-                if (!(gl[col] & (1 << row))) {
+                if (!(bits & (1u << row))) {
                     continue;
                 }
                 /* A 2x2 block, stepped finer than a pixel so the turned block

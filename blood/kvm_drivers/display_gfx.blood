@@ -1,0 +1,577 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Pure-Blood framebuffer, 5x7 font, ESP-KVM logo, and RGB565/1bpp drawing
+// primitives shared across all kvm_display drivers (mono OLEDs, GC9A01/ST7789
+// round & square SPI LCDs, and MIPI-DSI 1024x600 panels).
+
+namespace kvm_drivers;
+
+pub const LOGO_COLS: i32 = 17i32
+pub const LOGO_ROWS: i32 = 11i32
+
+// Classic 5x7 monospace font for printable ASCII 0x20..=0x7F (96 glyphs x 5
+// columns = 480 bytes), column-major, bit 0 = top pixel.
+const FONT5X7: [u8; 480] = [
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x5Fu8, 0x00u8, 0x00u8,
+    0x00u8, 0x07u8, 0x00u8, 0x07u8, 0x00u8, 0x14u8, 0x7Fu8, 0x14u8, 0x7Fu8, 0x14u8,
+    0x24u8, 0x2Au8, 0x7Fu8, 0x2Au8, 0x12u8, 0x23u8, 0x13u8, 0x08u8, 0x64u8, 0x62u8,
+    0x36u8, 0x49u8, 0x55u8, 0x22u8, 0x50u8, 0x00u8, 0x05u8, 0x03u8, 0x00u8, 0x00u8,
+    0x00u8, 0x1Cu8, 0x22u8, 0x41u8, 0x00u8, 0x00u8, 0x41u8, 0x22u8, 0x1Cu8, 0x00u8,
+    0x14u8, 0x08u8, 0x3Eu8, 0x08u8, 0x14u8, 0x08u8, 0x08u8, 0x3Eu8, 0x08u8, 0x08u8,
+    0x00u8, 0x50u8, 0x30u8, 0x00u8, 0x00u8, 0x08u8, 0x08u8, 0x08u8, 0x08u8, 0x08u8,
+    0x00u8, 0x60u8, 0x60u8, 0x00u8, 0x00u8, 0x20u8, 0x10u8, 0x08u8, 0x04u8, 0x02u8,
+    0x3Eu8, 0x51u8, 0x49u8, 0x45u8, 0x3Eu8, 0x00u8, 0x42u8, 0x7Fu8, 0x40u8, 0x00u8,
+    0x42u8, 0x61u8, 0x51u8, 0x49u8, 0x46u8, 0x21u8, 0x41u8, 0x45u8, 0x4Bu8, 0x31u8,
+    0x18u8, 0x14u8, 0x12u8, 0x7Fu8, 0x10u8, 0x27u8, 0x45u8, 0x45u8, 0x45u8, 0x39u8,
+    0x3Cu8, 0x4Au8, 0x49u8, 0x49u8, 0x30u8, 0x01u8, 0x71u8, 0x09u8, 0x05u8, 0x03u8,
+    0x36u8, 0x49u8, 0x49u8, 0x49u8, 0x36u8, 0x06u8, 0x49u8, 0x49u8, 0x29u8, 0x1Eu8,
+    0x00u8, 0x36u8, 0x36u8, 0x00u8, 0x00u8, 0x00u8, 0x56u8, 0x36u8, 0x00u8, 0x00u8,
+    0x08u8, 0x14u8, 0x22u8, 0x41u8, 0x00u8, 0x14u8, 0x14u8, 0x14u8, 0x14u8, 0x14u8,
+    0x00u8, 0x41u8, 0x22u8, 0x14u8, 0x08u8, 0x02u8, 0x01u8, 0x51u8, 0x09u8, 0x06u8,
+    0x32u8, 0x49u8, 0x79u8, 0x41u8, 0x3Eu8, 0x7Eu8, 0x11u8, 0x11u8, 0x11u8, 0x7Eu8,
+    0x7Fu8, 0x49u8, 0x49u8, 0x49u8, 0x36u8, 0x3Eu8, 0x41u8, 0x41u8, 0x41u8, 0x22u8,
+    0x7Fu8, 0x41u8, 0x41u8, 0x22u8, 0x1Cu8, 0x7Fu8, 0x49u8, 0x49u8, 0x49u8, 0x41u8,
+    0x7Fu8, 0x09u8, 0x09u8, 0x09u8, 0x01u8, 0x3Eu8, 0x41u8, 0x49u8, 0x49u8, 0x7Au8,
+    0x7Fu8, 0x08u8, 0x08u8, 0x08u8, 0x7Fu8, 0x00u8, 0x41u8, 0x7Fu8, 0x41u8, 0x00u8,
+    0x20u8, 0x40u8, 0x41u8, 0x3Fu8, 0x01u8, 0x7Fu8, 0x08u8, 0x14u8, 0x22u8, 0x41u8,
+    0x7Fu8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x7Fu8, 0x02u8, 0x0Cu8, 0x02u8, 0x7Fu8,
+    0x7Fu8, 0x04u8, 0x08u8, 0x10u8, 0x7Fu8, 0x3Eu8, 0x41u8, 0x41u8, 0x41u8, 0x3Eu8,
+    0x7Fu8, 0x09u8, 0x09u8, 0x09u8, 0x06u8, 0x3Eu8, 0x41u8, 0x51u8, 0x21u8, 0x5Eu8,
+    0x7Fu8, 0x09u8, 0x19u8, 0x29u8, 0x46u8, 0x46u8, 0x49u8, 0x49u8, 0x49u8, 0x31u8,
+    0x01u8, 0x01u8, 0x7Fu8, 0x01u8, 0x01u8, 0x3Fu8, 0x40u8, 0x40u8, 0x40u8, 0x3Fu8,
+    0x1Fu8, 0x20u8, 0x40u8, 0x20u8, 0x1Fu8, 0x3Fu8, 0x40u8, 0x38u8, 0x40u8, 0x3Fu8,
+    0x63u8, 0x14u8, 0x08u8, 0x14u8, 0x63u8, 0x07u8, 0x08u8, 0x70u8, 0x08u8, 0x07u8,
+    0x61u8, 0x51u8, 0x49u8, 0x45u8, 0x43u8, 0x00u8, 0x7Fu8, 0x41u8, 0x41u8, 0x00u8,
+    0x02u8, 0x04u8, 0x08u8, 0x10u8, 0x20u8, 0x00u8, 0x41u8, 0x41u8, 0x7Fu8, 0x00u8,
+    0x04u8, 0x02u8, 0x01u8, 0x02u8, 0x04u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8,
+    0x00u8, 0x01u8, 0x02u8, 0x04u8, 0x00u8, 0x20u8, 0x54u8, 0x54u8, 0x54u8, 0x78u8,
+    0x7Fu8, 0x48u8, 0x44u8, 0x44u8, 0x38u8, 0x38u8, 0x44u8, 0x44u8, 0x44u8, 0x20u8,
+    0x38u8, 0x44u8, 0x44u8, 0x48u8, 0x7Fu8, 0x38u8, 0x54u8, 0x54u8, 0x54u8, 0x18u8,
+    0x08u8, 0x7Eu8, 0x09u8, 0x01u8, 0x02u8, 0x0Cu8, 0x52u8, 0x52u8, 0x52u8, 0x3Eu8,
+    0x7Fu8, 0x08u8, 0x04u8, 0x04u8, 0x78u8, 0x00u8, 0x44u8, 0x7Du8, 0x40u8, 0x00u8,
+    0x20u8, 0x40u8, 0x44u8, 0x3Du8, 0x00u8, 0x7Fu8, 0x10u8, 0x28u8, 0x44u8, 0x00u8,
+    0x00u8, 0x41u8, 0x7Fu8, 0x40u8, 0x00u8, 0x7Cu8, 0x04u8, 0x18u8, 0x04u8, 0x78u8,
+    0x7Cu8, 0x08u8, 0x04u8, 0x04u8, 0x78u8, 0x38u8, 0x44u8, 0x44u8, 0x44u8, 0x38u8,
+    0x7Cu8, 0x14u8, 0x14u8, 0x14u8, 0x08u8, 0x08u8, 0x14u8, 0x14u8, 0x18u8, 0x7Cu8,
+    0x7Cu8, 0x08u8, 0x04u8, 0x04u8, 0x08u8, 0x48u8, 0x54u8, 0x54u8, 0x54u8, 0x20u8,
+    0x04u8, 0x3Fu8, 0x44u8, 0x40u8, 0x20u8, 0x3Cu8, 0x40u8, 0x40u8, 0x20u8, 0x7Cu8,
+    0x1Cu8, 0x20u8, 0x40u8, 0x20u8, 0x1Cu8, 0x3Cu8, 0x40u8, 0x30u8, 0x40u8, 0x3Cu8,
+    0x44u8, 0x28u8, 0x10u8, 0x28u8, 0x44u8, 0x0Cu8, 0x50u8, 0x50u8, 0x50u8, 0x3Cu8,
+    0x44u8, 0x64u8, 0x54u8, 0x4Cu8, 0x44u8, 0x00u8, 0x08u8, 0x36u8, 0x41u8, 0x00u8,
+    0x00u8, 0x00u8, 0x7Fu8, 0x00u8, 0x00u8, 0x00u8, 0x41u8, 0x36u8, 0x08u8, 0x00u8,
+    0x08u8, 0x04u8, 0x08u8, 0x10u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+]
+
+// 6 glyphs ("E","S","P","K","V","M") x 5 rows = 30 bytes, bit 4 = leftmost col.
+const LOGO_GLYPHS: [u8; 30] = [
+    0x1Fu8, 0x10u8, 0x1Eu8, 0x10u8, 0x1Fu8, // E
+    0x1Fu8, 0x10u8, 0x1Fu8, 0x01u8, 0x1Fu8, // S
+    0x1Fu8, 0x11u8, 0x1Fu8, 0x10u8, 0x10u8, // P
+    0x11u8, 0x12u8, 0x1Cu8, 0x12u8, 0x11u8, // K
+    0x11u8, 0x11u8, 0x11u8, 0x0Au8, 0x04u8, // V
+    0x11u8, 0x1Bu8, 0x15u8, 0x11u8, 0x11u8, // M
+]
+
+@budget(max_heap_allocs: 0)
+pub fn disp_font5x7_col(ch: u8, col: u8) -> u8 {
+    if col >= 5u8 { return 0u8 }
+    let idx: u64 = if ch < 0x20u8 || ch > 0x7Fu8 { 0u64 } else { (ch - 0x20u8).to_u64() }
+    FONT5X7[idx * 5u64 + col.to_u64()]
+}
+
+@budget(max_heap_allocs: 0)
+pub fn disp_logo_px(col: i32, row: i32) -> bool {
+    if col < 0i32 || col >= LOGO_COLS || row < 0i32 || row >= LOGO_ROWS {
+        return false
+    }
+    let li = col / 6i32
+    let lc = col % 6i32
+    let lr = row / 6i32
+    let rr = row % 6i32
+    if lc > 4i32 || rr > 4i32 { return false }
+    let glyph_idx = (lr * 3i32 + li).to_u64()
+    let row_bits = LOGO_GLYPHS[glyph_idx * 5u64 + rr.to_u64()]
+    ((row_bits >> (4i32 - lc).to_u8()) & 1u8) != 0u8
+}
+
+// ---------------------------------------------------------------------------
+// 1bpp page-addressed monochrome OLED framebuffer primitives (mono_oled.c)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+pub fn mono_fb_px_set(mut fb: [u8], w: u8, h: u8, x: i32, y: i32, on: bool) {
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+    if x < 0i32 || x >= wi || y < 0i32 || y >= hi { return }
+    let idx = ((y / 8i32) * wi + x).to_u64()
+    if idx >= fb.len { return }
+    let bit = 1u8 << (y % 8i32).to_u8()
+    if on {
+        fb[idx] = fb[idx] | bit
+    } else {
+        fb[idx] = fb[idx] & (bit ^ 0xffu8)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn mono_fb_char(mut fb: [u8], w: u8, pages: u8, x: i32, page: i32, ch: u8) {
+    let wi = w.to_i32()
+    if x < 0i32 || x > wi - 5i32 || page < 0i32 || page >= pages.to_i32() { return }
+    let base = (page * wi + x).to_u64()
+    if base + 5u64 > fb.len { return }
+    let i: u8 = 0u8
+    while i < 5u8 {
+        fb[base + i.to_u64()] = disp_font5x7_col(ch, i)
+        i = i + 1u8
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn mono_fb_text(mut fb: [u8], w: u8, pages: u8, x: i32, page: i32, text: [u8]) {
+    let wi = w.to_i32()
+    let cx = x
+    let i: u64 = 0u64
+    while i < text.len && cx <= wi - 5i32 {
+        mono_fb_char(mut fb, w, pages, cx, page, text[i])
+        cx = cx + 6i32
+        i = i + 1u64
+    }
+}
+
+// Bordered progress bar filled to permille (0..=1000).
+@budget(max_heap_allocs: 0)
+pub fn mono_fb_bar(mut fb: [u8], w: u8, h: u8, x: i32, y: i32, bw: i32, bh: i32, permille: u16) {
+    if bw <= 0i32 || bh <= 0i32 { return }
+    let i: i32 = 0i32
+    while i < bw {
+        mono_fb_px_set(mut fb, w, h, x + i, y, true)
+        mono_fb_px_set(mut fb, w, h, x + i, y + bh - 1i32, true)
+        i = i + 1i32
+    }
+    let j: i32 = 0i32
+    while j < bh {
+        mono_fb_px_set(mut fb, w, h, x, y + j, true)
+        mono_fb_px_set(mut fb, w, h, x + bw - 1i32, y + j, true)
+        j = j + 1i32
+    }
+    let pm: i32 = if permille > 1000u16 { 1000i32 } else { permille.to_i32() }
+    let fw: i32 = if bw > 2i32 { ((bw - 2i32) * pm + 500i32) / 1000i32 } else { 0i32 }
+    let fx: i32 = 0i32
+    while fx < fw {
+        let fy: i32 = 2i32
+        while fy < bh - 2i32 {
+            mono_fb_px_set(mut fb, w, h, x + 2i32 + fx, y + fy, true)
+            fy = fy + 1i32
+        }
+        fx = fx + 1i32
+    }
+}
+
+// Framed ESP-KVM wordmark scaled 1x..3x to fit the panel.
+@budget(max_heap_allocs: 0)
+pub fn mono_fb_draw_logo(mut fb: [u8], w: u8, h: u8) {
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+    let s: i32 = 3i32
+    while s > 1i32 && (LOGO_COLS * s + 12i32 > wi || LOGO_ROWS * s + 10i32 > hi) {
+        s = s - 1i32
+    }
+    if LOGO_COLS * s + 12i32 > wi || LOGO_ROWS * s + 10i32 > hi { return }
+    let lw = LOGO_COLS * s
+    let lh = LOGO_ROWS * s
+    let x0 = (wi - lw) / 2i32
+    let y0 = (hi - lh) / 2i32
+    let row: i32 = 0i32
+    while row < LOGO_ROWS {
+        let col: i32 = 0i32
+        while col < LOGO_COLS {
+            if disp_logo_px(col, row) {
+                let a: i32 = 0i32
+                while a < s {
+                    let b: i32 = 0i32
+                    while b < s {
+                        mono_fb_px_set(mut fb, w, h, x0 + col * s + a, y0 + row * s + b, true)
+                        b = b + 1i32
+                    }
+                    a = a + 1i32
+                }
+            }
+            col = col + 1i32
+        }
+        row = row + 1i32
+    }
+    let bx = x0 - 6i32
+    let by = y0 - 5i32
+    let bw = lw + 12i32
+    let bh = lh + 10i32
+    let i: i32 = 0i32
+    while i < bw {
+        mono_fb_px_set(mut fb, w, h, bx + i, by, true)
+        mono_fb_px_set(mut fb, w, h, bx + i, by + bh - 1i32, true)
+        i = i + 1i32
+    }
+    let j: i32 = 0i32
+    while j < bh {
+        mono_fb_px_set(mut fb, w, h, bx, by + j, true)
+        mono_fb_px_set(mut fb, w, h, bx + bw - 1i32, by + j, true)
+        j = j + 1i32
+    }
+}
+
+// Select up to cap row indices prioritizing rank 0, then 1, then 2, and sort
+// the surviving indices back into original screen order.
+@budget(max_heap_allocs: 0)
+pub fn mono_rows_select(ranks: [u8], cap: u8, mut out_indices: [u8]) -> u8 {
+    let limit: u64 = if cap.to_u64() < out_indices.len { cap.to_u64() } else { out_indices.len }
+    let n: u64 = 0u64
+    let rank: u8 = 0u8
+    while rank <= 2u8 && n < limit {
+        let i: u64 = 0u64
+        while i < ranks.len && n < limit {
+            if ranks[i] == rank {
+                out_indices[n] = i.to_u8()
+                n = n + 1u64
+            }
+            i = i + 1u64
+        }
+        rank = rank + 1u8
+    }
+    let i: u64 = 1u64
+    while i < n {
+        let v = out_indices[i]
+        let j = i
+        while j > 0u64 && out_indices[j - 1u64] > v {
+            out_indices[j] = out_indices[j - 1u64]
+            j = j - 1u64
+        }
+        out_indices[j] = v
+        i = i + 1u64
+    }
+    n.to_u8()
+}
+
+// ---------------------------------------------------------------------------
+// RGB565 SPI LCD primitives (gc9a01.c / ST7789)
+// ---------------------------------------------------------------------------
+
+// Byte-swapped big-endian RGB565 for SPI LCD panels.
+@budget(max_heap_allocs: 0)
+pub fn rgb565_be(r: u8, g: u8, b: u8) -> u16 {
+    let v: u16 = (((r & 0xF8u8).to_u16()) << 8u16)
+        | (((g & 0xFCu8).to_u16()) << 3u16)
+        | ((b >> 3u8).to_u16())
+    (v >> 8u16) | (v << 8u16)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rgb565_put_px(mut fb: [u16], fb_w: i32, fb_h: i32, x: i32, y: i32, color: u16) {
+    if x < 0i32 || x >= fb_w || y < 0i32 || y >= fb_h { return }
+    let idx = (y * fb_w + x).to_u64()
+    if idx < fb.len { fb[idx] = color }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn rgb565_fill_rect(
+    mut fb: [u16],
+    fb_w: i32,
+    fb_h: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    color: u16,
+) {
+    let rx = x
+    let ry = y
+    let rw = w
+    let rh = h
+    if rx < 0i32 { rw = rw + rx; rx = 0i32 }
+    if ry < 0i32 { rh = rh + ry; ry = 0i32 }
+    if rx + rw > fb_w { rw = fb_w - rx }
+    if ry + rh > fb_h { rh = fb_h - ry }
+    if rw <= 0i32 || rh <= 0i32 { return }
+    let j: i32 = 0i32
+    while j < rh {
+        let base = ((ry + j) * fb_w + rx).to_u64()
+        let i: i32 = 0i32
+        while i < rw {
+            let idx = base + i.to_u64()
+            if idx < fb.len { fb[idx] = color }
+            i = i + 1i32
+        }
+        j = j + 1i32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn rgb565_ring(
+    mut fb: [u16],
+    fb_w: i32,
+    fb_h: i32,
+    cx: i32,
+    cy: i32,
+    outer: i32,
+    thick: i32,
+    color: u16,
+) {
+    if outer <= 0i32 || thick <= 0i32 { return }
+    let inner = if thick < outer { outer - thick } else { 0i32 }
+    let o2 = outer * outer
+    let i2 = inner * inner
+    let y = cy - outer
+    while y <= cy + outer {
+        let dy = y - cy
+        let dy2 = dy * dy
+        let x = cx - outer
+        while x <= cx + outer {
+            let dx = x - cx
+            let d2 = dx * dx + dy2
+            if d2 <= o2 && d2 >= i2 {
+                rgb565_put_px(mut fb, fb_w, fb_h, x, y, color)
+            }
+            x = x + 1i32
+        }
+        y = y + 1i32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn rgb565_disc(
+    mut fb: [u16],
+    fb_w: i32,
+    fb_h: i32,
+    cx: i32,
+    cy: i32,
+    radius: i32,
+    color: u16,
+) {
+    if radius < 0i32 { return }
+    let r2 = radius * radius
+    let y = cy - radius
+    while y <= cy + radius {
+        let dy = y - cy
+        let dy2 = dy * dy
+        let x = cx - radius
+        while x <= cx + radius {
+            let dx = x - cx
+            if dx * dx + dy2 <= r2 {
+                rgb565_put_px(mut fb, fb_w, fb_h, x, y, color)
+            }
+            x = x + 1i32
+        }
+        y = y + 1i32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn rgb565_draw_char(
+    mut fb: [u16],
+    fb_w: i32,
+    fb_h: i32,
+    x: i32,
+    y: i32,
+    ch: u8,
+    scale: i32,
+    color: u16,
+) {
+    if scale <= 0i32 { return }
+    let col: u8 = 0u8
+    while col < 5u8 {
+        let bits = disp_font5x7_col(ch, col)
+        let row: u8 = 0u8
+        while row < 7u8 {
+            if ((bits >> row) & 1u8) != 0u8 {
+                rgb565_fill_rect(
+                    mut fb,
+                    fb_w,
+                    fb_h,
+                    x + col.to_i32() * scale,
+                    y + row.to_i32() * scale,
+                    scale,
+                    scale,
+                    color,
+                )
+            }
+            row = row + 1u8
+        }
+        col = col + 1u8
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn rgb565_draw_text(
+    mut fb: [u16],
+    fb_w: i32,
+    fb_h: i32,
+    x: i32,
+    y: i32,
+    text: [u8],
+    scale: i32,
+    color: u16,
+) {
+    if scale <= 0i32 { return }
+    let adv = 6i32 * scale
+    let cx = x
+    let i: u64 = 0u64
+    while i < text.len {
+        rgb565_draw_char(mut fb, fb_w, fb_h, cx, y, text[i], scale, color)
+        cx = cx + adv
+        i = i + 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn rgb565_draw_icon8(
+    mut fb: [u16],
+    fb_w: i32,
+    fb_h: i32,
+    x: i32,
+    y: i32,
+    icon: [u8],
+    scale: i32,
+    color: u16,
+) {
+    if scale <= 0i32 || icon.len < 8u64 { return }
+    let col: u8 = 0u8
+    while col < 8u8 {
+        let bits = icon[col.to_u64()]
+        let row: u8 = 0u8
+        while row < 8u8 {
+            if ((bits >> row) & 1u8) != 0u8 {
+                rgb565_fill_rect(
+                    mut fb,
+                    fb_w,
+                    fb_h,
+                    x + col.to_i32() * scale,
+                    y + row.to_i32() * scale,
+                    scale,
+                    scale,
+                    color,
+                )
+            }
+            row = row + 1u8
+        }
+        col = col + 1u8
+    }
+}
+
+// Largest integer scale 1..=max_scale at which text_len characters fit inside
+// the horizontal chord at row y of a circle centered at center with radius text_r.
+@budget(max_heap_allocs: 0)
+pub fn rgb565_text_scale_for(y: i32, text_len: i32, max_scale: i32, center: i32, text_r: i32) -> i32 {
+    if text_len <= 0i32 || max_scale <= 1i32 { return if max_scale < 1i32 { 1i32 } else { max_scale } }
+    let s = max_scale
+    let r2 = text_r * text_r
+    while s > 1i32 {
+        let top0 = y - center
+        let top = if top0 < 0i32 { -top0 } else { top0 }
+        let bot0 = y + 7i32 * s - center
+        let bot = if bot0 < 0i32 { -bot0 } else { bot0 }
+        let dy = if top > bot { top } else { bot }
+        if dy < text_r {
+            let half = text_r
+            while half > 0i32 && half * half > r2 - dy * dy {
+                half = half - 1i32
+            }
+            if text_len * 6i32 * s <= 2i32 * half {
+                return s
+            }
+        }
+        s = s - 1i32
+    }
+    1i32
+}
+
+// ---------------------------------------------------------------------------
+// MIPI-DSI RGB565 alpha blending & rounded rectangle geometry (dsi_draw.c)
+// ---------------------------------------------------------------------------
+
+// Blend fg over bg in native RGB565 with alpha a in 0..=16.
+@budget(max_heap_allocs: 0)
+pub fn dsi_rgb565_blend(bg: u16, fg: u16, a: i32) -> u16 {
+    if a >= 16i32 { return fg }
+    if a <= 0i32 { return bg }
+    let bg_r = (bg >> 11u16).to_i32()
+    let bg_g = ((bg >> 5u16) & 0x3Fu16).to_i32()
+    let bg_b = (bg & 0x1Fu16).to_i32()
+    let fg_r = (fg >> 11u16).to_i32()
+    let fg_g = ((fg >> 5u16) & 0x3Fu16).to_i32()
+    let fg_b = (fg & 0x1Fu16).to_i32()
+    let r = bg_r + (((fg_r - bg_r) * a) >> 4i32)
+    let g = bg_g + (((fg_g - bg_g) * a) >> 4i32)
+    let b = bg_b + (((fg_b - bg_b) * a) >> 4i32)
+    ((r.to_u16() & 0x1Fu16) << 11u16)
+        | ((g.to_u16() & 0x3Fu16) << 5u16)
+        | (b.to_u16() & 0x1Fu16)
+}
+
+// Horizontal pixel inset for row `row` of a box `h` pixels tall with corner radius `r`.
+@budget(max_heap_allocs: 0)
+pub fn dsi_corner_inset(row: i32, h: i32, r: i32) -> i32 {
+    if r <= 0i32 { return 0i32 }
+    let d: i32 = if row < r {
+        r - 1i32 - row
+    } else if row >= h - r {
+        row - (h - r)
+    } else {
+        -1i32
+    }
+    if d < 0i32 { return 0i32 }
+    let i: i32 = 0i32
+    let r2 = r * r
+    let d2 = d * d
+    while i < r && (r - i) * (r - i) + d2 > r2 {
+        i = i + 1i32
+    }
+    i
+}
+
+@budget(max_heap_allocs: 0)
+pub fn dsi_fill_rect(
+    mut fb: [u16],
+    fb_w: i32,
+    fb_h: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    color: u16,
+    turned: bool,
+) {
+    let rx = x
+    let ry = y
+    let rw = w
+    let rh = h
+    if rx < 0i32 { rw = rw + rx; rx = 0i32 }
+    if ry < 0i32 { rh = rh + ry; ry = 0i32 }
+    if rx + rw > fb_w { rw = fb_w - rx }
+    if ry + rh > fb_h { rh = fb_h - ry }
+    if rw <= 0i32 || rh <= 0i32 { return }
+    if turned {
+        rx = fb_w - rx - rw
+        ry = fb_h - ry - rh
+    }
+    rgb565_fill_rect(mut fb, fb_w, fb_h, rx, ry, rw, rh, color)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn dsi_rrect_fill(
+    mut fb: [u16],
+    fb_w: i32,
+    fb_h: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    r: i32,
+    color: u16,
+    turned: bool,
+) {
+    let row: i32 = 0i32
+    while row < h {
+        let inset = dsi_corner_inset(row, h, r)
+        dsi_fill_rect(mut fb, fb_w, fb_h, x + inset, y + row, w - 2i32 * inset, 1i32, color, turned)
+        row = row + 1i32
+    }
+}

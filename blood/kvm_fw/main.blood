@@ -1631,4 +1631,206 @@ pub fn mcp_contains_nocase(text: [u8], want: [u8]) -> bool {
     kvm_core.mcp_contains_nocase(text, want)
 }
 
+// --- Display framebuffer, 5x7 font, logo, and RGB565/1bpp primitives -------
+
+@export("kvm_blood_disp_font5x7_col")
+@budget(max_heap_allocs: 0)
+pub fn disp_font5x7_col(ch: u8, col: u8) -> u8 {
+    kvm_drivers.disp_font5x7_col(ch, col)
+}
+
+@export("kvm_blood_disp_logo_px")
+@budget(max_heap_allocs: 0)
+pub fn disp_logo_px(col: i32, row: i32) -> bool {
+    kvm_drivers.disp_logo_px(col, row)
+}
+
+@export("kvm_blood_mono_fb_px_set")
+@budget(max_heap_allocs: 0)
+pub fn mono_fb_px_set(mut fb: [u8], w: u8, h: u8, x: i32, y: i32, on: bool) {
+    kvm_drivers.mono_fb_px_set(mut fb, w, h, x, y, on)
+}
+
+@export("kvm_blood_mono_fb_char")
+@budget(max_heap_allocs: 0)
+pub fn mono_fb_char(mut fb: [u8], w: u8, pages: u8, x: i32, page: i32, ch: u8) {
+    kvm_drivers.mono_fb_char(mut fb, w, pages, x, page, ch)
+}
+
+@export("kvm_blood_mono_fb_text")
+@budget(max_heap_allocs: 0)
+pub fn mono_fb_text(mut fb: [u8], w: u8, pages: u8, x: i32, page: i32, text: [u8]) {
+    kvm_drivers.mono_fb_text(mut fb, w, pages, x, page, text)
+}
+
+@export("kvm_blood_mono_fb_bar")
+@budget(max_heap_allocs: 0)
+pub fn mono_fb_bar(mut fb: [u8], w: u8, h: u8, x: i32, y: i32, bw: i32, bh: i32, permille: u16) {
+    kvm_drivers.mono_fb_bar(mut fb, w, h, x, y, bw, bh, permille)
+}
+
+@export("kvm_blood_mono_fb_draw_logo")
+@budget(max_heap_allocs: 0)
+pub fn mono_fb_draw_logo(mut fb: [u8], w: u8, h: u8) {
+    kvm_drivers.mono_fb_draw_logo(mut fb, w, h)
+}
+
+@export("kvm_blood_mono_rows_select")
+@budget(max_heap_allocs: 0)
+pub fn mono_rows_select(ranks: [u8], cap: u8, mut out_indices: [u8]) -> u8 {
+    kvm_drivers.mono_rows_select(ranks, cap, mut out_indices)
+}
+
+@export("kvm_blood_rgb565_be")
+@budget(max_heap_allocs: 0)
+pub fn rgb565_be(r: u8, g: u8, b: u8) -> u16 {
+    kvm_drivers.rgb565_be(r, g, b)
+}
+
+@export("kvm_blood_rgb565_fill_rect")
+@budget(max_heap_allocs: 0)
+pub fn rgb565_fill_rect(
+    mut fb: [u16],
+    fb_w: i32,
+    fb_h: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    color: u16,
+) {
+    kvm_drivers.rgb565_fill_rect(mut fb, fb_w, fb_h, x, y, w, h, color)
+}
+
+@export("kvm_blood_rgb565_ring")
+@budget(max_heap_allocs: 0)
+pub fn rgb565_ring(
+    mut fb: [u16],
+    fb_w: i32,
+    fb_h: i32,
+    cx: i32,
+    cy: i32,
+    outer: i32,
+    thick: i32,
+    color: u16,
+) {
+    kvm_drivers.rgb565_ring(mut fb, fb_w, fb_h, cx, cy, outer, thick, color)
+}
+
+@export("kvm_blood_rgb565_disc")
+@budget(max_heap_allocs: 0)
+pub fn rgb565_disc(
+    mut fb: [u16],
+    fb_w: i32,
+    fb_h: i32,
+    cx: i32,
+    cy: i32,
+    radius: i32,
+    color: u16,
+) {
+    kvm_drivers.rgb565_disc(mut fb, fb_w, fb_h, cx, cy, radius, color)
+}
+
+@export("kvm_blood_rgb565_draw_char")
+@budget(max_heap_allocs: 0)
+pub fn rgb565_draw_char(
+    mut fb: [u16],
+    fb_w: i32,
+    fb_h: i32,
+    x: i32,
+    y: i32,
+    ch: u8,
+    scale: i32,
+    color: u16,
+) {
+    kvm_drivers.rgb565_draw_char(mut fb, fb_w, fb_h, x, y, ch, scale, color)
+}
+
+@export("kvm_blood_rgb565_draw_text")
+@budget(max_heap_allocs: 0)
+pub fn rgb565_draw_text(
+    mut fb: [u16],
+    fb_w: i32,
+    fb_h: i32,
+    x: i32,
+    y: i32,
+    text: [u8],
+    scale: i32,
+    color: u16,
+) {
+    kvm_drivers.rgb565_draw_text(mut fb, fb_w, fb_h, x, y, text, scale, color)
+}
+
+@export("kvm_blood_rgb565_draw_icon8")
+@budget(max_heap_allocs: 0)
+pub fn rgb565_draw_icon8(
+    mut fb: [u16],
+    fb_w: i32,
+    fb_h: i32,
+    x: i32,
+    y: i32,
+    icon: [u8],
+    scale: i32,
+    color: u16,
+) {
+    kvm_drivers.rgb565_draw_icon8(mut fb, fb_w, fb_h, x, y, icon, scale, color)
+}
+
+@export("kvm_blood_rgb565_text_scale_for")
+@budget(max_heap_allocs: 0)
+pub fn rgb565_text_scale_for(
+    y: i32,
+    text_len: i32,
+    max_scale: i32,
+    center: i32,
+    text_r: i32,
+) -> i32 {
+    kvm_drivers.rgb565_text_scale_for(y, text_len, max_scale, center, text_r)
+}
+
+@export("kvm_blood_dsi_rgb565_blend")
+@budget(max_heap_allocs: 0)
+pub fn dsi_rgb565_blend(bg: u16, fg: u16, a: i32) -> u16 {
+    kvm_drivers.dsi_rgb565_blend(bg, fg, a)
+}
+
+@export("kvm_blood_dsi_corner_inset")
+@budget(max_heap_allocs: 0)
+pub fn dsi_corner_inset(row: i32, h: i32, r: i32) -> i32 {
+    kvm_drivers.dsi_corner_inset(row, h, r)
+}
+
+@export("kvm_blood_dsi_fill_rect")
+@budget(max_heap_allocs: 0)
+pub fn dsi_fill_rect(
+    mut fb: [u16],
+    fb_w: i32,
+    fb_h: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    color: u16,
+    turned: bool,
+) {
+    kvm_drivers.dsi_fill_rect(mut fb, fb_w, fb_h, x, y, w, h, color, turned)
+}
+
+@export("kvm_blood_dsi_rrect_fill")
+@budget(max_heap_allocs: 0)
+pub fn dsi_rrect_fill(
+    mut fb: [u16],
+    fb_w: i32,
+    fb_h: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    r: i32,
+    color: u16,
+    turned: bool,
+) {
+    kvm_drivers.dsi_rrect_fill(mut fb, fb_w, fb_h, x, y, w, h, r, color, turned)
+}
+
 pub fn main() {}

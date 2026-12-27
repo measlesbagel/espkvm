@@ -59,6 +59,11 @@ cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" \
    -lpthread -lm -o "$out/test_vnc_ffi"
 "$out/test_vnc_ffi"
 
+cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_display/drivers" \
+   "$here/test_display_gfx_ffi.c" "$rt_c" "$out/blood/libkvm_blood.a" \
+   -lpthread -lm -o "$out/test_display_gfx_ffi"
+"$out/test_display_gfx_ffi"
+
 cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_sched/include" \
    "$here/../../kvm_sched/test/test_sched_cron.c" "$here/../../kvm_sched/sched_cron.c" \
    "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_sched_cron"

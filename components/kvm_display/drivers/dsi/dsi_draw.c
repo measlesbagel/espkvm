@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "fonts.h"
+#include "kvm_blood.h"
 #include "qrcode.h"
 
 #define W DSI_W
@@ -69,75 +70,18 @@ static bool s_turned;
 
 static void fill(int x, int y, int w, int h, uint16_t c)
 {
-    if (x < 0) {
-        w += x;
-        x = 0;
-    }
-    if (y < 0) {
-        h += y;
-        y = 0;
-    }
-    if (x + w > W) {
-        w = W - x;
-    }
-    if (y + h > H) {
-        h = H - y;
-    }
-    if (w <= 0 || h <= 0) {
-        return;
-    }
-    if (s_turned) {
-        x = W - x - w;
-        y = H - y - h;
-    }
-    for (int r = 0; r < h; r++) {
-        uint16_t *p = s_fb + (y + r) * W + x;
-        for (int i = 0; i < w; i++) {
-            p[i] = c;
-        }
-    }
+    kvm_blood_dsi_fill_rect(s_fb, (size_t)(W * H), W, H, x, y, w, h, c, s_turned);
 }
 
 /* @p a is 0..16 of @p fg over @p bg. */
 static inline uint16_t blend(uint16_t bg, uint16_t fg, int a)
 {
-    if (a >= 16) {
-        return fg;
-    }
-    if (a <= 0) {
-        return bg;
-    }
-    const int r = (bg >> 11) + ((((fg >> 11) - (bg >> 11)) * a) >> 4);
-    const int g = ((bg >> 5) & 0x3f) + (((((fg >> 5) & 0x3f) - ((bg >> 5) & 0x3f)) * a) >> 4);
-    const int b = (bg & 0x1f) + ((((fg & 0x1f) - (bg & 0x1f)) * a) >> 4);
-    return (uint16_t)((r << 11) | (g << 5) | b);
-}
-
-/* How far in row @p row of a box @p h tall starts, with corners of radius r. */
-static int corner_inset(int row, int h, int r)
-{
-    int d = -1;
-    if (row < r) {
-        d = r - 1 - row;
-    } else if (row >= h - r) {
-        d = row - (h - r);
-    }
-    if (d < 0) {
-        return 0;
-    }
-    int i = 0;
-    while (i < r && (r - i) * (r - i) + d * d > r * r) {
-        i++;
-    }
-    return i;
+    return kvm_blood_dsi_rgb565_blend(bg, fg, a);
 }
 
 static void rrect_fill(int x, int y, int w, int h, int r, uint16_t c)
 {
-    for (int row = 0; row < h; row++) {
-        const int in = corner_inset(row, h, r);
-        fill(x + in, y + row, w - 2 * in, 1, c);
-    }
+    kvm_blood_dsi_rrect_fill(s_fb, (size_t)(W * H), W, H, x, y, w, h, r, c, s_turned);
 }
 
 /* A rounded box with an edge @p t thick. */
