@@ -1249,4 +1249,54 @@ pub fn http_https_redirect(host: [u8], uri: [u8], mut dst: [u8]) -> u32 {
     kvm_core.http_https_redirect(host, uri, mut dst)
 }
 
+// --- USB HID report encoders, pointer math, and gamepad resolvers ----------
+
+@export("kvm_blood_hid_scale_carry")
+@budget(max_heap_allocs: 0)
+pub fn hid_scale_carry(delta: i32, num: i32, den: i32, mut carry: [i32]) -> i32 {
+    kvm_core.hid_scale_carry(delta, num, den, mut carry)
+}
+
+@export("kvm_blood_hid_clamp_abs")
+@budget(max_heap_allocs: 0)
+pub fn hid_clamp_abs(v: i32) -> u16 {
+    kvm_core.hid_clamp_abs(v)
+}
+
+@export("kvm_blood_hid_to_xinput")
+@budget(max_heap_allocs: 0)
+pub fn hid_to_xinput(buttons: u16, hat: u8, axes: [u8], mut out: [u8]) -> u32 {
+    kvm_core.hid_to_xinput(buttons, hat, axes, mut out)
+}
+
+@export("kvm_blood_hid_to_xid")
+@budget(max_heap_allocs: 0)
+pub fn hid_to_xid(buttons: u16, hat: u8, axes: [u8], mut out: [u8]) -> u32 {
+    kvm_core.hid_to_xid(buttons, hat, axes, mut out)
+}
+
+@export("kvm_blood_hid_pad_button")
+@budget(max_heap_allocs: 0)
+pub fn hid_pad_button(name: [u8]) -> u16 {
+    kvm_core.hid_pad_button_by_name(name)
+}
+
+@export("kvm_blood_hid_pad_hat")
+@budget(max_heap_allocs: 0)
+pub fn hid_pad_hat(name: [u8]) -> u8 {
+    kvm_core.hid_pad_hat_by_name(name)
+}
+
+@export("kvm_blood_hid_parse_usb_id")
+@budget(max_heap_allocs: 0)
+pub fn hid_parse_usb_id(s: [u8]) -> i32 {
+    kvm_core.hid_parse_usb_id(s)
+}
+
+@export("kvm_blood_hid_ascii_sanitize")
+@budget(max_heap_allocs: 0)
+pub fn hid_ascii_sanitize(src: [u8], mut dst: [u8]) -> u32 {
+    kvm_core.hid_ascii_sanitize(src, mut dst)
+}
+
 pub fn main() {}

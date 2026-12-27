@@ -318,39 +318,7 @@ static const tusb_desc_device_t k_pad_device_desc = {
     .bNumConfigurations = 1,
 };
 
-#if CFG_TUD_AUDIO
-/*
- * The speaker: an audio control interface with a fixed 48 kHz clock (entity 4),
- * the USB stream in (terminal 1) and a desktop speaker out (terminal 3); then
- * the streaming interface, alt 0 idle and alt 1 with 16-bit stereo PCM. The
- * clock follows SOF, so no feedback endpoint. At high speed the endpoint is
- * polled every microframe (6 frames, room for 7): the DWC2 driver misses OUT
- * packets at longer intervals (found by JetKVM, whose descriptor this follows).
- */
-#define USB_AUDIO_DESC(itf, ep, hs)                                                                \
-    TUD_AUDIO_DESC_IAD(itf, 2, 0), TUD_AUDIO_DESC_STD_AC(itf, 0, STR_AUDIO),                     \
-        TUD_AUDIO_DESC_CS_AC(0x0200, AUDIO_FUNC_DESKTOP_SPEAKER,                                  \
-                             TUD_AUDIO_DESC_CLK_SRC_LEN + TUD_AUDIO_DESC_INPUT_TERM_LEN +         \
-                                 TUD_AUDIO_DESC_OUTPUT_TERM_LEN,                                  \
-                             0),                                                                  \
-        TUD_AUDIO_DESC_CLK_SRC(4, 5, AUDIO_CTRL_R, 1, 0),                                          \
-        TUD_AUDIO_DESC_INPUT_TERM(1, AUDIO_TERM_TYPE_USB_STREAMING, 0, 4, 2, 3, 0, 0, 0),          \
-        TUD_AUDIO_DESC_OUTPUT_TERM(3, AUDIO_TERM_TYPE_OUT_DESKTOP_SPEAKER, 0, 1, 4, 0, 0),         \
-        TUD_AUDIO_DESC_STD_AS_INT((itf) + 1, 0, 0, 0), TUD_AUDIO_DESC_STD_AS_INT((itf) + 1, 1, 1, 0), \
-        TUD_AUDIO_DESC_CS_AS_INT(1, 0, AUDIO_FORMAT_TYPE_I, AUDIO_DATA_FORMAT_TYPE_I_PCM, 2, 3, 0), \
-        TUD_AUDIO_DESC_TYPE_I_FORMAT(2, 16),                                                       \
-        TUD_AUDIO_DESC_STD_AS_ISO_EP(ep, TUSB_XFER_ISOCHRONOUS | TUSB_ISO_EP_ATT_SYNCHRONOUS,      \
-                                     (hs) ? 28 : 196, 1),                                          \
-        TUD_AUDIO_DESC_CS_AS_ISO_EP(AUDIO_CS_AS_ISO_DATA_EP_ATT_NON_MAX_PACKETS_OK, 0, 0, 0)
-#define USB_AUDIO_DESC_LEN                                                                         \
-    (TUD_AUDIO_DESC_IAD_LEN + TUD_AUDIO_DESC_STD_AC_LEN + TUD_AUDIO_DESC_CS_AC_LEN +               \
-     TUD_AUDIO_DESC_CLK_SRC_LEN + TUD_AUDIO_DESC_INPUT_TERM_LEN + TUD_AUDIO_DESC_OUTPUT_TERM_LEN + \
-     2 * TUD_AUDIO_DESC_STD_AS_INT_LEN + TUD_AUDIO_DESC_CS_AS_INT_LEN +                            \
-     TUD_AUDIO_DESC_TYPE_I_FORMAT_LEN + TUD_AUDIO_DESC_STD_AS_ISO_EP_LEN +                         \
-     TUD_AUDIO_DESC_CS_AS_ISO_EP_LEN)
-#else
 #define USB_AUDIO_DESC_LEN 0
-#endif
 
 /*
  * The configuration descriptor is assembled at start-up rather than baked in,
@@ -425,10 +393,6 @@ static const uint8_t k_pad_iface_alone[] = {
 
 static uint8_t s_fs_config_descriptor[CFG_DESC_MAX];
 static uint8_t s_hs_config_descriptor[CFG_DESC_MAX];
-#if CONFIG_KVM_ENABLE_USB_VIDEO
-static uint8_t s_fs_config_without_video[CFG_DESC_MAX];
-static uint8_t s_hs_config_without_video[CFG_DESC_MAX];
-#endif
 
 /* usb_pad setting: which pad, and whether it is alone on the device. */
 typedef enum { PAD_OFF = 0, PAD_ADDED = 1, PAD_ALONE = 2 } pad_mode_t;
@@ -518,16 +482,6 @@ static size_t build_config_descriptor(uint8_t *buf, bool full_speed, bool kbd_on
         ep_out++;
         ifaces += 2;
     }
-#if CFG_TUD_AUDIO
-    if (fns & KVM_USB_FN_BIT(KVM_USB_FN_SPEAKER)) {
-        const uint8_t audio[] = {USB_AUDIO_DESC(ifaces, ep_out, !full_speed)};
-        _Static_assert(sizeof(audio) == USB_AUDIO_DESC_LEN, "speaker descriptor length");
-        memcpy(buf + n, audio, sizeof(audio));
-        n += sizeof(audio);
-        ep_out++;
-        ifaces += 2;
-    }
-#endif
 #if CFG_TUD_NCM
     if (fns & KVM_USB_FN_BIT(KVM_USB_FN_NET)) {
         /* The notification endpoint polls every 2 ms (16 microframes, 2^(5-1)
@@ -545,22 +499,7 @@ static size_t build_config_descriptor(uint8_t *buf, bool full_speed, bool kbd_on
         ifaces += 2;
     }
 #endif
-#if CONFIG_KVM_ENABLE_USB_VIDEO
-    if (with_video && (fns & KVM_USB_FN_BIT(KVM_USB_FN_VIDEO))) {
-        const uint8_t video[] = {
-            9, TUSB_DESC_INTERFACE, ifaces, 0, 2, TUSB_CLASS_VENDOR_SPECIFIC, USB_VIDEO_SUBCLASS, USB_VIDEO_PROTOCOL, 0,
-            7, TUSB_DESC_ENDPOINT, ep_out, TUSB_XFER_BULK, (uint8_t)(bulk & 0xff), (uint8_t)(bulk >> 8), 0,
-            7, TUSB_DESC_ENDPOINT, ep_in, TUSB_XFER_BULK, (uint8_t)(bulk & 0xff), (uint8_t)(bulk >> 8), 0,
-        };
-        memcpy(buf + n, video, sizeof(video));
-        n += sizeof(video);
-        ep_in++;
-        ep_out++;
-        ifaces++;
-    }
-#else
     (void)with_video;
-#endif
     assert((ep_in & 0x7f) <= KVM_USB_IN_EPS + 1); /* usb_budget_trim saw to it */
     buf[2] = (uint8_t)(n & 0xff); /* wTotalLength, little-endian */
     buf[3] = (uint8_t)(n >> 8);
@@ -572,14 +511,10 @@ static size_t build_config_descriptor(uint8_t *buf, bool full_speed, bool kbd_on
 
 typedef enum {
     Q_MOUSE_ABS,
-    Q_VNC_MOUSE_ABS,
     Q_MOUSE_REL,
     Q_KEY,
-    Q_VNC_KEY,
     Q_CONSUMER,
     Q_PAD,
-    Q_RELEASE_CONSOLE,
-    Q_VNC_RELEASE,
     Q_RELEASE_ALL,
 } q_type_t;
 
@@ -615,12 +550,6 @@ static TaskHandle_t s_hid_task;
  * trackpad move in absolute mode goes from here (send_rel). */
 static uint16_t s_last_abs_x = (USB_HID_ABS_MAX + 1) / 2;
 static uint16_t s_last_abs_y = (USB_HID_ABS_MAX + 1) / 2;
-/* Owned by the HID worker; source reports are folded there in queue order. */
-static uint8_t s_console_buttons, s_vnc_buttons;
-static struct {
-    uint8_t modifier;
-    uint8_t keycode[HID_KBD_KEYS];
-} s_console_keys, s_vnc_keys;
 static volatile uint8_t s_leds;
 /* Old BIOS mode: the keyboard is the only interface there is. */
 static bool s_kbd_only;
@@ -845,21 +774,6 @@ static _Atomic(SemaphoreHandle_t) s_reconnect_mutex;
 static int64_t s_reconnect_at_us;
 static atomic_bool s_preparing_restart;
 static bool s_usb_driver_installed; /* guarded by s_reconnect_mutex */
-#if CONFIG_KVM_ENABLE_USB_VIDEO
-static atomic_bool s_video_requested;
-static atomic_bool s_video_visible;
-
-const uint8_t *kvm_usb_config_descriptor(const uint8_t *descriptor)
-{
-    if (atomic_load(&s_video_visible)) {
-        return descriptor;
-    }
-    if (descriptor == s_fs_config_descriptor) {
-        return s_fs_config_without_video;
-    }
-    return descriptor == s_hs_config_descriptor ? s_hs_config_without_video : descriptor;
-}
-#endif
 
 static void reconnect_cb(void *arg)
 {
@@ -868,9 +782,6 @@ static void reconnect_cb(void *arg)
     /* A previous expiry may already be dispatched when a new detach starts. */
     if (!atomic_load(&s_preparing_restart) && atomic_load(&s_replugging)
         && esp_timer_get_time() >= s_reconnect_at_us) {
-#if CONFIG_KVM_ENABLE_USB_VIDEO
-        atomic_store(&s_video_visible, atomic_load(&s_video_requested));
-#endif
         tud_connect();
         atomic_store(&s_replugging, false);
     }
@@ -1034,19 +945,6 @@ void usb_hid_prepare_restart(void)
     xSemaphoreGive(mutex);
     vTaskDelay(pdMS_TO_TICKS(USB_REATTACH_LONG_MS));
 }
-
-#if CONFIG_KVM_ENABLE_USB_VIDEO
-static void usb_video_visibility(bool visible)
-{
-    xSemaphoreTake(s_reconnect_mutex, portMAX_DELAY);
-    atomic_store(&s_video_requested, visible);
-    /* A scheduled reconnect can present the latest descriptor by itself. */
-    if (!atomic_load(&s_replugging) && atomic_load(&s_video_visible) != visible) {
-        reattach_locked(USB_REATTACH_LONG_MS);
-    }
-    xSemaphoreGive(s_reconnect_mutex);
-}
-#endif
 
 /* ---- serial port (CDC ACM) ---------------------------------------------- */
 /*
@@ -1539,15 +1437,12 @@ static void screen_size(int32_t *w, int32_t *h)
 /* @p delta in one unit, scaled by @p num / @p den, the remainder kept in @p carry. */
 static int32_t scale_carry(int32_t delta, int32_t num, int32_t den, int32_t *carry)
 {
-    const int32_t v = delta * num + *carry;
-    const int32_t out = v / den;
-    *carry = v - out * den;
-    return out;
+    return kvm_blood_hid_scale_carry(delta, num, den, carry, 1);
 }
 
 static int32_t clamp_abs(int32_t v)
 {
-    return v < 0 ? 0 : v > USB_HID_ABS_MAX ? USB_HID_ABS_MAX : v;
+    return (int32_t)kvm_blood_hid_clamp_abs(v);
 }
 
 bool usb_hid_pointer_relative(void)
@@ -1640,65 +1535,16 @@ static const pad_report_t k_pad_idle = {
     .buttons = 0, .hat = USB_HID_PAD_HAT_NONE, .lx = 128, .ly = 128, .rx = 128, .ry = 128,
 };
 
-/* The same state in the Xbox 360 pad's words. Buttons go by position: the
- * bottom face button (the Switch's B) is the Xbox's A. Its Y axes point up. */
 static void to_xinput(const pad_report_t *r, uint8_t out[XINPUT_REPORT_LEN])
 {
-    static const struct {
-        uint16_t pad;
-        uint16_t xi;
-    } map[] = {
-        {USB_HID_PAD_PLUS, 0x0010},   {USB_HID_PAD_MINUS, 0x0020}, {USB_HID_PAD_LSTICK, 0x0040},
-        {USB_HID_PAD_RSTICK, 0x0080}, {USB_HID_PAD_L, 0x0100},     {USB_HID_PAD_R, 0x0200},
-        {USB_HID_PAD_HOME, 0x0400},   {USB_HID_PAD_B, 0x1000},     {USB_HID_PAD_A, 0x2000},
-        {USB_HID_PAD_Y, 0x4000},      {USB_HID_PAD_X, 0x8000},
-    };
-    /* hat 0..7 clockwise from up -> up 1, down 2, left 4, right 8 */
-    static const uint16_t hat_bits[8] = {0x1, 0x9, 0x8, 0xA, 0x2, 0x6, 0x4, 0x5};
-    uint16_t b = r->hat < 8 ? hat_bits[r->hat] : 0;
-    for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
-        if (r->buttons & map[i].pad) {
-            b |= map[i].xi;
-        }
-    }
-    const int16_t axes[4] = {
-        (int16_t)((r->lx - 128) * 256),
-        (int16_t)(r->ly <= 0 ? 32767 : -((r->ly - 128) * 256)),
-        (int16_t)((r->rx - 128) * 256),
-        (int16_t)(r->ry <= 0 ? 32767 : -((r->ry - 128) * 256)),
-    };
-    memset(out, 0, XINPUT_REPORT_LEN);
-    out[0] = 0x00; /* message type: input */
-    out[1] = XINPUT_REPORT_LEN;
-    out[2] = (uint8_t)(b & 0xff);
-    out[3] = (uint8_t)(b >> 8);
-    out[4] = (r->buttons & USB_HID_PAD_ZL) ? 255 : 0;
-    out[5] = (r->buttons & USB_HID_PAD_ZR) ? 255 : 0;
-    for (int i = 0; i < 4; i++) {
-        out[6 + 2 * i] = (uint8_t)((uint16_t)axes[i] & 0xff);
-        out[7 + 2 * i] = (uint8_t)((uint16_t)axes[i] >> 8);
-    }
+    const uint8_t axes[4] = {r->lx, r->ly, r->rx, r->ry};
+    (void)kvm_blood_hid_to_xinput(r->buttons, r->hat, axes, 4, out, XINPUT_REPORT_LEN);
 }
 
-/* The original Xbox pad: d-pad, Start, Back and the stick clicks as bits, then
- * eight pressure bytes (A B X Y Black White LT RT), then the sticks as in
- * XInput. Black and White sit where R and L are. Home and Capture have no
- * button there. */
 static void to_xid(const pad_report_t *r, uint8_t out[XINPUT_REPORT_LEN])
 {
-    uint8_t xi[XINPUT_REPORT_LEN];
-    to_xinput(r, xi);
-    memset(out, 0, XINPUT_REPORT_LEN);
-    out[1] = XINPUT_REPORT_LEN;
-    out[2] = (uint8_t)(xi[2] & 0xFF); /* up down left right start back LS RS: XInput's low byte */
-    static const uint16_t press[8] = {
-        USB_HID_PAD_B, USB_HID_PAD_A, USB_HID_PAD_Y, USB_HID_PAD_X,
-        USB_HID_PAD_R, USB_HID_PAD_L, USB_HID_PAD_ZL, USB_HID_PAD_ZR,
-    };
-    for (int i = 0; i < 8; i++) {
-        out[4 + i] = (r->buttons & press[i]) ? 255 : 0;
-    }
-    memcpy(out + 12, xi + 6, 8);
+    const uint8_t axes[4] = {r->lx, r->ly, r->rx, r->ry};
+    (void)kvm_blood_hid_to_xid(r->buttons, r->hat, axes, 4, out, XINPUT_REPORT_LEN);
 }
 
 static void xinput_done(void)
@@ -1738,74 +1584,13 @@ static void send_pad(const pad_report_t *r)
 
 static void send_release_all(void)
 {
-    memset(&s_console_keys, 0, sizeof(s_console_keys));
-    memset(&s_vnc_keys, 0, sizeof(s_vnc_keys));
-    s_console_buttons = s_vnc_buttons = 0;
     const uint8_t none[HID_KBD_KEYS] = {0};
     send_keyboard(0, none);
     send_pad(&k_pad_idle);
     send_consumer(0);
     send_rel(0, 0, 0, 0, 0);
-    /*
-     * The absolute pointer needs its own release. Clearing only the relative
-     * one leaves a button the host believes is still down on the other report,
-     * and the symptom is a target whose pointer moves but never clicks -
-     * everything reads as one endless drag. Re-send the last position so the
-     * release does not also teleport the cursor.
-     */
     const abs_mouse_report_t idle = {
         .buttons = 0,
-        .x = s_last_abs_x,
-        .y = s_last_abs_y,
-        .wheel = 0,
-        .pan = 0,
-    };
-    send_abs(&idle);
-}
-
-static void send_combined_keyboard(void)
-{
-    uint8_t modifier = s_console_keys.modifier | s_vnc_keys.modifier;
-    uint8_t keys[HID_KBD_KEYS] = {0};
-    unsigned n = 0;
-    const uint8_t *sources[] = {s_console_keys.keycode, s_vnc_keys.keycode};
-    for (size_t source = 0; source < sizeof(sources) / sizeof(sources[0]); source++) {
-        for (unsigned i = 0; i < HID_KBD_KEYS; i++) {
-            const uint8_t key = sources[source][i];
-            if (!key) continue;
-            bool duplicate = false;
-            for (unsigned j = 0; j < n; j++) duplicate |= keys[j] == key;
-            if (!duplicate && n < HID_KBD_KEYS) keys[n++] = key;
-        }
-    }
-    send_keyboard(modifier, keys);
-}
-
-static void send_console_release(void)
-{
-    memset(&s_console_keys, 0, sizeof(s_console_keys));
-    s_console_buttons = 0;
-    send_combined_keyboard();
-    send_pad(&k_pad_idle);
-    send_consumer(0);
-    send_rel(0, 0, 0, 0, 0);
-    const abs_mouse_report_t idle = {
-        .buttons = s_vnc_buttons,
-        .x = s_last_abs_x,
-        .y = s_last_abs_y,
-        .wheel = 0,
-        .pan = 0,
-    };
-    send_abs(&idle);
-}
-
-static void send_vnc_release(void)
-{
-    memset(&s_vnc_keys, 0, sizeof(s_vnc_keys));
-    s_vnc_buttons = 0;
-    send_combined_keyboard();
-    const abs_mouse_report_t idle = {
-        .buttons = s_console_buttons,
         .x = s_last_abs_x,
         .y = s_last_abs_y,
         .wheel = 0,
@@ -1837,8 +1622,8 @@ static bool merge_mouse(q_msg_t *acc, const q_msg_t *add)
      * safe to drop because only the latest position matters; a change in the
      * buttons is not, so it forces the pending report out first.
      */
-    const bool acc_abs = acc->type == Q_MOUSE_ABS || acc->type == Q_VNC_MOUSE_ABS;
-    const bool add_abs = add->type == Q_MOUSE_ABS || add->type == Q_VNC_MOUSE_ABS;
+    const bool acc_abs = acc->type == Q_MOUSE_ABS;
+    const bool add_abs = add->type == Q_MOUSE_ABS;
     if (acc_abs != add_abs) {
         return false;
     }
@@ -1953,39 +1738,19 @@ static void dispatch(const q_msg_t *m)
      * Releasing the keys is the exception. It is sent when a session ends, not
      * by anybody's hand, and waking a machine to tell it that nothing is held
      * down would be the device deciding on its own that sleep was over. */
-    if (m->type != Q_RELEASE_ALL && m->type != Q_RELEASE_CONSOLE && m->type != Q_VNC_RELEASE) {
+    if (m->type != Q_RELEASE_ALL) {
         wake_target_if_asleep();
     }
 
     switch (m->type) {
     case Q_MOUSE_ABS:
-        s_console_buttons = m->u.abs.buttons;
-        {
-            abs_mouse_report_t report = m->u.abs;
-            report.buttons = s_console_buttons | s_vnc_buttons;
-            send_abs(&report);
-        }
-        break;
-    case Q_VNC_MOUSE_ABS:
-        s_vnc_buttons = m->u.abs.buttons;
-        {
-            abs_mouse_report_t report = m->u.abs;
-            report.buttons = s_console_buttons | s_vnc_buttons;
-            send_abs(&report);
-        }
+        send_abs(&m->u.abs);
         break;
     case Q_MOUSE_REL:
         send_rel(m->u.rel.buttons, m->u.rel.dx, m->u.rel.dy, m->u.rel.wheel, m->u.rel.pan);
         break;
     case Q_KEY:
-        s_console_keys.modifier = m->u.key.modifier;
-        memcpy(s_console_keys.keycode, m->u.key.keycode, sizeof(s_console_keys.keycode));
-        send_combined_keyboard();
-        break;
-    case Q_VNC_KEY:
-        s_vnc_keys.modifier = m->u.key.modifier;
-        memcpy(s_vnc_keys.keycode, m->u.key.keycode, sizeof(s_vnc_keys.keycode));
-        send_combined_keyboard();
+        send_keyboard(m->u.key.modifier, m->u.key.keycode);
         break;
     case Q_CONSUMER:
         send_consumer(m->u.consumer);
@@ -2001,12 +1766,6 @@ static void dispatch(const q_msg_t *m)
         break;
     case Q_RELEASE_ALL:
         send_release_all();
-        break;
-    case Q_RELEASE_CONSOLE:
-        send_console_release();
-        break;
-    case Q_VNC_RELEASE:
-        send_vnc_release();
         break;
     }
 }
@@ -2035,7 +1794,7 @@ static void hid_worker(void *arg)
         if (!tud_mounted()) {
             continue;
         }
-        if (msg.type != Q_MOUSE_ABS && msg.type != Q_VNC_MOUSE_ABS && msg.type != Q_MOUSE_REL) {
+        if (msg.type != Q_MOUSE_ABS && msg.type != Q_MOUSE_REL) {
             dispatch(&msg);
             continue;
         }
@@ -2119,21 +1878,6 @@ static void enqueue(const q_msg_t *m)
     (void)xQueueSend(s_hid_q, m, 0);
 }
 
-static void (*volatile s_observer)(const usb_hid_obs_t *report);
-
-void usb_hid_set_observer(void (*cb)(const usb_hid_obs_t *report))
-{
-    s_observer = cb;
-}
-
-static void observe(const usb_hid_obs_t *report)
-{
-    void (*const cb)(const usb_hid_obs_t *) = s_observer;
-    if (cb) {
-        cb(report);
-    }
-}
-
 void usb_hid_mouse_abs(uint8_t buttons, uint16_t x, uint16_t y, int8_t wheel, int8_t pan)
 {
     if (x > USB_HID_ABS_MAX) {
@@ -2142,7 +1886,6 @@ void usb_hid_mouse_abs(uint8_t buttons, uint16_t x, uint16_t y, int8_t wheel, in
     if (y > USB_HID_ABS_MAX) {
         y = USB_HID_ABS_MAX;
     }
-    observe(&(usb_hid_obs_t){.type = USB_HID_OBS_MOUSE_ABS, .buttons = buttons, .x = x, .y = y});
     const q_msg_t m = {
         .type = Q_MOUSE_ABS,
         .u.abs = {.buttons = buttons, .x = x, .y = y, .wheel = wheel, .pan = pan},
@@ -2150,21 +1893,8 @@ void usb_hid_mouse_abs(uint8_t buttons, uint16_t x, uint16_t y, int8_t wheel, in
     enqueue(&m);
 }
 
-void usb_hid_vnc_mouse_abs(uint8_t buttons, uint16_t x, uint16_t y, int8_t wheel, int8_t pan)
-{
-    if (x > USB_HID_ABS_MAX) x = USB_HID_ABS_MAX;
-    if (y > USB_HID_ABS_MAX) y = USB_HID_ABS_MAX;
-    observe(&(usb_hid_obs_t){.type = USB_HID_OBS_MOUSE_ABS, .buttons = buttons, .x = x, .y = y});
-    const q_msg_t m = {
-        .type = Q_VNC_MOUSE_ABS,
-        .u.abs = {.buttons = buttons, .x = x, .y = y, .wheel = wheel, .pan = pan},
-    };
-    enqueue(&m);
-}
-
 void usb_hid_mouse_rel(uint8_t buttons, int16_t dx, int16_t dy, int8_t wheel, int8_t pan)
 {
-    observe(&(usb_hid_obs_t){.type = USB_HID_OBS_MOUSE_REL, .buttons = buttons});
     const q_msg_t m = {
         .type = Q_MOUSE_REL,
         .u.rel = {.buttons = buttons, .dx = dx, .dy = dy, .wheel = wheel, .pan = pan},
@@ -2187,84 +1917,26 @@ void usb_hid_keyboard(uint8_t modifier, const uint8_t keycode[HID_KBD_KEYS])
     if (!keycode) {
         return;
     }
-    usb_hid_obs_t obs = {.type = USB_HID_OBS_KEYBOARD, .modifier = modifier};
-    memcpy(obs.keys, keycode, sizeof(obs.keys));
-    observe(&obs);
     q_msg_t m = {.type = Q_KEY};
     m.u.key.modifier = modifier;
     memcpy(m.u.key.keycode, keycode, sizeof(m.u.key.keycode));
     enqueue(&m);
 }
 
-void usb_hid_vnc_keyboard(uint8_t modifier, const uint8_t keycode[HID_KBD_KEYS])
-{
-    if (!keycode) return;
-    usb_hid_obs_t obs = {.type = USB_HID_OBS_KEYBOARD, .modifier = modifier};
-    memcpy(obs.keys, keycode, sizeof(obs.keys));
-    observe(&obs);
-    q_msg_t m = {.type = Q_VNC_KEY};
-    m.u.key.modifier = modifier;
-    memcpy(m.u.key.keycode, keycode, sizeof(m.u.key.keycode));
-    enqueue(&m);
-}
-
-void usb_hid_vnc_release(void)
-{
-    if (!s_hid_q) return;
-    const q_msg_t m = {.type = Q_VNC_RELEASE};
-    if (xQueueSend(s_hid_q, &m, 0) != pdTRUE) {
-        xQueueReset(s_hid_q);
-        (void)xQueueSend(s_hid_q, &m, 0);
-    }
-}
-
 void usb_hid_consumer(uint16_t usage)
 {
-    observe(&(usb_hid_obs_t){.type = USB_HID_OBS_CONSUMER, .usage = usage});
     const q_msg_t m = {.type = Q_CONSUMER, .u.consumer = usage};
     enqueue(&m);
 }
 
-static const struct {
-    const char *name;
-    uint16_t bit;
-} k_pad_names[] = {
-    {"y", USB_HID_PAD_Y},           {"b", USB_HID_PAD_B},           {"a", USB_HID_PAD_A},
-    {"x", USB_HID_PAD_X},           {"l", USB_HID_PAD_L},           {"r", USB_HID_PAD_R},
-    {"zl", USB_HID_PAD_ZL},         {"zr", USB_HID_PAD_ZR},         {"minus", USB_HID_PAD_MINUS},
-    {"plus", USB_HID_PAD_PLUS},     {"lstick", USB_HID_PAD_LSTICK}, {"rstick", USB_HID_PAD_RSTICK},
-    {"home", USB_HID_PAD_HOME},     {"capture", USB_HID_PAD_CAPTURE},
-    /* Xbox and PlayStation words for the same places. The face buttons keep
-     * the Switch letters only, so "a" never means two different buttons. */
-    {"lb", USB_HID_PAD_L},          {"rb", USB_HID_PAD_R},          {"lt", USB_HID_PAD_ZL},
-    {"rt", USB_HID_PAD_ZR},         {"l1", USB_HID_PAD_L},          {"r1", USB_HID_PAD_R},
-    {"l2", USB_HID_PAD_ZL},         {"r2", USB_HID_PAD_ZR},         {"back", USB_HID_PAD_MINUS},
-    {"view", USB_HID_PAD_MINUS},    {"start", USB_HID_PAD_PLUS},    {"menu", USB_HID_PAD_PLUS},
-    {"guide", USB_HID_PAD_HOME},    {"ls", USB_HID_PAD_LSTICK},     {"rs", USB_HID_PAD_RSTICK},
-    {"south", USB_HID_PAD_B},       {"east", USB_HID_PAD_A},        {"west", USB_HID_PAD_Y},
-    {"north", USB_HID_PAD_X},
-};
-
 uint16_t usb_hid_pad_button(const char *name)
 {
-    for (size_t i = 0; name && i < sizeof(k_pad_names) / sizeof(k_pad_names[0]); i++) {
-        if (strcasecmp(name, k_pad_names[i].name) == 0) {
-            return k_pad_names[i].bit;
-        }
-    }
-    return 0;
+    return name ? kvm_blood_hid_pad_button((const uint8_t *)name, strlen(name)) : 0;
 }
 
 uint8_t usb_hid_pad_hat(const char *name)
 {
-    static const char *const dirs[] = {"up",   "up_right",  "right", "down_right",
-                                       "down", "down_left", "left",  "up_left"};
-    for (uint8_t i = 0; name && i < 8; i++) {
-        if (strcasecmp(name, dirs[i]) == 0) {
-            return i;
-        }
-    }
-    return USB_HID_PAD_HAT_NONE;
+    return name ? kvm_blood_hid_pad_hat((const uint8_t *)name, strlen(name)) : USB_HID_PAD_HAT_NONE;
 }
 
 bool usb_hid_pad_present(void)
@@ -2330,43 +2002,26 @@ void usb_hid_release_all(void)
 
 void usb_hid_release_console(void)
 {
-    if (!s_hid_q) return;
-    const q_msg_t m = {.type = Q_RELEASE_CONSOLE};
-    if (xQueueSend(s_hid_q, &m, 0) != pdTRUE) {
-        xQueueReset(s_hid_q);
-        (void)xQueueSend(s_hid_q, &m, 0);
-    }
+    usb_hid_release_all();
 }
 
-/* Printable ASCII only: SCSI names allow nothing else, and a host shows the
- * rest badly. Empty after that gives @p def. */
 static void ascii_copy(char *dst, size_t cap, const char *src, const char *def)
 {
-    size_t n = 0;
-    for (; *src && n + 1 < cap; src++) {
-        if (*src >= 0x20 && *src <= 0x7e) {
-            dst[n++] = *src;
-        }
-    }
+    if (!cap) return;
+    const uint32_t n = src ? kvm_blood_hid_ascii_sanitize(
+                                 (const uint8_t *)src, strlen(src), (uint8_t *)dst, cap - 1)
+                           : 0;
     dst[n] = '\0';
-    while (n > 0 && dst[n - 1] == ' ') {
-        dst[--n] = '\0';
-    }
     if (n == 0) {
         strlcpy(dst, def, cap);
     }
 }
 
-/* A USB ID as 4 hex digits, "0x" allowed. Empty, zero or junk: false. */
 static bool parse_usb_id(const char *s, uint16_t *out)
 {
-    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
-        s += 2;
-    }
-    char *end;
-    const unsigned long v = strtoul(s, &end, 16);
-    if (end == s || *end != '\0' || v == 0 || v > 0xFFFF) {
-        if (*s) {
+    const int32_t v = s ? kvm_blood_hid_parse_usb_id((const uint8_t *)s, strlen(s)) : -1;
+    if (v < 0) {
+        if (s && *s) {
             ESP_LOGW(TAG, "USB ID '%s' is not 4 hex digits, keeping the default", s);
         }
         return false;
@@ -2411,10 +2066,6 @@ static void on_setting(const char *key, void *user)
                KVM_USB_FN_BIT(rel ? KVM_USB_FN_REL_MOUSE : KVM_USB_FN_POINTER);
     build_config_descriptor(s_fs_config_descriptor, true, s_kbd_only, s_pad, s_fns_on, true);
     build_config_descriptor(s_hs_config_descriptor, false, s_kbd_only, s_pad, s_fns_on, true);
-#if CONFIG_KVM_ENABLE_USB_VIDEO
-    build_config_descriptor(s_fs_config_without_video, true, s_kbd_only, s_pad, s_fns_on, false);
-    build_config_descriptor(s_hs_config_without_video, false, s_kbd_only, s_pad, s_fns_on, false);
-#endif
     xSemaphoreGive(mutex);
     ESP_LOGI(TAG, "pointer mode now %s: re-attaching with the %s mouse", rel ? "relative" : "absolute",
              rel ? "relative" : "absolute");
@@ -2617,11 +2268,6 @@ esp_err_t usb_hid_init(void)
     xSemaphoreGive(reconnect_mutex);
     kvm_cap_report(KVM_CAP_HID, usb_err == ESP_OK, "USB device stack failed to start (%s)",
                    esp_err_to_name(usb_err));
-#if CONFIG_KVM_ENABLE_USB_VIDEO
-    if (usb_err != ESP_OK) {
-        kvm_cap_report(KVM_CAP_USB_VIDEO, false, "USB device stack failed to start (%s)", esp_err_to_name(usb_err));
-    }
-#endif
     ESP_RETURN_ON_ERROR(usb_err, TAG, "tinyusb_driver_install");
     if (with_cdc) {
         const tinyusb_config_cdcacm_t acm = {
@@ -2659,15 +2305,6 @@ esp_err_t usb_hid_init(void)
     (void)esp_timer_create(&watch_args, &s_watchdog_timer);
     xSemaphoreGive(reconnect_mutex);
     (void)kvm_settings_subscribe(on_setting, NULL);
-#if CONFIG_KVM_ENABLE_USB_VIDEO
-    if (!s_kbd_only && s_pad != PAD_ALONE && with_video) {
-        if (s_reconnect_timer) {
-            usb_video_init(s_fs_config_without_video[4], usb_video_visibility);
-        } else {
-            kvm_cap_report(KVM_CAP_USB_VIDEO, false, "USB reattach timer unavailable");
-        }
-    }
-#endif
     tud_disconnect();
 #if (TUD_OPT_HIGH_SPEED)
     if (s_kbd_only || s_pad == PAD_ALONE) {

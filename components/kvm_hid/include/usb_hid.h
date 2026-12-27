@@ -147,39 +147,9 @@ uint32_t usb_hid_jiggler_nudges(void);
 
 /** Boot keyboard report: modifier bitmap plus up to six key usages. */
 void usb_hid_keyboard(uint8_t modifier, const uint8_t keycode[6]);
-/** VNC keyboard state, merged with the console and released independently. */
-void usb_hid_vnc_keyboard(uint8_t modifier, const uint8_t keycode[6]);
-/** VNC pointer state, merged with console buttons and released independently. */
-void usb_hid_vnc_mouse_abs(uint8_t buttons, uint16_t x, uint16_t y, int8_t wheel, int8_t pan);
-/** Clear VNC keys and buttons without moving the pointer. */
-void usb_hid_vnc_release(void);
 
 /** Consumer control usage (volume, media, power). 0 releases. */
 void usb_hid_consumer(uint16_t usage);
-
-/** One report on its way to the target, as a recording's subtitles see it. */
-typedef enum {
-    USB_HID_OBS_KEYBOARD,
-    USB_HID_OBS_MOUSE_ABS, /**< x, y are 0..USB_HID_ABS_MAX */
-    USB_HID_OBS_MOUSE_REL,
-    USB_HID_OBS_CONSUMER,
-} usb_hid_obs_type_t;
-
-typedef struct {
-    usb_hid_obs_type_t type;
-    uint8_t modifier;
-    uint8_t keys[6];
-    uint8_t buttons;
-    uint16_t x, y;
-    uint16_t usage;
-} usb_hid_obs_t;
-
-/**
- * Be told about every keyboard, mouse and media-key report the device sends,
- * whoever sent it - the console, the REST API, a runbook. Called on the
- * sender's task, so it must only copy the report and return. NULL to stop.
- */
-void usb_hid_set_observer(void (*cb)(const usb_hid_obs_t *report));
 
 /**
  * Release every key and button.
@@ -187,7 +157,6 @@ void usb_hid_set_observer(void (*cb)(const usb_hid_obs_t *report));
  * cannot be left stuck on the target with no way to clear it.
  */
 void usb_hid_release_all(void);
-/** Release console-owned input while preserving an independent VNC key state. */
 void usb_hid_release_console(void);
 
 /** Is a gamepad part of the USB device (the usb_pad setting, from boot)? */

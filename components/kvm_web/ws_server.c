@@ -792,41 +792,6 @@ esp_err_t ws_input_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
-/*
- * Pointer moves over the console's WebRTC data channel: UDP, unordered, never
- * resent, so a lost packet costs one move rather than holding back the ones
- * behind it, as a lost TCP segment does on the WebSocket. Only moves come this
- * way. Buttons, the wheel and keys stay on the WebSocket, and a move from here
- * takes the buttons the WebSocket last set: a move that comes late can shift
- * the pointer, never press or release anything. It counts only while a socket
- * of the same sign-in holds control.
- */
-void kvm_web_webrtc_input(const uint8_t owner[32], const uint8_t *msg, size_t len)
-{
-    if (len < 8 || (msg[0] != WS_C2D_MOUSE_ABS && msg[0] != WS_C2D_MOUSE_REL) || !s_ws_mu) {
-        return;
-    }
-    if (xSemaphoreTake(s_ws_mu, pdMS_TO_TICKS(20)) != pdTRUE) {
-        return;
-    }
-    uint8_t holder[32];
-    const bool ours = s_ws_fd >= 0 && kvm_auth_socket_session(s_ws_fd, holder) &&
-                      memcmp(holder, owner, 32) == 0;
-    const uint8_t buttons = s_ws_buttons;
-    xSemaphoreGive(s_ws_mu);
-    if (!ours || !kvm_auth_session_alive(owner)) {
-        return;
-    }
-    int32_t fields[6] = {0};
-    uint8_t keys[6] = {0};
-    const uint8_t decoded = kvm_blood_ws_decode_c2d(msg, len, fields, 6, keys, 6);
-    if (decoded == WS_C2D_MOUSE_ABS) {
-        usb_hid_mouse_abs(buttons, (uint16_t)fields[1], (uint16_t)fields[2], 0, 0);
-    } else if (decoded == WS_C2D_MOUSE_REL) {
-        usb_hid_mouse_rel(buttons, (int16_t)fields[1], (int16_t)fields[2], 0, 0);
-    }
-}
-
 /* The peer's address as text: IPv4 also when it came in mapped into IPv6. */
 static void peer_ip(int fd, char *out, size_t cap)
 {
@@ -853,13 +818,6 @@ static void peer_ip(int fd, char *out, size_t cap)
 void kvm_web_peer_ip(int fd, char *out, size_t cap)
 {
     peer_ip(fd, out, cap);
-}
-
-static int (*s_viewers_source)(kvm_web_viewer_t *out, int max);
-
-void kvm_web_viewers_source(int (*list)(kvm_web_viewer_t *out, int max))
-{
-    s_viewers_source = list;
 }
 
 esp_err_t api_viewers_get(httpd_req_t *req)
@@ -894,20 +852,6 @@ esp_err_t api_viewers_get(httpd_req_t *req)
         cJSON_AddBoolToObject(v, "control", fds[i] == holder);
         cJSON_AddBoolToObject(v, "viewOnly", known && kvm_auth_session_view_only(theirs));
         cJSON_AddBoolToObject(v, "you", know_mine && known && memcmp(mine, theirs, 32) == 0);
-        cJSON_AddItemToArray(list, v);
-    }
-    kvm_web_viewer_t extra[2];
-    const int n_extra = s_viewers_source ? s_viewers_source(extra, 2) : 0;
-    const int64_t now = esp_timer_get_time();
-    for (int i = 0; i < n_extra; i++) {
-        cJSON *v = cJSON_CreateObject();
-        cJSON_AddStringToObject(v, "ip", extra[i].ip);
-        cJSON_AddStringToObject(v, "kind", extra[i].kind);
-        cJSON_AddBoolToObject(v, "control", false);
-        cJSON_AddBoolToObject(v, "viewOnly", false);
-        cJSON_AddBoolToObject(v, "you", false);
-        cJSON_AddBoolToObject(v, "encrypted", extra[i].encrypted);
-        cJSON_AddNumberToObject(v, "seconds", (double)((now - extra[i].since_us) / 1000000));
         cJSON_AddItemToArray(list, v);
     }
     char *body = cJSON_PrintUnformatted(root);

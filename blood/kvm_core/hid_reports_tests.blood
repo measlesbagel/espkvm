@@ -1,0 +1,54 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+namespace kvm_core;
+
+test "hid pointer scale_carry, clamp, usb id parse, and ascii sanitize" {
+    let carry: [i32; 1] = [0i32]
+    assert(hid_scale_carry(1i32, 3i32, 2i32, mut carry[..]) == 1i32)
+    assert(carry[0] == 1i32)
+    assert(hid_scale_carry(1i32, 3i32, 2i32, mut carry[..]) == 2i32)
+    assert(carry[0] == 0i32)
+
+    assert(hid_clamp_abs(-50i32) == 0u16)
+    assert(hid_clamp_abs(1234i32) == 1234u16)
+    assert(hid_clamp_abs(99999i32) == 32767u16)
+
+    assert(hid_parse_usb_id(std.bytes.of_str("0x1a2B").view_of()) == 0x1a2bi32)
+    assert(hid_parse_usb_id(std.bytes.of_str("Cafe").view_of()) == 0xcafei32)
+    assert(hid_parse_usb_id(std.bytes.of_str("0000").view_of()) == -1i32)
+    assert(hid_parse_usb_id(std.bytes.of_str("12345").view_of()) == -1i32)
+    assert(hid_parse_usb_id(std.bytes.of_str("0xZZ").view_of()) == -1i32)
+    assert(hid_parse_usb_id(std.bytes.of_str("").view_of()) == -1i32)
+
+    let out: [u8; 16] = [0u8; 16]
+    let n = hid_ascii_sanitize(std.bytes.of_str("ESP\tKVM  ").view_of(), mut out[..])
+    assert(n == 6u32 && out[0] == 69u8 && out[3] == 75u8 && out[5] == 77u8)
+}
+
+test "hid xinput, xid, and gamepad name lookup" {
+    assert(hid_pad_button_by_name(std.bytes.of_str("START").view_of()) == PAD_PLUS)
+    assert(hid_pad_button_by_name(std.bytes.of_str("l2").view_of()) == PAD_ZL)
+    assert(hid_pad_button_by_name(std.bytes.of_str("south").view_of()) == PAD_B)
+    assert(hid_pad_button_by_name(std.bytes.of_str("nope").view_of()) == 0u16)
+
+    assert(hid_pad_hat_by_name(std.bytes.of_str("UP_RIGHT").view_of()) == 1u8)
+    assert(hid_pad_hat_by_name(std.bytes.of_str("left").view_of()) == 6u8)
+    assert(hid_pad_hat_by_name(std.bytes.of_str("center").view_of()) == PAD_HAT_NONE)
+
+    let axes: [u8; 4] = [128u8, 0u8, 255u8, 128u8]
+    let xi: [u8; 20] = [0u8; 20]
+    assert(hid_to_xinput(PAD_B | PAD_ZL | PAD_PLUS, 0u8, axes[..], mut xi[..]) == 20u32)
+    assert(xi[1] == 20u8)
+    // up (0x0001) | start/plus (0x0010) | B->XboxA (0x1000)
+    assert(xi[2] == 0x11u8 && xi[3] == 0x10u8)
+    assert(xi[4] == 255u8 && xi[5] == 0u8)
+    // ly == 0 -> +32767 (0x7fff LE)
+    assert(xi[8] == 0xFFu8 && xi[9] == 0x7Fu8)
+
+    let xid: [u8; 20] = [0u8; 20]
+    assert(hid_to_xid(PAD_B | PAD_ZL | PAD_PLUS, 0u8, axes[..], mut xid[..]) == 20u32)
+    assert(xid[1] == 20u8 && xid[2] == 0x11u8)
+    assert(xid[4] == 255u8 && xid[10] == 255u8 && xid[11] == 0u8)
+    assert(xid[14] == 0xFFu8 && xid[15] == 0x7Fu8)
+}
