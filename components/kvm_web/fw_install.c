@@ -32,6 +32,7 @@
 #include "kvm_notify.h"
 #include "kvm_settings.h"
 #include "web_priv.h"
+#include "kvm_blood.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -116,28 +117,10 @@ bool fw_install_busy(void)
  */
 static bool version_ok(const char *v)
 {
-    if (!v || strncmp(v, "v.", 2) != 0) {
+    if (!v) {
         return false;
     }
-    const size_t n = strlen(v);
-    if (n < 4 || n >= FW_INSTALL_VERSION_MAX) {
-        return false;
-    }
-    if (!isdigit((unsigned char)v[2])) {
-        return false;
-    }
-    for (size_t i = 2; i < n; i++) {
-        const char c = v[i];
-        const bool allowed = isdigit((unsigned char)c) || c == '.' || c == '-' ||
-                             (c >= 'a' && c <= 'z');
-        if (!allowed) {
-            return false;
-        }
-        if (c == '.' && v[i - 1] == '.') {
-            return false;
-        }
-    }
-    return true;
+    return kvm_blood_fw_tag_ok((const uint8_t *)v, strlen(v), FW_INSTALL_VERSION_MAX);
 }
 
 /* The install's ChaCha20 transport; freed after the client that used it. */

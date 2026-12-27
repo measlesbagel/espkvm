@@ -1,0 +1,30 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+namespace kvm_core;
+
+test "fw tag, hostname, ascii, civil time, and json error escape" {
+    assert(fw_tag_ok(std.bytes.of_str("v.0.99.4").view_of(), 32u64))
+    assert(fw_tag_ok(std.bytes.of_str("v.1.0.0-rc1").view_of(), 32u64))
+    assert(!fw_tag_ok(std.bytes.of_str("v.0..99").view_of(), 32u64))
+    assert(!fw_tag_ok(std.bytes.of_str("v.0.99/evil").view_of(), 32u64))
+    assert(!fw_tag_ok(std.bytes.of_str("1.0.0").view_of(), 32u64))
+
+    assert(cfg_hostname_ok(std.bytes.of_str("esp-kvm-01").view_of()))
+    assert(!cfg_hostname_ok(std.bytes.of_str("-bad").view_of()))
+    assert(!cfg_hostname_ok(std.bytes.of_str("bad-").view_of()))
+    assert(!cfg_hostname_ok(std.bytes.of_str("a.b").view_of()))
+    assert(!cfg_hostname_ok(std.bytes.of_str("").view_of()))
+
+    assert(cfg_ascii_ok(std.bytes.of_str("Hello ~123!").view_of()))
+    assert(!cfg_ascii_ok(std.bytes.of_str("bad\nline").view_of()))
+
+    // 2026-11-04 21:30:00 UTC == 1793827800
+    assert(time_civil_to_unix(2026i32, 11i32, 4i32, 21i32, 30i32, 0i32) == 1793827800i64)
+    assert(time_civil_to_unix(1970i32, 1i32, 1i32, 0i32, 0i32, 0i32) == 0i64)
+
+    let raw = std.bytes.of_str("bad \"q\"\nline")
+    let out: [u8; 32] = [0u8; 32]
+    let n = http_json_error_escape(raw.view_of(), mut out[..])
+    assert(n == 14u32 && out[4] == 92u8 && out[5] == 34u8 && out[9] == 32u8)
+}

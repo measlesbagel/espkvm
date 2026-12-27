@@ -2573,4 +2573,43 @@ pub fn wg_parse_cidr(addr: [u8], mut ip_out: [u8]) -> i32 {
     kvm_core.wg_parse_cidr(addr, mut ip_out)
 }
 
+// --- System/config/HTTP validators & Gregorian calendar --------------------
+
+@export("kvm_blood_fw_tag_ok")
+@budget(max_heap_allocs: 0)
+pub fn fw_tag_ok(v: [u8], max_len: u64) -> bool {
+    kvm_core.fw_tag_ok(v, max_len)
+}
+
+@export("kvm_blood_cfg_hostname_ok")
+@budget(max_heap_allocs: 0)
+pub fn cfg_hostname_ok(h: [u8]) -> bool {
+    kvm_core.cfg_hostname_ok(h)
+}
+
+@export("kvm_blood_cfg_ascii_ok")
+@budget(max_heap_allocs: 0)
+pub fn cfg_ascii_ok(s: [u8]) -> bool {
+    kvm_core.cfg_ascii_ok(s)
+}
+
+@export("kvm_blood_time_civil_to_unix")
+@budget(max_heap_allocs: 0)
+pub fn time_civil_to_unix(
+    year: i32,
+    mon: i32,
+    day: i32,
+    hour: i32,
+    min: i32,
+    sec: i32,
+) -> i64 {
+    kvm_core.time_civil_to_unix(year, mon, day, hour, min, sec)
+}
+
+@export("kvm_blood_http_json_error_escape")
+@budget(max_heap_allocs: 0)
+pub fn http_json_error_escape(src: [u8], mut dst: [u8]) -> u32 {
+    kvm_core.http_json_error_escape(src, mut dst)
+}
+
 pub fn main() {}

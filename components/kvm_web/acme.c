@@ -29,6 +29,7 @@
 
 #include "kvm_settings.h"
 #include "kvm_ts.h"
+#include "kvm_blood.h"
 
 static const char *TAG = "acme";
 
@@ -73,39 +74,13 @@ static void set_step(const char *step)
 
 static time_t x509_time(const mbedtls_x509_time *t)
 {
-    /* Days from 1970-01-01 to y-m-d (proleptic Gregorian), no time zone. */
-    int y = t->year, m = t->mon;
-    y -= m <= 2;
-    const int era = (y >= 0 ? y : y - 399) / 400;
-    const unsigned yoe = (unsigned)(y - era * 400);
-    const unsigned doy = (153u * (unsigned)(m + (m > 2 ? -3 : 9)) + 2u) / 5u + (unsigned)t->day - 1u;
-    const unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
-    const int64_t days = (int64_t)era * 146097 + (int64_t)doe - 719468;
-    return (time_t)(days * 86400 + t->hour * 3600 + t->min * 60 + t->sec);
+    return (time_t)kvm_blood_time_civil_to_unix(t->year, t->mon, t->day, t->hour, t->min, t->sec);
 }
 
 static void b64url(const uint8_t *in, size_t len, char *out, size_t cap)
 {
-    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    size_t o = 0;
-    for (size_t i = 0; i < len && o + 4 < cap; i += 3) {
-        uint32_t v = (uint32_t)in[i] << 16;
-        if (i + 1 < len) {
-            v |= (uint32_t)in[i + 1] << 8;
-        }
-        if (i + 2 < len) {
-            v |= in[i + 2];
-        }
-        out[o++] = tbl[(v >> 18) & 63];
-        out[o++] = tbl[(v >> 12) & 63];
-        if (i + 1 < len) {
-            out[o++] = tbl[(v >> 6) & 63];
-        }
-        if (i + 2 < len) {
-            out[o++] = tbl[v & 63];
-        }
-    }
-    out[o] = '\0';
+    static const uint8_t empty = 0;
+    kvm_blood_push_b64url_encode(in ? in : &empty, len, (uint8_t *)out, cap);
 }
 
 static char *b64url_alloc(const uint8_t *in, size_t len)
@@ -120,8 +95,8 @@ static char *b64url_alloc(const uint8_t *in, size_t len)
 
 static bool sha256(const void *in, size_t len, uint8_t out[32])
 {
-    size_t n = 0;
-    return psa_hash_compute(PSA_ALG_SHA_256, in, len, out, 32, &n) == PSA_SUCCESS && n == 32;
+    static const uint8_t empty = 0;
+    return kvm_blood_oidc_sha256(in ? (const uint8_t *)in : &empty, len, out, 32);
 }
 
 static esp_err_t new_ec_key(mbedtls_pk_context *pk)

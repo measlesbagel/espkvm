@@ -88,6 +88,7 @@
 #include "kvm_proto.h"
 #include "usb_hid.h"
 #include "video_frame.h"
+#include "kvm_blood.h"
 
 
 static const char *TAG = "web";
@@ -151,16 +152,10 @@ esp_err_t send_json_owned(httpd_req_t *req, char *json)
 esp_err_t send_json_error(httpd_req_t *req, const char *status, const char *message)
 {
     char body[192];
-    /* cJSON for a single short field is not worth the allocation, but the message
-     * still has to survive quoting. */
-    size_t o = 0;
-    body[o++] = '{';
-    o += (size_t)snprintf(body + o, sizeof(body) - o, "\"error\":\"");
-    for (const char *p = message; *p && o < sizeof(body) - 8; p++) {
-        if (*p == '"' || *p == '\\') {
-            body[o++] = '\\';
-        }
-        body[o++] = (*p == '\n' || *p == '\r') ? ' ' : *p;
+    size_t o = (size_t)snprintf(body, sizeof(body), "{\"error\":\"");
+    if (message) {
+        o += (size_t)kvm_blood_http_json_error_escape(
+            (const uint8_t *)message, strlen(message), (uint8_t *)(body + o), sizeof(body) - o - 3);
     }
     o += (size_t)snprintf(body + o, sizeof(body) - o, "\"}");
     httpd_resp_set_type(req, "application/json");

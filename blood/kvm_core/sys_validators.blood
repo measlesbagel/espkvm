@@ -1,0 +1,94 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood system/config/HTTP validators & Gregorian calendar helper (zero heap):
+/// - `fw_tag_ok`: strict GitHub release tag whitelist (`components/kvm_web/fw_install.c`)
+/// - `cfg_hostname_ok`, `cfg_ascii_ok`: settings validators (`components/kvm_config/kvm_settings.c`)
+/// - `time_civil_to_unix`: proleptic Gregorian -> Unix seconds (`components/kvm_web/acme.c`)
+/// - `http_json_error_escape`: error message JSON escaper (`components/kvm_web/http_server.c`)
+namespace kvm_core;
+
+/// Strict release tag whitelist: `"v."` + digit + `[0-9a-z.-]*`, length in `4..max_len`, no `".."`.
+@budget(max_heap_allocs: 0)
+pub fn fw_tag_ok(v: [u8], max_len: u64) -> bool {
+    let n = v.len
+    if n < 4u64 || n >= max_len { return false }
+    if v[0] != 118u8 || v[1] != 46u8 { return false } // "v."
+    if v[2] < 48u8 || v[2] > 57u8 { return false }
+    for i in 2u64..n {
+        let c = v[i]
+        let ok = (c >= 48u8 && c <= 57u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 46u8 // '.'
+            || c == 45u8 // '-'
+        if !ok { return false }
+        if c == 46u8 && v[i - 1u64] == 46u8 { return false }
+    }
+    true
+}
+
+/// RFC 1123 mDNS/DNS label: non-empty `[A-Za-z0-9-]`, not starting or ending with `'-'`.
+@budget(max_heap_allocs: 0)
+pub fn cfg_hostname_ok(h: [u8]) -> bool {
+    let n = h.len
+    if n == 0u64 || h[0] == 45u8 || h[n - 1u64] == 45u8 { return false }
+    for i in 0u64..n {
+        let c = h[i]
+        let ok = (c >= 97u8 && c <= 122u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 48u8 && c <= 57u8)
+            || c == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Printable ASCII check (`0x20..=0x7e`).
+@budget(max_heap_allocs: 0)
+pub fn cfg_ascii_ok(s: [u8]) -> bool {
+    for i in 0u64..s.len {
+        let c = s[i]
+        if c < 0x20u8 || c > 0x7eu8 { return false }
+    }
+    true
+}
+
+/// Convert UTC civil date/time (Howard Hinnant algorithm) to Unix epoch seconds.
+@budget(max_heap_allocs: 0)
+pub fn time_civil_to_unix(
+    year: i32,
+    mon: i32,
+    day: i32,
+    hour: i32,
+    min: i32,
+    sec: i32,
+) -> i64 {
+    let y = if mon <= 2i32 { year.to_i64() - 1i64 } else { year.to_i64() }
+    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe = y - era * 400i64
+    let m = mon.to_i64()
+    let mp = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + day.to_i64() - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    let days = era * 146097i64 + doe - 719468i64
+    days * 86400i64 + hour.to_i64() * 3600i64 + min.to_i64() * 60i64 + sec.to_i64()
+}
+
+/// Escape an HTTP JSON error message into `dst` (escapes `"` and `\`, turns `\r`/`\n` into `' '`).
+/// Returns written bytes (not NUL-terminated; caller wraps in `{"error":"..."}`).
+@budget(max_heap_allocs: 0)
+pub fn http_json_error_escape(src: [u8], mut dst: [u8]) -> u32 {
+    let o: u64 = 0u64
+    for i in 0u64..src.len {
+        let c = src[i]
+        let need: u64 = if c == 34u8 || c == 92u8 { 2u64 } else { 1u64 }
+        if o + need > dst.len { break }
+        if c == 34u8 || c == 92u8 {
+            dst[o] = 92u8
+            o += 1u64
+        }
+        dst[o] = if c == 10u8 || c == 13u8 { 32u8 } else { c }
+        o += 1u64
+    }
+    o.to_u32()
+}

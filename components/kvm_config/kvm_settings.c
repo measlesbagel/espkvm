@@ -20,6 +20,7 @@
 #include "pin_conflict.h"
 #include "settings_priv.h"
 #include "usb_budget.h"
+#include "kvm_blood.h"
 
 static const char *TAG = "kvm_cfg";
 
@@ -511,10 +512,8 @@ esp_err_t kvm_setting_set_int(const char *key, int32_t value)
 
 static bool ascii_ok(const char *s)
 {
-    for (; *s; s++) {
-        if ((unsigned char)*s < 0x20 || (unsigned char)*s > 0x7e) return false;
-    }
-    return true;
+    static const uint8_t empty = 0;
+    return kvm_blood_cfg_ascii_ok(s ? (const uint8_t *)s : &empty, s ? strlen(s) : 0);
 }
 
 /* store_int() for a string. */
@@ -585,9 +584,8 @@ void kvm_install_id(char out[KVM_INSTALL_ID_LEN + 1])
                 strlen(s_install_id) != KVM_INSTALL_ID_LEN) {
                 uint8_t raw[KVM_INSTALL_ID_LEN / 2];
                 esp_fill_random(raw, sizeof(raw));
-                for (size_t i = 0; i < sizeof(raw); i++) {
-                    snprintf(&s_install_id[i * 2], 3, "%02x", raw[i]);
-                }
+                kvm_blood_auth_hex_encode(raw, sizeof(raw), (uint8_t *)s_install_id,
+                                          sizeof(s_install_id));
                 if (nvs_set_str(nvs, INSTALL_ID_KEY, s_install_id) == ESP_OK) {
                     nvs_commit(nvs);
                 }
@@ -905,20 +903,13 @@ const char *kvm_settings_pin_user(int gpio)
  *
  * @return ESP_OK when the resulting wiring is sound.
  */
-/* An mDNS / DNS label: letters, digits and '-', not at either end. */
+/* An mDNS / DNS label: letters, digits and '-', not at either end (pure Blood). */
 static bool hostname_ok(const char *h)
 {
-    const size_t n = strlen(h);
-    if (n == 0 || h[0] == '-' || h[n - 1] == '-') {
+    if (!h) {
         return false;
     }
-    for (size_t i = 0; i < n; i++) {
-        const char c = h[i];
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-')) {
-            return false;
-        }
-    }
-    return true;
+    return kvm_blood_cfg_hostname_ok((const uint8_t *)h, strlen(h));
 }
 
 static esp_err_t check_pins(const cJSON *root, char *err, size_t err_len)
