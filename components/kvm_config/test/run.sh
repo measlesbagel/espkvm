@@ -117,6 +117,18 @@ cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_hid/include" \
    "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_mmc"
 "$out/test_mmc"
 
+cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_notify" \
+   "$here/../../kvm_notify/test/test_tg_chats.c" "$here/../../kvm_notify/tg_chats.c" \
+   "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_tg_chats"
+"$out/test_tg_chats"
+
+cc -std=gnu11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_webrtc" -I "$here/../../kvm_webrtc/test" \
+   "$here/../../kvm_webrtc/test/test_webrtc.c" "$here/../../kvm_webrtc/test/host_crypto.c" \
+   "$here/../../kvm_webrtc/srtp.c" "$here/../../kvm_webrtc/stun.c" "$here/../../kvm_webrtc/rtp_h264.c" \
+   "$here/../../kvm_webrtc/sdp.c" "$here/../../kvm_webrtc/sps_patch.c" "$here/../../kvm_webrtc/sctp.c" \
+   "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_webrtc"
+"$out/test_webrtc"
+
 # Set means meant: a job that names a cJSON must not skip these quietly, nor
 # compile any other cJSON than the one the firmware ships.
 if [ -n "${CJSON_DIR+set}" ]; then

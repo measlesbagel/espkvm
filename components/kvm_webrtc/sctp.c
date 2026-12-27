@@ -9,6 +9,8 @@
 
 #include <string.h>
 
+#include "kvm_blood.h"
+
 enum {
     CH_DATA = 0,
     CH_INIT = 1,
@@ -45,24 +47,9 @@ static void wr16(uint8_t *p, uint16_t v)
     p[1] = (uint8_t)v;
 }
 
-static void wr32(uint8_t *p, uint32_t v)
-{
-    p[0] = (uint8_t)(v >> 24);
-    p[1] = (uint8_t)(v >> 16);
-    p[2] = (uint8_t)(v >> 8);
-    p[3] = (uint8_t)v;
-}
-
 uint32_t sctp_crc32c(const uint8_t *p, size_t len)
 {
-    uint32_t c = 0xffffffffu;
-    for (size_t i = 0; i < len; i++) {
-        c ^= p[i];
-        for (int k = 0; k < 8; k++) {
-            c = (c >> 1) ^ (0x82f63b78u & (0u - (c & 1u)));
-        }
-    }
-    return ~c;
+    return kvm_blood_webrtc_sctp_crc32c(p, len);
 }
 
 void sctp_init(sctp_assoc_t *a, uint16_t local_port, uint32_t vtag, uint32_t tsn)
@@ -97,100 +84,46 @@ static uint8_t *chunk(out_t *o, uint8_t type, uint8_t flags, size_t value_len)
     return c + 4;
 }
 
-/* a - b for TSNs, which wrap. */
-static int32_t tsn_diff(uint32_t a, uint32_t b)
-{
-    return (int32_t)(a - b);
-}
-
-/* Move cum_tsn over every TSN that has arrived in a row. */
-static void advance(sctp_assoc_t *a)
-{
-    while (a->ahead & 1u) {
-        a->cum_tsn++;
-        a->ahead >>= 1;
-    }
-}
-
 /* Note @p tsn as arrived; false when it already had (or is too far ahead to
    keep track of, which a peer that waits for SACKs never reaches). */
 static bool take_tsn(sctp_assoc_t *a, uint32_t tsn)
 {
-    const int32_t d = tsn_diff(tsn, a->cum_tsn);
-    if (d <= 0 || d > 32) {
-        return false;
-    }
-    const uint32_t bit = 1u << (d - 1);
-    if (a->ahead & bit) {
-        return false;
-    }
-    a->ahead |= bit;
-    advance(a);
-    return true;
+    uint32_t st[2] = {a->cum_tsn, a->ahead};
+    const bool ok = kvm_blood_webrtc_sctp_take_tsn(tsn, st, 2);
+    a->cum_tsn = st[0];
+    a->ahead = st[1];
+    return ok;
 }
 
 static void put_sack(sctp_assoc_t *a, out_t *o)
 {
-    /* Gap blocks for what arrived past cum_tsn, offsets from it. */
-    uint16_t gaps[16][2];
-    int n = 0;
-    for (int i = 0; i < 32 && n < 16;) {
-        if (!(a->ahead & (1u << i))) {
-            i++;
-            continue;
-        }
-        const int start = i;
-        while (i < 32 && (a->ahead & (1u << i))) {
-            i++;
-        }
-        gaps[n][0] = (uint16_t)(start + 1);
-        gaps[n][1] = (uint16_t)i;
-        n++;
+    if (o->full || o->len >= o->cap) {
+        o->full = true;
+        return;
     }
-    uint8_t *v = chunk(o, CH_SACK, 0, 12 + (size_t)n * 4);
-    if (!v) {
+    const size_t n = kvm_blood_webrtc_sctp_write_sack(
+        a->cum_tsn, a->ahead, RWND, o->b + o->len, o->cap - o->len);
+    if (!n) {
+        o->full = true;
         return;
     }
     a->unacked = 0;
-    wr32(v, a->cum_tsn);
-    wr32(v + 4, RWND);
-    wr16(v + 8, (uint16_t)n);
-    wr16(v + 10, 0);
-    for (int i = 0; i < n; i++) {
-        wr16(v + 12 + i * 4, gaps[i][0]);
-        wr16(v + 14 + i * 4, gaps[i][1]);
-    }
+    o->len += n;
 }
 
 static void put_init_ack(const sctp_assoc_t *a, out_t *o)
 {
-    /* Fixed part, then: a state cookie (the association is held here, so it
-       only has to come back), Forward-TSN-Supported, and the extension list
-       naming FORWARD TSN - without them the browser will not abandon a
-       message and the channel would not be the unreliable one it asked for. */
-    const size_t cookie = 4 + 8, fwd = 4, ext = 4 + 1;
-    const size_t ext_padded = (ext + 3) & ~(size_t)3;
-    uint8_t *v = chunk(o, CH_INIT_ACK, 0, 16 + cookie + fwd + ext_padded);
-    if (!v) {
+    if (o->full || o->len >= o->cap) {
+        o->full = true;
         return;
     }
-    wr32(v, a->my_vtag);
-    wr32(v + 4, RWND);
-    wr16(v + 8, MAX_STREAMS); /* outbound: unused, but at least one */
-    wr16(v + 10, MAX_STREAMS);
-    wr32(v + 12, a->my_tsn);
-    uint8_t *p = v + 16;
-    wr16(p, 7); /* state cookie */
-    wr16(p + 2, (uint16_t)cookie);
-    wr32(p + 4, a->my_vtag);
-    wr32(p + 8, a->peer_vtag);
-    p += cookie;
-    wr16(p, 0xc000); /* Forward-TSN-Supported */
-    wr16(p + 2, (uint16_t)fwd);
-    p += fwd;
-    wr16(p, 0x8008); /* supported extensions */
-    wr16(p + 2, (uint16_t)ext);
-    p[4] = CH_FORWARD_TSN;
+    const size_t n = kvm_blood_webrtc_sctp_write_init_ack(
+        a->my_vtag, a->peer_vtag, a->my_tsn, RWND, MAX_STREAMS, o->b + o->len, o->cap - o->len);
+    if (!n) {
+        o->full = true;
+        return;
+    }
+    o->len += n;
 }
 
 static size_t finish(const sctp_assoc_t *a, out_t *o);
@@ -255,15 +188,10 @@ size_t sctp_input(sctp_assoc_t *a, const uint8_t *in, size_t len, uint8_t *out, 
             break;
         case CH_FORWARD_TSN:
             if (a->have_tsn && vlen >= 4) {
-                const int32_t d = tsn_diff(rd32(v), a->cum_tsn);
-                if (d > 32) {
-                    a->cum_tsn += (uint32_t)d;
-                    a->ahead = 0;
-                } else if (d > 0) {
-                    a->cum_tsn += (uint32_t)d;
-                    a->ahead = d == 32 ? 0 : a->ahead >> d;
-                }
-                advance(a);
+                uint32_t st[2] = {a->cum_tsn, a->ahead};
+                kvm_blood_webrtc_sctp_forward_tsn(rd32(v), st, 2);
+                a->cum_tsn = st[0];
+                a->ahead = st[1];
                 sack = true;
             }
             break;
@@ -307,19 +235,9 @@ size_t sctp_sack(sctp_assoc_t *a, uint8_t *out, size_t cap)
 /* The common header and the checksum, once the chunks are in. */
 static size_t finish(const sctp_assoc_t *a, out_t *o)
 {
-    uint8_t *out = o->b;
     if (o->full || o->len == HDR_LEN) {
         return 0;
     }
-    wr16(out, a->local_port);
-    wr16(out + 2, a->peer_port);
-    wr32(out + 4, a->peer_vtag);
-    wr32(out + 8, 0);
-    /* The checksum goes in little-endian, unlike every other field. */
-    const uint32_t crc = sctp_crc32c(out, o->len);
-    out[8] = (uint8_t)crc;
-    out[9] = (uint8_t)(crc >> 8);
-    out[10] = (uint8_t)(crc >> 16);
-    out[11] = (uint8_t)(crc >> 24);
+    kvm_blood_webrtc_sctp_finish(a->local_port, a->peer_port, a->peer_vtag, o->b, o->len);
     return o->len;
 }

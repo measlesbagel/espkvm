@@ -12,6 +12,7 @@ idf_component_register(
         esp-tls
         esp_timer
         kvm_config
+        kvm_blood
         kvm_log
         kvm_screentext
         kvm_storage

@@ -1833,4 +1833,165 @@ pub fn dsi_rrect_fill(
     kvm_drivers.dsi_rrect_fill(mut fb, fb_w, fb_h, x, y, w, h, r, color, turned)
 }
 
+// --- Telegram chat extractor & netconsole/syslog filter --------------------
+
+@export("kvm_blood_tg_chats_from_updates")
+@budget(max_heap_allocs: 0)
+pub fn tg_chats_from_updates(json: [u8], mut out: [u8], max_chats: i32) -> i32 {
+    kvm_core.tg_chats_from_updates(json, mut out, max_chats)
+}
+
+@export("kvm_blood_tg_bot_username")
+@budget(max_heap_allocs: 0)
+pub fn tg_bot_username(json: [u8], mut out: [u8]) -> bool {
+    kvm_core.tg_bot_username(json, mut out)
+}
+
+@export("kvm_blood_netlog_ip_allowed")
+@budget(max_heap_allocs: 0)
+pub fn netlog_ip_allowed(allow_list: [u8], ip: [u8]) -> bool {
+    kvm_core.netlog_ip_allowed(allow_list, ip)
+}
+
+@export("kvm_blood_netlog_match_phrase")
+@budget(max_heap_allocs: 0)
+pub fn netlog_match_phrase(phrases: [u8], line: [u8], mut out_ol: [u32]) -> bool {
+    let (ok, off, len) = kvm_core.netlog_match_phrase(phrases, line)
+    if out_ol.len >= 2u64 {
+        out_ol[0] = off
+        out_ol[1] = len
+    }
+    ok
+}
+
+// --- WebRTC wire protocols (SPS patcher, STUN, RTP H.264, SCTP) ------------
+
+@export("kvm_blood_webrtc_ct_eq")
+@budget(max_heap_allocs: 0)
+pub fn webrtc_ct_eq(a: [u8], b: [u8]) -> bool {
+    kvm_core.webrtc_ct_eq(a, b)
+}
+
+@export("kvm_blood_webrtc_sps_patch")
+@budget(max_heap_allocs: 0)
+pub fn webrtc_sps_patch(nal: [u8], mut out: [u8]) -> u32 {
+    kvm_core.webrtc_sps_patch(nal, mut out)
+}
+
+@export("kvm_blood_webrtc_sps_patch_au")
+@budget(max_heap_allocs: 0)
+pub fn webrtc_sps_patch_au(au: [u8], mut out: [u8]) -> u32 {
+    kvm_core.webrtc_sps_patch_au(au, mut out)
+}
+
+@export("kvm_blood_webrtc_stun_crc32")
+@budget(max_heap_allocs: 0)
+pub fn webrtc_stun_crc32(p: [u8]) -> u32 {
+    kvm_core.webrtc_stun_crc32(p)
+}
+
+@export("kvm_blood_webrtc_stun_is")
+@budget(max_heap_allocs: 0)
+pub fn webrtc_stun_is(p: [u8]) -> bool {
+    kvm_core.webrtc_stun_is(p)
+}
+
+@export("kvm_blood_webrtc_stun_local_ufrag")
+@budget(max_heap_allocs: 0)
+pub fn webrtc_stun_local_ufrag(p: [u8], mut out: [u8]) -> i32 {
+    kvm_core.webrtc_stun_local_ufrag(p, mut out)
+}
+
+@export("kvm_blood_webrtc_stun_parse_binding")
+@budget(max_heap_allocs: 0)
+pub fn webrtc_stun_parse_binding(
+    p: [u8],
+    local_ufrag: [u8],
+    mut out_meta: [u32],
+    mut out_mi_hdr: [u8],
+) -> bool {
+    kvm_core.webrtc_stun_parse_binding(p, local_ufrag, mut out_meta, mut out_mi_hdr)
+}
+
+@export("kvm_blood_webrtc_stun_build_success_prefix")
+@budget(max_heap_allocs: 0)
+pub fn webrtc_stun_build_success_prefix(
+    txid: [u8],
+    ip_bytes: [u8],
+    port_bytes: [u8],
+    mut out: [u8],
+    mut out_mi_hdr: [u8],
+) -> bool {
+    kvm_core.webrtc_stun_build_success_prefix(txid, ip_bytes, port_bytes, mut out, mut out_mi_hdr)
+}
+
+@export("kvm_blood_webrtc_stun_build_success_finish")
+@budget(max_heap_allocs: 0)
+pub fn webrtc_stun_build_success_finish(mut out: [u8]) -> u32 {
+    kvm_core.webrtc_stun_build_success_finish(mut out)
+}
+
+@export("kvm_blood_webrtc_rtp_next_nal")
+@budget(max_heap_allocs: 0)
+pub fn webrtc_rtp_next_nal(au: [u8], from: u32, mut out_span: [u32]) -> bool {
+    kvm_core.webrtc_rtp_next_nal(au, from, mut out_span)
+}
+
+@export("kvm_blood_webrtc_rtp_write_hdr")
+@budget(max_heap_allocs: 0)
+pub fn webrtc_rtp_write_hdr(
+    mut buf: [u8],
+    pt: u8,
+    playout_ext: u8,
+    marker: bool,
+    seq: u16,
+    ts: u32,
+    ssrc: u32,
+) -> u32 {
+    kvm_core.webrtc_rtp_write_hdr(mut buf, pt, playout_ext, marker, seq, ts, ssrc)
+}
+
+@export("kvm_blood_webrtc_sctp_crc32c")
+@budget(max_heap_allocs: 0)
+pub fn webrtc_sctp_crc32c(p: [u8]) -> u32 {
+    kvm_core.webrtc_sctp_crc32c(p)
+}
+
+@export("kvm_blood_webrtc_sctp_take_tsn")
+@budget(max_heap_allocs: 0)
+pub fn webrtc_sctp_take_tsn(tsn: u32, mut st: [u32]) -> bool {
+    kvm_core.webrtc_sctp_take_tsn(tsn, mut st)
+}
+
+@export("kvm_blood_webrtc_sctp_forward_tsn")
+@budget(max_heap_allocs: 0)
+pub fn webrtc_sctp_forward_tsn(new_cum: u32, mut st: [u32]) {
+    kvm_core.webrtc_sctp_forward_tsn(new_cum, mut st)
+}
+
+@export("kvm_blood_webrtc_sctp_write_sack")
+@budget(max_heap_allocs: 0)
+pub fn webrtc_sctp_write_sack(cum_tsn: u32, ahead: u32, rwnd: u32, mut out: [u8]) -> u32 {
+    kvm_core.webrtc_sctp_write_sack(cum_tsn, ahead, rwnd, mut out)
+}
+
+@export("kvm_blood_webrtc_sctp_write_init_ack")
+@budget(max_heap_allocs: 0)
+pub fn webrtc_sctp_write_init_ack(
+    my_vtag: u32,
+    peer_vtag: u32,
+    my_tsn: u32,
+    rwnd: u32,
+    max_streams: u16,
+    mut out: [u8],
+) -> u32 {
+    kvm_core.webrtc_sctp_write_init_ack(my_vtag, peer_vtag, my_tsn, rwnd, max_streams, mut out)
+}
+
+@export("kvm_blood_webrtc_sctp_finish")
+@budget(max_heap_allocs: 0)
+pub fn webrtc_sctp_finish(local_port: u16, peer_port: u16, peer_vtag: u32, mut pkt: [u8]) {
+    kvm_core.webrtc_sctp_finish(local_port, peer_port, peer_vtag, mut pkt)
+}
+
 pub fn main() {}

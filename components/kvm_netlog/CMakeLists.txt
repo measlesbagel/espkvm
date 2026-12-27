@@ -4,6 +4,7 @@ idf_component_register(
     PRIV_REQUIRES
         lwip
         kvm_config
+        kvm_blood
         kvm_notify
         esp_timer
 )

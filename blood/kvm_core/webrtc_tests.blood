@@ -1,0 +1,51 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+namespace kvm_core;
+
+test "STUN CRC-32 and SCTP Castagnoli CRC-32C match standard check values" {
+    let check_in = std.bytes.of_str("123456789")
+    assert webrtc_stun_crc32(check_in.view_of()) == 0xCBF43926u32
+    assert webrtc_sctp_crc32c(check_in.view_of()) == 0xE3069283u32
+}
+
+test "SCTP TSN sliding window, gap SACK blocks, and FORWARD-TSN handle wraparound" {
+    // Start right near u32 wraparound: cum_tsn = 0xFFFFFFFE
+    let st: [u32; 2] = [0xFFFFFFFEu32, 0u32]
+    // Out-of-order: TSN 0x00000000 arrives before 0xFFFFFFFF
+    assert webrtc_sctp_take_tsn(0x00000000u32, mut st[..])
+    assert st[0] == 0xFFFFFFFEu32 && st[1] == 2u32
+    // Duplicate rejected
+    assert !webrtc_sctp_take_tsn(0x00000000u32, mut st[..])
+
+    // SACK reports 1 gap block: start=2, end=2
+    let sack: [u8; 32] = [0u8; 32]
+    let slen = webrtc_sctp_write_sack(st[0], st[1], 65536u32, mut sack[..])
+    assert slen == 20u32 && sack[0] == 3u8 && sack[13] == 1u8 && sack[17] == 2u8 && sack[19] == 2u8
+
+    // Filling the gap 0xFFFFFFFF advances cum_tsn across wrap to 0x00000000
+    assert webrtc_sctp_take_tsn(0xFFFFFFFFu32, mut st[..])
+    assert st[0] == 0x00000000u32 && st[1] == 0u32
+
+    // FORWARD-TSN jumps over missing packets
+    assert webrtc_sctp_take_tsn(3u32, mut st[..])
+    webrtc_sctp_forward_tsn(2u32, mut st[..])
+    assert st[0] == 3u32 && st[1] == 0u32
+}
+
+test "RTP Annex-B NAL scanner and playout-delay header match RFC 6184" {
+    let au: [u8; 16] = [
+        0u8, 0u8, 0u8, 1u8, 0x67u8, 0x42u8, 0xE0u8, 0x1Fu8,
+        0u8, 0u8, 1u8, 0x68u8, 0xCEu8, 0x38u8, 0x80u8, 0x00u8,
+    ]
+    let span: [u32; 4] = [0u32; 4]
+    assert webrtc_rtp_next_nal(au[..], 0u32, mut span[..])
+    assert span[0] == 4u32 && span[1] == 4u32 && span[3] == 0u32
+    assert webrtc_rtp_next_nal(au[..], span[2], mut span[..])
+    assert span[0] == 11u32 && span[1] == 5u32 && span[3] == 1u32
+
+    let hdr: [u8; 20] = [0u8; 20]
+    assert webrtc_rtp_write_hdr(mut hdr[..], 96u8, 3u8, true, 0x1234u16, 0xAABBCCDDu32, 0x11223344u32) == 20u32
+    assert hdr[0] == 0x90u8 && hdr[1] == 0xE0u8 && hdr[2] == 0x12u8 && hdr[3] == 0x34u8
+    assert hdr[12] == 0xBEu8 && hdr[13] == 0xDEu8 && hdr[16] == 0x32u8
+}

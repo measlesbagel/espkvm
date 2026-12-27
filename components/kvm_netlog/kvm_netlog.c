@@ -4,7 +4,6 @@
  */
 #include "kvm_netlog.h"
 
-#include <ctype.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -18,13 +17,14 @@
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
 
+#include "kvm_blood.h"
 #include "kvm_caps.h"
 #include "kvm_notify.h"
 #include "kvm_settings.h"
 
 static const char *TAG = "netlog";
 
-#define NL_TASK_STACK 3584
+#define NL_TASK_STACK 8192
 /* Above the web server: a kernel panic is a burst of hundreds of lines, and
  * lwIP holds only a few packets per socket - whatever is not read at once is
  * dropped, which is the right thing under a flood but a pity in a panic. */
@@ -54,55 +54,29 @@ static void ring_append(const char *data, size_t len)
     xSemaphoreGive(s_mu);
 }
 
-/* Case-insensitive substring. */
-static bool contains(const char *hay, const char *needle)
-{
-    const size_t n = strlen(needle);
-    if (!n) {
-        return false;
-    }
-    for (const char *h = hay; *h; h++) {
-        size_t i = 0;
-        while (i < n && h[i] && tolower((unsigned char)h[i]) == tolower((unsigned char)needle[i])) {
-            i++;
-        }
-        if (i == n) {
-            return true;
-        }
-    }
-    return false;
-}
-
 /* A whole line arrived: does it hold one of the nc_match phrases? The text is
  * whatever anyone on the network sent, so it only ever becomes a notification,
  * and says where it came from. */
 static void check_line(const char *line, const char *from)
 {
-    char phrases[160];
-    snprintf(phrases, sizeof(phrases), "%s", kvm_setting_str("nc_match"));
-    char *save = NULL;
-    for (char *p = strtok_r(phrases, ",", &save); p; p = strtok_r(NULL, ",", &save)) {
-        while (*p == ' ') {
-            p++;
-        }
-        size_t len = strlen(p);
-        while (len && p[len - 1] == ' ') {
-            p[--len] = '\0';
-        }
-        if (!len || !contains(line, p)) {
-            continue;
-        }
-        const int64_t now = esp_timer_get_time();
-        if (s_last_alert_us && now - s_last_alert_us < NL_ALERT_GAP_US) {
-            return;
-        }
-        s_last_alert_us = now;
-        char body[300];
-        snprintf(body, sizeof(body), "From %s (unverified network log): %.200s", from, line);
-        kvm_notify_send(KVM_NOTIFY_NETLOG, "Target log alert", body, false);
-        ESP_LOGW(TAG, "alert: \"%s\" in a line from %s", p, from);
+    const char *phrases = kvm_setting_str("nc_match");
+    if (!phrases || !phrases[0]) {
         return;
     }
+    uint32_t ol[2] = {0, 0};
+    if (!kvm_blood_netlog_match_phrase((const uint8_t *)phrases, strlen(phrases),
+                                       (const uint8_t *)line, strlen(line), ol, 2)) {
+        return;
+    }
+    const int64_t now = esp_timer_get_time();
+    if (s_last_alert_us && now - s_last_alert_us < NL_ALERT_GAP_US) {
+        return;
+    }
+    s_last_alert_us = now;
+    char body[300];
+    snprintf(body, sizeof(body), "From %s (unverified network log): %.200s", from, line);
+    kvm_notify_send(KVM_NOTIFY_NETLOG, "Target log alert", body, false);
+    ESP_LOGW(TAG, "alert: \"%.*s\" in a line from %s", (int)ol[1], phrases + ol[0], from);
 }
 
 /* Lines for the phrase check; the bytes themselves go to the ring as they are. */
@@ -126,24 +100,11 @@ static void scan_lines(const char *data, size_t len, const char *from)
 static bool allowed(const char *ip)
 {
     const char *list = kvm_setting_str("nc_from");
-    if (!list || !list[0]) {
-        return true;
+    if (!list) {
+        list = "";
     }
-    const size_t n = strlen(ip);
-    for (const char *p = list; *p;) {
-        while (*p == ' ' || *p == ',') {
-            p++;
-        }
-        const char *e = p;
-        while (*e && *e != ',' && *e != ' ') {
-            e++;
-        }
-        if ((size_t)(e - p) == n && strncmp(p, ip, n) == 0) {
-            return true;
-        }
-        p = e;
-    }
-    return false;
+    return kvm_blood_netlog_ip_allowed((const uint8_t *)list, strlen(list),
+                                       (const uint8_t *)ip, strlen(ip));
 }
 
 static int open_socket(int port)

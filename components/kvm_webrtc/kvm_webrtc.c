@@ -73,8 +73,8 @@ static const char *TAG = "webrtc";
 
 /* With a datagram and a data channel record on it, next to mbedTLS. */
 #define RX_STACK (12 * 1024)
-#define TX_STACK 4096
-#define AU_STACK 3072
+#define TX_STACK 8192
+#define AU_STACK 8192
 #define RX_PRIO 5
 #define TX_PRIO 5
 /* Level with the video; the Opus encoder feeding it sits below both. */

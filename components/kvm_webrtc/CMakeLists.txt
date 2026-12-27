@@ -12,6 +12,7 @@ idf_component_register(
         lwip
         esp_timer
         kvm_config
+        kvm_blood
         video_pipeline
         kvm_audio
         kvm_timing
