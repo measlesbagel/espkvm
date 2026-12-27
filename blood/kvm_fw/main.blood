@@ -858,6 +858,59 @@ pub fn oidc_parse_scopes(scope: [u8], mut out_flags: [u8]) -> bool {
     }
 }
 
+@export("kvm_blood_oidc_text_ok")
+@budget(max_heap_allocs: 0)
+pub fn oidc_text_ok(s: [u8], cap: u64, optional: bool) -> bool {
+    kvm_core.oidc_text_ok(s, cap, optional)
+}
+
+@export("kvm_blood_oidc_origin_matches")
+@budget(max_heap_allocs: 0)
+pub fn oidc_origin_matches(
+    cfg_origin: [u8],
+    host: [u8],
+    req_origin: [u8],
+    has_origin: bool,
+) -> bool {
+    kvm_core.oidc_origin_matches(cfg_origin, host, req_origin, has_origin)
+}
+
+@export("kvm_blood_oidc_same_https_origin")
+@budget(max_heap_allocs: 0)
+pub fn oidc_same_https_origin(issuer: [u8], url: [u8]) -> bool {
+    kvm_core.oidc_same_https_origin(issuer, url)
+}
+
+@export("kvm_blood_oidc_url_escape")
+@budget(max_heap_allocs: 0)
+pub fn oidc_url_escape(src: [u8], mut out: [u8]) -> i32 {
+    kvm_core.oidc_url_escape(src, mut out)
+}
+
+@export("kvm_blood_oidc_access_token_typ_ok")
+@budget(max_heap_allocs: 0)
+pub fn oidc_access_token_typ_ok(typ: [u8]) -> bool {
+    kvm_core.oidc_access_token_typ_ok(typ)
+}
+
+@export("kvm_blood_oidc_jwt_split")
+@budget(max_heap_allocs: 0)
+pub fn oidc_jwt_split(jwt: [u8], max_len: u64, mut out_dots: [u32]) -> bool {
+    kvm_core.oidc_jwt_split(jwt, max_len, mut out_dots)
+}
+
+@export("kvm_blood_oidc_id_times_ok")
+@budget(max_heap_allocs: 0)
+pub fn oidc_id_times_ok(now: i64, exp: i64, iat: i64, nbf: i64, has_nbf: bool) -> i64 {
+    kvm_core.oidc_id_times_ok(now, exp, iat, nbf, has_nbf)
+}
+
+@export("kvm_blood_oidc_access_times_ok")
+@budget(max_heap_allocs: 0)
+pub fn oidc_access_times_ok(now: i64, exp: i64, iat: i64, nbf: i64, flags: u32) -> bool {
+    kvm_core.oidc_access_times_ok(now, exp, iat, nbf, flags)
+}
+
 // --- URL virtual media & MCP JSON-RPC 2.0 helpers --------------------------
 
 @export("kvm_blood_url_media_parse_content_range")

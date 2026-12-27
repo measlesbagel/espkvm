@@ -8,7 +8,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
+
+_Static_assert(OIDC_LIFETIME_S == 3600 && OIDC_TRANSACTION_S == 300,
+               "OIDC lifetime/transaction constants must match blood/kvm_core/oidc.blood");
 
 /* cJSON stores C strings and returns the first duplicate member. Neither a
  * truncated subject nor two different answers for "groups" is an identity. */
@@ -49,21 +51,11 @@ static const char *string(const cJSON *obj, const char *key)
 
 static bool copy_text(char *out, size_t size, const char *in, bool optional)
 {
-    if (!in || strlen(in) >= size || (!optional && !*in)) {
+    if (!in || !kvm_blood_oidc_text_ok((const uint8_t *)in, strlen(in), size, optional)) {
         return false;
-    }
-    for (const unsigned char *p = (const unsigned char *)in; *p; ++p) {
-        if (*p < 32 || *p == 127) {
-            return false;
-        }
     }
     strcpy(out, in);
     return true;
-}
-
-static bool alnum_ascii(char c)
-{
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
 }
 
 static size_t https_origin(const char *url)
@@ -76,8 +68,13 @@ static size_t https_origin(const char *url)
 
 bool oidc_origin_matches(const oidc_config_t *cfg, const char *host, const char *origin)
 {
-    return host && *host && !strncmp(cfg->origin, "https://", 8) &&
-           !strcmp(cfg->origin + 8, host) && (!origin || !strcmp(cfg->origin, origin));
+    static const uint8_t empty = 0;
+    if (!cfg || !host) {
+        return false;
+    }
+    return kvm_blood_oidc_origin_matches(
+        (const uint8_t *)cfg->origin, strlen(cfg->origin), (const uint8_t *)host, strlen(host),
+        origin ? (const uint8_t *)origin : &empty, origin ? strlen(origin) : 0, origin != NULL);
 }
 
 bool oidc_config_read(const cJSON *obj, oidc_config_t *cfg)
@@ -181,8 +178,9 @@ static bool contains(const cJSON *array, const char *value)
 
 static bool endpoint(const oidc_config_t *cfg, const char *url, char *out, size_t cap)
 {
-    size_t n = https_origin(cfg->issuer);
-    return n && https_origin(url) == n && !strncmp(cfg->issuer, url, n) &&
+    return url &&
+           kvm_blood_oidc_same_https_origin((const uint8_t *)cfg->issuer, strlen(cfg->issuer),
+                                            (const uint8_t *)url, strlen(url)) &&
            copy_text(out, cap, url, false);
 }
 
@@ -239,21 +237,12 @@ bool oidc_bound(const oidc_flow_t *flow, const char *state, const char *binding,
 
 static char *escape(const char *s)
 {
-    static const char hex[] = "0123456789ABCDEF";
-    char *out = malloc(3 * strlen(s) + 1);
-    if (out) {
-        char *p = out;
-        while (*s) {
-            const unsigned char c = *s++;
-            if (alnum_ascii(c) || strchr("-._~", c)) {
-                *p++ = c;
-            } else {
-                *p++ = '%';
-                *p++ = hex[c >> 4];
-                *p++ = hex[c & 15];
-            }
-        }
-        *p = 0;
+    const size_t slen = strlen(s);
+    const size_t cap = 3 * slen + 1;
+    char *out = malloc(cap);
+    if (out && kvm_blood_oidc_url_escape((const uint8_t *)s, slen, (uint8_t *)out, cap) < 0) {
+        free(out);
+        return NULL;
     }
     return out;
 }
@@ -419,12 +408,12 @@ static bool identity(const oidc_config_t *cfg, const oidc_flow_t *flow, const cJ
     }
     const int64_t exp = timestamp(claims, "exp");
     const int64_t iat = timestamp(claims, "iat");
-    const int64_t nbf = timestamp(claims, "nbf");
+    const cJSON *nbf_item = cJSON_GetObjectItemCaseSensitive(claims, "nbf");
+    const int64_t nbf = nbf_item ? timestamp(claims, "nbf") : 0;
+    const int64_t expires_at = kvm_blood_oidc_id_times_ok(now, exp, iat, nbf, nbf_item != NULL);
     if (!matches(claims, "iss", cfg->issuer) || !cJSON_IsString(aud) ||
         strcmp(aud->valuestring, cfg->client) || !if_present(claims, "azp", cfg->client) ||
-        !matches(claims, "nonce", flow->nonce) || now < 1735689600LL || exp <= now ||
-        exp <= iat || iat < now - OIDC_TRANSACTION_S || iat > now + 60 ||
-        (cJSON_GetObjectItemCaseSensitive(claims, "nbf") && (nbf < 0 || nbf > now)) ||
+        !matches(claims, "nonce", flow->nonce) || expires_at == 0 ||
         !copy_text(out->subject, sizeof(out->subject), string(claims, "sub"), false)) {
         return false;
     }
@@ -432,7 +421,7 @@ static bool identity(const oidc_config_t *cfg, const oidc_flow_t *flow, const cJ
     /* The display name never participates in authorization. The test flow
      * also reports valid identities with no matching group, without a login. */
     (void)copy_text(out->username, sizeof(out->username), string(claims, "preferred_username"), false);
-    out->expires_at = exp < now + OIDC_LIFETIME_S ? exp : now + OIDC_LIFETIME_S;
+    out->expires_at = expires_at;
     const cJSON *list = cJSON_GetObjectItemCaseSensitive(claims, "groups");
     if (list && !cJSON_IsArray(list)) {
         return false;
@@ -459,11 +448,12 @@ oidc_result_t oidc_verify(const oidc_config_t *cfg, const oidc_flow_t *flow, con
     if (groups) {
         *groups = NULL;
     }
-    const char *first = jwt ? strchr(jwt, '.') : NULL;
-    const char *last = first ? strchr(first + 1, '.') : NULL;
-    if (!last || last == first + 1 || first - jwt > 1024 || strlen(jwt) > OIDC_RESPONSE_MAX) {
+    uint32_t dots[2] = {0, 0};
+    if (!jwt || !kvm_blood_oidc_jwt_split((const uint8_t *)jwt, strlen(jwt), OIDC_RESPONSE_MAX, dots, 2)) {
         return OIDC_INVALID;
     }
+    const char *first = jwt + dots[0];
+    const char *last = jwt + dots[1];
     cJSON *header = decode_object(jwt, first - jwt);
     const char *kid = string(header, "kid");
     oidc_result_t result = OIDC_INVALID;
@@ -490,7 +480,7 @@ static bool access_token_typ(const cJSON *header)
     /* RFC 9068 s2.1 + RFC 7515 s4.1.9: explicit typing prevents ID tokens
      * (typ: JWT) and logout tokens (typ: logout+jwt) from entering /mcp. */
     const char *typ = string(header, "typ");
-    return typ && (!strcasecmp(typ, "at+jwt") || !strcasecmp(typ, "application/at+jwt"));
+    return typ && kvm_blood_oidc_access_token_typ_ok((const uint8_t *)typ, strlen(typ));
 }
 
 static bool audience_has(const cJSON *claims, const char *resource)
@@ -541,11 +531,10 @@ static oidc_result_t access_claims(const oidc_config_t *cfg, const cJSON *claims
     const int64_t iat = iat_item ? timestamp(claims, "iat") : 0;
     const cJSON *nbf_item = cJSON_GetObjectItemCaseSensitive(claims, "nbf");
     const int64_t nbf = nbf_item ? timestamp(claims, "nbf") : 0;
+    const uint32_t tflags = (iat_item ? 1u : 0u) | (nbf_item ? 2u : 0u);
     char subject[256];
     if (!matches(claims, "iss", cfg->issuer) || !audience_has(claims, resource) ||
-        now < 1735689600LL || exp <= now ||
-        (iat_item && (iat < 0 || exp <= iat || iat > now + 60)) ||
-        (nbf_item && (nbf < 0 || nbf > now)) ||
+        !kvm_blood_oidc_access_times_ok(now, exp, iat, nbf, tflags) ||
         !copy_text(subject, sizeof(subject), string(claims, "sub"), false)) {
         return OIDC_INVALID;
     }
@@ -573,12 +562,13 @@ oidc_result_t oidc_verify_access_token(const oidc_config_t *cfg, const char *jwt
     if (scopes_out) {
         *scopes_out = 0;
     }
-    const char *first = jwt ? strchr(jwt, '.') : NULL;
-    const char *last = first ? strchr(first + 1, '.') : NULL;
-    if (!cfg || !last || last == first + 1 || first - jwt > 1024 ||
-        strlen(jwt) > OIDC_TOKEN_MAX) {
+    uint32_t dots[2] = {0, 0};
+    if (!cfg || !jwt ||
+        !kvm_blood_oidc_jwt_split((const uint8_t *)jwt, strlen(jwt), OIDC_TOKEN_MAX, dots, 2)) {
         return OIDC_INVALID;
     }
+    const char *first = jwt + dots[0];
+    const char *last = jwt + dots[1];
     cJSON *header = decode_object(jwt, first - jwt);
     const char *kid = string(header, "kid");
     oidc_result_t result = OIDC_INVALID;

@@ -40,4 +40,50 @@ test "oidc preflight, https origin, canonical base64url, unescape, and MCP scope
 
     assert oidc_parse_scopes(std.bytes.of_str("kvm:read kvm:input").view_of()) == Option.Some(OIDC_SCOPE_BIT_READ | OIDC_SCOPE_BIT_INPUT)
     assert oidc_parse_scopes(std.bytes.of_str("kvm:read\tbad").view_of()) == Option.None
+
+    // Text, origin, RFC 3986 escape, JWT split, access-token typ, and time windows.
+    assert oidc_text_ok(std.bytes.of_str("Pocket ID").view_of(), 32u64, false)
+    assert !oidc_text_ok(std.bytes.of_str("").view_of(), 32u64, false)
+    assert oidc_text_ok(std.bytes.of_str("").view_of(), 32u64, true)
+    assert !oidc_text_ok(std.bytes.of_str("a\nb").view_of(), 32u64, false)
+
+    assert oidc_origin_matches(
+        std.bytes.of_str("https://desk.example:444").view_of(),
+        std.bytes.of_str("desk.example:444").view_of(),
+        std.bytes.of_str("https://desk.example:444").view_of(),
+        true,
+    )
+    assert !oidc_origin_matches(
+        std.bytes.of_str("https://desk.example:444").view_of(),
+        std.bytes.of_str("desk.example:444").view_of(),
+        std.bytes.of_str("http://desk.example:444").view_of(),
+        true,
+    )
+    assert oidc_same_https_origin(
+        std.bytes.of_str("https://id.example/realm").view_of(),
+        std.bytes.of_str("https://id.example/token").view_of(),
+    )
+    assert !oidc_same_https_origin(
+        std.bytes.of_str("https://id.example/realm").view_of(),
+        std.bytes.of_str("https://evil.example/token").view_of(),
+    )
+
+    let esc: [u8; 32] = [0u8; 32]
+    assert oidc_url_escape(std.bytes.of_str("a +b&~").view_of(), mut esc[..]) == 12i32
+    assert esc[0] == 97u8 && esc[1] == 37u8 && esc[2] == 50u8 && esc[3] == 48u8 && esc[11] == 126u8
+
+    assert oidc_access_token_typ_ok(std.bytes.of_str("AT+JWT").view_of())
+    assert oidc_access_token_typ_ok(std.bytes.of_str("application/at+jwt").view_of())
+    assert !oidc_access_token_typ_ok(std.bytes.of_str("JWT").view_of())
+
+    let dots: [u32; 2] = [0u32; 2]
+    assert oidc_jwt_split(std.bytes.of_str("hdr.pay.sig").view_of(), 1024u64, mut dots[..])
+    assert dots[0] == 3u32 && dots[1] == 7u32
+    assert !oidc_jwt_split(std.bytes.of_str("hdr..sig").view_of(), 1024u64, mut dots[..])
+
+    let now: i64 = 1750000000i64
+    assert oidc_id_times_ok(now, now + 7200i64, now - 10i64, 0i64, false) == now + OIDC_LIFETIME_S
+    assert oidc_id_times_ok(now, now - 1i64, now - 10i64, 0i64, false) == 0i64
+    assert oidc_access_times_ok(now, now + 600i64, now - 5i64, now - 5i64, 3u32)
+    assert !oidc_access_times_ok(now, now + 600i64, now - 5i64, now + 10i64, 3u32)
 }
