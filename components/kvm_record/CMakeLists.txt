@@ -8,6 +8,7 @@ idf_component_register(
         video_pipeline
         kvm_hid
         kvm_config
+        kvm_blood
         kvm_screentext
         kvm_atx
         kvm_notify

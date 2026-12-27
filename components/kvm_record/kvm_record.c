@@ -835,7 +835,7 @@ static bool feed_ensure(void)
         return true;
     }
     s_feed_running = true;
-    if (xTaskCreate(feed_task, "kvm_rec_feed", 4096, NULL, FEED_PRIO, NULL) != pdPASS) {
+    if (xTaskCreate(feed_task, "kvm_rec_feed", 8192, NULL, FEED_PRIO, NULL) != pdPASS) {
         s_feed_running = false;
         return false;
     }
@@ -1877,7 +1877,7 @@ void record_set_dashcam(bool on)
     if (on && !s_feed_running) {
         /* The feed takes the ring itself, once H.264 runs. */
         s_feed_running = true;
-        if (xTaskCreate(feed_task, "kvm_rec_feed", 4096, NULL, FEED_PRIO, NULL) != pdPASS) {
+        if (xTaskCreate(feed_task, "kvm_rec_feed", 8192, NULL, FEED_PRIO, NULL) != pdPASS) {
             s_feed_running = false;
             s_dashcam = false;
         }

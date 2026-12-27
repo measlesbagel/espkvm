@@ -1994,4 +1994,66 @@ pub fn webrtc_sctp_finish(local_port: u16, peer_port: u16, peer_vtag: u32, mut p
     kvm_core.webrtc_sctp_finish(local_port, peer_port, peer_vtag, mut pkt)
 }
 
+// --- MPEG-2 Transport Stream muxer & keylog subtitle helpers ---------------
+
+@export("kvm_blood_ts_build_pat")
+@budget(max_heap_allocs: 0)
+pub fn ts_build_pat(cc: u8, mut pkt: [u8]) -> u8 {
+    kvm_core.ts_build_pat(cc, mut pkt)
+}
+
+@export("kvm_blood_ts_build_pmt")
+@budget(max_heap_allocs: 0)
+pub fn ts_build_pmt(audio: bool, cc: u8, mut pkt: [u8]) -> u8 {
+    kvm_core.ts_build_pmt(audio, cc, mut pkt)
+}
+
+@export("kvm_blood_ts_build_video_pes_lead")
+@budget(max_heap_allocs: 0)
+pub fn ts_build_video_pes_lead(pts_90k: u64, mut lead: [u8]) -> u32 {
+    kvm_core.ts_build_video_pes_lead(pts_90k, mut lead)
+}
+
+@export("kvm_blood_ts_build_opus_pes_lead")
+@budget(max_heap_allocs: 0)
+pub fn ts_build_opus_pes_lead(opus_len: u32, pts_90k: u64, mut lead: [u8]) -> u32 {
+    kvm_core.ts_build_opus_pes_lead(opus_len, pts_90k, mut lead)
+}
+
+@export("kvm_blood_ts_pack_pes_packet")
+@budget(max_heap_allocs: 0)
+pub fn ts_pack_pes_packet(
+    pid: u16,
+    cc: u8,
+    flags_in: u8,
+    pcr_90k: u64,
+    lead: [u8],
+    data: [u8],
+    sent: u32,
+    mut pkt: [u8],
+    mut out_next: [u32],
+) -> bool {
+    kvm_core.ts_pack_pes_packet(
+        pid, cc, flags_in, pcr_90k, lead, data, sent, mut pkt, mut out_next
+    )
+}
+
+@export("kvm_blood_keylog_key_name")
+@budget(max_heap_allocs: 0)
+pub fn keylog_key_name(k: u8, mut out: [u8]) -> u32 {
+    kvm_core.keylog_key_name(k, mut out)
+}
+
+@export("kvm_blood_keylog_mod_prefix")
+@budget(max_heap_allocs: 0)
+pub fn keylog_mod_prefix(mod_bits: u8, with_shift: bool, mut out: [u8]) -> u32 {
+    kvm_core.keylog_mod_prefix(mod_bits, with_shift, mut out)
+}
+
+@export("kvm_blood_keylog_consumer_name")
+@budget(max_heap_allocs: 0)
+pub fn keylog_consumer_name(usage: u16, mut out: [u8]) -> u32 {
+    kvm_core.keylog_consumer_name(usage, mut out)
+}
+
 pub fn main() {}

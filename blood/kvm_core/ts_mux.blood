@@ -1,0 +1,457 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Pure-Blood MPEG-2 Transport Stream muxer (components/kvm_record/ts_mux.c)
+// and keystroke subtitle label formatters (components/kvm_record/keylog.c).
+// Zero heap allocations throughout.
+
+namespace kvm_core;
+
+pub const TS_PACKET_LEN: u64 = 188u64
+pub const TS_PID_PAT: u16 = 0x0000u16
+pub const TS_PID_PMT: u16 = 0x1000u16
+pub const TS_PID_VIDEO: u16 = 0x0100u16
+pub const TS_PID_AUDIO: u16 = 0x0101u16
+
+const TS_STREAM_H264: u8 = 0x1Bu8
+const TS_STREAM_PRIVATE_PES: u8 = 0x06u8
+const TS_PCR_LEAD_90K: u64 = 63000u64
+
+// MPEG-2 CRC-32: polynomial 0x04C11DB7, non-reflected, no final XOR.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn ts_crc32_mpeg(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFFFFFFu32
+    let i: u64 = 0u64
+    while i < data.len {
+        crc = crc ^ (data[i].to_u32() << 24u32)
+        let b: i32 = 0i32
+        while b < 8i32 {
+            if (crc & 0x80000000u32) != 0u32 {
+                crc = (crc << 1u32) ^ 0x04C11DB7u32
+            } else {
+                crc = crc << 1u32
+            }
+            b = b + 1i32
+        }
+        i = i + 1u64
+    }
+    crc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ts_write_hdr(mut pkt: [u8], pid: u16, start: bool, cc: u8) {
+    pkt[0] = 0x47u8
+    pkt[1] = (if start { 0x40u8 } else { 0x00u8 }) | ((pid >> 8u16).to_u8() & 0x1Fu8)
+    pkt[2] = (pid & 0xFFu16).to_u8()
+    pkt[3] = 0x10u8 | (cc & 0x0Fu8)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ts_write_psi(pid: u16, cc: u8, section: [u8], mut pkt: [u8]) -> u8 {
+    if pkt.len < TS_PACKET_LEN || 9u64 + section.len > TS_PACKET_LEN { return cc }
+    let i: u64 = 0u64
+    while i < TS_PACKET_LEN {
+        pkt[i] = 0xFFu8
+        i = i + 1u64
+    }
+    ts_write_hdr(mut pkt, pid, true, cc)
+    pkt[4] = 0u8 // pointer field
+    let k: u64 = 0u64
+    while k < section.len {
+        pkt[5u64 + k] = section[k]
+        k = k + 1u64
+    }
+    let crc = ts_crc32_mpeg(section)
+    let c_off = 5u64 + section.len
+    pkt[c_off] = (crc >> 24u32).to_u8()
+    pkt[c_off + 1u64] = ((crc >> 16u32) & 0xFFu32).to_u8()
+    pkt[c_off + 2u64] = ((crc >> 8u32) & 0xFFu32).to_u8()
+    pkt[c_off + 3u64] = (crc & 0xFFu32).to_u8()
+    (cc + 1u8) & 0x0Fu8
+}
+
+// Build a 188-byte Program Association Table (PAT) packet. Returns next CC.
+@budget(max_heap_allocs: 0)
+pub fn ts_build_pat(cc: u8, mut pkt: [u8]) -> u8 {
+    let pat: [u8; 12] = [
+        0x00u8,
+        0xB0u8, 13u8,
+        0x00u8, 0x01u8,
+        0xC1u8,
+        0x00u8, 0x00u8,
+        0x00u8, 0x01u8,
+        0xE0u8 | ((TS_PID_PMT >> 8u16).to_u8()),
+        (TS_PID_PMT & 0xFFu16).to_u8(),
+    ]
+    ts_write_psi(TS_PID_PAT, cc, pat[..], mut pkt)
+}
+
+// Build a 188-byte Program Map Table (PMT) packet (H.264 + optional Opus). Returns next CC.
+@budget(max_heap_allocs: 0)
+pub fn ts_build_pmt(audio: bool, cc: u8, mut pkt: [u8]) -> u8 {
+    let pmt: [u8; 32] = [
+        0x02u8,
+        0xB0u8, if audio { 33u8 } else { 18u8 },
+        0x00u8, 0x01u8,
+        0xC1u8,
+        0x00u8, 0x00u8,
+        0xE0u8 | ((TS_PID_VIDEO >> 8u16).to_u8()), (TS_PID_VIDEO & 0xFFu16).to_u8(),
+        0xF0u8, 0x00u8,
+        TS_STREAM_H264,
+        0xE0u8 | ((TS_PID_VIDEO >> 8u16).to_u8()), (TS_PID_VIDEO & 0xFFu16).to_u8(),
+        0xF0u8, 0x00u8,
+        TS_STREAM_PRIVATE_PES,
+        0xE0u8 | ((TS_PID_AUDIO >> 8u16).to_u8()), (TS_PID_AUDIO & 0xFFu16).to_u8(),
+        0xF0u8, 10u8,
+        0x05u8, 4u8, 79u8, 112u8, 117u8, 115u8, // 'O','p','u','s'
+        0x7Fu8, 2u8, 0x80u8, 2u8,
+    ]
+    let slen: u64 = if audio { 32u64 } else { 17u64 }
+    ts_write_psi(TS_PID_PMT, cc, pmt[0u64..slen], mut pkt)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ts_write_pts(mut buf: [u8], off: u64, pts: u64) {
+    buf[off] = 0x21u8 | (((pts >> 29u64) & 0x0Eu64).to_u8())
+    buf[off + 1u64] = ((pts >> 22u64) & 0xFFu64).to_u8()
+    buf[off + 2u64] = 0x01u8 | (((pts >> 14u64) & 0xFEu64).to_u8())
+    buf[off + 3u64] = ((pts >> 7u64) & 0xFFu64).to_u8()
+    buf[off + 4u64] = 0x01u8 | (((pts << 1u64) & 0xFEu64).to_u8())
+}
+
+// Build 20-byte Video PES header (PTS + 700ms PCR lead) + H.264 AUD.
+@budget(max_heap_allocs: 0)
+pub fn ts_build_video_pes_lead(pts_90k: u64, mut lead: [u8]) -> u32 {
+    if lead.len < 20u64 { return 0u32 }
+    let pts = (pts_90k + TS_PCR_LEAD_90K) & 0x1FFFFFFFFu64
+    lead[0] = 0x00u8
+    lead[1] = 0x00u8
+    lead[2] = 0x01u8
+    lead[3] = 0xE0u8
+    lead[4] = 0x00u8
+    lead[5] = 0x00u8
+    lead[6] = 0x80u8
+    lead[7] = 0x80u8
+    lead[8] = 5u8
+    ts_write_pts(mut lead, 9u64, pts)
+    lead[14] = 0x00u8
+    lead[15] = 0x00u8
+    lead[16] = 0x00u8
+    lead[17] = 0x01u8
+    lead[18] = 0x09u8
+    lead[19] = 0xF0u8
+    20u32
+}
+
+// Build Opus Private Stream 1 PES header + 0x7F 0xE0 control header + 255-run length.
+@budget(max_heap_allocs: 0)
+pub fn ts_build_opus_pes_lead(opus_len: u32, pts_90k: u64, mut lead: [u8]) -> u32 {
+    if opus_len == 0u32 { return 0u32 }
+    let size_bytes = (opus_len / 255u32).to_u64() + 1u64
+    let need = 16u64 + size_bytes
+    if lead.len < need { return 0u32 }
+    let pts = (pts_90k + TS_PCR_LEAD_90K) & 0x1FFFFFFFFu64
+    let pes_len = 3u64 + 5u64 + 2u64 + size_bytes + opus_len.to_u64()
+    lead[0] = 0x00u8
+    lead[1] = 0x00u8
+    lead[2] = 0x01u8
+    lead[3] = 0xBDu8
+    lead[4] = ((pes_len >> 8u64) & 0xFFu64).to_u8()
+    lead[5] = (pes_len & 0xFFu64).to_u8()
+    lead[6] = 0x80u8
+    lead[7] = 0x80u8
+    lead[8] = 5u8
+    ts_write_pts(mut lead, 9u64, pts)
+    lead[14] = 0x7Fu8
+    lead[15] = 0xE0u8
+    let ln: u64 = 16u64
+    let left = opus_len
+    while left >= 255u32 {
+        lead[ln] = 0xFFu8
+        ln = ln + 1u64
+        left = left - 255u32
+    }
+    lead[ln] = left.to_u8()
+    (ln + 1u64).to_u32()
+}
+
+// Pack the next 188-byte TS packet from (lead || data) starting at `sent`.
+// `flags`: bit 0 = first packet of PES, bit 1 = video keyframe.
+// Writes out_next[0] = new_sent, out_next[1] = next_cc.
+// Returns true if a packet was produced, false when done.
+@budget(max_heap_allocs: 0)
+pub fn ts_pack_pes_packet(
+    pid: u16,
+    cc: u8,
+    flags_in: u8,
+    pcr_90k: u64,
+    lead: [u8],
+    data: [u8],
+    sent: u32,
+    mut pkt: [u8],
+    mut out_next: [u32],
+) -> bool {
+    let first = (flags_in & 1u8) != 0u8
+    let keyframe = (flags_in & 2u8) != 0u8
+    let total = lead.len + data.len
+    let pos = sent.to_u64()
+    if pos >= total || pkt.len < TS_PACKET_LEN || out_next.len < 2u64 { return false }
+
+    let video = pid == TS_PID_VIDEO
+    let left = total - pos
+    let has_af = first && video
+    let af: u64 = if has_af { 7u64 } else { 0u64 } // flags + 6-byte PCR
+    let room = TS_PACKET_LEN - 4u64 - (if has_af { 1u64 + af } else { 0u64 })
+    if left < room {
+        let pad = room - left
+        if !has_af {
+            has_af = true
+            af = pad - 1u64
+        } else {
+            af = af + pad
+        }
+        room = left
+    }
+
+    ts_write_hdr(mut pkt, pid, first, cc)
+    let next_cc = (cc + 1u8) & 0x0Fu8
+    let at: u64 = 4u64
+    if has_af {
+        pkt[3] = pkt[3] | 0x20u8
+        pkt[at] = af.to_u8()
+        at = at + 1u64
+        if af > 0u64 {
+            let used: u64 = 1u64
+            let flags: u8 = if first && video {
+                0x10u8 | (if keyframe { 0x40u8 } else { 0x00u8 })
+            } else {
+                0x00u8
+            }
+            pkt[at] = flags
+            at = at + 1u64
+            if first && video {
+                let pcr = pcr_90k & 0x1FFFFFFFFu64
+                pkt[at] = ((pcr >> 25u64) & 0xFFu64).to_u8()
+                pkt[at + 1u64] = ((pcr >> 17u64) & 0xFFu64).to_u8()
+                pkt[at + 2u64] = ((pcr >> 9u64) & 0xFFu64).to_u8()
+                pkt[at + 3u64] = ((pcr >> 1u64) & 0xFFu64).to_u8()
+                pkt[at + 4u64] = (((pcr & 1u64) << 7u64).to_u8()) | 0x7Eu8
+                pkt[at + 5u64] = 0x00u8
+                at = at + 6u64
+                used = used + 6u64
+            }
+            let stuff = af - used
+            let s: u64 = 0u64
+            while s < stuff {
+                pkt[at + s] = 0xFFu8
+                s = s + 1u64
+            }
+            at = at + stuff
+        }
+    }
+
+    let rem = room
+    while rem > 0u64 {
+        if pos < lead.len {
+            let avail = lead.len - pos
+            let k = if avail < rem { avail } else { rem }
+            let j: u64 = 0u64
+            while j < k {
+                pkt[at + j] = lead[pos + j]
+                j = j + 1u64
+            }
+            at = at + k
+            pos = pos + k
+            rem = rem - k
+        } else {
+            let d_off = pos - lead.len
+            let j: u64 = 0u64
+            while j < rem {
+                pkt[at + j] = data[d_off + j]
+                j = j + 1u64
+            }
+            at = at + rem
+            pos = pos + rem
+            rem = 0u64
+        }
+    }
+
+    out_next[0] = pos.to_u32()
+    out_next[1] = next_cc.to_u32()
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Keystroke subtitle label helpers (components/kvm_record/keylog.c)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn kl_copy_str(mut out: [u8], pos: u64, s: str) -> u64 {
+    if out.len <= 1u64 { return 0u64 }
+    let cap = out.len - 1u64
+    let n = if pos + s.len <= cap { s.len } else if pos < cap { cap - pos } else { 0u64 }
+    let i: u64 = 0u64
+    while i < n {
+        out[pos + i] = s.byte(i)
+        i = i + 1u64
+    }
+    out[pos + n] = 0u8
+    pos + n
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kl_hex_lo(nibble: u8) -> u8 {
+    let v = nibble & 0x0Fu8
+    if v < 10u8 { 48u8 + v } else { 97u8 + (v - 10u8) }
+}
+
+// Format HID key name into NUL-terminated `out`. Returns bytes written.
+@budget(max_heap_allocs: 0)
+pub fn keylog_key_name(k: u8, mut out: [u8]) -> u32 {
+    if out.len <= 1u64 {
+        if out.len == 1u64 { out[0] = 0u8 }
+        return 0u32
+    }
+    if k >= 0x04u8 && k <= 0x1Du8 {
+        out[0] = 65u8 + (k - 0x04u8)
+        out[1] = 0u8
+        return 1u32
+    }
+    if k >= 0x1Eu8 && k <= 0x27u8 {
+        out[0] = if k == 0x27u8 { 48u8 } else { 49u8 + (k - 0x1Eu8) }
+        out[1] = 0u8
+        return 1u32
+    }
+    if k >= 0x3Au8 && k <= 0x45u8 {
+        let num = (k - 0x3Au8) + 1u8
+        out[0] = 70u8 // 'F'
+        if num < 10u8 {
+            out[1] = 48u8 + num
+            if out.len > 2u64 { out[2] = 0u8 }
+            return 2u32
+        }
+        if out.len > 3u64 {
+            out[1] = 49u8
+            out[2] = 48u8 + (num - 10u8)
+            out[3] = 0u8
+            return 3u32
+        }
+        out[1] = 0u8
+        return 1u32
+    }
+    if k >= 0x68u8 && k <= 0x73u8 {
+        let num = 13u8 + (k - 0x68u8)
+        if out.len > 3u64 {
+            out[0] = 70u8
+            out[1] = 48u8 + (num / 10u8)
+            out[2] = 48u8 + (num % 10u8)
+            out[3] = 0u8
+            return 3u32
+        }
+    }
+    if k >= 0x59u8 && k <= 0x62u8 {
+        let p = kl_copy_str(mut out, 0u64, "Num ")
+        if p + 1u64 < out.len {
+            out[p] = if k == 0x62u8 { 48u8 } else { 49u8 + (k - 0x59u8) }
+            out[p + 1u64] = 0u8
+            return (p + 1u64).to_u32()
+        }
+        return p.to_u32()
+    }
+    let name: str = match k {
+        0x28u8 => "Enter",
+        0x29u8 => "Esc",
+        0x2Au8 => "Backspace",
+        0x2Bu8 => "Tab",
+        0x2Cu8 => "Space",
+        0x2Du8 => "-",
+        0x2Eu8 => "=",
+        0x2Fu8 => "[",
+        0x30u8 => "]",
+        0x31u8 => "\\",
+        0x33u8 => ";",
+        0x34u8 => "'",
+        0x35u8 => "`",
+        0x36u8 => ",",
+        0x37u8 => ".",
+        0x38u8 => "/",
+        0x39u8 => "CapsLock",
+        0x46u8 => "PrintScreen",
+        0x47u8 => "ScrollLock",
+        0x48u8 => "Pause",
+        0x49u8 => "Insert",
+        0x4Au8 => "Home",
+        0x4Bu8 => "PageUp",
+        0x4Cu8 => "Delete",
+        0x4Du8 => "End",
+        0x4Eu8 => "PageDown",
+        0x4Fu8 => "Right",
+        0x50u8 => "Left",
+        0x51u8 => "Down",
+        0x52u8 => "Up",
+        0x53u8 => "NumLock",
+        0x54u8 => "Num /",
+        0x55u8 => "Num *",
+        0x56u8 => "Num -",
+        0x57u8 => "Num +",
+        0x58u8 => "Num Enter",
+        0x63u8 => "Num .",
+        0x65u8 => "Menu",
+        _ => "",
+    }
+    if name.len > 0u64 {
+        return kl_copy_str(mut out, 0u64, name).to_u32()
+    }
+    let p = kl_copy_str(mut out, 0u64, "Key 0x")
+    if p + 2u64 < out.len {
+        out[p] = kl_hex_lo(k >> 4u8)
+        out[p + 1u64] = kl_hex_lo(k)
+        out[p + 2u64] = 0u8
+        return (p + 2u64).to_u32()
+    }
+    p.to_u32()
+}
+
+// Format modifier prefix ("Ctrl+Alt+AltGr+Win+Shift+") into NUL-terminated `out`.
+@budget(max_heap_allocs: 0)
+pub fn keylog_mod_prefix(mod_bits: u8, with_shift: bool, mut out: [u8]) -> u32 {
+    if out.len == 0u64 { return 0u32 }
+    out[0] = 0u8
+    let p: u64 = 0u64
+    if (mod_bits & 0x11u8) != 0u8 { p = kl_copy_str(mut out, p, "Ctrl+") }
+    if (mod_bits & 0x04u8) != 0u8 { p = kl_copy_str(mut out, p, "Alt+") }
+    if (mod_bits & 0x40u8) != 0u8 { p = kl_copy_str(mut out, p, "AltGr+") }
+    if (mod_bits & 0x88u8) != 0u8 { p = kl_copy_str(mut out, p, "Win+") }
+    if with_shift && (mod_bits & 0x22u8) != 0u8 { p = kl_copy_str(mut out, p, "Shift+") }
+    p.to_u32()
+}
+
+// Format HID Consumer Control usage label into NUL-terminated `out`.
+@budget(max_heap_allocs: 0)
+pub fn keylog_consumer_name(usage: u16, mut out: [u8]) -> u32 {
+    if out.len == 0u64 { return 0u32 }
+    out[0] = 0u8
+    let name: str = match usage {
+        0x00E9u16 => "Volume up",
+        0x00EAu16 => "Volume down",
+        0x00E2u16 => "Mute",
+        0x00CDu16 => "Play/Pause",
+        0x00B5u16 => "Next track",
+        0x00B6u16 => "Previous track",
+        0x00B7u16 => "Stop",
+        _ => "",
+    }
+    if name.len > 0u64 {
+        return kl_copy_str(mut out, 0u64, name).to_u32()
+    }
+    let p = kl_copy_str(mut out, 0u64, "Media key 0x")
+    if p + 3u64 < out.len {
+        out[p] = kl_hex_lo((usage >> 8u16).to_u8())
+        out[p + 1u64] = kl_hex_lo((usage >> 4u16).to_u8())
+        out[p + 2u64] = kl_hex_lo(usage.to_u8())
+        out[p + 3u64] = 0u8
+        return (p + 3u64).to_u32()
+    }
+    p.to_u32()
+}

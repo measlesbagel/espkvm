@@ -129,6 +129,21 @@ cc -std=gnu11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_webrtc" -I "
    "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_webrtc"
 "$out/test_webrtc"
 
+cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_record/include" \
+   "$here/../../kvm_record/test/test_ts_mux.c" "$here/../../kvm_record/ts_mux.c" \
+   "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_ts_mux"
+"$out/test_ts_mux"
+
+cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_record/include" \
+   "$here/../../kvm_record/test/test_ts_to_mp4.c" "$here/../../kvm_record/ts_to_mp4.c" \
+   "$here/../../kvm_record/ts_mux.c" "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_ts_to_mp4"
+"$out/test_ts_to_mp4"
+
+cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_record/include" \
+   "$here/../../kvm_record/test/test_keylog.c" "$here/../../kvm_record/keylog.c" \
+   "$here/../../kvm_record/keymap_layouts.c" "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_keylog"
+"$out/test_keylog"
+
 # Set means meant: a job that names a cJSON must not skip these quietly, nor
 # compile any other cJSON than the one the firmware ships.
 if [ -n "${CJSON_DIR+set}" ]; then

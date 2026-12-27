@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "keymap.h"
+#include "kvm_blood.h"
 
 /* Presses closer together than this belong to one cue. */
 #define WINDOW_US (1500 * 1000LL)
@@ -35,69 +36,7 @@
 
 static const char *key_name(uint8_t k, char *buf, size_t cap)
 {
-    static const char *const f_keys[] = {"F1", "F2", "F3", "F4",  "F5",  "F6",
-                                         "F7", "F8", "F9", "F10", "F11", "F12"};
-    if (k >= 0x04 && k <= 0x1d) {
-        snprintf(buf, cap, "%c", 'A' + (k - 0x04));
-        return buf;
-    }
-    if (k >= 0x1e && k <= 0x27) {
-        snprintf(buf, cap, "%c", k == 0x27 ? '0' : '1' + (k - 0x1e));
-        return buf;
-    }
-    if (k >= 0x3a && k <= 0x45) {
-        return f_keys[k - 0x3a];
-    }
-    if (k >= 0x68 && k <= 0x73) {
-        snprintf(buf, cap, "F%d", 13 + (k - 0x68));
-        return buf;
-    }
-    if (k >= 0x59 && k <= 0x62) {
-        snprintf(buf, cap, "Num %c", k == 0x62 ? '0' : '1' + (k - 0x59));
-        return buf;
-    }
-    switch (k) {
-    case 0x28: return "Enter";
-    case 0x29: return "Esc";
-    case 0x2a: return "Backspace";
-    case 0x2b: return "Tab";
-    case 0x2c: return "Space";
-    case 0x2d: return "-";
-    case 0x2e: return "=";
-    case 0x2f: return "[";
-    case 0x30: return "]";
-    case 0x31: return "\\";
-    case 0x33: return ";";
-    case 0x34: return "'";
-    case 0x35: return "`";
-    case 0x36: return ",";
-    case 0x37: return ".";
-    case 0x38: return "/";
-    case 0x39: return "CapsLock";
-    case 0x46: return "PrintScreen";
-    case 0x47: return "ScrollLock";
-    case 0x48: return "Pause";
-    case 0x49: return "Insert";
-    case 0x4a: return "Home";
-    case 0x4b: return "PageUp";
-    case 0x4c: return "Delete";
-    case 0x4d: return "End";
-    case 0x4e: return "PageDown";
-    case 0x4f: return "Right";
-    case 0x50: return "Left";
-    case 0x51: return "Down";
-    case 0x52: return "Up";
-    case 0x53: return "NumLock";
-    case 0x54: return "Num /";
-    case 0x55: return "Num *";
-    case 0x56: return "Num -";
-    case 0x57: return "Num +";
-    case 0x58: return "Num Enter";
-    case 0x63: return "Num .";
-    case 0x65: return "Menu";
-    default: break;
-    }
-    snprintf(buf, cap, "Key 0x%02x", k);
+    (void)kvm_blood_keylog_key_name(k, (uint8_t *)buf, cap);
     return buf;
 }
 
@@ -215,22 +154,7 @@ static void add_label(keylog_t *k, int64_t t, const char *label)
 
 static void mod_prefix(char *out, size_t cap, uint8_t mod, bool with_shift)
 {
-    out[0] = '\0';
-    if (mod & MOD_CTRL) {
-        strncat(out, "Ctrl+", cap - strlen(out) - 1);
-    }
-    if (mod & MOD_LALT) {
-        strncat(out, "Alt+", cap - strlen(out) - 1);
-    }
-    if (mod & MOD_RALT) {
-        strncat(out, "AltGr+", cap - strlen(out) - 1);
-    }
-    if (mod & MOD_GUI) {
-        strncat(out, "Win+", cap - strlen(out) - 1);
-    }
-    if (with_shift && (mod & MOD_SHIFT)) {
-        strncat(out, "Shift+", cap - strlen(out) - 1);
-    }
+    (void)kvm_blood_keylog_mod_prefix(mod, with_shift, (uint8_t *)out, cap);
 }
 
 void keylog_init(keylog_t *k, keylog_mode_t mode, bool clicks, const char *layout_id,
@@ -378,23 +302,9 @@ void keylog_consumer(keylog_t *k, int64_t t_us, uint16_t usage)
     if (!usage || usage == prev) {
         return;
     }
-    const char *name = NULL;
-    switch (usage) {
-    case 0xe9: name = "Volume up"; break;
-    case 0xea: name = "Volume down"; break;
-    case 0xe2: name = "Mute"; break;
-    case 0xcd: name = "Play/Pause"; break;
-    case 0xb5: name = "Next track"; break;
-    case 0xb6: name = "Previous track"; break;
-    case 0xb7: name = "Stop"; break;
-    default: break;
-    }
     char label[32];
-    if (!name) {
-        snprintf(label, sizeof(label), "Media key 0x%03x", usage);
-        name = label;
-    }
-    add_label(k, t_us, name);
+    (void)kvm_blood_keylog_consumer_name(usage, (uint8_t *)label, sizeof(label));
+    add_label(k, t_us, label);
 }
 
 void keylog_tick(keylog_t *k, int64_t now_us)
