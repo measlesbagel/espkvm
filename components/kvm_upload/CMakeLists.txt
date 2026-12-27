@@ -9,6 +9,7 @@ idf_component_register(
         esp_timer
         mbedtls
         kvm_config
+        kvm_blood
         kvm_storage
         video_pipeline
 )

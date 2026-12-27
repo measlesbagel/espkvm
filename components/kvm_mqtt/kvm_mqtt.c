@@ -34,6 +34,7 @@
 #include "mqtt_client.h"
 
 #include "capture.h"
+#include "kvm_blood.h"
 #include "screentext_store.h"
 #include "ethernet.h"
 #include "kvm_atx.h"
@@ -98,17 +99,11 @@ static void pub(const char *topic, const char *payload, int retain)
  */
 static void json_escape(char *dst, size_t cap, const char *src)
 {
-    size_t o = 0;
-    for (const char *p = src; *p && o + 2 < cap; p++) {
-        if (*p == '"' || *p == '\\') {
-            dst[o++] = '\\';
-        }
-        /* Anything below a space would be raw control bytes inside a JSON
-           string, which is not JSON at all - and the phrase came off a screen,
-           so it is not worth trusting to be printable. One space each. */
-        dst[o++] = ((unsigned char)*p < 0x20) ? ' ' : *p;
+    if (!dst || !cap) {
+        return;
     }
-    dst[o] = '\0';
+    const char *s = src ? src : "";
+    (void)kvm_blood_mqtt_json_escape((const uint8_t *)s, strlen(s), (uint8_t *)dst, cap);
 }
 
 /* Which app slot is running, for the diagnostics sensor. */
@@ -968,61 +963,58 @@ static void publish_update_json(void)
 /** Does this command's payload say @p want (ON/OFF)? */
 static bool payload_is(esp_mqtt_event_handle_t e, const char *want)
 {
-    const size_t n = strlen(want);
-    return e->data_len == (int)n && strncasecmp(e->data, want, n) == 0;
+    if (!e->data || e->data_len < 0) {
+        return false;
+    }
+    return kvm_blood_mqtt_payload_eq_nocase(
+        (const uint8_t *)e->data, (size_t)e->data_len, (const uint8_t *)want, strlen(want));
 }
 
 /** Is this Home Assistant's own online/offline message? */
 static bool is_ha_status(esp_mqtt_event_handle_t e)
 {
-    const size_t n = strlen(s_disco);
-    return e->topic_len == (int)(n + 7) && strncmp(e->topic, s_disco, n) == 0 &&
-           strncmp(e->topic + n, "/status", 7) == 0;
+    if (!e->topic || e->topic_len < 0) {
+        return false;
+    }
+    return kvm_blood_mqtt_is_ha_status(
+        (const uint8_t *)e->topic, (size_t)e->topic_len, (const uint8_t *)s_disco, strlen(s_disco));
 }
 
 static void handle_command(esp_mqtt_event_handle_t e)
 {
-    /* The topic is not NUL-terminated; copy the small amount we need. */
-    char topic[96];
-    const int len = e->topic_len < (int)sizeof(topic) - 1 ? e->topic_len : (int)sizeof(topic) - 1;
-    memcpy(topic, e->topic, len);
-    topic[len] = '\0';
-
-    const size_t plen = strlen(s_cmd_prefix);
-    if (strncmp(topic, s_cmd_prefix, plen) != 0) {
+    if (!e->topic || e->topic_len <= 0) {
         return;
     }
-    const char *action = topic + plen;
-    ESP_LOGI(TAG, "command: %s", action);
+    const size_t plen = strlen(s_cmd_prefix);
+    const uint8_t cmd = kvm_blood_mqtt_parse_cmd(
+        (const uint8_t *)e->topic, (size_t)e->topic_len, (const uint8_t *)s_cmd_prefix, plen);
+    if (cmd == 255) {
+        return;
+    }
+    const size_t alen = (size_t)e->topic_len > plen ? (size_t)e->topic_len - plen : 0;
+    ESP_LOGI(TAG, "command: %.*s", (int)alen, e->topic + plen);
 
-    if (strcmp(action, "power") == 0) {
-        kvm_atx_power_click();
-    } else if (strcmp(action, "reset") == 0) {
-        kvm_atx_reset();
-    } else if (strcmp(action, "forceoff") == 0) {
-        kvm_atx_power_hold();
-    } else if (strcmp(action, "cec_wake") == 0) {
-        (void)kvm_cec_wake(-1);
-    } else if (strcmp(action, "cec_standby") == 0) {
-        (void)kvm_cec_standby(-1);
-    } else if (strcmp(action, "wol") == 0) {
-        kvm_wol_send(kvm_setting_str("pwr_wol_mac"));
-    } else if (strcmp(action, "usbwake") == 0) {
-        (void)usb_hid_power_on();
-    } else if (strcmp(action, "machine") == 0) {
-        (void)kvm_kvmsw_next();
-    } else if (strcmp(action, "restart") == 0) {
+    switch (cmd) {
+    case 1: kvm_atx_power_click(); break;
+    case 2: kvm_atx_reset(); break;
+    case 3: kvm_atx_power_hold(); break;
+    case 4: (void)kvm_cec_wake(-1); break;
+    case 5: (void)kvm_cec_standby(-1); break;
+    case 6: kvm_wol_send(kvm_setting_str("pwr_wol_mac")); break;
+    case 7: (void)usb_hid_power_on(); break;
+    case 8: (void)kvm_kvmsw_next(); break;
+    case 9:
         pub(s_avail_topic, "offline", 1);
         vTaskDelay(pdMS_TO_TICKS(300)); /* let the offline notice go out first */
         esp_restart();
-    } else if (strcmp(action, "install") == 0) {
-        /* HA sends "install" here. The manifest is read fresh first, on the
-         * check task; fw_install_start does the fetching, the writing and the
-         * restart, and refuses if the device may not fetch. */
+        break;
+    case 10:
         fw_task_kick(true);
-    } else if (strcmp(action, "snapshot") == 0) {
+        break;
+    case 11:
         publish_snapshot();
-    } else if (strcmp(action, "record") == 0) {
+        break;
+    case 12: {
         char why[128] = "";
         if (payload_is(e, "ON")) {
             if (kvm_record_start(0, why, sizeof(why)) != ESP_OK) {
@@ -1032,52 +1024,52 @@ static void handle_command(esp_mqtt_event_handle_t e)
             kvm_record_stop("stopped from Home Assistant");
         }
         publish_state();
-    } else if (strcmp(action, "timelapse") == 0) {
+        break;
+    }
+    case 13: {
         char why[128] = "";
         if (kvm_record_start_timelapse((uint32_t)kvm_setting_int("rec_tl_every"), 0, why,
                                        sizeof(why)) != ESP_OK) {
             ESP_LOGW(TAG, "timelapse from Home Assistant: %s", why);
         }
         publish_state();
-    } else if (strcmp(action, "tl_every") == 0) {
-        char v[12];
-        const int n = e->data_len < (int)sizeof(v) - 1 ? e->data_len : (int)sizeof(v) - 1;
-        memcpy(v, e->data, n);
-        v[n] = '\0';
-        long secs = strtol(v, NULL, 10);
-        if (secs < 1) {
-            secs = 1;
-        } else if (secs > KVM_TIMELAPSE_EVERY_MAX) {
-            secs = KVM_TIMELAPSE_EVERY_MAX;
-        }
-        (void)kvm_setting_set_int("rec_tl_every", (int32_t)secs);
+        break;
+    }
+    case 14: {
+        const int32_t secs = kvm_blood_mqtt_parse_clamped_i32(
+            (const uint8_t *)(e->data ? e->data : ""), e->data_len > 0 ? (size_t)e->data_len : 0,
+            1, KVM_TIMELAPSE_EVERY_MAX);
+        (void)kvm_setting_set_int("rec_tl_every", secs);
         publish_state();
-    } else if (strcmp(action, "clip") == 0) {
+        break;
+    }
+    case 15: {
         char why[96] = "";
         if (!kvm_record_event("Saved from Home Assistant", why, sizeof(why))) {
             ESP_LOGW(TAG, "clip from Home Assistant: %s", why);
         }
-    } else if (strcmp(action, "screenshot") == 0) {
+        break;
+    }
+    case 16: {
         char file[64], why[128] = "";
         if (kvm_record_screenshot(file, sizeof(file), why, sizeof(why)) != ESP_OK) {
             ESP_LOGW(TAG, "screenshot from Home Assistant: %s", why);
         }
-    } else if (strcmp(action, "runbook") == 0) {
-        /* The payload is the runbook's name, as the button was told to send. */
+        break;
+    }
+    case 17: {
         char name[RUNBOOK_NAME_MAX];
         const int n = e->data_len < (int)sizeof(name) - 1 ? e->data_len : (int)sizeof(name) - 1;
-        memcpy(name, e->data, n);
-        name[n] = '\0';
+        memcpy(name, e->data, n > 0 ? (size_t)n : 0);
+        name[n > 0 ? n : 0] = '\0';
         const esp_err_t err = runbook_start(name, "mqtt", NULL, 0);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "runbook \"%s\" from Home Assistant: %s", name, esp_err_to_name(err));
         }
         publish_state();
-    } else if (strcmp(action, "jiggler") == 0) {
-        /* The switch carries no interval, so turning it on restores the last one
-         * the operator set - or a minute, which is under every screen lock we
-         * have met. Turning it off keeps that number in mind rather than in the
-         * setting, so the next ON does not have to be told again. */
+        break;
+    }
+    case 18: {
         static int32_t s_last_interval;
         const bool on = payload_is(e, "ON");
         const int32_t now = kvm_setting_int("jiggle_s");
@@ -1087,21 +1079,19 @@ static void handle_command(esp_mqtt_event_handle_t e)
         const int32_t want = on ? (s_last_interval > 0 ? s_last_interval : 60) : 0;
         (void)kvm_setting_set_int("jiggle_s", want);
         publish_state();
-    } else if (strcmp(action, "jiggler_s") == 0) {
-        char v[12];
-        const int n = e->data_len < (int)sizeof(v) - 1 ? e->data_len : (int)sizeof(v) - 1;
-        memcpy(v, e->data, n);
-        v[n] = '\0';
-        long secs = strtol(v, NULL, 10);
-        if (secs < 0) {
-            secs = 0;
-        } else if (secs > 3600) {
-            secs = 3600;
-        }
-        (void)kvm_setting_set_int("jiggle_s", (int32_t)secs);
+        break;
+    }
+    case 19: {
+        const int32_t secs = kvm_blood_mqtt_parse_clamped_i32(
+            (const uint8_t *)(e->data ? e->data : ""), e->data_len > 0 ? (size_t)e->data_len : 0,
+            0, 3600);
+        (void)kvm_setting_set_int("jiggle_s", secs);
         publish_state();
-    } else {
-        ESP_LOGW(TAG, "unknown command: %s", action);
+        break;
+    }
+    default:
+        ESP_LOGW(TAG, "unknown command: %.*s", (int)alen, e->topic + plen);
+        break;
     }
 }
 
@@ -1268,6 +1258,7 @@ esp_err_t kvm_mqtt_apply(void)
              (int)kvm_setting_int("mqtt_port"));
 
     esp_mqtt_client_config_t cfg = {0};
+    cfg.task.stack_size = 8192;
     cfg.broker.address.uri = uri;
     const char *user = kvm_setting_str("mqtt_user");
     const char *pass = kvm_setting_str("mqtt_pass");

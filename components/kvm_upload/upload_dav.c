@@ -15,6 +15,7 @@
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
+#include "kvm_blood.h"
 #include "kvm_settings.h"
 
 #include <stdio.h>
@@ -38,37 +39,19 @@ static bool dav_ready(void)
 /* Percent-encode one path segment. */
 static size_t enc_segment(char *out, size_t cap, const char *s)
 {
-    static const char hex[] = "0123456789ABCDEF";
-    size_t o = 0;
-    for (const unsigned char *p = (const unsigned char *)s; *p && o + 4 < cap; p++) {
-        if ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') ||
-            *p == '-' || *p == '_' || *p == '.' || *p == '~') {
-            out[o++] = (char)*p;
-        } else {
-            out[o++] = '%';
-            out[o++] = hex[*p >> 4];
-            out[o++] = hex[*p & 15];
-        }
-    }
-    out[o] = '\0';
-    return o;
+    const char *seg = s ? s : "";
+    return kvm_blood_dav_enc_segment((const uint8_t *)seg, strlen(seg), (uint8_t *)out, cap);
 }
 
 /* "<folder>/<device>" with no slash at the end; then "/<seg>" per call. */
 static bool device_url(char *out, size_t cap)
 {
     const char *base = kvm_setting_str("up_dav_url");
-    size_t n = strlcpy(out, base, cap);
-    while (n && out[n - 1] == '/') {
-        out[--n] = '\0';
-    }
     const char *host = kvm_setting_str("net_hostname");
-    if (n + 2 >= cap) {
-        return false;
-    }
-    out[n++] = '/';
-    n += enc_segment(out + n, cap - n, host[0] ? host : "espkvm");
-    return n + 1 < cap;
+    return kvm_blood_dav_build_device_url(
+        (const uint8_t *)(base ? base : ""), base ? strlen(base) : 0,
+        (const uint8_t *)(host ? host : ""), host ? strlen(host) : 0,
+        (uint8_t *)out, cap);
 }
 
 static void append(char *url, size_t cap, const char *seg)
@@ -99,23 +82,16 @@ static esp_http_client_handle_t client(const char *url, esp_http_client_method_t
 /* What a status means, in words for the console. */
 static upload_res_t verdict(int status, const char *what)
 {
-    upload_res_t r = {.ok = status >= 200 && status < 300};
-    if (r.ok) {
-        return r;
-    }
-    r.retry = status <= 0 || status == 408 || status == 429 || (status >= 500 && status != 507);
-    if (status == 401 || status == 403) {
-        snprintf(r.message, sizeof(r.message), "the server refused the user name or password");
-    } else if (status == 404 || status == 409) {
-        snprintf(r.message, sizeof(r.message), "the folder in the address does not exist on the server");
-    } else if (status == 507) {
-        snprintf(r.message, sizeof(r.message), "the server is out of space");
-    } else if (status == 413) {
-        snprintf(r.message, sizeof(r.message), "the server does not take a file this big");
-    } else if (status <= 0) {
-        snprintf(r.message, sizeof(r.message), "could not reach the server");
-    } else {
-        snprintf(r.message, sizeof(r.message), "%s: HTTP %d", what, status);
+    const uint8_t v = kvm_blood_dav_http_verdict(status);
+    upload_res_t r = {.ok = (v == 0), .retry = (v == 5 || v == 6)};
+    switch (v) {
+    case 0: break;
+    case 1: snprintf(r.message, sizeof(r.message), "the server refused the user name or password"); break;
+    case 2: snprintf(r.message, sizeof(r.message), "the folder in the address does not exist on the server"); break;
+    case 3: snprintf(r.message, sizeof(r.message), "the server is out of space"); break;
+    case 4: snprintf(r.message, sizeof(r.message), "the server does not take a file this big"); break;
+    case 5: snprintf(r.message, sizeof(r.message), "could not reach the server"); break;
+    default: snprintf(r.message, sizeof(r.message), "%s: HTTP %d", what, status); break;
     }
     return r;
 }
