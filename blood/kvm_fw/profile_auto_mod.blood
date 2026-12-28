@@ -24,52 +24,7 @@ const PA_TASK_PRIO: i32 = 2i32
 
 // ---- PSRAM little-endian scalar accessors ---------------------------------
 
-priv fn pa_rd_u8(addr: u64) -> u8 needs { Rt } {
-    let b: [u8; 1] = [0u8; 1]
-    Rt.read_bytes(addr, mut b[..])
-    b[0]
-}
-
-priv fn pa_wr_u8(addr: u64, val: u8) needs { Rt } {
-    let b: [u8; 1] = [val]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn pa_rd_i32(addr: u64) -> i32 needs { Rt } {
-    let b: [u8; 4] = [0u8; 4]
-    Rt.read_bytes(addr, mut b[..])
-    (b[0].to_u32()
-        | (b[1].to_u32() << 8u32)
-        | (b[2].to_u32() << 16u32)
-        | (b[3].to_u32() << 24u32)).to_i32()
-}
-
-priv fn pa_wr_i32(addr: u64, val: i32) needs { Rt } {
-    let u = val.to_u32()
-    let b: [u8; 4] = [
-        (u & 0xffu32).to_u8(),
-        ((u >> 8u32) & 0xffu32).to_u8(),
-        ((u >> 16u32) & 0xffu32).to_u8(),
-        ((u >> 24u32) & 0xffu32).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
 // ---- Small byte-slice helpers ---------------------------------------------
-
-priv fn pa_bytes_eq(a: [u8], b: [u8]) -> bool {
-    if a.len != b.len {
-        return false
-    }
-    let i: u64 = 0u64
-    while i < a.len {
-        if a[i] != b[i] {
-            return false
-        }
-        i += 1u64
-    }
-    true
-}
 
 priv fn pa_buf_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
     let w = pos
@@ -94,20 +49,20 @@ priv fn pa_copy_bytes(mut dst: [u8], src: [u8]) -> u64 {
 // ---- Boot snapshot helpers ------------------------------------------------
 
 priv fn pa_take_boot_values(hdr: u64) needs { Rt } {
-    pa_wr_i32(hdr + PA_OFF_BOOT_VAL0, cfg_int_internal(b"usb_pad"))
-    pa_wr_i32(hdr + PA_OFF_BOOT_VAL1, cfg_int_internal(b"usb_legacy"))
-    pa_wr_i32(hdr + PA_OFF_BOOT_VAL2, cfg_int_internal(b"edid_prof"))
-    pa_wr_u8(hdr + PA_OFF_BOOT_PROFILE, profiles_active_internal())
+    mem_wr_i32(hdr + PA_OFF_BOOT_VAL0, cfg_int_internal(b"usb_pad"))
+    mem_wr_i32(hdr + PA_OFF_BOOT_VAL1, cfg_int_internal(b"usb_legacy"))
+    mem_wr_i32(hdr + PA_OFF_BOOT_VAL2, cfg_int_internal(b"edid_prof"))
+    mem_wr_u8(hdr + PA_OFF_BOOT_PROFILE, profiles_active_internal())
 }
 
 priv fn pa_boot_values_moved(hdr: u64) -> bool needs { Rt } {
-    if cfg_int_internal(b"usb_pad") != pa_rd_i32(hdr + PA_OFF_BOOT_VAL0) {
+    if cfg_int_internal(b"usb_pad") != mem_rd_i32(hdr + PA_OFF_BOOT_VAL0) {
         return true
     }
-    if cfg_int_internal(b"usb_legacy") != pa_rd_i32(hdr + PA_OFF_BOOT_VAL1) {
+    if cfg_int_internal(b"usb_legacy") != mem_rd_i32(hdr + PA_OFF_BOOT_VAL1) {
         return true
     }
-    if cfg_int_internal(b"edid_prof") != pa_rd_i32(hdr + PA_OFF_BOOT_VAL2) {
+    if cfg_int_internal(b"edid_prof") != mem_rd_i32(hdr + PA_OFF_BOOT_VAL2) {
         return true
     }
     false
@@ -141,7 +96,7 @@ pub fn prof_auto_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps }
 
         let os_buf: [u8; 16] = [0u8; 16]
         let os_n = Rt.usb_target_os(mut os_buf[..]).to_u64()
-        let os_len = if os_n > 0u64 && pa_bytes_eq(os_buf[0u64..os_n], b"unknown") {
+        let os_len = if os_n > 0u64 && mem_bytes_eq(os_buf[0u64..os_n], b"unknown") {
             0u64
         } else {
             os_n
@@ -157,17 +112,17 @@ pub fn prof_auto_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps }
         let fp_slice = fp_buf[0u64..fp_len]
         profiles_note_seen_internal(b"", b"", os_slice, fp_slice)
 
-        if !pa_bytes_eq(fp_slice, last_buf[0u64..last_len]) {
+        if !mem_bytes_eq(fp_slice, last_buf[0u64..last_len]) {
             last_len = pa_copy_bytes(mut last_buf[..], fp_slice)
             still = 0i32
             continue
         }
         still += 1i32
-        if fp_len > 0u64 && still >= PA_SETTLE_S && !pa_bytes_eq(fp_slice, acted_buf[0u64..acted_len]) {
+        if fp_len > 0u64 && still >= PA_SETTLE_S && !mem_bytes_eq(fp_slice, acted_buf[0u64..acted_len]) {
             acted_len = pa_copy_bytes(mut acted_buf[..], fp_slice)
             let _ = profiles_device_settled_internal(b"", b"", os_slice, fp_slice)
         }
-        if profiles_active_internal() == pa_rd_u8(hdr + PA_OFF_BOOT_PROFILE) {
+        if profiles_active_internal() == mem_rd_u8(hdr + PA_OFF_BOOT_PROFILE) {
             pa_take_boot_values(hdr)
         }
         if still >= PA_RESTART_STILL_S

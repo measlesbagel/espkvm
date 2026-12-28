@@ -26,36 +26,6 @@ const CAPS_JSON_CAP: u64 = 8192u64
 
 // ---- Little-endian PSRAM helpers ------------------------------------------
 
-priv fn caps_rd_u8(addr: u64) -> u8 needs { Rt } {
-    let b: [u8; 1] = [0u8; 1]
-    Rt.read_bytes(addr, mut b[..])
-    b[0]
-}
-
-priv fn caps_wr_u8(addr: u64, val: u8) needs { Rt } {
-    let b: [u8; 1] = [val]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn caps_rd_u32(addr: u64) -> u32 needs { Rt } {
-    let b: [u8; 4] = [0u8; 4]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u32()
-        | (b[1].to_u32() << 8u32)
-        | (b[2].to_u32() << 16u32)
-        | (b[3].to_u32() << 24u32)
-}
-
-priv fn caps_wr_u32(addr: u64, val: u32) needs { Rt } {
-    let b: [u8; 4] = [
-        (val & 0xffu32).to_u8(),
-        ((val >> 8u32) & 0xffu32).to_u8(),
-        ((val >> 16u32) & 0xffu32).to_u8(),
-        ((val >> 24u32) & 0xffu32).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
 priv fn caps_hdr() -> u64 needs { Rt } {
     Rt.slot_get(RT_SLOT_CAPS)
 }
@@ -231,14 +201,14 @@ priv fn caps_compiled_with_hdr(hdr: u64, cap: u32) -> bool needs { Rt } {
     if hdr == 0u64 || cap >= CAP_COUNT {
         return false
     }
-    (caps_rd_u32(hdr + CAPS_OFF_COMPILED_MASK) & (1u32 << cap)) != 0u32
+    (mem_rd_u32(hdr + CAPS_OFF_COMPILED_MASK) & (1u32 << cap)) != 0u32
 }
 
 priv fn caps_available_with_hdr(hdr: u64, cap: u32) -> bool needs { Rt } {
     if !caps_compiled_with_hdr(hdr, cap) {
         return false
     }
-    caps_rd_u8(hdr + CAPS_OFF_AVAILABLE + cap.to_u64()) != 0u8
+    mem_rd_u8(hdr + CAPS_OFF_AVAILABLE + cap.to_u64()) != 0u8
 }
 
 priv fn caps_enabled_with_hdr(hdr: u64, cap: u32) -> bool needs { Rt, SysDeps } {
@@ -246,7 +216,7 @@ priv fn caps_enabled_with_hdr(hdr: u64, cap: u32) -> bool needs { Rt, SysDeps } 
         return false
     }
     if cap == CAP_OIDC_ID {
-        return (caps_rd_u32(hdr + CAPS_OFF_OIDC_ENABLED) != 0u32)
+        return (mem_rd_u32(hdr + CAPS_OFF_OIDC_ENABLED) != 0u32)
             && SysDeps.setting_bool(c"sec_auth")
             && SysDeps.setting_bool(c"sec_https")
     }
@@ -277,9 +247,9 @@ priv fn caps_report_impl(cap: u32, available: bool, msg: [u8]) needs { Rt } {
         Rt.log(RT_LOG_WARN, b"kvm_caps", log_buf[0u64..p])
         return
     }
-    caps_wr_u8(hdr + CAPS_OFF_AVAILABLE + cap.to_u64(), if available { 1u8 } else { 0u8 })
+    mem_wr_u8(hdr + CAPS_OFF_AVAILABLE + cap.to_u64(), if available { 1u8 } else { 0u8 })
     if available {
-        caps_wr_u8(caps_reason_addr(hdr, cap), 0u8)
+        mem_wr_u8(caps_reason_addr(hdr, cap), 0u8)
         return
     }
     caps_set_reason_bytes(hdr, cap, msg)
@@ -307,11 +277,11 @@ pub fn caps_init_ffi(compiled_mask: u32) needs { Rt } {
     if hdr == 0u64 {
         return
     }
-    caps_wr_u32(hdr + CAPS_OFF_COMPILED_MASK, compiled_mask)
-    caps_wr_u32(hdr + CAPS_OFF_OIDC_ENABLED, 0u32)
+    mem_wr_u32(hdr + CAPS_OFF_COMPILED_MASK, compiled_mask)
+    mem_wr_u32(hdr + CAPS_OFF_OIDC_ENABLED, 0u32)
     let i: u32 = 0u32
     while i < CAP_COUNT {
-        caps_wr_u8(hdr + CAPS_OFF_AVAILABLE + i.to_u64(), 0u8)
+        mem_wr_u8(hdr + CAPS_OFF_AVAILABLE + i.to_u64(), 0u8)
         if (compiled_mask & (1u32 << i)) != 0u32 {
             caps_set_reason_str(hdr, i, "not probed yet")
         } else {
@@ -327,7 +297,7 @@ pub fn caps_oidc_enabled_ffi(enabled: bool) needs { Rt } {
     if hdr == 0u64 {
         return
     }
-    caps_wr_u32(hdr + CAPS_OFF_OIDC_ENABLED, if enabled { 1u32 } else { 0u32 })
+    mem_wr_u32(hdr + CAPS_OFF_OIDC_ENABLED, if enabled { 1u32 } else { 0u32 })
 }
 
 @export("kvm_blood_caps_report")

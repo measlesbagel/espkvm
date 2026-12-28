@@ -449,6 +449,69 @@ void kvm_rt_write_bytes(uint64_t dst, const uint8_t *src, size_t len)
     }
 }
 
+uint8_t kvm_rt_rd_u8(uint64_t addr)
+{
+    return addr ? *(const volatile uint8_t *)(uintptr_t)addr : 0u;
+}
+
+void kvm_rt_wr_u8(uint64_t addr, uint8_t val)
+{
+    if (addr) {
+        *(volatile uint8_t *)(uintptr_t)addr = val;
+    }
+}
+
+uint16_t kvm_rt_rd_u16(uint64_t addr)
+{
+    if (!addr) {
+        return 0u;
+    }
+    uint16_t v = 0u;
+    memcpy(&v, (const void *)(uintptr_t)addr, sizeof(v));
+    return v;
+}
+
+void kvm_rt_wr_u16(uint64_t addr, uint16_t val)
+{
+    if (addr) {
+        memcpy((void *)(uintptr_t)addr, &val, sizeof(val));
+    }
+}
+
+uint32_t kvm_rt_rd_u32(uint64_t addr)
+{
+    if (!addr) {
+        return 0u;
+    }
+    uint32_t v = 0u;
+    memcpy(&v, (const void *)(uintptr_t)addr, sizeof(v));
+    return v;
+}
+
+void kvm_rt_wr_u32(uint64_t addr, uint32_t val)
+{
+    if (addr) {
+        memcpy((void *)(uintptr_t)addr, &val, sizeof(val));
+    }
+}
+
+uint64_t kvm_rt_rd_u64(uint64_t addr)
+{
+    if (!addr) {
+        return 0u;
+    }
+    uint64_t v = 0u;
+    memcpy(&v, (const void *)(uintptr_t)addr, sizeof(v));
+    return v;
+}
+
+void kvm_rt_wr_u64(uint64_t addr, uint64_t val)
+{
+    if (addr) {
+        memcpy((void *)(uintptr_t)addr, &val, sizeof(val));
+    }
+}
+
 uint64_t kvm_rt_cstr_len(uint64_t cstr_addr)
 {
     return cstr_addr ? (uint64_t)strlen((const char *)(uintptr_t)cstr_addr) : 0u;

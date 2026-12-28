@@ -23,44 +23,6 @@ const IP6_RANK_ULA: u8 = 2u8
 
 // ---- Little-endian PSRAM helpers ------------------------------------------
 
-priv fn ip6_rd_u8(addr: u64) -> u8 needs { Rt } {
-    let b: [u8; 1] = [0u8; 1]
-    Rt.read_bytes(addr, mut b[..])
-    b[0]
-}
-
-priv fn ip6_wr_u8(addr: u64, val: u8) needs { Rt } {
-    let b: [u8; 1] = [val]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn ip6_rd_u64(addr: u64) -> u64 needs { Rt } {
-    let b: [u8; 8] = [0u8; 8]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u64()
-        | (b[1].to_u64() << 8u64)
-        | (b[2].to_u64() << 16u64)
-        | (b[3].to_u64() << 24u64)
-        | (b[4].to_u64() << 32u64)
-        | (b[5].to_u64() << 40u64)
-        | (b[6].to_u64() << 48u64)
-        | (b[7].to_u64() << 56u64)
-}
-
-priv fn ip6_wr_u64(addr: u64, val: u64) needs { Rt } {
-    let b: [u8; 8] = [
-        (val & 0xffu64).to_u8(),
-        ((val >> 8u64) & 0xffu64).to_u8(),
-        ((val >> 16u64) & 0xffu64).to_u8(),
-        ((val >> 24u64) & 0xffu64).to_u8(),
-        ((val >> 32u64) & 0xffu64).to_u8(),
-        ((val >> 40u64) & 0xffu64).to_u8(),
-        ((val >> 48u64) & 0xffu64).to_u8(),
-        ((val >> 56u64) & 0xffu64).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
 priv fn ip6_buf_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
     let w = pos
     let i: u64 = 0u64
@@ -70,17 +32,6 @@ priv fn ip6_buf_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
         i += 1u64
     }
     w
-}
-
-priv fn ip6_cstr_len(s: [u8]) -> u64 {
-    let i: u64 = 0u64
-    while i < s.len {
-        if s[i] == 0u8 {
-            return i
-        }
-        i += 1u64
-    }
-    s.len
 }
 
 priv fn ip6_ensure_hdr() -> u64 needs { Rt } {
@@ -106,7 +57,7 @@ priv fn ip6_collect(mut out_flat: [u8], mut out_ranks: [u8], max_addrs: u32) -> 
     if hdr == 0u64 {
         return 0u32
     }
-    let netif = ip6_rd_u64(hdr + IP6_OFF_NETIF)
+    let netif = mem_rd_u64(hdr + IP6_OFF_NETIF)
     if netif == 0u64 {
         return 0u32
     }
@@ -190,7 +141,7 @@ pub fn ipv6_routable_internal(mut out: [u8]) -> bool needs { Rt, SysDeps } {
         return false
     }
     if out.len > 0u64 {
-        let slen = ip6_cstr_len(flat[0u64..IP6_STRLEN])
+        let slen = mem_cstr_len(flat[0u64..IP6_STRLEN])
         let cap = out.len - 1u64
         let cpy = if slen < cap { slen } else { cap }
         let i: u64 = 0u64
@@ -209,7 +160,7 @@ pub fn ipv6_routable_internal(mut out: [u8]) -> bool needs { Rt, SysDeps } {
 pub fn ip6_identity_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps } {
     let hdr = Rt.slot_get(RT_SLOT_IPV6)
     if hdr != 0u64 {
-        let cb = ip6_rd_u64(hdr + IP6_OFF_IDENTITY_CB)
+        let cb = mem_rd_u64(hdr + IP6_OFF_IDENTITY_CB)
         if cb != 0u64 {
             let flat: [u8; 184] = [0u8; 184]
             let ranks: [u8; 4] = [0u8; 4]
@@ -238,8 +189,8 @@ pub fn ip6_identity_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDep
                 }
                 i += 1u64
             }
-            let glen = ip6_cstr_len(global[..])
-            let ulen = ip6_cstr_len(ula[..])
+            let glen = mem_cstr_len(global[..])
+            let ulen = mem_cstr_len(ula[..])
             let updated = if cb == 1u64 {
                 tls_set_ip6_ffi(global[0u64..glen], ula[0u64..ulen])
             } else {
@@ -253,7 +204,7 @@ pub fn ip6_identity_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDep
                 )
             }
         }
-        ip6_wr_u8(hdr + IP6_OFF_BUSY, 0u8)
+        mem_wr_u8(hdr + IP6_OFF_BUSY, 0u8)
     }
 }
 
@@ -263,7 +214,7 @@ pub fn ip6_on_got_cb(ev_netif: u64, text_ptr: u64, text_len: u32, rank: i32) nee
     if hdr == 0u64 {
         return
     }
-    let s_netif = ip6_rd_u64(hdr + IP6_OFF_NETIF)
+    let s_netif = mem_rd_u64(hdr + IP6_OFF_NETIF)
     if s_netif != 0u64 && ev_netif != s_netif {
         return
     }
@@ -275,7 +226,7 @@ pub fn ip6_on_got_cb(ev_netif: u64, text_ptr: u64, text_len: u32, rank: i32) nee
     if text_ptr != 0u64 && tlen > 0u64 {
         Rt.read_bytes(text_ptr, mut text[0u64..tlen])
     }
-    let txt_n = ip6_cstr_len(text[0u64..tlen])
+    let txt_n = mem_cstr_len(text[0u64..tlen])
     let msg: [u8; 160] = [0u8; 160]
     if rank == 0i32 {
         let mp = ip6_buf_bytes(mut msg[..], 0u64, b"IPv6 link-local address ")
@@ -297,10 +248,10 @@ pub fn ip6_on_got_cb(ev_netif: u64, text_ptr: u64, text_len: u32, rank: i32) nee
     mp = ip6_buf_bytes(mut msg[..], mp, b"]/")
     Rt.log(RT_LOG_INFO, b"net6", msg[0u64..mp])
 
-    let cb = ip6_rd_u64(hdr + IP6_OFF_IDENTITY_CB)
-    let busy = ip6_rd_u8(hdr + IP6_OFF_BUSY)
+    let cb = mem_rd_u64(hdr + IP6_OFF_IDENTITY_CB)
+    let busy = mem_rd_u8(hdr + IP6_OFF_BUSY)
     if cb != 0u64 && busy == 0u8 {
-        ip6_wr_u8(hdr + IP6_OFF_BUSY, 1u8)
+        mem_wr_u8(hdr + IP6_OFF_BUSY, 1u8)
         if !Rt.spawn_task(
             TaskSyms.ip6_identity_task().raw(),
             0u64,
@@ -309,7 +260,7 @@ pub fn ip6_on_got_cb(ev_netif: u64, text_ptr: u64, text_len: u32, rank: i32) nee
             IP6_IDENT_PRIO,
             false,
         ) {
-            ip6_wr_u8(hdr + IP6_OFF_BUSY, 0u8)
+            mem_wr_u8(hdr + IP6_OFF_BUSY, 0u8)
         }
     }
 }
@@ -322,7 +273,7 @@ pub fn ipv6_set_identity_cb_ffi(cb_addr: u64) needs { Rt } {
     if hdr == 0u64 {
         return
     }
-    ip6_wr_u64(hdr + IP6_OFF_IDENTITY_CB, cb_addr)
+    mem_wr_u64(hdr + IP6_OFF_IDENTITY_CB, cb_addr)
 }
 
 @export("kvm_blood_ipv6_start")
@@ -342,10 +293,10 @@ pub fn ipv6_start_ffi(netif: u64) needs { Rt, SysDeps, TaskSyms } {
     if hdr == 0u64 {
         return
     }
-    if ip6_rd_u64(hdr + IP6_OFF_NETIF) == netif {
+    if mem_rd_u64(hdr + IP6_OFF_NETIF) == netif {
         return
     }
-    ip6_wr_u64(hdr + IP6_OFF_NETIF, netif)
+    mem_wr_u64(hdr + IP6_OFF_NETIF, netif)
     let err = Rt.ip6_start(netif, TaskSyms.ip6_on_got().raw())
     if err != ESP_OK {
         let ename: [u8; 40] = [0u8; 40]

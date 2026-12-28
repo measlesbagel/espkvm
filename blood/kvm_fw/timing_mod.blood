@@ -33,60 +33,6 @@ const TM_FR_OFF_SENT_US: u64 = 24u64
 const TM_LOG_BYTES: u64 = 36880u64
 const TM_SENT_LOOKBACK: u32 = 8u32
 
-priv fn tm_rd_u32(addr: u64) -> u32 needs { Rt } {
-    let b: [u8; 4] = [0u8; 4]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u32()
-        | (b[1].to_u32() << 8u32)
-        | (b[2].to_u32() << 16u32)
-        | (b[3].to_u32() << 24u32)
-}
-
-priv fn tm_wr_u32(addr: u64, val: u32) needs { Rt } {
-    let b: [u8; 4] = [
-        (val & 0xffu32).to_u8(),
-        ((val >> 8u32) & 0xffu32).to_u8(),
-        ((val >> 16u32) & 0xffu32).to_u8(),
-        ((val >> 24u32) & 0xffu32).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn tm_rd_u64(addr: u64) -> u64 needs { Rt } {
-    let b: [u8; 8] = [0u8; 8]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u64()
-        | (b[1].to_u64() << 8u64)
-        | (b[2].to_u64() << 16u64)
-        | (b[3].to_u64() << 24u64)
-        | (b[4].to_u64() << 32u64)
-        | (b[5].to_u64() << 40u64)
-        | (b[6].to_u64() << 48u64)
-        | (b[7].to_u64() << 56u64)
-}
-
-priv fn tm_wr_u64(addr: u64, val: u64) needs { Rt } {
-    let b: [u8; 8] = [
-        (val & 0xffu64).to_u8(),
-        ((val >> 8u64) & 0xffu64).to_u8(),
-        ((val >> 16u64) & 0xffu64).to_u8(),
-        ((val >> 24u64) & 0xffu64).to_u8(),
-        ((val >> 32u64) & 0xffu64).to_u8(),
-        ((val >> 40u64) & 0xffu64).to_u8(),
-        ((val >> 48u64) & 0xffu64).to_u8(),
-        ((val >> 56u64) & 0xffu64).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn tm_rd_i64(addr: u64) -> i64 needs { Rt } {
-    tm_rd_u64(addr).to_i64()
-}
-
-priv fn tm_wr_i64(addr: u64, val: i64) needs { Rt } {
-    tm_wr_u64(addr, val.to_u64())
-}
-
 priv fn tm_put_u32_le(mut dst: [u8], off: u64, val: u32) {
     dst[off] = (val & 0xffu32).to_u8()
     dst[off + 1u64] = ((val >> 8u32) & 0xffu32).to_u8()
@@ -182,8 +128,8 @@ pub fn timing_start() -> i32 needs { Rt } {
         l = nl
     }
     Rt.crit_enter(RT_CRIT_TIMING)
-    tm_wr_u32(l + TM_OFF_N_IN, 0u32)
-    tm_wr_u32(l + TM_OFF_N_FR, 0u32)
+    mem_wr_u32(l + TM_OFF_N_IN, 0u32)
+    mem_wr_u32(l + TM_OFF_N_FR, 0u32)
     Rt.slot_set(RT_SLOT_TIMING, l)
     Rt.crit_exit(RT_CRIT_TIMING)
     ESP_OK
@@ -208,7 +154,7 @@ pub fn timing_input(fn_id: u8, id: u8, b0: u8, us: i64) needs { Rt } {
     Rt.crit_enter(RT_CRIT_TIMING)
     let l = Rt.slot_get(RT_SLOT_TIMING)
     if l != 0u64 {
-        let n = tm_rd_u32(l + TM_OFF_N_IN)
+        let n = mem_rd_u32(l + TM_OFF_N_IN)
         let idx = (n % TM_INPUTS_U32).to_u64()
         let base = l + TM_OFF_INPUTS + idx * TM_INPUT_STRIDE
         let rec: [u8; 16] = [0u8; 16]
@@ -217,7 +163,7 @@ pub fn timing_input(fn_id: u8, id: u8, b0: u8, us: i64) needs { Rt } {
         rec[TM_IN_OFF_ID] = id
         rec[TM_IN_OFF_B0] = b0
         Rt.write_bytes(base, rec[..])
-        tm_wr_u32(l + TM_OFF_N_IN, n + 1u32)
+        mem_wr_u32(l + TM_OFF_N_IN, n + 1u32)
     }
     Rt.crit_exit(RT_CRIT_TIMING)
 }
@@ -230,7 +176,7 @@ pub fn timing_frame(seq: u32, src_us: i64, at_us: i64) needs { Rt } {
     Rt.crit_enter(RT_CRIT_TIMING)
     let l = Rt.slot_get(RT_SLOT_TIMING)
     if l != 0u64 {
-        let n = tm_rd_u32(l + TM_OFF_N_FR)
+        let n = mem_rd_u32(l + TM_OFF_N_FR)
         let idx = (n % TM_FRAMES_U32).to_u64()
         let base = l + TM_OFF_FRAMES + idx * TM_FRAME_STRIDE
         let rec: [u8; 32] = [0u8; 32]
@@ -238,7 +184,7 @@ pub fn timing_frame(seq: u32, src_us: i64, at_us: i64) needs { Rt } {
         tm_put_u64_le(mut rec[..], TM_FR_OFF_SRC_US, src_us.to_u64())
         tm_put_u64_le(mut rec[..], TM_FR_OFF_AT_US, at_us.to_u64())
         Rt.write_bytes(base, rec[..])
-        tm_wr_u32(l + TM_OFF_N_FR, n + 1u32)
+        mem_wr_u32(l + TM_OFF_N_FR, n + 1u32)
     }
     Rt.crit_exit(RT_CRIT_TIMING)
 }
@@ -251,15 +197,15 @@ pub fn timing_sent(seq: u32, us: i64) needs { Rt } {
     Rt.crit_enter(RT_CRIT_TIMING)
     let l = Rt.slot_get(RT_SLOT_TIMING)
     if l != 0u64 {
-        let n_fr = tm_rd_u32(l + TM_OFF_N_FR)
+        let n_fr = mem_rd_u32(l + TM_OFF_N_FR)
         let lim = if n_fr < TM_SENT_LOOKBACK { n_fr } else { TM_SENT_LOOKBACK }
         let k: u32 = 0u32
         while k < lim {
             let idx = ((n_fr - 1u32 - k) % TM_FRAMES_U32).to_u64()
             let base = l + TM_OFF_FRAMES + idx * TM_FRAME_STRIDE
-            if tm_rd_u32(base + TM_FR_OFF_SEQ) == seq {
-                if tm_rd_i64(base + TM_FR_OFF_SENT_US) == 0i64 {
-                    tm_wr_i64(base + TM_FR_OFF_SENT_US, us)
+            if mem_rd_u32(base + TM_FR_OFF_SEQ) == seq {
+                if mem_rd_i64(base + TM_FR_OFF_SENT_US) == 0i64 {
+                    mem_wr_i64(base + TM_FR_OFF_SENT_US, us)
                 }
                 break
             }
@@ -283,8 +229,8 @@ pub fn timing_json() -> u64 needs { Rt } {
     }
     Rt.crit_exit(RT_CRIT_TIMING)
 
-    let n_in = tm_rd_u32(c + TM_OFF_N_IN)
-    let n_fr = tm_rd_u32(c + TM_OFF_N_FR)
+    let n_in = mem_rd_u32(c + TM_OFF_N_IN)
+    let n_fr = mem_rd_u32(c + TM_OFF_N_FR)
     let ni = if n_in < TM_INPUTS_U32 { n_in } else { TM_INPUTS_U32 }
     let nf = if n_fr < TM_FRAMES_U32 { n_fr } else { TM_FRAMES_U32 }
     let cap: u64 = 96u64 + ni.to_u64() * 48u64 + nf.to_u64() * 80u64
@@ -348,10 +294,10 @@ pub fn timing_json() -> u64 needs { Rt } {
     while k < nf {
         let idx = ((n_fr - nf + k) % TM_FRAMES_U32).to_u64()
         let base = c + TM_OFF_FRAMES + idx * TM_FRAME_STRIDE
-        let seq = tm_rd_u32(base + TM_FR_OFF_SEQ)
-        let src_us = tm_rd_i64(base + TM_FR_OFF_SRC_US)
-        let at_us = tm_rd_i64(base + TM_FR_OFF_AT_US)
-        let sent_us = tm_rd_i64(base + TM_FR_OFF_SENT_US)
+        let seq = mem_rd_u32(base + TM_FR_OFF_SEQ)
+        let src_us = mem_rd_i64(base + TM_FR_OFF_SRC_US)
+        let at_us = mem_rd_i64(base + TM_FR_OFF_AT_US)
+        let sent_us = mem_rd_i64(base + TM_FR_OFF_SENT_US)
         p = 0u64
         if k > 0u32 {
             p = tm_chunk_byte(mut chunk[..], p, 44u8)

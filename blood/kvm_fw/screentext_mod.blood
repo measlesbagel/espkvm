@@ -52,74 +52,6 @@ const ST_MSG_ALERT_CLR: [u8; 20] = [
     114u8, 116u8, 32u8, 99u8, 108u8, 101u8, 97u8, 114u8, 101u8, 100u8,
 ]
 
-priv fn st_rd_u16(addr: u64) -> u16 needs { Rt } {
-    let b: [u8; 2] = [0u8; 2]
-    Rt.read_bytes(addr, mut b[..])
-    (b[0].to_u32() | (b[1].to_u32() << 8u32)).to_u16()
-}
-
-priv fn st_rd_u32(addr: u64) -> u32 needs { Rt } {
-    let b: [u8; 4] = [0u8; 4]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u32()
-        | (b[1].to_u32() << 8u32)
-        | (b[2].to_u32() << 16u32)
-        | (b[3].to_u32() << 24u32)
-}
-
-priv fn st_wr_u32(addr: u64, val: u32) needs { Rt } {
-    let b: [u8; 4] = [
-        (val & 0xffu32).to_u8(),
-        ((val >> 8u32) & 0xffu32).to_u8(),
-        ((val >> 16u32) & 0xffu32).to_u8(),
-        ((val >> 24u32) & 0xffu32).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn st_rd_i32(addr: u64) -> i32 needs { Rt } {
-    st_rd_u32(addr).to_i32()
-}
-
-priv fn st_wr_i32(addr: u64, val: i32) needs { Rt } {
-    st_wr_u32(addr, val.to_u32())
-}
-
-priv fn st_rd_u64(addr: u64) -> u64 needs { Rt } {
-    let b: [u8; 8] = [0u8; 8]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u64()
-        | (b[1].to_u64() << 8u64)
-        | (b[2].to_u64() << 16u64)
-        | (b[3].to_u64() << 24u64)
-        | (b[4].to_u64() << 32u64)
-        | (b[5].to_u64() << 40u64)
-        | (b[6].to_u64() << 48u64)
-        | (b[7].to_u64() << 56u64)
-}
-
-priv fn st_wr_u64(addr: u64, val: u64) needs { Rt } {
-    let b: [u8; 8] = [
-        (val & 0xffu64).to_u8(),
-        ((val >> 8u64) & 0xffu64).to_u8(),
-        ((val >> 16u64) & 0xffu64).to_u8(),
-        ((val >> 24u64) & 0xffu64).to_u8(),
-        ((val >> 32u64) & 0xffu64).to_u8(),
-        ((val >> 40u64) & 0xffu64).to_u8(),
-        ((val >> 48u64) & 0xffu64).to_u8(),
-        ((val >> 56u64) & 0xffu64).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn st_rd_i64(addr: u64) -> i64 needs { Rt } {
-    st_rd_u64(addr).to_i64()
-}
-
-priv fn st_wr_i64(addr: u64, val: i64) needs { Rt } {
-    st_wr_u64(addr, val.to_u64())
-}
-
 priv fn st_store_ptr() -> u64 needs { Rt } {
     Rt.slot_get(RT_SLOT_SCREENTEXT)
 }
@@ -128,10 +60,10 @@ priv fn st_store_ready(hdr: u64) -> bool needs { Rt } {
     if hdr == 0u64 {
         return false
     }
-    let lock = st_rd_u64(hdr + ST_OFF_LOCK)
-    let gbytes = st_rd_u64(hdr + ST_OFF_GRID_BYTES)
-    let scratch = st_rd_u64(hdr + ST_OFF_SCRATCH_PTR)
-    let latest = st_rd_u64(hdr + ST_OFF_LATEST_PTR)
+    let lock = mem_rd_u64(hdr + ST_OFF_LOCK)
+    let gbytes = mem_rd_u64(hdr + ST_OFF_GRID_BYTES)
+    let scratch = mem_rd_u64(hdr + ST_OFF_SCRATCH_PTR)
+    let latest = mem_rd_u64(hdr + ST_OFF_LATEST_PTR)
     lock != 0u64 && gbytes != 0u64 && scratch != 0u64 && latest != 0u64
 }
 
@@ -173,10 +105,10 @@ pub fn st_store_init(grid_bytes: u64) needs { Rt } {
     let lock = Rt.mutex_new()
     let scratch = Rt.psram_calloc(grid_bytes)
     let latest = Rt.psram_calloc(grid_bytes)
-    st_wr_u64(hdr + ST_OFF_LOCK, lock)
-    st_wr_u64(hdr + ST_OFF_GRID_BYTES, grid_bytes)
-    st_wr_u64(hdr + ST_OFF_SCRATCH_PTR, scratch)
-    st_wr_u64(hdr + ST_OFF_LATEST_PTR, latest)
+    mem_wr_u64(hdr + ST_OFF_LOCK, lock)
+    mem_wr_u64(hdr + ST_OFF_GRID_BYTES, grid_bytes)
+    mem_wr_u64(hdr + ST_OFF_SCRATCH_PTR, scratch)
+    mem_wr_u64(hdr + ST_OFF_LATEST_PTR, latest)
     Rt.slot_set(RT_SLOT_SCREENTEXT, hdr)
     if lock == 0u64 || scratch == 0u64 || latest == 0u64 {
         Rt.log(RT_LOG_WARN, ST_LOG_TAG[..], ST_MSG_NO_MEM[..])
@@ -190,7 +122,7 @@ pub fn st_scratch() -> u64 needs { Rt } {
     if !st_store_ready(hdr) {
         return 0u64
     }
-    st_rd_u64(hdr + ST_OFF_SCRATCH_PTR)
+    mem_rd_u64(hdr + ST_OFF_SCRATCH_PTR)
 }
 
 /// Publish a scanned grid from `grid_addr`, or clear `latest` when `grid_addr == 0`.
@@ -200,22 +132,22 @@ pub fn st_publish(grid_addr: u64) needs { Rt } {
     if !st_store_ready(hdr) {
         return
     }
-    let lock = st_rd_u64(hdr + ST_OFF_LOCK)
-    let latest = st_rd_u64(hdr + ST_OFF_LATEST_PTR)
-    let gbytes = st_rd_u64(hdr + ST_OFF_GRID_BYTES)
+    let lock = mem_rd_u64(hdr + ST_OFF_LOCK)
+    let latest = mem_rd_u64(hdr + ST_OFF_LATEST_PTR)
+    let gbytes = mem_rd_u64(hdr + ST_OFF_GRID_BYTES)
     Rt.mutex_lock(lock)
     if grid_addr != 0u64 {
         Rt.memcpy_raw(latest, grid_addr, gbytes)
-        st_wr_i64(hdr + ST_OFF_LATEST_US, Rt.time_us())
-        st_wr_u32(hdr + ST_OFF_SEQ, st_rd_u32(hdr + ST_OFF_SEQ) + 1u32)
+        mem_wr_i64(hdr + ST_OFF_LATEST_US, Rt.time_us())
+        mem_wr_u32(hdr + ST_OFF_SEQ, mem_rd_u32(hdr + ST_OFF_SEQ) + 1u32)
     } else {
-        let cols = st_rd_u16(latest + ST_GRID_OFF_COLS)
-        let rows = st_rd_u16(latest + ST_GRID_OFF_ROWS)
+        let cols = mem_rd_u16(latest + ST_GRID_OFF_COLS)
+        let rows = mem_rd_u16(latest + ST_GRID_OFF_ROWS)
         if rows != 0u16 || cols != 0u16 {
             let zeros: [u8; 4] = [0u8; 4]
             Rt.write_bytes(latest + ST_GRID_OFF_COLS, zeros[..])
-            st_wr_i64(hdr + ST_OFF_LATEST_US, 0i64)
-            st_wr_u32(hdr + ST_OFF_SEQ, st_rd_u32(hdr + ST_OFF_SEQ) + 1u32)
+            mem_wr_i64(hdr + ST_OFF_LATEST_US, 0i64)
+            mem_wr_u32(hdr + ST_OFF_SEQ, mem_rd_u32(hdr + ST_OFF_SEQ) + 1u32)
         }
     }
     Rt.mutex_unlock(lock)
@@ -228,17 +160,17 @@ pub fn st_latest(out_addr: u64, mut out_age_ms: [u32]) -> bool needs { Rt } {
     if out_addr == 0u64 || !st_store_ready(hdr) {
         return false
     }
-    let lock = st_rd_u64(hdr + ST_OFF_LOCK)
-    let latest = st_rd_u64(hdr + ST_OFF_LATEST_PTR)
-    let gbytes = st_rd_u64(hdr + ST_OFF_GRID_BYTES)
+    let lock = mem_rd_u64(hdr + ST_OFF_LOCK)
+    let latest = mem_rd_u64(hdr + ST_OFF_LATEST_PTR)
+    let gbytes = mem_rd_u64(hdr + ST_OFF_GRID_BYTES)
     Rt.mutex_lock(lock)
-    let cols = st_rd_u16(latest + ST_GRID_OFF_COLS)
-    let rows = st_rd_u16(latest + ST_GRID_OFF_ROWS)
+    let cols = mem_rd_u16(latest + ST_GRID_OFF_COLS)
+    let rows = mem_rd_u16(latest + ST_GRID_OFF_ROWS)
     let have = rows != 0u16 && cols != 0u16
     if have {
         Rt.memcpy_raw(out_addr, latest, gbytes)
         if out_age_ms.len > 0u64 {
-            let dt_us = Rt.time_us() - st_rd_i64(hdr + ST_OFF_LATEST_US)
+            let dt_us = Rt.time_us() - mem_rd_i64(hdr + ST_OFF_LATEST_US)
             out_age_ms[0] = (dt_us / 1000i64).to_u32()
         }
     }
@@ -253,9 +185,9 @@ pub fn st_request() needs { Rt } {
     if !st_store_ready(hdr) {
         return
     }
-    let lock = st_rd_u64(hdr + ST_OFF_LOCK)
+    let lock = mem_rd_u64(hdr + ST_OFF_LOCK)
     Rt.mutex_lock(lock)
-    st_wr_i64(hdr + ST_OFF_REQUESTED_US, Rt.time_us())
+    mem_wr_i64(hdr + ST_OFF_REQUESTED_US, Rt.time_us())
     Rt.mutex_unlock(lock)
 }
 
@@ -266,10 +198,10 @@ pub fn st_requested() -> bool needs { Rt } {
     if !st_store_ready(hdr) {
         return false
     }
-    let lock = st_rd_u64(hdr + ST_OFF_LOCK)
+    let lock = mem_rd_u64(hdr + ST_OFF_LOCK)
     Rt.mutex_lock(lock)
-    let streaming = st_rd_i32(hdr + ST_OFF_STREAMING)
-    let asked = st_rd_i64(hdr + ST_OFF_REQUESTED_US)
+    let streaming = mem_rd_i32(hdr + ST_OFF_STREAMING)
+    let asked = mem_rd_i64(hdr + ST_OFF_REQUESTED_US)
     Rt.mutex_unlock(lock)
     if streaming > 0i32 {
         return true
@@ -284,9 +216,9 @@ pub fn st_seq() -> u32 needs { Rt } {
     if !st_store_ready(hdr) {
         return 0u32
     }
-    let lock = st_rd_u64(hdr + ST_OFF_LOCK)
+    let lock = mem_rd_u64(hdr + ST_OFF_LOCK)
     Rt.mutex_lock(lock)
-    let seq = st_rd_u32(hdr + ST_OFF_SEQ)
+    let seq = mem_rd_u32(hdr + ST_OFF_SEQ)
     Rt.mutex_unlock(lock)
     seq
 }
@@ -298,11 +230,11 @@ pub fn st_stream_enter() needs { Rt } {
     if !st_store_ready(hdr) {
         return
     }
-    let lock = st_rd_u64(hdr + ST_OFF_LOCK)
+    let lock = mem_rd_u64(hdr + ST_OFF_LOCK)
     Rt.mutex_lock(lock)
-    let s = st_rd_i32(hdr + ST_OFF_STREAMING)
-    st_wr_i32(hdr + ST_OFF_STREAMING, s + 1i32)
-    st_wr_i64(hdr + ST_OFF_REQUESTED_US, Rt.time_us())
+    let s = mem_rd_i32(hdr + ST_OFF_STREAMING)
+    mem_wr_i32(hdr + ST_OFF_STREAMING, s + 1i32)
+    mem_wr_i64(hdr + ST_OFF_REQUESTED_US, Rt.time_us())
     Rt.mutex_unlock(lock)
 }
 
@@ -313,11 +245,11 @@ pub fn st_stream_leave() needs { Rt } {
     if !st_store_ready(hdr) {
         return
     }
-    let lock = st_rd_u64(hdr + ST_OFF_LOCK)
+    let lock = mem_rd_u64(hdr + ST_OFF_LOCK)
     Rt.mutex_lock(lock)
-    let s = st_rd_i32(hdr + ST_OFF_STREAMING)
+    let s = mem_rd_i32(hdr + ST_OFF_STREAMING)
     if s > 0i32 {
-        st_wr_i32(hdr + ST_OFF_STREAMING, s - 1i32)
+        mem_wr_i32(hdr + ST_OFF_STREAMING, s - 1i32)
     }
     Rt.mutex_unlock(lock)
 }
@@ -329,9 +261,9 @@ pub fn st_streaming() -> bool needs { Rt } {
     if !st_store_ready(hdr) {
         return false
     }
-    let lock = st_rd_u64(hdr + ST_OFF_LOCK)
+    let lock = mem_rd_u64(hdr + ST_OFF_LOCK)
     Rt.mutex_lock(lock)
-    let s = st_rd_i32(hdr + ST_OFF_STREAMING)
+    let s = mem_rd_i32(hdr + ST_OFF_STREAMING)
     Rt.mutex_unlock(lock)
     s > 0i32
 }
@@ -350,11 +282,11 @@ pub fn st_latest_has_phrase(phrase: [u8]) -> bool needs { Rt } {
     if !st_store_ready(hdr) {
         return false
     }
-    let lock = st_rd_u64(hdr + ST_OFF_LOCK)
-    let latest = st_rd_u64(hdr + ST_OFF_LATEST_PTR)
+    let lock = mem_rd_u64(hdr + ST_OFF_LOCK)
+    let latest = mem_rd_u64(hdr + ST_OFF_LATEST_PTR)
     Rt.mutex_lock(lock)
-    let cols = st_rd_u16(latest + ST_GRID_OFF_COLS)
-    let rows = st_rd_u16(latest + ST_GRID_OFF_ROWS)
+    let cols = mem_rd_u16(latest + ST_GRID_OFF_COLS)
+    let rows = mem_rd_u16(latest + ST_GRID_OFF_ROWS)
     let found = false
     if cols > 0u16 && rows > 0u16 && cols <= 240u16 && rows <= 68u16 {
         let cu = cols.to_u64()
@@ -390,9 +322,9 @@ pub fn st_alert_set(phrase: [u8], has_phrase: bool) needs { Rt } {
     if !st_store_ready(hdr) {
         return
     }
-    let lock = st_rd_u64(hdr + ST_OFF_LOCK)
+    let lock = mem_rd_u64(hdr + ST_OFF_LOCK)
     Rt.mutex_lock(lock)
-    let cur_len = st_rd_u32(hdr + ST_OFF_ALERT_LEN)
+    let cur_len = mem_rd_u32(hdr + ST_OFF_ALERT_LEN)
     let had = cur_len > 0u32
     let plen: u64 = 0u64
     if has_phrase {
@@ -424,15 +356,15 @@ pub fn st_alert_set(phrase: [u8], has_phrase: bool) needs { Rt } {
             }
             buf[pfx_len + plen] = 0u8
             Rt.write_bytes(hdr + ST_OFF_ALERT_BUF, buf[pfx_len..(pfx_len + plen + 1u64)])
-            st_wr_u32(hdr + ST_OFF_ALERT_LEN, plen.to_u32())
-            st_wr_u32(hdr + ST_OFF_ALERT_SEQ, st_rd_u32(hdr + ST_OFF_ALERT_SEQ) + 1u32)
+            mem_wr_u32(hdr + ST_OFF_ALERT_LEN, plen.to_u32())
+            mem_wr_u32(hdr + ST_OFF_ALERT_SEQ, mem_rd_u32(hdr + ST_OFF_ALERT_SEQ) + 1u32)
             Rt.log(RT_LOG_WARN, ST_LOG_TAG[..], buf[0u64..(pfx_len + plen)])
         }
     } else if had {
         let zero: [u8; 1] = [0u8; 1]
         Rt.write_bytes(hdr + ST_OFF_ALERT_BUF, zero[..])
-        st_wr_u32(hdr + ST_OFF_ALERT_LEN, 0u32)
-        st_wr_u32(hdr + ST_OFF_ALERT_SEQ, st_rd_u32(hdr + ST_OFF_ALERT_SEQ) + 1u32)
+        mem_wr_u32(hdr + ST_OFF_ALERT_LEN, 0u32)
+        mem_wr_u32(hdr + ST_OFF_ALERT_SEQ, mem_rd_u32(hdr + ST_OFF_ALERT_SEQ) + 1u32)
         Rt.log(RT_LOG_INFO, ST_LOG_TAG[..], ST_MSG_ALERT_CLR[..])
     }
     Rt.mutex_unlock(lock)
@@ -444,10 +376,10 @@ pub fn st_alert_get_buf(mut out: [u8], mut out_seq: [u32]) -> bool needs { Rt } 
     if !st_store_ready(hdr) {
         return false
     }
-    let lock = st_rd_u64(hdr + ST_OFF_LOCK)
+    let lock = mem_rd_u64(hdr + ST_OFF_LOCK)
     Rt.mutex_lock(lock)
-    let cur_len = st_rd_u32(hdr + ST_OFF_ALERT_LEN)
-    let cur_seq = st_rd_u32(hdr + ST_OFF_ALERT_SEQ)
+    let cur_len = mem_rd_u32(hdr + ST_OFF_ALERT_LEN)
+    let cur_seq = mem_rd_u32(hdr + ST_OFF_ALERT_SEQ)
     if out.len > 0u64 {
         let max_copy = out.len - 1u64
         let n = if cur_len.to_u64() < max_copy { cur_len.to_u64() } else { max_copy }

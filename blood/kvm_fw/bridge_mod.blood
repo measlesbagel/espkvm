@@ -54,14 +54,6 @@ priv fn br_put_hex2(mut dst: [u8], pos: u64, val: u8) -> u64 {
     br_put_byte(mut dst, w, br_hex_digit(val & 0x0fu8))
 }
 
-priv fn br_cstr_len(buf: [u8]) -> u64 {
-    let n: u64 = 0u64
-    while n < buf.len && buf[n] != 0u8 {
-        n += 1u64
-    }
-    n
-}
-
 // Known on-board I2C chips that share the capture bus and are never bridges.
 priv fn br_board_chip(addr: u8) -> str {
     if addr == 0x18u8 { return "ES8311 audio codec" }
@@ -109,7 +101,7 @@ priv fn br_log_bus_scan(bus: u64, waited_s: u32) needs { Rt } {
             " s after reset: nothing at all answers on the capture I2C bus - is the ribbon to the capture board seated?",
         )
     } else {
-        let flen = br_cstr_len(found[..])
+        let flen = mem_cstr_len(found[..])
         n = br_put_str(mut msg[..], n, " s after reset: on the bus, unrecognised:")
         n = br_put_bytes(mut msg[..], n, found[0u64..flen])
     }

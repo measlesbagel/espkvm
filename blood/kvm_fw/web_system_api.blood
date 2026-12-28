@@ -30,66 +30,6 @@ priv const WSYS_DUMP_CHUNK: u64 = 1024u64
 
 // ---- PSRAM little-endian & slice helpers ----------------------------------
 
-priv fn wsys_rd_u8(addr: u64) -> u8 needs { Rt } {
-    let b: [u8; 1] = [0u8; 1]
-    Rt.read_bytes(addr, mut b[..])
-    b[0]
-}
-
-priv fn wsys_wr_u8(addr: u64, val: u8) needs { Rt } {
-    let b: [u8; 1] = [val]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn wsys_rd_u32(addr: u64) -> u32 needs { Rt } {
-    let b: [u8; 4] = [0u8; 4]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u32()
-        | (b[1].to_u32() << 8u32)
-        | (b[2].to_u32() << 16u32)
-        | (b[3].to_u32() << 24u32)
-}
-
-priv fn wsys_wr_u32(addr: u64, val: u32) needs { Rt } {
-    let b: [u8; 4] = [
-        (val & 0xffu32).to_u8(),
-        ((val >> 8u32) & 0xffu32).to_u8(),
-        ((val >> 16u32) & 0xffu32).to_u8(),
-        ((val >> 24u32) & 0xffu32).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn wsys_rd_i32(addr: u64) -> i32 needs { Rt } {
-    wsys_rd_u32(addr).to_i32()
-}
-
-priv fn wsys_wr_i32(addr: u64, val: i32) needs { Rt } {
-    wsys_wr_u32(addr, val.to_u32())
-}
-
-priv fn wsys_cstr_len(s: [u8]) -> u64 {
-    let n: u64 = 0u64
-    while n < s.len && s[n] != 0u8 {
-        n += 1u64
-    }
-    n
-}
-
-priv fn wsys_bytes_eq(a: [u8], b: [u8]) -> bool {
-    if a.len != b.len {
-        return false
-    }
-    let i: u64 = 0u64
-    while i < a.len {
-        if a[i] != b[i] {
-            return false
-        }
-        i += 1u64
-    }
-    true
-}
-
 priv fn wsys_parse_u64(s: [u8]) -> u64 {
     let i: u64 = 0u64
     while i < s.len && (s[i] == 32u8 || s[i] == 9u8) {
@@ -176,13 +116,13 @@ priv fn wsys_crash_dump_bytes() -> u32 needs { Rt } {
         return 0u32
     }
     let st = wsys_ensure_state()
-    if st != 0u64 && wsys_rd_u8(st + WSYS_OFF_DUMP_KNOWN) != 0u8 {
-        return wsys_rd_u32(st + WSYS_OFF_DUMP_BYTES)
+    if st != 0u64 && mem_rd_u8(st + WSYS_OFF_DUMP_KNOWN) != 0u8 {
+        return mem_rd_u32(st + WSYS_OFF_DUMP_BYTES)
     }
     let bytes = Rt.coredump_check()
     if st != 0u64 {
-        wsys_wr_u32(st + WSYS_OFF_DUMP_BYTES, bytes)
-        wsys_wr_u8(st + WSYS_OFF_DUMP_KNOWN, 1u8)
+        mem_wr_u32(st + WSYS_OFF_DUMP_BYTES, bytes)
+        mem_wr_u8(st + WSYS_OFF_DUMP_KNOWN, 1u8)
     }
     bytes
 }
@@ -190,8 +130,8 @@ priv fn wsys_crash_dump_bytes() -> u32 needs { Rt } {
 priv fn wsys_mark_dump_erased() needs { Rt } {
     let st = wsys_ensure_state()
     if st != 0u64 {
-        wsys_wr_u32(st + WSYS_OFF_DUMP_BYTES, 0u32)
-        wsys_wr_u8(st + WSYS_OFF_DUMP_KNOWN, 1u8)
+        mem_wr_u32(st + WSYS_OFF_DUMP_BYTES, 0u32)
+        mem_wr_u8(st + WSYS_OFF_DUMP_KNOWN, 1u8)
     }
 }
 
@@ -230,7 +170,7 @@ priv fn wsys_pins_push_reserved(buf: u64, cap: u64, pos: u64, scratch: u64) -> u
             let found = false
             let k: u64 = 0u64
             while k < r_count {
-                if wsys_rd_i32(scratch + k * 4u64) == gpio {
+                if mem_rd_i32(scratch + k * 4u64) == gpio {
                     let slot_addr = uses_base + k * WSYS_PINS_USE_STRIDE
                     Rt.read_bytes(slot_addr, mut existing[..])
                     let mp = wh_push_cstr(mut merged[..], 0u64, existing[..])
@@ -243,14 +183,14 @@ priv fn wsys_pins_push_reserved(buf: u64, cap: u64, pos: u64, scratch: u64) -> u
                 k += 1u64
             }
             if !found && r_count < WSYS_PINS_MAX_RES {
-                let ulen = wsys_cstr_len(use_buf[..])
+                let ulen = mem_cstr_len(use_buf[..])
                 let take = if ulen < WSYS_PINS_USE_STRIDE - 1u64 {
                     ulen
                 } else {
                     WSYS_PINS_USE_STRIDE - 1u64
                 }
                 use_buf[take] = 0u8
-                wsys_wr_i32(scratch + r_count * 4u64, gpio)
+                mem_wr_i32(scratch + r_count * 4u64, gpio)
                 Rt.write_bytes(
                     uses_base + r_count * WSYS_PINS_USE_STRIDE,
                     use_buf[0u64..(take + 1u64)],
@@ -267,7 +207,7 @@ priv fn wsys_pins_push_reserved(buf: u64, cap: u64, pos: u64, scratch: u64) -> u
         if j > 0u64 {
             p = wh_psram_push_bytes(buf, cap, p, b",")
         }
-        let gpio = wsys_rd_i32(scratch + j * 4u64)
+        let gpio = mem_rd_i32(scratch + j * 4u64)
         Rt.read_bytes(uses_base + j * WSYS_PINS_USE_STRIDE, mut existing[..])
         p = wh_psram_push_bytes(buf, cap, p, b"{\"pin\":")
         p = wh_psram_push_i64(buf, cap, p, gpio.to_i64())
@@ -459,7 +399,7 @@ priv fn wsys_settings_get(req: u64) -> i32 needs { Rt } {
     }
     let prof: [u8; 16] = [0u8; 16]
     let plen = Rt.http_query_param(req, b"profile", mut prof[..])
-    let is_def = plen >= 0i32 && wsys_bytes_eq(prof[0u64..plen.to_u64()], b"default")
+    let is_def = plen >= 0i32 && mem_bytes_eq(prof[0u64..plen.to_u64()], b"default")
     wh_send_owned_json(req, cfg_values_json_alloc_internal(!is_def))
 }
 
@@ -494,7 +434,7 @@ priv fn wsys_settings_put(req: u64) -> i32 needs { Rt, SysDeps } {
     net_guard_after_put_ffi(res == ESP_OK)
 
     if res != ESP_OK {
-        let elen = wsys_cstr_len(err[..])
+        let elen = mem_cstr_len(err[..])
         if res == ESP_ERR_NOT_FOUND {
             if elen > 0u64 {
                 return wh_send_json_err(req, b"404 Not Found", err[0u64..elen])
@@ -1085,13 +1025,13 @@ priv fn wsys_video_timing_get(req: u64) -> i32 needs { Rt } {
         return wh_send_json_err(req, b"400 Bad Request", b"do=start, read or stop")
     }
     let vs = v[0u64..vlen.to_u64()]
-    if wsys_bytes_eq(vs, b"start") {
+    if mem_bytes_eq(vs, b"start") {
         if timing_start() != ESP_OK {
             return wh_send_json_err(req, b"503 Service Unavailable", b"no memory for the log")
         }
-    } else if wsys_bytes_eq(vs, b"stop") {
+    } else if mem_bytes_eq(vs, b"stop") {
         timing_stop()
-    } else if !wsys_bytes_eq(vs, b"read") {
+    } else if !mem_bytes_eq(vs, b"read") {
         return wh_send_json_err(req, b"400 Bad Request", b"do=start, read or stop")
     }
 

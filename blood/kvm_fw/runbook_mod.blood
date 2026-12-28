@@ -60,95 +60,7 @@ const RB_LOG_TAG: [u8; 7] = [
 
 // --- Raw PSRAM little-endian helpers ---------------------------------------
 
-priv fn rb_rd_u8(addr: u64) -> u8 needs { Rt } {
-    let b: [u8; 1] = [0u8; 1]
-    Rt.read_bytes(addr, mut b[..])
-    b[0]
-}
-
-priv fn rb_wr_u8(addr: u64, val: u8) needs { Rt } {
-    let b: [u8; 1] = [val]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn rb_rd_u16(addr: u64) -> u16 needs { Rt } {
-    let b: [u8; 2] = [0u8; 2]
-    Rt.read_bytes(addr, mut b[..])
-    (b[0].to_u32() | (b[1].to_u32() << 8u32)).to_u16()
-}
-
-priv fn rb_wr_u16(addr: u64, val: u16) needs { Rt } {
-    let v = val.to_u32()
-    let b: [u8; 2] = [
-        (v & 0xffu32).to_u8(),
-        ((v >> 8u32) & 0xffu32).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn rb_rd_u32(addr: u64) -> u32 needs { Rt } {
-    let b: [u8; 4] = [0u8; 4]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u32()
-        | (b[1].to_u32() << 8u32)
-        | (b[2].to_u32() << 16u32)
-        | (b[3].to_u32() << 24u32)
-}
-
-priv fn rb_wr_u32(addr: u64, val: u32) needs { Rt } {
-    let b: [u8; 4] = [
-        (val & 0xffu32).to_u8(),
-        ((val >> 8u32) & 0xffu32).to_u8(),
-        ((val >> 16u32) & 0xffu32).to_u8(),
-        ((val >> 24u32) & 0xffu32).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn rb_rd_u64(addr: u64) -> u64 needs { Rt } {
-    let b: [u8; 8] = [0u8; 8]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u64()
-        | (b[1].to_u64() << 8u64)
-        | (b[2].to_u64() << 16u64)
-        | (b[3].to_u64() << 24u64)
-        | (b[4].to_u64() << 32u64)
-        | (b[5].to_u64() << 40u64)
-        | (b[6].to_u64() << 48u64)
-        | (b[7].to_u64() << 56u64)
-}
-
-priv fn rb_wr_u64(addr: u64, val: u64) needs { Rt } {
-    let b: [u8; 8] = [
-        (val & 0xffu64).to_u8(),
-        ((val >> 8u64) & 0xffu64).to_u8(),
-        ((val >> 16u64) & 0xffu64).to_u8(),
-        ((val >> 24u64) & 0xffu64).to_u8(),
-        ((val >> 32u64) & 0xffu64).to_u8(),
-        ((val >> 40u64) & 0xffu64).to_u8(),
-        ((val >> 48u64) & 0xffu64).to_u8(),
-        ((val >> 56u64) & 0xffu64).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn rb_rd_i64(addr: u64) -> i64 needs { Rt } {
-    rb_rd_u64(addr).to_i64()
-}
-
-priv fn rb_wr_i64(addr: u64, val: i64) needs { Rt } {
-    rb_wr_u64(addr, val.to_u64())
-}
-
 // --- Bounded ASCII formatting helpers --------------------------------------
-
-priv fn rb_cstr_len(s: [u8]) -> u64 {
-    let n: u64 = 0u64
-    while n < s.len && s[n] != 0u8 {
-        n += 1u64
-    }
-    n
-}
 
 priv fn rb_buf_push_byte(mut dst: [u8], pos: u64, b: u8) -> u64 {
     if dst.len <= 1u64 || pos >= dst.len - 1u64 {
@@ -322,7 +234,7 @@ priv fn rb_parse_native_all(
     if err.len >= 1u64 {
         err[0] = 0u8
     }
-    let slen = rb_cstr_len(src)
+    let slen = mem_cstr_len(src)
     let count: u64 = 0u64
     let line_no: u32 = 0u32
     let p: u64 = 0u64
@@ -464,7 +376,7 @@ priv fn rb_parse_impl(
     if err.len >= 1u64 {
         err[0] = 0u8
     }
-    let slen = rb_cstr_len(src)
+    let slen = mem_cstr_len(src)
     let view = src[0u64..slen]
 
     if kvm_core.rb_is_ducky(view) {
@@ -526,7 +438,7 @@ priv fn rb_hdr_ptr() -> u64 needs { Rt } {
 
 priv fn rb_clear_running(hdr: u64, lock: u64) needs { Rt } {
     Rt.mutex_lock(lock)
-    rb_wr_u8(hdr + RB_OFF_RUNNING, 0u8)
+    mem_wr_u8(hdr + RB_OFF_RUNNING, 0u8)
     Rt.mutex_unlock(lock)
 }
 
@@ -568,9 +480,9 @@ priv fn rb_status_step(
     let llen = rb_buf_finish(mut line_out, p)
 
     Rt.mutex_lock(lock)
-    rb_wr_u16(hdr + RB_OFF_STEP, step_num)
+    mem_wr_u16(hdr + RB_OFF_STEP, step_num)
     Rt.cstr_write(hdr + RB_OFF_LINE, RB_LINE_MAX, line_out[0u64..llen])
-    rb_wr_u32(hdr + RB_OFF_SEQ, rb_rd_u32(hdr + RB_OFF_SEQ) + 1u32)
+    mem_wr_u32(hdr + RB_OFF_SEQ, mem_rd_u32(hdr + RB_OFF_SEQ) + 1u32)
     Rt.mutex_unlock(lock)
     llen
 }
@@ -578,7 +490,7 @@ priv fn rb_status_step(
 priv fn rb_sleep_ms(hdr: u64, ms_in: u32) -> bool needs { Rt } {
     let ms = ms_in
     while ms > 0u32 {
-        if rb_rd_u8(hdr + RB_OFF_STOP) != 0u8 {
+        if mem_rd_u8(hdr + RB_OFF_STOP) != 0u8 {
             return false
         }
         let slice = if ms < 100u32 { ms } else { 100u32 }
@@ -631,7 +543,7 @@ priv fn rb_wait_phrase(
     timeout_s: u32,
     mut msg: [u8],
 ) -> i32 needs { Rt } {
-    let alen = rb_cstr_len(arg)
+    let alen = mem_cstr_len(arg)
     if alen > 5u64 && rb_starts_ci(arg, alen, "area ") {
         rb_fmt_line_err(mut msg, line_no, "screen areas are not enabled in this build")
         return -1i32
@@ -641,7 +553,7 @@ priv fn rb_wait_phrase(
     let seen: u32 = 0xffffffffu32
     let has = false
     while true {
-        if rb_rd_u8(hdr + RB_OFF_STOP) != 0u8 {
+        if mem_rd_u8(hdr + RB_OFF_STOP) != 0u8 {
             return -2i32
         }
         st_request()
@@ -673,7 +585,7 @@ priv fn rb_wait_phrase(
 }
 
 priv fn rb_load_script(name: [u8], mut out_script: [u8]) -> i32 needs { Rt, SysDeps } {
-    let nlen = rb_cstr_len(name)
+    let nlen = mem_cstr_len(name)
     if nlen == 0u64 || nlen >= RB_NAME_MAX {
         return -1i32
     }
@@ -757,7 +669,7 @@ priv fn rb_log_started(name: [u8], source: [u8], steps: u32) needs { Rt } {
     let buf: [u8; 160] = [0u8; 160]
     let p = rb_buf_push_bytes(mut buf[..], 0u64, name)
     p = rb_buf_push_str(mut buf[..], p, ": started by ")
-    let slen = rb_cstr_len(source)
+    let slen = mem_cstr_len(source)
     if slen > 0u64 {
         p = rb_buf_push_bytes(mut buf[..], p, source[0u64..slen])
     } else {
@@ -777,14 +689,14 @@ priv fn rb_task_body() needs { Rt, SysDeps } {
     if hdr == 0u64 {
         return
     }
-    let lock = rb_rd_u64(hdr + RB_OFF_LOCK)
-    let scr = rb_rd_u64(hdr + RB_OFF_SCRIPT_PTR)
+    let lock = mem_rd_u64(hdr + RB_OFF_LOCK)
+    let scr = mem_rd_u64(hdr + RB_OFF_SCRIPT_PTR)
     if scr == 0u64 {
         rb_clear_running(hdr, lock)
         return
     }
 
-    let step_count = rb_rd_u32(scr + RB_SCR_OFF_COUNT)
+    let step_count = mem_rd_u32(scr + RB_SCR_OFF_COUNT)
     let timeout_s: u32 = RB_DEFAULT_TIMEOUT_S
     let end_state: u8 = RB_STATE_DONE
     let msg: [u8; 96] = [0u8; 96]
@@ -798,12 +710,12 @@ priv fn rb_task_body() needs { Rt, SysDeps } {
 
     for i in 0u32..step_count {
         let maddr = scr + RB_SCR_OFF_META + i.to_u64() * 24u64
-        let kind = rb_rd_u32(maddr + 0u64)
-        let line_no = rb_rd_u32(maddr + 4u64)
-        let mod_bits = (rb_rd_u32(maddr + 8u64) & 0xffu32).to_u8()
-        let code = (rb_rd_u32(maddr + 12u64) & 0xffu32).to_u8()
-        let value = rb_rd_u32(maddr + 16u64)
-        let every = rb_rd_u32(maddr + 20u64)
+        let kind = mem_rd_u32(maddr + 0u64)
+        let line_no = mem_rd_u32(maddr + 4u64)
+        let mod_bits = (mem_rd_u32(maddr + 8u64) & 0xffu32).to_u8()
+        let code = (mem_rd_u32(maddr + 12u64) & 0xffu32).to_u8()
+        let value = mem_rd_u32(maddr + 16u64)
+        let every = mem_rd_u32(maddr + 20u64)
         let _ = Rt.cstr_read(scr + RB_SCR_OFF_ARGS + i.to_u64() * RB_ARG_MAX, mut arg[..])
 
         let llen = rb_status_step(
@@ -856,18 +768,18 @@ priv fn rb_task_body() needs { Rt, SysDeps } {
     // Nothing may stay held on the target, whichever way the run ended.
     SysDeps.hid_release_all()
 
-    let started_us = rb_rd_i64(hdr + RB_OFF_STARTED_US)
+    let started_us = mem_rd_i64(hdr + RB_OFF_STARTED_US)
     let dt_us = Rt.time_us() - started_us
     let elapsed_ms: u32 = if dt_us > 0i64 { (dt_us / 1000i64).to_u32() } else { 0u32 }
-    let mlen = rb_cstr_len(msg[..])
+    let mlen = mem_cstr_len(msg[..])
 
     Rt.mutex_lock(lock)
-    rb_wr_u32(hdr + RB_OFF_ELAPSED_MS, elapsed_ms)
-    rb_wr_u8(hdr + RB_OFF_STATE, end_state)
+    mem_wr_u32(hdr + RB_OFF_ELAPSED_MS, elapsed_ms)
+    mem_wr_u8(hdr + RB_OFF_STATE, end_state)
     Rt.cstr_write(hdr + RB_OFF_MSG, RB_ERR_MAX, msg[0u64..mlen])
-    rb_wr_u32(hdr + RB_OFF_SEQ, rb_rd_u32(hdr + RB_OFF_SEQ) + 1u32)
-    rb_wr_u64(hdr + RB_OFF_SCRIPT_PTR, 0u64)
-    rb_wr_u8(hdr + RB_OFF_RUNNING, 0u8)
+    mem_wr_u32(hdr + RB_OFF_SEQ, mem_rd_u32(hdr + RB_OFF_SEQ) + 1u32)
+    mem_wr_u64(hdr + RB_OFF_SCRIPT_PTR, 0u64)
+    mem_wr_u8(hdr + RB_OFF_RUNNING, 0u8)
     Rt.mutex_unlock(lock)
 
     if end_state == RB_STATE_DONE {
@@ -899,8 +811,8 @@ priv fn rb_init_internal() needs { Rt } {
         Rt.free_mem(hdr)
         return
     }
-    rb_wr_u64(hdr + RB_OFF_LOCK, lock)
-    rb_wr_u8(hdr + RB_OFF_STATE, RB_STATE_IDLE)
+    mem_wr_u64(hdr + RB_OFF_LOCK, lock)
+    mem_wr_u8(hdr + RB_OFF_STATE, RB_STATE_IDLE)
     rb_cstr_write_str(hdr + RB_OFF_MSG, RB_ERR_MAX, "nothing has run")
     Rt.slot_set(RT_SLOT_RUNBOOK, hdr)
     cap_report_ok_internal(CAP_RUNBOOK)
@@ -920,7 +832,7 @@ pub fn rb_start_internal(
     if err_out.len > 0u64 {
         err_out[0] = 0u8
     }
-    let nlen = rb_cstr_len(name)
+    let nlen = mem_cstr_len(name)
     if nlen == 0u64 || nlen >= RB_NAME_MAX {
         return ESP_ERR_NOT_FOUND
     }
@@ -928,14 +840,14 @@ pub fn rb_start_internal(
     if hdr == 0u64 {
         return ESP_ERR_INVALID_STATE
     }
-    let lock = rb_rd_u64(hdr + RB_OFF_LOCK)
+    let lock = mem_rd_u64(hdr + RB_OFF_LOCK)
     if lock == 0u64 {
         return ESP_ERR_INVALID_STATE
     }
 
     // Fast-fail if busy or USB target is absent before doing any allocations.
     Rt.mutex_lock(lock)
-    let already_busy = rb_rd_u8(hdr + RB_OFF_RUNNING) != 0u8
+    let already_busy = mem_rd_u8(hdr + RB_OFF_RUNNING) != 0u8
     Rt.mutex_unlock(lock)
     if already_busy {
         return ESP_ERR_INVALID_STATE
@@ -986,11 +898,11 @@ pub fn rb_start_internal(
     }
 
     let step_count = count_arr[0]
-    rb_wr_u32(scr + RB_SCR_OFF_COUNT, step_count.to_u32())
+    mem_wr_u32(scr + RB_SCR_OFF_COUNT, step_count.to_u32())
     let mview = meta_vec.view_of()
     let mwords = step_count.to_u64() * 6u64
     for wi in 0u64..mwords {
-        rb_wr_u32(scr + RB_SCR_OFF_META + wi * 4u64, mview[wi])
+        mem_wr_u32(scr + RB_SCR_OFF_META + wi * 4u64, mview[wi])
     }
     let abytes = step_count.to_u64() * RB_ARG_MAX
     if abytes > 0u64 {
@@ -999,23 +911,23 @@ pub fn rb_start_internal(
 
     let empty_line: [u8; 1] = [0u8; 1]
     Rt.mutex_lock(lock)
-    if rb_rd_u8(hdr + RB_OFF_RUNNING) != 0u8 {
+    if mem_rd_u8(hdr + RB_OFF_RUNNING) != 0u8 {
         Rt.mutex_unlock(lock)
         Rt.free_mem(scr)
         return ESP_ERR_INVALID_STATE
     }
-    rb_wr_u8(hdr + RB_OFF_RUNNING, 1u8)
-    rb_wr_u64(hdr + RB_OFF_SCRIPT_PTR, scr)
-    rb_wr_u8(hdr + RB_OFF_STOP, 0u8)
-    rb_wr_i64(hdr + RB_OFF_STARTED_US, Rt.time_us())
-    rb_wr_u8(hdr + RB_OFF_STATE, RB_STATE_RUNNING)
+    mem_wr_u8(hdr + RB_OFF_RUNNING, 1u8)
+    mem_wr_u64(hdr + RB_OFF_SCRIPT_PTR, scr)
+    mem_wr_u8(hdr + RB_OFF_STOP, 0u8)
+    mem_wr_i64(hdr + RB_OFF_STARTED_US, Rt.time_us())
+    mem_wr_u8(hdr + RB_OFF_STATE, RB_STATE_RUNNING)
     Rt.cstr_write(hdr + RB_OFF_NAME, RB_NAME_MAX, name[0u64..nlen])
-    rb_wr_u16(hdr + RB_OFF_STEP, 0u16)
-    rb_wr_u16(hdr + RB_OFF_STEPS, step_count)
+    mem_wr_u16(hdr + RB_OFF_STEP, 0u16)
+    mem_wr_u16(hdr + RB_OFF_STEPS, step_count)
     Rt.cstr_write(hdr + RB_OFF_LINE, RB_LINE_MAX, empty_line[..])
     rb_cstr_write_str(hdr + RB_OFF_MSG, RB_ERR_MAX, "running")
-    rb_wr_u32(hdr + RB_OFF_ELAPSED_MS, 0u32)
-    rb_wr_u32(hdr + RB_OFF_SEQ, rb_rd_u32(hdr + RB_OFF_SEQ) + 1u32)
+    mem_wr_u32(hdr + RB_OFF_ELAPSED_MS, 0u32)
+    mem_wr_u32(hdr + RB_OFF_SEQ, mem_rd_u32(hdr + RB_OFF_SEQ) + 1u32)
     Rt.mutex_unlock(lock)
 
     rb_log_started(name[0u64..nlen], source, step_count.to_u32())
@@ -1027,11 +939,11 @@ pub fn rb_start_internal(
     }
     if !spawned {
         Rt.mutex_lock(lock)
-        rb_wr_u64(hdr + RB_OFF_SCRIPT_PTR, 0u64)
-        rb_wr_u8(hdr + RB_OFF_RUNNING, 0u8)
-        rb_wr_u8(hdr + RB_OFF_STATE, RB_STATE_FAILED)
+        mem_wr_u64(hdr + RB_OFF_SCRIPT_PTR, 0u64)
+        mem_wr_u8(hdr + RB_OFF_RUNNING, 0u8)
+        mem_wr_u8(hdr + RB_OFF_STATE, RB_STATE_FAILED)
         rb_cstr_write_str(hdr + RB_OFF_MSG, RB_ERR_MAX, "could not start the runbook task")
-        rb_wr_u32(hdr + RB_OFF_SEQ, rb_rd_u32(hdr + RB_OFF_SEQ) + 1u32)
+        mem_wr_u32(hdr + RB_OFF_SEQ, mem_rd_u32(hdr + RB_OFF_SEQ) + 1u32)
         Rt.mutex_unlock(lock)
         Rt.free_mem(scr)
         return ESP_ERR_NO_MEM
@@ -1041,10 +953,10 @@ pub fn rb_start_internal(
 
 pub fn runbook_stop_ffi() -> i32 needs { Rt } {
     let hdr = rb_hdr_ptr()
-    if hdr == 0u64 || rb_rd_u8(hdr + RB_OFF_RUNNING) == 0u8 {
+    if hdr == 0u64 || mem_rd_u8(hdr + RB_OFF_RUNNING) == 0u8 {
         return ESP_ERR_INVALID_STATE
     }
-    rb_wr_u8(hdr + RB_OFF_STOP, 1u8)
+    mem_wr_u8(hdr + RB_OFF_STOP, 1u8)
     ESP_OK
 }
 
@@ -1067,16 +979,16 @@ pub fn runbook_get_status_ffi(
         if out_msg.len > 0u64 { out_msg[0] = 0u8 }
         return
     }
-    let lock = rb_rd_u64(hdr + RB_OFF_LOCK)
+    let lock = mem_rd_u64(hdr + RB_OFF_LOCK)
     Rt.mutex_lock(lock)
-    let state = rb_rd_u8(hdr + RB_OFF_STATE)
-    let step = rb_rd_u16(hdr + RB_OFF_STEP)
-    let steps = rb_rd_u16(hdr + RB_OFF_STEPS)
+    let state = mem_rd_u8(hdr + RB_OFF_STATE)
+    let step = mem_rd_u16(hdr + RB_OFF_STEP)
+    let steps = mem_rd_u16(hdr + RB_OFF_STEPS)
     let elapsed_ms = if state == RB_STATE_RUNNING {
-        let dt_us = Rt.time_us() - rb_rd_i64(hdr + RB_OFF_STARTED_US)
+        let dt_us = Rt.time_us() - mem_rd_i64(hdr + RB_OFF_STARTED_US)
         if dt_us > 0i64 { (dt_us / 1000i64).to_u32() } else { 0u32 }
     } else {
-        rb_rd_u32(hdr + RB_OFF_ELAPSED_MS)
+        mem_rd_u32(hdr + RB_OFF_ELAPSED_MS)
     }
     if out_u32.len >= 4u64 {
         out_u32[0] = state.to_u32()
@@ -1101,9 +1013,9 @@ pub fn runbook_seq_ffi() -> u32 needs { Rt } {
     if hdr == 0u64 {
         return 0u32
     }
-    let lock = rb_rd_u64(hdr + RB_OFF_LOCK)
+    let lock = mem_rd_u64(hdr + RB_OFF_LOCK)
     Rt.mutex_lock(lock)
-    let seq = rb_rd_u32(hdr + RB_OFF_SEQ)
+    let seq = mem_rd_u32(hdr + RB_OFF_SEQ)
     Rt.mutex_unlock(lock)
     seq
 }

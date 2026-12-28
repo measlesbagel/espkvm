@@ -90,47 +90,7 @@ priv fn fwi_put_u64_le(mut buf: [u8], off: u64, val: u64) {
     buf[off + 7u64] = ((val >> 56u64) & 0xffu64).to_u8()
 }
 
-priv fn fwi_rd_u32(addr: u64) -> u32 needs { Rt } {
-    let b: [u8; 4] = [0u8; 4]
-    Rt.read_bytes(addr, mut b[..])
-    fwi_get_u32_le(b[..], 0u64)
-}
-
-priv fn fwi_wr_u32(addr: u64, val: u32) needs { Rt } {
-    let b: [u8; 4] = [0u8; 4]
-    fwi_put_u32_le(mut b[..], 0u64, val)
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn fwi_rd_i32(addr: u64) -> i32 needs { Rt } {
-    fwi_rd_u32(addr).to_i32()
-}
-
-priv fn fwi_wr_i32(addr: u64, val: i32) needs { Rt } {
-    fwi_wr_u32(addr, val.to_u32())
-}
-
-priv fn fwi_rd_u64(addr: u64) -> u64 needs { Rt } {
-    let b: [u8; 8] = [0u8; 8]
-    Rt.read_bytes(addr, mut b[..])
-    fwi_get_u64_le(b[..], 0u64)
-}
-
-priv fn fwi_wr_u64(addr: u64, val: u64) needs { Rt } {
-    let b: [u8; 8] = [0u8; 8]
-    fwi_put_u64_le(mut b[..], 0u64, val)
-    Rt.write_bytes(addr, b[..])
-}
-
 // ---- Small byte-slice & formatting helpers --------------------------------
-
-priv fn fwi_cstr_len(s: [u8]) -> u64 {
-    let n: u64 = 0u64
-    while n < s.len && s[n] != 0u8 {
-        n += 1u64
-    }
-    n
-}
 
 priv fn fwi_copy_cstr_buf(mut dst: [u8], src: [u8]) -> u64 {
     if dst.len == 0u64 {
@@ -211,8 +171,8 @@ priv fn fwi_ensure_hdr() -> u64 needs { Rt } {
         Rt.free_mem(mem)
         return 0u64
     }
-    fwi_wr_u64(mem + FWI_OFF_FLASH_Q, fq)
-    fwi_wr_u64(mem + FWI_OFF_FLASH_DONE_Q, dq)
+    mem_wr_u64(mem + FWI_OFF_FLASH_Q, fq)
+    mem_wr_u64(mem + FWI_OFF_FLASH_DONE_Q, dq)
     Rt.crit_enter(RT_CRIT_FW_INSTALL)
     let existing = Rt.slot_get(RT_SLOT_FW_INSTALL)
     if existing == 0u64 {
@@ -232,8 +192,8 @@ priv fn fwi_set_state(hdr: u64, state: i32, percent: i32, msg: [u8]) needs { Rt 
     let text: [u8; 96] = [0u8; 96]
     let mlen = fwi_copy_cstr_buf(mut text[..], msg)
     Rt.crit_enter(RT_CRIT_FW_INSTALL)
-    fwi_wr_i32(hdr + FWI_OFF_STATE, state)
-    fwi_wr_i32(hdr + FWI_OFF_PERCENT, percent)
+    mem_wr_i32(hdr + FWI_OFF_STATE, state)
+    mem_wr_i32(hdr + FWI_OFF_PERCENT, percent)
     if msg.len > 0u64 {
         Rt.write_bytes(hdr + FWI_OFF_STATUS_MSG, text[0u64..(mlen + 1u64)])
     }
@@ -255,8 +215,8 @@ pub fn fw_flash_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps } 
     if hdr == 0u64 {
         return
     }
-    let flash_q = fwi_rd_u64(hdr + FWI_OFF_FLASH_Q)
-    let flash_done_q = fwi_rd_u64(hdr + FWI_OFF_FLASH_DONE_Q)
+    let flash_q = mem_rd_u64(hdr + FWI_OFF_FLASH_Q)
+    let flash_done_q = mem_rd_u64(hdr + FWI_OFF_FLASH_DONE_Q)
     if flash_q == 0u64 || flash_done_q == 0u64 {
         return
     }
@@ -304,8 +264,8 @@ priv fn fwi_flash_call(
     a2: u32,
     mut out_u32: [u32],
 ) -> i32 needs { Rt } {
-    let flash_q = fwi_rd_u64(hdr + FWI_OFF_FLASH_Q)
-    let flash_done_q = fwi_rd_u64(hdr + FWI_OFF_FLASH_DONE_Q)
+    let flash_q = mem_rd_u64(hdr + FWI_OFF_FLASH_Q)
+    let flash_done_q = mem_rd_u64(hdr + FWI_OFF_FLASH_DONE_Q)
     let pkt: [u8; 32] = [0u8; 32]
     fwi_put_u32_le(mut pkt[..], 0u64, op)
     fwi_put_u64_le(mut pkt[..], 8u64, a0)
@@ -439,7 +399,7 @@ priv fn fwi_build_release_url(ver: [u8], mut url_buf: [u8]) -> u64 needs { Rt } 
     let bname: [u8; 64] = [0u8; 64]
     let bid_buf: [u8; 64] = [0u8; 64]
     let _ = board_info_internal(mut bname[..], mut bid_buf[..])
-    let bid_len = fwi_cstr_len(bid_buf[..])
+    let bid_len = mem_cstr_len(bid_buf[..])
     let bid = bid_buf[0u64..bid_len]
     let up: u64 = 0u64
     up = fwi_buf_bytes(mut url_buf, up, b"https://github.com/espkvm/espkvm/releases/download/")
@@ -458,7 +418,7 @@ priv fn fwi_install_run(hdr: u64) needs { Rt } {
     let ver_buf: [u8; 32] = [0u8; 32]
     let vlen = Rt.cstr_read(hdr + FWI_OFF_REQ_VER, mut ver_buf[..]).to_u64()
     let ver = ver_buf[0u64..vlen]
-    let trial_s = fwi_rd_u32(hdr + FWI_OFF_TRIAL_S)
+    let trial_s = mem_rd_u32(hdr + FWI_OFF_TRIAL_S)
 
     let url_buf: [u8; 256] = [0u8; 256]
     let ulen = fwi_build_release_url(ver, mut url_buf[..])
@@ -637,7 +597,7 @@ pub fn fw_install_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps 
     fwi_install_run(hdr)
     fwi_flash_stop(hdr)
     Rt.crit_enter(RT_CRIT_FW_INSTALL)
-    fwi_wr_u32(hdr + FWI_OFF_ACTIVE, 0u32)
+    mem_wr_u32(hdr + FWI_OFF_ACTIVE, 0u32)
     Rt.crit_exit(RT_CRIT_FW_INSTALL)
 }
 
@@ -656,8 +616,8 @@ pub fn fw_install_busy_internal() -> bool needs { Rt } {
         return false
     }
     Rt.crit_enter(RT_CRIT_FW_INSTALL)
-    let active = fwi_rd_u32(hdr + FWI_OFF_ACTIVE)
-    let st = fwi_rd_i32(hdr + FWI_OFF_STATE)
+    let active = mem_rd_u32(hdr + FWI_OFF_ACTIVE)
+    let st = mem_rd_i32(hdr + FWI_OFF_STATE)
     Rt.crit_exit(RT_CRIT_FW_INSTALL)
     active != 0u32 || st == FWI_STATE_RUNNING
 }
@@ -684,8 +644,8 @@ pub fn fw_install_get_status_internal(
     let ver_snap: [u8; 32] = [0u8; 32]
     let msg_snap: [u8; 96] = [0u8; 96]
     Rt.crit_enter(RT_CRIT_FW_INSTALL)
-    let st = fwi_rd_i32(hdr + FWI_OFF_STATE)
-    let pct = fwi_rd_i32(hdr + FWI_OFF_PERCENT)
+    let st = mem_rd_i32(hdr + FWI_OFF_STATE)
+    let pct = mem_rd_i32(hdr + FWI_OFF_PERCENT)
     Rt.read_bytes(hdr + FWI_OFF_STATUS_VER, mut ver_snap[..])
     Rt.read_bytes(hdr + FWI_OFF_STATUS_MSG, mut msg_snap[..])
     Rt.crit_exit(RT_CRIT_FW_INSTALL)
@@ -771,7 +731,7 @@ pub fn fw_latest_version_internal(mut out: [u8]) -> i32 needs { Rt, SysDeps } {
 }
 
 pub fn fw_install_start_internal(version: [u8], trial_s: u32) -> i32 needs { Rt, SysDeps, TaskSyms } {
-    let vlen_in = fwi_cstr_len(version)
+    let vlen_in = mem_cstr_len(version)
     let ver = version[0u64..vlen_in]
     if !kvm_core.fw_tag_ok(ver, FWI_VER_CAP) {
         return ESP_ERR_INVALID_ARG
@@ -792,13 +752,13 @@ pub fn fw_install_start_internal(version: [u8], trial_s: u32) -> i32 needs { Rt,
     let msg_buf: [u8; 96] = [0u8; 96]
     let mlen = fwi_copy_cstr_buf(mut msg_buf[..], b"starting")
     Rt.crit_enter(RT_CRIT_FW_INSTALL)
-    let already_busy = fwi_rd_u32(hdr + FWI_OFF_ACTIVE) != 0u32
-        || fwi_rd_i32(hdr + FWI_OFF_STATE) == FWI_STATE_RUNNING
+    let already_busy = mem_rd_u32(hdr + FWI_OFF_ACTIVE) != 0u32
+        || mem_rd_i32(hdr + FWI_OFF_STATE) == FWI_STATE_RUNNING
     if !already_busy {
-        fwi_wr_u32(hdr + FWI_OFF_ACTIVE, 1u32)
-        fwi_wr_i32(hdr + FWI_OFF_STATE, FWI_STATE_RUNNING)
-        fwi_wr_i32(hdr + FWI_OFF_PERCENT, -1i32)
-        fwi_wr_u32(hdr + FWI_OFF_TRIAL_S, trial_s)
+        mem_wr_u32(hdr + FWI_OFF_ACTIVE, 1u32)
+        mem_wr_i32(hdr + FWI_OFF_STATE, FWI_STATE_RUNNING)
+        mem_wr_i32(hdr + FWI_OFF_PERCENT, -1i32)
+        mem_wr_u32(hdr + FWI_OFF_TRIAL_S, trial_s)
         Rt.write_bytes(hdr + FWI_OFF_STATUS_VER, ver_buf[0u64..(vlen + 1u64)])
         Rt.write_bytes(hdr + FWI_OFF_STATUS_MSG, msg_buf[0u64..(mlen + 1u64)])
         Rt.write_bytes(hdr + FWI_OFF_REQ_VER, ver_buf[0u64..(vlen + 1u64)])
@@ -812,7 +772,7 @@ pub fn fw_install_start_internal(version: [u8], trial_s: u32) -> i32 needs { Rt,
     if !Rt.spawn_task(flash_fn, 0u64, b"fw_flash", FWI_FLASH_STACK, FWI_TASK_PRIO, false) {
         fwi_set_state(hdr, FWI_STATE_FAILED, -1i32, b"could not start the flash task")
         Rt.crit_enter(RT_CRIT_FW_INSTALL)
-        fwi_wr_u32(hdr + FWI_OFF_ACTIVE, 0u32)
+        mem_wr_u32(hdr + FWI_OFF_ACTIVE, 0u32)
         Rt.crit_exit(RT_CRIT_FW_INSTALL)
         return ESP_ERR_NO_MEM
     }
@@ -825,7 +785,7 @@ pub fn fw_install_start_internal(version: [u8], trial_s: u32) -> i32 needs { Rt,
         fwi_flash_stop(hdr)
         fwi_set_state(hdr, FWI_STATE_FAILED, -1i32, b"could not start the download task")
         Rt.crit_enter(RT_CRIT_FW_INSTALL)
-        fwi_wr_u32(hdr + FWI_OFF_ACTIVE, 0u32)
+        mem_wr_u32(hdr + FWI_OFF_ACTIVE, 0u32)
         Rt.crit_exit(RT_CRIT_FW_INSTALL)
         return ESP_ERR_NO_MEM
     }

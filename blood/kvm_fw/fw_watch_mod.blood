@@ -25,75 +25,7 @@ const FWW_NOTIFY_RELEASE: u32 = 6u32
 
 // ---- PSRAM little-endian scalar accessors ---------------------------------
 
-priv fn fww_rd_u8(addr: u64) -> u8 needs { Rt } {
-    let b: [u8; 1] = [0u8; 1]
-    Rt.read_bytes(addr, mut b[..])
-    b[0]
-}
-
-priv fn fww_wr_u8(addr: u64, val: u8) needs { Rt } {
-    let b: [u8; 1] = [val]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn fww_rd_u64(addr: u64) -> u64 needs { Rt } {
-    let b: [u8; 8] = [0u8; 8]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u64()
-        | (b[1].to_u64() << 8u64)
-        | (b[2].to_u64() << 16u64)
-        | (b[3].to_u64() << 24u64)
-        | (b[4].to_u64() << 32u64)
-        | (b[5].to_u64() << 40u64)
-        | (b[6].to_u64() << 48u64)
-        | (b[7].to_u64() << 56u64)
-}
-
-priv fn fww_wr_u64(addr: u64, val: u64) needs { Rt } {
-    let b: [u8; 8] = [
-        (val & 0xffu64).to_u8(),
-        ((val >> 8u64) & 0xffu64).to_u8(),
-        ((val >> 16u64) & 0xffu64).to_u8(),
-        ((val >> 24u64) & 0xffu64).to_u8(),
-        ((val >> 32u64) & 0xffu64).to_u8(),
-        ((val >> 40u64) & 0xffu64).to_u8(),
-        ((val >> 48u64) & 0xffu64).to_u8(),
-        ((val >> 56u64) & 0xffu64).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn fww_rd_i64(addr: u64) -> i64 needs { Rt } {
-    fww_rd_u64(addr).to_i64()
-}
-
-priv fn fww_wr_i64(addr: u64, val: i64) needs { Rt } {
-    fww_wr_u64(addr, val.to_u64())
-}
-
 // ---- Small byte-slice helpers ---------------------------------------------
-
-priv fn fww_cstr_len(s: [u8]) -> u64 {
-    let n: u64 = 0u64
-    while n < s.len && s[n] != 0u8 {
-        n += 1u64
-    }
-    n
-}
-
-priv fn fww_bytes_eq(a: [u8], b: [u8]) -> bool {
-    if a.len != b.len {
-        return false
-    }
-    let i: u64 = 0u64
-    while i < a.len {
-        if a[i] != b[i] {
-            return false
-        }
-        i += 1u64
-    }
-    true
-}
 
 priv fn fww_buf_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
     let w = pos
@@ -124,13 +56,13 @@ pub fn fw_watch_check_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysD
         mp = fww_buf_bytes(mut msg[..], mp, b"release check: ")
         mp = fww_buf_bytes(mut msg[..], mp, ename[0u64..elen])
         Rt.log(RT_LOG_INFO, b"fw_watch", msg[0u64..mp])
-        fww_wr_i64(hdr + FWW_OFF_NEXT_US, Rt.time_us() + FWW_RETRY_US)
-        fww_wr_u8(hdr + FWW_OFF_RUNNING, 0u8)
+        mem_wr_i64(hdr + FWW_OFF_NEXT_US, Rt.time_us() + FWW_RETRY_US)
+        mem_wr_u8(hdr + FWW_OFF_RUNNING, 0u8)
         return
     }
-    fww_wr_i64(hdr + FWW_OFF_NEXT_US, Rt.time_us() + FWW_EVERY_US)
+    mem_wr_i64(hdr + FWW_OFF_NEXT_US, Rt.time_us() + FWW_EVERY_US)
 
-    let latest_len = fww_cstr_len(latest[..])
+    let latest_len = mem_cstr_len(latest[..])
     let latest_slice = latest[0u64..latest_len]
 
     let running: [u8; 32] = [0u8; 32]
@@ -150,7 +82,7 @@ pub fn fw_watch_check_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysD
         Option.Some(c) => c > 0i32,
         Option.None => false,
     }
-    if newer && !fww_bytes_eq(latest_slice, told_slice) && notify_svc_routes(FWW_NOTIFY_RELEASE) {
+    if newer && !mem_bytes_eq(latest_slice, told_slice) && notify_svc_routes(FWW_NOTIFY_RELEASE) {
         let body: [u8; 320] = [0u8; 320]
         let bp: u64 = 0u64
         bp = fww_buf_bytes(mut body[..], bp, b"ESP-KVM ")
@@ -162,7 +94,7 @@ pub fn fw_watch_check_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysD
         let upd_buf: [u8; 32] = [0u8; 32]
         let upd_n = Rt.cstr_read(upd_ptr.raw(), mut upd_buf[..]).to_u64()
         let prefix = b"https://fw.espkvm.io/"
-        if upd_n >= prefix.len && fww_bytes_eq(upd_buf[0u64..prefix.len], prefix) {
+        if upd_n >= prefix.len && mem_bytes_eq(upd_buf[0u64..prefix.len], prefix) {
             bp = fww_buf_bytes(
                 mut body[..],
                 bp,
@@ -175,7 +107,7 @@ pub fn fw_watch_check_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysD
         notify_svc_send(FWW_NOTIFY_RELEASE, b"New firmware", body_slice, false)
         let _ = Rt.nvs_set_str(b"fw_watch", b"told", latest_slice)
     }
-    fww_wr_u8(hdr + FWW_OFF_RUNNING, 0u8)
+    mem_wr_u8(hdr + FWW_OFF_RUNNING, 0u8)
 }
 
 // ---- esp_timer callback (8 KiB stack: keep locals tiny) -------------------
@@ -187,17 +119,17 @@ pub fn fw_watch_tick_cb(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps, Task
         return
     }
     let now = Rt.time_us()
-    if fww_rd_u8(hdr + FWW_OFF_RUNNING) != 0u8 || now < fww_rd_i64(hdr + FWW_OFF_NEXT_US) {
+    if mem_rd_u8(hdr + FWW_OFF_RUNNING) != 0u8 || now < mem_rd_i64(hdr + FWW_OFF_NEXT_US) {
         return
     }
     if !SysDeps.setting_bool(c"upd_check") || !notify_svc_routes(FWW_NOTIFY_RELEASE) {
         return
     }
-    fww_wr_u8(hdr + FWW_OFF_RUNNING, 1u8)
+    mem_wr_u8(hdr + FWW_OFF_RUNNING, 1u8)
     let fn_addr = TaskSyms.fw_watch_check_task().raw()
     if !Rt.spawn_task(fn_addr, 0u64, b"fw_watch", FWW_TASK_STACK, FWW_TASK_PRIO, false) {
-        fww_wr_u8(hdr + FWW_OFF_RUNNING, 0u8)
-        fww_wr_i64(hdr + FWW_OFF_NEXT_US, now + FWW_RETRY_US)
+        mem_wr_u8(hdr + FWW_OFF_RUNNING, 0u8)
+        mem_wr_i64(hdr + FWW_OFF_NEXT_US, now + FWW_RETRY_US)
         Rt.log(RT_LOG_WARN, b"fw_watch", b"no memory for the release check")
     }
 }
@@ -217,7 +149,7 @@ pub fn fw_watch_start_ffi() needs { Rt, TaskSyms } {
         Rt.free_mem(hdr)
         return
     }
-    fww_wr_u64(hdr + FWW_OFF_TIMER, timer)
+    mem_wr_u64(hdr + FWW_OFF_TIMER, timer)
     Rt.slot_set(RT_SLOT_FW_WATCH, hdr)
     let _ = Rt.timer_start_periodic(timer, FWW_TICK_US)
 }

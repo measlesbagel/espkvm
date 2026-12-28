@@ -18,67 +18,7 @@ const OT_RESTART_DELAY_MS: u32 = 100u32
 
 // ---- PSRAM little-endian scalar accessors ---------------------------------
 
-priv fn ot_rd_u8(addr: u64) -> u8 needs { Rt } {
-    let b: [u8; 1] = [0u8; 1]
-    Rt.read_bytes(addr, mut b[..])
-    b[0]
-}
-
-priv fn ot_wr_u8(addr: u64, val: u8) needs { Rt } {
-    let b: [u8; 1] = [val]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn ot_rd_u64(addr: u64) -> u64 needs { Rt } {
-    let b: [u8; 8] = [0u8; 8]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u64()
-        | (b[1].to_u64() << 8u64)
-        | (b[2].to_u64() << 16u64)
-        | (b[3].to_u64() << 24u64)
-        | (b[4].to_u64() << 32u64)
-        | (b[5].to_u64() << 40u64)
-        | (b[6].to_u64() << 48u64)
-        | (b[7].to_u64() << 56u64)
-}
-
-priv fn ot_wr_u64(addr: u64, val: u64) needs { Rt } {
-    let b: [u8; 8] = [
-        (val & 0xffu64).to_u8(),
-        ((val >> 8u64) & 0xffu64).to_u8(),
-        ((val >> 16u64) & 0xffu64).to_u8(),
-        ((val >> 24u64) & 0xffu64).to_u8(),
-        ((val >> 32u64) & 0xffu64).to_u8(),
-        ((val >> 40u64) & 0xffu64).to_u8(),
-        ((val >> 48u64) & 0xffu64).to_u8(),
-        ((val >> 56u64) & 0xffu64).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn ot_rd_i64(addr: u64) -> i64 needs { Rt } {
-    ot_rd_u64(addr).to_i64()
-}
-
-priv fn ot_wr_i64(addr: u64, val: i64) needs { Rt } {
-    ot_wr_u64(addr, val.to_u64())
-}
-
 // ---- Small byte-slice & formatting helpers --------------------------------
-
-priv fn ot_bytes_eq(a: [u8], b: [u8]) -> bool {
-    if a.len != b.len {
-        return false
-    }
-    let i: u64 = 0u64
-    while i < a.len {
-        if a[i] != b[i] {
-            return false
-        }
-        i += 1u64
-    }
-    true
-}
 
 priv fn ot_buf_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
     let w = pos
@@ -139,7 +79,7 @@ priv fn ot_take_request() -> u32 needs { Rt } {
         return 0u32
     }
     let app_sha: [u8; 32] = [0u8; 32]
-    if !Rt.app_sha256(mut app_sha[..]) || !ot_bytes_eq(sha[..], app_sha[..]) {
+    if !Rt.app_sha256(mut app_sha[..]) || !mem_bytes_eq(sha[..], app_sha[..]) {
         Rt.log(RT_LOG_WARN, b"ota_trial", b"a trial was asked for another image; ignored")
         return 0u32
     }
@@ -151,8 +91,8 @@ priv fn ot_rollback_impl() needs { Rt } {
     let timer: u64 = 0u64
     if hdr != 0u64 {
         Rt.crit_enter(RT_CRIT_OTA)
-        ot_wr_u8(hdr + OT_OFF_ROLLED_BACK, 1u8)
-        timer = ot_rd_u64(hdr + OT_OFF_TIMER)
+        mem_wr_u8(hdr + OT_OFF_ROLLED_BACK, 1u8)
+        timer = mem_rd_u64(hdr + OT_OFF_TIMER)
         Rt.crit_exit(RT_CRIT_OTA)
     }
     if timer != 0u64 {
@@ -232,7 +172,7 @@ pub fn ota_trial_begin_ffi() -> bool needs { Rt, TaskSyms } {
     let timer = Rt.timer_new(TaskSyms.ota_trial_timeout().raw(), 0u64, b"ota_trial")
     if timer == 0u64 || Rt.timer_start_once(timer, secs.to_u64() * 1_000_000u64) != ESP_OK {
         Rt.crit_enter(RT_CRIT_OTA)
-        ot_wr_u64(hdr + OT_OFF_TIMER, timer)
+        mem_wr_u64(hdr + OT_OFF_TIMER, timer)
         Rt.crit_exit(RT_CRIT_OTA)
         Rt.log(
             RT_LOG_ERR,
@@ -244,9 +184,9 @@ pub fn ota_trial_begin_ffi() -> bool needs { Rt, TaskSyms } {
     Rt.rwdt_set(kvm_core.ota_trial_watchdog_secs(secs))
     let deadline = Rt.time_us() + secs.to_i64() * 1_000_000i64
     Rt.crit_enter(RT_CRIT_OTA)
-    ot_wr_u64(hdr + OT_OFF_TIMER, timer)
-    ot_wr_i64(hdr + OT_OFF_DEADLINE_US, deadline)
-    ot_wr_u8(hdr + OT_OFF_ROLLED_BACK, 0u8)
+    mem_wr_u64(hdr + OT_OFF_TIMER, timer)
+    mem_wr_i64(hdr + OT_OFF_DEADLINE_US, deadline)
+    mem_wr_u8(hdr + OT_OFF_ROLLED_BACK, 0u8)
     Rt.crit_exit(RT_CRIT_OTA)
 
     let msg: [u8; 96] = [0u8; 96]
@@ -264,7 +204,7 @@ pub fn ota_trial_left_ffi() -> u32 needs { Rt } {
         return 0u32
     }
     Rt.crit_enter(RT_CRIT_OTA)
-    let deadline = ot_rd_i64(hdr + OT_OFF_DEADLINE_US)
+    let deadline = mem_rd_i64(hdr + OT_OFF_DEADLINE_US)
     Rt.crit_exit(RT_CRIT_OTA)
     kvm_core.ota_trial_left_secs(deadline, Rt.time_us())
 }
@@ -275,9 +215,9 @@ pub fn ota_trial_keep_ffi() -> i32 needs { Rt } {
         return ESP_ERR_INVALID_STATE
     }
     Rt.crit_enter(RT_CRIT_OTA)
-    let deadline = ot_rd_i64(hdr + OT_OFF_DEADLINE_US)
-    let rolled_back = ot_rd_u8(hdr + OT_OFF_ROLLED_BACK)
-    let timer = ot_rd_u64(hdr + OT_OFF_TIMER)
+    let deadline = mem_rd_i64(hdr + OT_OFF_DEADLINE_US)
+    let rolled_back = mem_rd_u8(hdr + OT_OFF_ROLLED_BACK)
+    let timer = mem_rd_u64(hdr + OT_OFF_TIMER)
     Rt.crit_exit(RT_CRIT_OTA)
     if deadline == 0i64 || rolled_back != 0u8 {
         return ESP_ERR_INVALID_STATE
@@ -292,7 +232,7 @@ pub fn ota_trial_keep_ffi() -> i32 needs { Rt } {
     }
     Rt.rwdt_set(0u32)
     Rt.crit_enter(RT_CRIT_OTA)
-    ot_wr_i64(hdr + OT_OFF_DEADLINE_US, 0i64)
+    mem_wr_i64(hdr + OT_OFF_DEADLINE_US, 0i64)
     Rt.crit_exit(RT_CRIT_OTA)
     Rt.log(RT_LOG_WARN, b"ota_trial", b"update confirmed by the operator; rollback cancelled")
     ESP_OK

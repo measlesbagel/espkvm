@@ -58,86 +58,8 @@ priv const MCP_JOB_ID_MAX: u64 = 96u64
 
 // ---- Little-endian PSRAM & small string helpers ---------------------------
 
-priv fn mcp_rd_u16(addr: u64) -> u16 needs { Rt } {
-    let b: [u8; 2] = [0u8; 2]
-    Rt.read_bytes(addr, mut b[..])
-    (b[0].to_u32() | (b[1].to_u32() << 8u32)).to_u16()
-}
-
-priv fn mcp_rd_u32(addr: u64) -> u32 needs { Rt } {
-    let b: [u8; 4] = [0u8; 4]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u32()
-        | (b[1].to_u32() << 8u32)
-        | (b[2].to_u32() << 16u32)
-        | (b[3].to_u32() << 24u32)
-}
-
-priv fn mcp_wr_u32(addr: u64, val: u32) needs { Rt } {
-    let b: [u8; 4] = [
-        (val & 0xffu32).to_u8(),
-        ((val >> 8u32) & 0xffu32).to_u8(),
-        ((val >> 16u32) & 0xffu32).to_u8(),
-        ((val >> 24u32) & 0xffu32).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn mcp_rd_i32(addr: u64) -> i32 needs { Rt } {
-    mcp_rd_u32(addr).to_i32()
-}
-
-priv fn mcp_wr_i32(addr: u64, val: i32) needs { Rt } {
-    mcp_wr_u32(addr, val.to_u32())
-}
-
-priv fn mcp_rd_u64(addr: u64) -> u64 needs { Rt } {
-    let b: [u8; 8] = [0u8; 8]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u64()
-        | (b[1].to_u64() << 8u64)
-        | (b[2].to_u64() << 16u64)
-        | (b[3].to_u64() << 24u64)
-        | (b[4].to_u64() << 32u64)
-        | (b[5].to_u64() << 40u64)
-        | (b[6].to_u64() << 48u64)
-        | (b[7].to_u64() << 56u64)
-}
-
-priv fn mcp_wr_u64(addr: u64, val: u64) needs { Rt } {
-    let b: [u8; 8] = [
-        (val & 0xffu64).to_u8(),
-        ((val >> 8u64) & 0xffu64).to_u8(),
-        ((val >> 16u64) & 0xffu64).to_u8(),
-        ((val >> 24u64) & 0xffu64).to_u8(),
-        ((val >> 32u64) & 0xffu64).to_u8(),
-        ((val >> 40u64) & 0xffu64).to_u8(),
-        ((val >> 48u64) & 0xffu64).to_u8(),
-        ((val >> 56u64) & 0xffu64).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn mcp_cstr_len(s: [u8]) -> u64 {
-    let n: u64 = 0u64
-    while n < s.len && s[n] != 0u8 {
-        n += 1u64
-    }
-    n
-}
-
 priv fn mcp_ascii_lower(b: u8) -> u8 {
     if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
-}
-
-priv fn mcp_bytes_eq(a: [u8], b: [u8]) -> bool {
-    if a.len != b.len { return false }
-    let i: u64 = 0u64
-    while i < a.len {
-        if a[i] != b[i] { return false }
-        i += 1u64
-    }
-    true
 }
 
 priv fn mcp_bytes_eq_ci(a: [u8], b: [u8]) -> bool {
@@ -203,8 +125,8 @@ priv fn mcp_slow_try_acquire() -> bool needs { Rt } {
     }
     let acquired = false
     Rt.crit_enter(RT_CRIT_MCP)
-    if mcp_rd_u32(st + MCP_OFF_SLOW_BUSY) == 0u32 {
-        mcp_wr_u32(st + MCP_OFF_SLOW_BUSY, 1u32)
+    if mem_rd_u32(st + MCP_OFF_SLOW_BUSY) == 0u32 {
+        mem_wr_u32(st + MCP_OFF_SLOW_BUSY, 1u32)
         acquired = true
     }
     Rt.crit_exit(RT_CRIT_MCP)
@@ -217,7 +139,7 @@ priv fn mcp_slow_release() needs { Rt } {
         return
     }
     Rt.crit_enter(RT_CRIT_MCP)
-    mcp_wr_u32(st + MCP_OFF_SLOW_BUSY, 0u32)
+    mem_wr_u32(st + MCP_OFF_SLOW_BUSY, 0u32)
     Rt.crit_exit(RT_CRIT_MCP)
 }
 
@@ -503,8 +425,8 @@ priv fn mcp_screen_text_now(
         waited += MCP_ST_WAIT_STEP_MS
     }
 
-    let cols = mcp_rd_u16(grid_ptr)
-    let rows = mcp_rd_u16(grid_ptr + 2u64)
+    let cols = mem_rd_u16(grid_ptr)
+    let rows = mem_rd_u16(grid_ptr + 2u64)
     out_meta[0] = cols.to_u32()
     out_meta[1] = rows.to_u32()
     out_meta[2] = age_arr[0]
@@ -825,9 +747,9 @@ priv fn mcp_tool_pointer(
     }
     let bbuf: [u8; 16] = [0u8; 16]
     let blen = kvm_core.json_obj_str(args, b"button", mut bbuf[..])
-    let btn: u8 = if blen >= 0i32 && mcp_bytes_eq(bbuf[0u64..blen.to_u64()], b"right") {
+    let btn: u8 = if blen >= 0i32 && mem_bytes_eq(bbuf[0u64..blen.to_u64()], b"right") {
         0x02u8
-    } else if blen >= 0i32 && mcp_bytes_eq(bbuf[0u64..blen.to_u64()], b"middle") {
+    } else if blen >= 0i32 && mem_bytes_eq(bbuf[0u64..blen.to_u64()], b"middle") {
         0x04u8
     } else {
         0x01u8
@@ -855,7 +777,7 @@ priv fn mcp_tool_list_media(req: u64, id_raw: [u8]) -> i32 needs { Rt, SysDeps }
     if alen == 0u64 {
         let dst = scratch.slice_mut(128u64, 328u64)
         ip = wh_push_bytes(mut dst, 0u64, b"nothing")
-    } else if mcp_bytes_eq(scratch.view_range(0u64, alen), b"@url") {
+    } else if mem_bytes_eq(scratch.view_range(0u64, alen), b"@url") {
         let url_buf = std.bytes.Bytes.zeroed(512u64)
         let ulen: u64 = 0u64
         {
@@ -884,7 +806,7 @@ priv fn mcp_tool_list_media(req: u64, id_raw: [u8]) -> i32 needs { Rt, SysDeps }
         ip = wh_push_bytes(mut dst, ip, b" (")
         ip = wh_push_cstr(mut dst, ip, u_state[..])
         ip = wh_push_bytes(mut dst, ip, b")")
-    } else if mcp_bytes_eq(scratch.view_range(0u64, alen), b"@browser") {
+    } else if mem_bytes_eq(scratch.view_range(0u64, alen), b"@browser") {
         let dst = scratch.slice_mut(128u64, 328u64)
         ip = wh_push_bytes(mut dst, 0u64, b"a file served by a console tab")
     } else {
@@ -1100,7 +1022,7 @@ priv fn mcp_tool_select_profile(req: u64, id_raw: [u8], args: [u8]) -> i32 needs
 priv fn mcp_tool_power(req: u64, id_raw: [u8], args: [u8]) -> i32 needs { Rt, SysDeps } {
     let act: [u8; 32] = [0u8; 32]
     let alen = kvm_core.json_obj_str(args, b"action", mut act[..])
-    if alen < 0i32 || !mcp_bytes_eq(act[0u64..alen.to_u64()], b"wake") {
+    if alen < 0i32 || !mem_bytes_eq(act[0u64..alen.to_u64()], b"wake") {
         return mcp_send_text(
             req,
             id_raw,
@@ -1221,12 +1143,12 @@ pub fn mcp_slow_task_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps } {
         mcp_slow_release()
         return
     }
-    let req = mcp_rd_u64(job + MCP_JOB_OFF_REQ)
-    let tptr = mcp_rd_u64(job + MCP_JOB_OFF_TEXT_PTR)
-    let tlen = mcp_rd_u64(job + MCP_JOB_OFF_TEXT_LEN)
-    let timeout_s = mcp_rd_i32(job + MCP_JOB_OFF_TIMEOUT_S)
-    let typing = mcp_rd_u32(job + MCP_JOB_OFF_TYPING)
-    let id_len_raw = mcp_rd_u32(job + MCP_JOB_OFF_ID_LEN).to_u64()
+    let req = mem_rd_u64(job + MCP_JOB_OFF_REQ)
+    let tptr = mem_rd_u64(job + MCP_JOB_OFF_TEXT_PTR)
+    let tlen = mem_rd_u64(job + MCP_JOB_OFF_TEXT_LEN)
+    let timeout_s = mem_rd_i32(job + MCP_JOB_OFF_TIMEOUT_S)
+    let typing = mem_rd_u32(job + MCP_JOB_OFF_TYPING)
+    let id_len_raw = mem_rd_u32(job + MCP_JOB_OFF_ID_LEN).to_u64()
     let id_len = if id_len_raw < MCP_JOB_ID_MAX { id_len_raw } else { MCP_JOB_ID_MAX }
     let id_buf: [u8; 96] = [0u8; 96]
     if id_len > 0u64 {
@@ -1282,11 +1204,11 @@ priv fn mcp_go_slow(
     if text.len > 0u64 {
         Rt.write_bytes(tptr, text)
     }
-    mcp_wr_u64(job + MCP_JOB_OFF_TEXT_PTR, tptr)
-    mcp_wr_u64(job + MCP_JOB_OFF_TEXT_LEN, text.len)
-    mcp_wr_i32(job + MCP_JOB_OFF_TIMEOUT_S, timeout_s)
-    mcp_wr_u32(job + MCP_JOB_OFF_TYPING, if typing { 1u32 } else { 0u32 })
-    mcp_wr_u32(job + MCP_JOB_OFF_ID_LEN, id_raw.len.to_u32())
+    mem_wr_u64(job + MCP_JOB_OFF_TEXT_PTR, tptr)
+    mem_wr_u64(job + MCP_JOB_OFF_TEXT_LEN, text.len)
+    mem_wr_i32(job + MCP_JOB_OFF_TIMEOUT_S, timeout_s)
+    mem_wr_u32(job + MCP_JOB_OFF_TYPING, if typing { 1u32 } else { 0u32 })
+    mem_wr_u32(job + MCP_JOB_OFF_ID_LEN, id_raw.len.to_u32())
     if id_raw.len > 0u64 {
         Rt.write_bytes(job + MCP_JOB_OFF_ID_RAW, id_raw)
     }
@@ -1302,7 +1224,7 @@ priv fn mcp_go_slow(
         }
         async_req = out_req[0]
     }
-    mcp_wr_u64(job + MCP_JOB_OFF_REQ, async_req)
+    mem_wr_u64(job + MCP_JOB_OFF_REQ, async_req)
     if out_adopted.len > 0u64 {
         out_adopted[0] = 1u8
     }
@@ -1800,7 +1722,7 @@ priv fn mcp_handle_agent_token_post(req: u64) -> i32 needs { Rt } {
     lp = wh_push_bytes(mut lmsg[..], lp, b")")
     Rt.log(RT_LOG_WARN, b"mcp", lmsg[0u64..lp])
 
-    let tlen = mcp_cstr_len(tok[..])
+    let tlen = mem_cstr_len(tok[..])
     let body: [u8; 128] = [0u8; 128]
     let p = wh_push_bytes(mut body[..], 0u64, b"{\"token\":")
     p = wh_push_json_str(mut body[..], p, tok[0u64..tlen])

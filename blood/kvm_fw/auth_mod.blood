@@ -94,102 +94,7 @@ priv const AU_SESSION_JSON_CAP: u64 = 1024u64
 
 // ---- Low-level PSRAM scalar accessors -------------------------------------
 
-priv fn au_rd_u8(addr: u64) -> u8 needs { Rt } {
-    let b: [u8; 1] = [0u8; 1]
-    Rt.read_bytes(addr, mut b[..])
-    b[0]
-}
-
-priv fn au_wr_u8(addr: u64, val: u8) needs { Rt } {
-    let b: [u8; 1] = [val]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn au_rd_u32(addr: u64) -> u32 needs { Rt } {
-    let b: [u8; 4] = [0u8; 4]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u32()
-        | (b[1].to_u32() << 8u32)
-        | (b[2].to_u32() << 16u32)
-        | (b[3].to_u32() << 24u32)
-}
-
-priv fn au_wr_u32(addr: u64, val: u32) needs { Rt } {
-    let b: [u8; 4] = [
-        (val & 0xffu32).to_u8(),
-        ((val >> 8u32) & 0xffu32).to_u8(),
-        ((val >> 16u32) & 0xffu32).to_u8(),
-        ((val >> 24u32) & 0xffu32).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn au_rd_i32(addr: u64) -> i32 needs { Rt } {
-    au_rd_u32(addr).to_i32()
-}
-
-priv fn au_wr_i32(addr: u64, val: i32) needs { Rt } {
-    au_wr_u32(addr, val.to_u32())
-}
-
-priv fn au_rd_u64(addr: u64) -> u64 needs { Rt } {
-    let b: [u8; 8] = [0u8; 8]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u64()
-        | (b[1].to_u64() << 8u64)
-        | (b[2].to_u64() << 16u64)
-        | (b[3].to_u64() << 24u64)
-        | (b[4].to_u64() << 32u64)
-        | (b[5].to_u64() << 40u64)
-        | (b[6].to_u64() << 48u64)
-        | (b[7].to_u64() << 56u64)
-}
-
-priv fn au_wr_u64(addr: u64, val: u64) needs { Rt } {
-    let b: [u8; 8] = [
-        (val & 0xffu64).to_u8(),
-        ((val >> 8u64) & 0xffu64).to_u8(),
-        ((val >> 16u64) & 0xffu64).to_u8(),
-        ((val >> 24u64) & 0xffu64).to_u8(),
-        ((val >> 32u64) & 0xffu64).to_u8(),
-        ((val >> 40u64) & 0xffu64).to_u8(),
-        ((val >> 48u64) & 0xffu64).to_u8(),
-        ((val >> 56u64) & 0xffu64).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn au_rd_i64(addr: u64) -> i64 needs { Rt } {
-    au_rd_u64(addr).to_i64()
-}
-
-priv fn au_wr_i64(addr: u64, val: i64) needs { Rt } {
-    au_wr_u64(addr, val.to_u64())
-}
-
 // ---- Byte / ASCII helpers -------------------------------------------------
-
-priv fn au_cstr_len(s: [u8]) -> u64 {
-    let i: u64 = 0u64
-    while i < s.len && s[i] != 0u8 {
-        i += 1u64
-    }
-    i
-}
-
-priv fn au_bytes_eq(a: [u8], b: [u8]) -> bool {
-    if a.len != b.len {
-        return false
-    }
-    let i: u64 = 0u64
-    while i < a.len {
-        if a[i] != b[i] {
-            return false
-        }
-        i += 1u64
-    }
-    true
-}
 
 priv fn au_ascii_lower(c: u8) -> u8 {
     if c >= 65u8 && c <= 90u8 {
@@ -283,10 +188,10 @@ priv fn au_state() -> u64 needs { Rt } {
         Rt.free_mem(fresh)
         return 0u64
     }
-    au_wr_u64(fresh + AU_OFF_MU, mu)
+    mem_wr_u64(fresh + AU_OFF_MU, mu)
     let i: u64 = 0u64
     while i < AU_MAX_WS_SOCKETS {
-        au_wr_i32(fresh + AU_OFF_WS_AUTHED + i * 4u64, -1i32)
+        mem_wr_i32(fresh + AU_OFF_WS_AUTHED + i * 4u64, -1i32)
         i += 1u64
     }
     if Rt.slot_cas(RT_SLOT_AUTH, 0u64, fresh) {
@@ -298,14 +203,14 @@ priv fn au_state() -> u64 needs { Rt } {
 }
 
 priv fn au_lock(st: u64) needs { Rt } {
-    let mu = au_rd_u64(st + AU_OFF_MU)
+    let mu = mem_rd_u64(st + AU_OFF_MU)
     if mu != 0u64 {
         Rt.mutex_lock(mu)
     }
 }
 
 priv fn au_unlock(st: u64) needs { Rt } {
-    let mu = au_rd_u64(st + AU_OFF_MU)
+    let mu = mem_rd_u64(st + AU_OFF_MU)
     if mu != 0u64 {
         Rt.mutex_unlock(mu)
     }
@@ -315,11 +220,11 @@ priv fn au_unlock(st: u64) needs { Rt } {
 
 priv fn au_note_failure(st: u64) -> u32 needs { Rt } {
     au_lock(st)
-    let fails = au_rd_u32(st + AU_OFF_FAILURES) + 1u32
-    au_wr_u32(st + AU_OFF_FAILURES, fails)
+    let fails = mem_rd_u32(st + AU_OFF_FAILURES) + 1u32
+    mem_wr_u32(st + AU_OFF_FAILURES, fails)
     let ms = kvm_core.auth_lockout_ms(fails)
     if ms > 0u32 {
-        au_wr_i64(st + AU_OFF_LOCKED_UNTIL, Rt.time_us() + ms.to_i64() * 1000i64)
+        mem_wr_i64(st + AU_OFF_LOCKED_UNTIL, Rt.time_us() + ms.to_i64() * 1000i64)
     }
     au_unlock(st)
     fails
@@ -327,13 +232,13 @@ priv fn au_note_failure(st: u64) -> u32 needs { Rt } {
 
 priv fn au_attempt_succeeded(st: u64) needs { Rt } {
     au_lock(st)
-    au_wr_u32(st + AU_OFF_FAILURES, 0u32)
+    mem_wr_u32(st + AU_OFF_FAILURES, 0u32)
     au_unlock(st)
 }
 
 priv fn au_locked_out(st: u64, req: u64, mut out_rc: [i32]) -> bool needs { Rt } {
     au_lock(st)
-    let left_us = au_rd_i64(st + AU_OFF_LOCKED_UNTIL) - Rt.time_us()
+    let left_us = mem_rd_i64(st + AU_OFF_LOCKED_UNTIL) - Rt.time_us()
     au_unlock(st)
     if left_us <= 0i64 {
         return false
@@ -362,7 +267,7 @@ priv fn au_session_slot_addr(st: u64, idx: u64) -> u64 {
 
 priv fn au_session_drop(st: u64, idx: u64) needs { Rt } {
     let slot = au_session_slot_addr(st, idx)
-    let oidc_ptr = au_rd_u64(slot + AU_SESS_OFF_OIDC)
+    let oidc_ptr = mem_rd_u64(slot + AU_SESS_OFF_OIDC)
     if oidc_ptr != 0u64 {
         Rt.zeroize_raw(oidc_ptr, AU_OIDC_BYTES)
         Rt.free_mem(oidc_ptr)
@@ -372,12 +277,12 @@ priv fn au_session_drop(st: u64, idx: u64) needs { Rt } {
 
 priv fn au_session_live(st: u64, idx: u64, now_us: i64) -> bool needs { Rt } {
     let slot = au_session_slot_addr(st, idx)
-    if au_rd_i64(slot + AU_SESS_OFF_EXPIRES) <= now_us {
+    if mem_rd_i64(slot + AU_SESS_OFF_EXPIRES) <= now_us {
         return false
     }
-    let oidc_ptr = au_rd_u64(slot + AU_SESS_OFF_OIDC)
+    let oidc_ptr = mem_rd_u64(slot + AU_SESS_OFF_OIDC)
     if oidc_ptr != 0u64 {
-        let oidc_exp = au_rd_i64(oidc_ptr + kvm_core.OIDC_ID_OFF_EXPIRES_AT)
+        let oidc_exp = mem_rd_i64(oidc_ptr + kvm_core.OIDC_ID_OFF_EXPIRES_AT)
         if oidc_exp <= Rt.unix_sec() {
             return false
         }
@@ -393,8 +298,8 @@ priv fn au_sessions_save_locked(st: u64) needs { Rt } {
     let i: u64 = 0u64
     while i < AU_MAX_SESSIONS {
         let slot = au_session_slot_addr(st, i)
-        if au_rd_u64(slot + AU_SESS_OFF_OIDC) == 0u64
-            && au_rd_i64(slot + AU_SESS_OFF_EXPIRES) > now
+        if mem_rd_u64(slot + AU_SESS_OFF_OIDC) == 0u64
+            && mem_rd_i64(slot + AU_SESS_OFF_EXPIRES) > now
         {
             Rt.read_bytes(slot + AU_SESS_OFF_HASH, mut hash_tmp[..])
             let off = n * AU_SAVED_SESS_BYTES
@@ -403,8 +308,8 @@ priv fn au_sessions_save_locked(st: u64) needs { Rt } {
                 blob[off + k] = hash_tmp[k]
                 k += 1u64
             }
-            let mc = au_rd_u8(slot + AU_SESS_OFF_MUST_CHANGE) != 0u8
-            let vo = au_rd_u8(slot + AU_SESS_OFF_VIEW_ONLY) != 0u8
+            let mc = mem_rd_u8(slot + AU_SESS_OFF_MUST_CHANGE) != 0u8
+            let vo = mem_rd_u8(slot + AU_SESS_OFF_VIEW_ONLY) != 0u8
             let fl: u8 = (if mc { AU_SESS_FLAG_MUST_CHANGE } else { 0u8 })
                 | (if vo { AU_SESS_FLAG_VIEW_ONLY } else { 0u8 })
             blob[off + 32u64] = fl
@@ -445,11 +350,11 @@ priv fn au_sessions_load(st: u64) needs { Rt } {
             let slot = au_session_slot_addr(st, i)
             Rt.write_bytes(slot + AU_SESS_OFF_HASH, blob[off..(off + 32u64)])
             let fl = blob[off + 32u64]
-            au_wr_u8(slot + AU_SESS_OFF_MUST_CHANGE, if (fl & AU_SESS_FLAG_MUST_CHANGE) != 0u8 { 1u8 } else { 0u8 })
-            au_wr_u8(slot + AU_SESS_OFF_VIEW_ONLY, if (fl & AU_SESS_FLAG_VIEW_ONLY) != 0u8 { 1u8 } else { 0u8 })
-            au_wr_i64(slot + AU_SESS_OFF_EXPIRES, now + AU_SESSION_TTL_US)
-            au_wr_i64(slot + AU_SESS_OFF_USED, 0i64)
-            au_wr_u64(slot + AU_SESS_OFF_OIDC, 0u64)
+            mem_wr_u8(slot + AU_SESS_OFF_MUST_CHANGE, if (fl & AU_SESS_FLAG_MUST_CHANGE) != 0u8 { 1u8 } else { 0u8 })
+            mem_wr_u8(slot + AU_SESS_OFF_VIEW_ONLY, if (fl & AU_SESS_FLAG_VIEW_ONLY) != 0u8 { 1u8 } else { 0u8 })
+            mem_wr_i64(slot + AU_SESS_OFF_EXPIRES, now + AU_SESSION_TTL_US)
+            mem_wr_i64(slot + AU_SESS_OFF_USED, 0i64)
+            mem_wr_u64(slot + AU_SESS_OFF_OIDC, 0u64)
             i += 1u64
         }
         let msg: [u8; 64] = [0u8; 64]
@@ -498,7 +403,7 @@ priv fn au_session_alive_locked(st: u64, hash32: [u8]) -> bool needs { Rt } {
 }
 
 priv fn au_session_find_locked(st: u64, token: [u8]) -> i32 needs { Rt } {
-    let tlen = au_cstr_len(token)
+    let tlen = mem_cstr_len(token)
     if tlen != AU_TOKEN_CHARS {
         return -1i32
     }
@@ -513,15 +418,15 @@ priv fn au_session_find_locked(st: u64, token: [u8]) -> i32 needs { Rt } {
     let i: u64 = 0u64
     while i < AU_MAX_SESSIONS {
         let slot = au_session_slot_addr(st, i)
-        if au_rd_i64(slot + AU_SESS_OFF_EXPIRES) != 0i64 {
+        if mem_rd_i64(slot + AU_SESS_OFF_EXPIRES) != 0i64 {
             if !au_session_live(st, i, now) {
                 au_session_drop(st, i)
             } else {
                 Rt.read_bytes(slot + AU_SESS_OFF_HASH, mut shash[..])
                 if kvm_core.auth_equal_ct(shash[..], hash[..]) {
-                    au_wr_i64(slot + AU_SESS_OFF_USED, now)
-                    if au_rd_u64(slot + AU_SESS_OFF_OIDC) == 0u64 {
-                        au_wr_i64(slot + AU_SESS_OFF_EXPIRES, now + AU_SESSION_TTL_US)
+                    mem_wr_i64(slot + AU_SESS_OFF_USED, now)
+                    if mem_rd_u64(slot + AU_SESS_OFF_OIDC) == 0u64 {
+                        mem_wr_i64(slot + AU_SESS_OFF_EXPIRES, now + AU_SESSION_TTL_US)
                     }
                     hit = i.to_i32()
                     break
@@ -580,9 +485,9 @@ priv fn au_session_create(
             Rt.zeroize_slice(mut out_tok)
             return false
         }
-        au_wr_i32(oidc_ptr + kvm_core.OIDC_ID_OFF_ROLE, oidc_role)
-        au_wr_i64(oidc_ptr + kvm_core.OIDC_ID_OFF_EXPIRES_AT, oidc_expires_at)
-        let slen = au_cstr_len(oidc_subj)
+        mem_wr_i32(oidc_ptr + kvm_core.OIDC_ID_OFF_ROLE, oidc_role)
+        mem_wr_i64(oidc_ptr + kvm_core.OIDC_ID_OFF_EXPIRES_AT, oidc_expires_at)
+        let slen = mem_cstr_len(oidc_subj)
         let stake = if slen < kvm_core.OIDC_ID_CAP_SUBJECT - 1u64 {
             slen
         } else {
@@ -591,9 +496,9 @@ priv fn au_session_create(
         if stake > 0u64 {
             Rt.write_bytes(oidc_ptr + kvm_core.OIDC_ID_OFF_SUBJECT, oidc_subj[0u64..stake])
         }
-        au_wr_u8(oidc_ptr + kvm_core.OIDC_ID_OFF_SUBJECT + stake, 0u8)
+        mem_wr_u8(oidc_ptr + kvm_core.OIDC_ID_OFF_SUBJECT + stake, 0u8)
 
-        let ulen = au_cstr_len(oidc_user)
+        let ulen = mem_cstr_len(oidc_user)
         let utake = if ulen < kvm_core.OIDC_ID_CAP_USERNAME - 1u64 {
             ulen
         } else {
@@ -602,7 +507,7 @@ priv fn au_session_create(
         if utake > 0u64 {
             Rt.write_bytes(oidc_ptr + kvm_core.OIDC_ID_OFF_USERNAME, oidc_user[0u64..utake])
         }
-        au_wr_u8(oidc_ptr + kvm_core.OIDC_ID_OFF_USERNAME + utake, 0u8)
+        mem_wr_u8(oidc_ptr + kvm_core.OIDC_ID_OFF_USERNAME + utake, 0u8)
         ttl = left * 1000000i64
     }
 
@@ -616,27 +521,27 @@ priv fn au_session_create(
             live_mask = live_mask | (1u32 << i.to_u32())
         }
         let saddr = au_session_slot_addr(st, i)
-        used_arr[i] = au_rd_i64(saddr + AU_SESS_OFF_USED)
+        used_arr[i] = mem_rd_i64(saddr + AU_SESS_OFF_USED)
         i += 1u64
     }
     let slot_idx = kvm_core.auth_session_pick_slot(live_mask, used_arr[..]).to_u64()
     let slot = au_session_slot_addr(st, slot_idx)
     let persist = (oidc_ptr == 0u64)
-        || (au_rd_u64(slot + AU_SESS_OFF_OIDC) == 0u64
-            && au_rd_i64(slot + AU_SESS_OFF_EXPIRES) != 0i64)
+        || (mem_rd_u64(slot + AU_SESS_OFF_OIDC) == 0u64
+            && mem_rd_i64(slot + AU_SESS_OFF_EXPIRES) != 0i64)
     au_session_drop(st, slot_idx)
     Rt.write_bytes(slot + AU_SESS_OFF_HASH, hash[..])
-    au_wr_i64(slot + AU_SESS_OFF_EXPIRES, now + ttl)
-    au_wr_i64(slot + AU_SESS_OFF_USED, now)
-    au_wr_u8(
+    mem_wr_i64(slot + AU_SESS_OFF_EXPIRES, now + ttl)
+    mem_wr_i64(slot + AU_SESS_OFF_USED, now)
+    mem_wr_u8(
         slot + AU_SESS_OFF_MUST_CHANGE,
         if (flags & AU_SESS_FLAG_MUST_CHANGE) != 0u8 { 1u8 } else { 0u8 },
     )
-    au_wr_u8(
+    mem_wr_u8(
         slot + AU_SESS_OFF_VIEW_ONLY,
         if (flags & AU_SESS_FLAG_VIEW_ONLY) != 0u8 { 1u8 } else { 0u8 },
     )
-    au_wr_u64(slot + AU_SESS_OFF_OIDC, oidc_ptr)
+    mem_wr_u64(slot + AU_SESS_OFF_OIDC, oidc_ptr)
     if persist {
         au_sessions_save_locked(st)
     }
@@ -657,7 +562,7 @@ priv fn au_close_dead_sockets(st: u64, hd: u64) needs { Rt } {
     au_lock(st)
     let i: u64 = 0u64
     while i < AU_MAX_WS_SOCKETS {
-        let fd = au_rd_i32(st + AU_OFF_WS_AUTHED + i * 4u64)
+        let fd = mem_rd_i32(st + AU_OFF_WS_AUTHED + i * 4u64)
         if fd >= 0i32 {
             Rt.read_bytes(st + AU_OFF_WS_SESSION + i * 32u64, mut sess[..])
             if !au_session_alive_locked(st, sess[..]) {
@@ -718,8 +623,8 @@ priv fn au_store_password(st: u64, password: [u8]) -> i32 needs { Rt } {
         au_lock(st)
         Rt.write_bytes(st + AU_OFF_SALT, salt[..])
         Rt.write_bytes(st + AU_OFF_HASH, hash[..])
-        au_wr_u32(st + AU_OFF_ITERATIONS, AU_PBKDF2_ITERATIONS)
-        au_wr_u8(st + AU_OFF_HAVE_PW, 1u8)
+        mem_wr_u32(st + AU_OFF_ITERATIONS, AU_PBKDF2_ITERATIONS)
+        mem_wr_u8(st + AU_OFF_HAVE_PW, 1u8)
         au_unlock(st)
     }
     Rt.zeroize_slice(mut salt[..])
@@ -731,15 +636,15 @@ priv fn au_password_matches(st: u64, password: [u8]) -> bool needs { Rt } {
     let salt: [u8; 16] = [0u8; 16]
     let hash: [u8; 32] = [0u8; 32]
     au_lock(st)
-    let have = au_rd_u8(st + AU_OFF_HAVE_PW) != 0u8
-    let iters = au_rd_u32(st + AU_OFF_ITERATIONS)
+    let have = mem_rd_u8(st + AU_OFF_HAVE_PW) != 0u8
+    let iters = mem_rd_u32(st + AU_OFF_ITERATIONS)
     if have {
         Rt.read_bytes(st + AU_OFF_SALT, mut salt[..])
         Rt.read_bytes(st + AU_OFF_HASH, mut hash[..])
     }
     au_unlock(st)
     if !have {
-        return au_bytes_eq(password, b"admin")
+        return mem_bytes_eq(password, b"admin")
     }
     let candidate: [u8; 32] = [0u8; 32]
     let ok = kvm_core.auth_pbkdf2_sha256(password, salt[..], iters, mut candidate[..])
@@ -780,11 +685,11 @@ priv fn au_store_viewer(st: u64, set_pw: bool, password: [u8]) -> i32 needs { Rt
         if set_pw {
             Rt.write_bytes(st + AU_OFF_VSALT, salt[..])
             Rt.write_bytes(st + AU_OFF_VHASH, hash[..])
-            au_wr_u8(st + AU_OFF_HAVE_VIEWER, 1u8)
+            mem_wr_u8(st + AU_OFF_HAVE_VIEWER, 1u8)
         } else {
             Rt.zeroize_raw(st + AU_OFF_VSALT, AU_SALT_LEN)
             Rt.zeroize_raw(st + AU_OFF_VHASH, AU_HASH_LEN)
-            au_wr_u8(st + AU_OFF_HAVE_VIEWER, 0u8)
+            mem_wr_u8(st + AU_OFF_HAVE_VIEWER, 0u8)
         }
         au_unlock(st)
     }
@@ -797,8 +702,8 @@ priv fn au_viewer_matches(st: u64, password: [u8]) -> bool needs { Rt } {
     let vsalt: [u8; 16] = [0u8; 16]
     let vhash: [u8; 32] = [0u8; 32]
     au_lock(st)
-    let ok_state = au_rd_u8(st + AU_OFF_HAVE_VIEWER) != 0u8
-        && au_rd_u8(st + AU_OFF_HAVE_PW) != 0u8
+    let ok_state = mem_rd_u8(st + AU_OFF_HAVE_VIEWER) != 0u8
+        && mem_rd_u8(st + AU_OFF_HAVE_PW) != 0u8
     if ok_state {
         Rt.read_bytes(st + AU_OFF_VSALT, mut vsalt[..])
         Rt.read_bytes(st + AU_OFF_VHASH, mut vhash[..])
@@ -892,7 +797,7 @@ priv fn au_request_view_only(st: u64, req: u64) -> bool needs { Rt } {
     au_lock(st)
     let idx = au_session_find_locked(st, token[..])
     let vo = idx >= 0i32
-        && au_rd_u8(au_session_slot_addr(st, idx.to_u64()) + AU_SESS_OFF_VIEW_ONLY) != 0u8
+        && mem_rd_u8(au_session_slot_addr(st, idx.to_u64()) + AU_SESS_OFF_VIEW_ONLY) != 0u8
     au_unlock(st)
     Rt.zeroize_slice(mut token[..])
     vo
@@ -936,12 +841,12 @@ priv fn au_second_factor_ok(st: u64, code: [u8], browser_time: i64) -> bool need
         au_lock(st)
         if t > 0u64 {
             Rt.read_bytes(st + AU_OFF_TOTP_SECRET, mut secret[..])
-            let last = au_rd_u64(st + AU_OFF_TOTP_LAST)
+            let last = mem_rd_u64(st + AU_OFF_TOTP_LAST)
             let (matched, step) = kvm_core.totp_check(secret[..], t, code_val[0], last)
             ok = matched
             used = step
             if ok {
-                au_wr_u64(st + AU_OFF_TOTP_LAST, used)
+                mem_wr_u64(st + AU_OFF_TOTP_LAST, used)
             }
         }
         au_unlock(st)
@@ -1201,12 +1106,12 @@ priv fn au_route_session_get(st: u64, req: u64) -> i32 needs { Rt, SysDeps } {
             let slot = au_session_slot_addr(st, idx.to_u64())
             authenticated = true
             by_cookie = true
-            must_change = au_rd_u8(slot + AU_SESS_OFF_MUST_CHANGE) != 0u8
-            view_only = au_rd_u8(slot + AU_SESS_OFF_VIEW_ONLY) != 0u8
-            let oidc_ptr = au_rd_u64(slot + AU_SESS_OFF_OIDC)
+            must_change = mem_rd_u8(slot + AU_SESS_OFF_MUST_CHANGE) != 0u8
+            view_only = mem_rd_u8(slot + AU_SESS_OFF_VIEW_ONLY) != 0u8
+            let oidc_ptr = mem_rd_u64(slot + AU_SESS_OFF_OIDC)
             if oidc_ptr != 0u64 {
                 sso = true
-                let u_first = au_rd_u8(oidc_ptr + kvm_core.OIDC_ID_OFF_USERNAME)
+                let u_first = mem_rd_u8(oidc_ptr + kvm_core.OIDC_ID_OFF_USERNAME)
                 let src_off = if u_first != 0u8 {
                     kvm_core.OIDC_ID_OFF_USERNAME
                 } else {
@@ -1218,12 +1123,12 @@ priv fn au_route_session_get(st: u64, req: u64) -> i32 needs { Rt, SysDeps } {
                     kvm_core.OIDC_ID_CAP_SUBJECT
                 }
                 Rt.read_bytes(oidc_ptr + src_off, mut display[0u64..src_cap])
-                display_len = au_cstr_len(display[0u64..src_cap])
+                display_len = mem_cstr_len(display[0u64..src_cap])
             }
         }
     }
-    let have_viewer = au_rd_u8(st + AU_OFF_HAVE_VIEWER) != 0u8
-    let totp_on = au_rd_u8(st + AU_OFF_TOTP_ON) != 0u8
+    let have_viewer = mem_rd_u8(st + AU_OFF_HAVE_VIEWER) != 0u8
+    let totp_on = mem_rd_u8(st + AU_OFF_TOTP_ON) != 0u8
     au_unlock(st)
 
     let required = auth_required_internal()
@@ -1373,10 +1278,10 @@ priv fn au_route_login_post(st: u64, req: u64) -> i32 needs { Rt } {
     let plen = plen_i.to_u64()
     let sec_user: [u8; 40] = [0u8; 40]
     let sulen = cfg_str_read_internal(b"sec_user", mut sec_user[..]).to_u64()
-    let owner = au_bytes_eq(user[0u64..ulen], sec_user[0u64..sulen])
+    let owner = mem_bytes_eq(user[0u64..ulen], sec_user[0u64..sulen])
         && au_password_matches(st, password[0u64..plen])
     let viewer = !owner
-        && au_bytes_eq(user[0u64..ulen], b"viewer")
+        && mem_bytes_eq(user[0u64..ulen], b"viewer")
         && au_viewer_matches(st, password[0u64..plen])
     Rt.zeroize_slice(mut password[..])
 
@@ -1394,8 +1299,8 @@ priv fn au_route_login_post(st: u64, req: u64) -> i32 needs { Rt } {
     }
 
     au_lock(st)
-    let totp_on = au_rd_u8(st + AU_OFF_TOTP_ON) != 0u8
-    let have_pw = au_rd_u8(st + AU_OFF_HAVE_PW) != 0u8
+    let totp_on = mem_rd_u8(st + AU_OFF_TOTP_ON) != 0u8
+    let have_pw = mem_rd_u8(st + AU_OFF_HAVE_PW) != 0u8
     au_unlock(st)
 
     if owner && totp_on && have_pw {
@@ -1486,7 +1391,7 @@ priv fn au_route_logout_post(st: u64, req: u64) -> i32 needs { Rt } {
         let idx = au_session_find_locked(st, token[..])
         if idx >= 0i32 {
             let slot = au_session_slot_addr(st, idx.to_u64())
-            let persisted = au_rd_u64(slot + AU_SESS_OFF_OIDC) == 0u64
+            let persisted = mem_rd_u64(slot + AU_SESS_OFF_OIDC) == 0u64
             au_session_drop(st, idx.to_u64())
             if persisted {
                 au_sessions_save_locked(st)
@@ -1732,7 +1637,7 @@ priv fn au_route_viewer_post(st: u64, req: u64) -> i32 needs { Rt } {
     let i: u64 = 0u64
     while i < AU_MAX_SESSIONS {
         let slot = au_session_slot_addr(st, i)
-        if au_rd_u8(slot + AU_SESS_OFF_VIEW_ONLY) != 0u8 {
+        if mem_rd_u8(slot + AU_SESS_OFF_VIEW_ONLY) != 0u8 {
             au_session_drop(st, i)
         }
         i += 1u64
@@ -1778,7 +1683,7 @@ priv fn au_route_2fa_begin_post(st: u64, req: u64) -> i32 needs { Rt } {
     }
     au_lock(st)
     Rt.write_bytes(st + AU_OFF_ENROLL, secret[..])
-    au_wr_i64(st + AU_OFF_ENROLL_UNTIL, Rt.time_us() + AU_ENROLL_TTL_US)
+    mem_wr_i64(st + AU_OFF_ENROLL_UNTIL, Rt.time_us() + AU_ENROLL_TTL_US)
     au_unlock(st)
 
     let b32: [u8; 40] = [0u8; 40]
@@ -1882,7 +1787,7 @@ priv fn au_route_2fa_enable_post(st: u64, req: u64) -> i32 needs { Rt } {
 
     let secret: [u8; 20] = [0u8; 20]
     au_lock(st)
-    let pending = au_rd_i64(st + AU_OFF_ENROLL_UNTIL) > Rt.time_us()
+    let pending = mem_rd_i64(st + AU_OFF_ENROLL_UNTIL) > Rt.time_us()
     if pending {
         Rt.read_bytes(st + AU_OFF_ENROLL, mut secret[..])
     }
@@ -1899,7 +1804,7 @@ priv fn au_route_2fa_enable_post(st: u64, req: u64) -> i32 needs { Rt } {
         )
     }
 
-    let clen = au_cstr_len(code[..])
+    let clen = mem_cstr_len(code[..])
     let code_val: [u32; 1] = [0u32; 1]
     let valid_digits = au_parse_totp_digits(code[0u64..clen], true, mut code_val[..])
     Rt.zeroize_slice(mut code[..])
@@ -1958,10 +1863,10 @@ priv fn au_route_2fa_enable_post(st: u64, req: u64) -> i32 needs { Rt } {
 
     au_lock(st)
     Rt.write_bytes(st + AU_OFF_TOTP_SECRET, secret[..])
-    au_wr_u64(st + AU_OFF_TOTP_LAST, used)
-    au_wr_u8(st + AU_OFF_TOTP_ON, 1u8)
+    mem_wr_u64(st + AU_OFF_TOTP_LAST, used)
+    mem_wr_u8(st + AU_OFF_TOTP_ON, 1u8)
     Rt.zeroize_raw(st + AU_OFF_ENROLL, AU_TOTP_SECRET_LEN)
-    au_wr_i64(st + AU_OFF_ENROLL_UNTIL, 0i64)
+    mem_wr_i64(st + AU_OFF_ENROLL_UNTIL, 0i64)
     au_unlock(st)
     Rt.zeroize_slice(mut secret[..])
 
@@ -1980,7 +1885,7 @@ priv fn au_route_2fa_change(st: u64, req: u64, disable: bool) -> i32 needs { Rt 
         return auth_challenge_internal(req)
     }
     au_lock(st)
-    let on = au_rd_u8(st + AU_OFF_TOTP_ON) != 0u8
+    let on = mem_rd_u8(st + AU_OFF_TOTP_ON) != 0u8
     au_unlock(st)
     if !on {
         return Rt.http_send_sec_resp(
@@ -1999,7 +1904,7 @@ priv fn au_route_2fa_change(st: u64, req: u64, disable: bool) -> i32 needs { Rt 
         Rt.zeroize_slice(mut code[..])
         return err_rc[0]
     }
-    let clen = au_cstr_len(code[..])
+    let clen = mem_cstr_len(code[..])
     let ok = au_second_factor_ok(st, code[0u64..clen], bt[0])
     Rt.zeroize_slice(mut code[..])
     if !ok {
@@ -2018,10 +1923,10 @@ priv fn au_route_2fa_change(st: u64, req: u64, disable: bool) -> i32 needs { Rt 
         let _ = Rt.nvs_erase_key(b"kvm_auth", b"totp_last")
         let _ = Rt.nvs_erase_key(b"kvm_auth", b"rcodes")
         au_lock(st)
-        au_wr_u8(st + AU_OFF_TOTP_ON, 0u8)
+        mem_wr_u8(st + AU_OFF_TOTP_ON, 0u8)
         Rt.zeroize_raw(st + AU_OFF_TOTP_SECRET, AU_TOTP_SECRET_LEN)
         Rt.zeroize_raw(st + AU_OFF_RCODES, AU_RC_BYTES)
-        au_wr_u64(st + AU_OFF_TOTP_LAST, 0u64)
+        mem_wr_u64(st + AU_OFF_TOTP_LAST, 0u64)
         au_unlock(st)
         Rt.log(RT_LOG_INFO, b"auth", b"two-factor sign-in turned off")
         return Rt.http_send_sec_resp(req, b"200 OK", b"", b"", b"{\"status\":\"off\"}")
@@ -2066,23 +1971,23 @@ priv fn au_auth_clear() -> i32 needs { Rt } {
         au_lock(st)
         Rt.zeroize_raw(st + AU_OFF_HASH, AU_HASH_LEN)
         Rt.zeroize_raw(st + AU_OFF_SALT, AU_SALT_LEN)
-        au_wr_u8(st + AU_OFF_HAVE_PW, 0u8)
+        mem_wr_u8(st + AU_OFF_HAVE_PW, 0u8)
         Rt.zeroize_raw(st + AU_OFF_VHASH, AU_HASH_LEN)
         Rt.zeroize_raw(st + AU_OFF_VSALT, AU_SALT_LEN)
-        au_wr_u8(st + AU_OFF_HAVE_VIEWER, 0u8)
-        au_wr_u32(st + AU_OFF_FAILURES, 0u32)
-        au_wr_i64(st + AU_OFF_LOCKED_UNTIL, 0i64)
+        mem_wr_u8(st + AU_OFF_HAVE_VIEWER, 0u8)
+        mem_wr_u32(st + AU_OFF_FAILURES, 0u32)
+        mem_wr_i64(st + AU_OFF_LOCKED_UNTIL, 0i64)
         let i: u64 = 0u64
         while i < AU_MAX_SESSIONS {
             au_session_drop(st, i)
             i += 1u64
         }
-        au_wr_u8(st + AU_OFF_TOTP_ON, 0u8)
+        mem_wr_u8(st + AU_OFF_TOTP_ON, 0u8)
         Rt.zeroize_raw(st + AU_OFF_TOTP_SECRET, AU_TOTP_SECRET_LEN)
         Rt.zeroize_raw(st + AU_OFF_ENROLL, AU_TOTP_SECRET_LEN)
         Rt.zeroize_raw(st + AU_OFF_RCODES, AU_RC_BYTES)
-        au_wr_u64(st + AU_OFF_TOTP_LAST, 0u64)
-        au_wr_i64(st + AU_OFF_ENROLL_UNTIL, 0i64)
+        mem_wr_u64(st + AU_OFF_TOTP_LAST, 0u64)
+        mem_wr_i64(st + AU_OFF_ENROLL_UNTIL, 0i64)
         au_unlock(st)
     }
     err
@@ -2100,7 +2005,7 @@ pub fn auth_password_set_internal() -> bool needs { Rt } {
         return false
     }
     au_lock(st)
-    let set = au_rd_u8(st + AU_OFF_HAVE_PW) != 0u8
+    let set = mem_rd_u8(st + AU_OFF_HAVE_PW) != 0u8
     au_unlock(st)
     set
 }
@@ -2111,7 +2016,7 @@ pub fn auth_attempt_locked_internal() -> bool needs { Rt } {
         return false
     }
     au_lock(st)
-    let locked = au_rd_i64(st + AU_OFF_LOCKED_UNTIL) > Rt.time_us()
+    let locked = mem_rd_i64(st + AU_OFF_LOCKED_UNTIL) > Rt.time_us()
     au_unlock(st)
     locked
 }
@@ -2192,8 +2097,8 @@ pub fn auth_check_internal(req: u64) -> bool needs { Rt } {
     let view_only = false
     if ok {
         let slot = au_session_slot_addr(st, idx.to_u64())
-        must_change = au_rd_u8(slot + AU_SESS_OFF_MUST_CHANGE) != 0u8
-        view_only = au_rd_u8(slot + AU_SESS_OFF_VIEW_ONLY) != 0u8
+        must_change = mem_rd_u8(slot + AU_SESS_OFF_MUST_CHANGE) != 0u8
+        view_only = mem_rd_u8(slot + AU_SESS_OFF_VIEW_ONLY) != 0u8
     }
     au_unlock(st)
     Rt.zeroize_slice(mut token[..])
@@ -2475,7 +2380,7 @@ pub fn auth_session_view_only_internal(hash32: [u8]) -> bool needs { Rt } {
             let slot = au_session_slot_addr(st, i)
             Rt.read_bytes(slot + AU_SESS_OFF_HASH, mut shash[..])
             if kvm_core.auth_equal_ct(shash[..], hash32[0u64..32u64]) {
-                v = au_rd_u8(slot + AU_SESS_OFF_VIEW_ONLY) != 0u8
+                v = mem_rd_u8(slot + AU_SESS_OFF_VIEW_ONLY) != 0u8
                 break
             }
         }
@@ -2498,21 +2403,21 @@ pub fn auth_mark_socket_internal(fd: i32, session32: [u8]) -> bool needs { Rt } 
     let slot: i32 = -1i32
     let i: u64 = 0u64
     while i < AU_MAX_WS_SOCKETS && slot < 0i32 {
-        if au_rd_i32(st + AU_OFF_WS_AUTHED + i * 4u64) == fd {
+        if mem_rd_i32(st + AU_OFF_WS_AUTHED + i * 4u64) == fd {
             slot = i.to_i32()
         }
         i += 1u64
     }
     i = 0u64
     while i < AU_MAX_WS_SOCKETS && slot < 0i32 {
-        if au_rd_i32(st + AU_OFF_WS_AUTHED + i * 4u64) < 0i32 {
+        if mem_rd_i32(st + AU_OFF_WS_AUTHED + i * 4u64) < 0i32 {
             slot = i.to_i32()
         }
         i += 1u64
     }
     if slot >= 0i32 {
         let su = slot.to_u64()
-        au_wr_i32(st + AU_OFF_WS_AUTHED + su * 4u64, fd)
+        mem_wr_i32(st + AU_OFF_WS_AUTHED + su * 4u64, fd)
         Rt.write_bytes(st + AU_OFF_WS_SESSION + su * 32u64, session32[0u64..32u64])
     }
     au_unlock(st)
@@ -2535,7 +2440,7 @@ pub fn auth_socket_session_internal(fd: i32, mut out32: [u8]) -> bool needs { Rt
     au_lock(st)
     let i: u64 = 0u64
     while i < AU_MAX_WS_SOCKETS {
-        if au_rd_i32(st + AU_OFF_WS_AUTHED + i * 4u64) == fd {
+        if mem_rd_i32(st + AU_OFF_WS_AUTHED + i * 4u64) == fd {
             Rt.read_bytes(st + AU_OFF_WS_SESSION + i * 32u64, mut out32[0u64..32u64])
             found = true
             break
@@ -2557,8 +2462,8 @@ pub fn auth_forget_socket_internal(fd: i32) needs { Rt } {
     au_lock(st)
     let i: u64 = 0u64
     while i < AU_MAX_WS_SOCKETS {
-        if au_rd_i32(st + AU_OFF_WS_AUTHED + i * 4u64) == fd {
-            au_wr_i32(st + AU_OFF_WS_AUTHED + i * 4u64, -1i32)
+        if mem_rd_i32(st + AU_OFF_WS_AUTHED + i * 4u64) == fd {
+            mem_wr_i32(st + AU_OFF_WS_AUTHED + i * 4u64, -1i32)
             Rt.zeroize_raw(st + AU_OFF_WS_SESSION + i * 32u64, 32u64)
         }
         i += 1u64
@@ -2582,7 +2487,7 @@ pub fn auth_socket_ok_internal(fd: i32) -> bool needs { Rt } {
     au_lock(st)
     let i: u64 = 0u64
     while i < AU_MAX_WS_SOCKETS {
-        if au_rd_i32(st + AU_OFF_WS_AUTHED + i * 4u64) == fd {
+        if mem_rd_i32(st + AU_OFF_WS_AUTHED + i * 4u64) == fd {
             Rt.read_bytes(st + AU_OFF_WS_SESSION + i * 32u64, mut sess[..])
             ok = au_session_alive_locked(st, sess[..])
             break
@@ -2623,7 +2528,7 @@ pub fn auth_reject_ws_internal(req: u64) -> i32 needs { Rt } {
 }
 
 pub fn auth_oidc_password_internal(cur: [u8]) -> bool needs { Rt } {
-    let clen = au_cstr_len(cur)
+    let clen = mem_cstr_len(cur)
     if clen == 0u64 || clen >= 80u64 || !auth_password_set_internal() || auth_attempt_locked_internal() {
         return false
     }
@@ -2698,7 +2603,7 @@ pub fn auth_oidc_revoke_internal(hd: u64) needs { Rt } {
     let i: u64 = 0u64
     while i < AU_MAX_SESSIONS {
         let slot = au_session_slot_addr(st, i)
-        if au_rd_u64(slot + AU_SESS_OFF_OIDC) != 0u64 {
+        if mem_rd_u64(slot + AU_SESS_OFF_OIDC) != 0u64 {
             au_session_drop(st, i)
         }
         i += 1u64
@@ -2718,10 +2623,10 @@ pub fn auth_sweep_internal(hd: u64) needs { Rt } {
     let sess: [u8; 32] = [0u8; 32]
     let expired = false
     au_lock(st)
-    let close_fn = au_rd_u64(st + AU_OFF_CLOSE_DEAD)
+    let close_fn = mem_rd_u64(st + AU_OFF_CLOSE_DEAD)
     let i: u64 = 0u64
     while i < AU_MAX_WS_SOCKETS {
-        let fd = au_rd_i32(st + AU_OFF_WS_AUTHED + i * 4u64)
+        let fd = mem_rd_i32(st + AU_OFF_WS_AUTHED + i * 4u64)
         if fd >= 0i32 {
             Rt.read_bytes(st + AU_OFF_WS_SESSION + i * 32u64, mut sess[..])
             if !au_session_alive_locked(st, sess[..]) {
@@ -2757,8 +2662,8 @@ pub fn auth_init_ffi() -> i32 needs { Rt, TaskSyms } {
     if st == 0u64 {
         return ESP_ERR_NO_MEM
     }
-    au_wr_u64(st + AU_OFF_CLOSE_DEAD, TaskSyms.auth_close_dead().raw())
-    if au_rd_u8(st + AU_OFF_INITED) != 0u8 {
+    mem_wr_u64(st + AU_OFF_CLOSE_DEAD, TaskSyms.auth_close_dead().raw())
+    if mem_rd_u8(st + AU_OFF_INITED) != 0u8 {
         return ESP_OK
     }
 
@@ -2776,7 +2681,7 @@ pub fn auth_init_ffi() -> i32 needs { Rt, TaskSyms } {
 
     if !Rt.nvs_ns_exists(b"kvm_auth") {
         Rt.log(RT_LOG_WARN, b"auth", b"no password set; the default one works until it is changed")
-        au_wr_u8(st + AU_OFF_INITED, 1u8)
+        mem_wr_u8(st + AU_OFF_INITED, 1u8)
         return ESP_OK
     }
 
@@ -2794,8 +2699,8 @@ pub fn auth_init_ffi() -> i32 needs { Rt, TaskSyms } {
     {
         Rt.write_bytes(st + AU_OFF_SALT, salt[..])
         Rt.write_bytes(st + AU_OFF_HASH, hash[..])
-        au_wr_u32(st + AU_OFF_ITERATIONS, iter_v[0])
-        au_wr_u8(st + AU_OFF_HAVE_PW, 1u8)
+        mem_wr_u32(st + AU_OFF_ITERATIONS, iter_v[0])
+        mem_wr_u8(st + AU_OFF_HAVE_PW, 1u8)
     } else {
         Rt.log(RT_LOG_WARN, b"auth", b"no password set; the default one works until it is changed")
     }
@@ -2809,7 +2714,7 @@ pub fn auth_init_ffi() -> i32 needs { Rt, TaskSyms } {
     {
         Rt.write_bytes(st + AU_OFF_VSALT, salt[..])
         Rt.write_bytes(st + AU_OFF_VHASH, hash[..])
-        au_wr_u8(st + AU_OFF_HAVE_VIEWER, 1u8)
+        mem_wr_u8(st + AU_OFF_HAVE_VIEWER, 1u8)
     }
     Rt.zeroize_slice(mut salt[..])
     Rt.zeroize_slice(mut hash[..])
@@ -2820,10 +2725,10 @@ pub fn auth_init_ffi() -> i32 needs { Rt, TaskSyms } {
         && tlen[0] == AU_TOTP_SECRET_LEN.to_u32()
     {
         Rt.write_bytes(st + AU_OFF_TOTP_SECRET, totp[..])
-        au_wr_u8(st + AU_OFF_TOTP_ON, 1u8)
+        mem_wr_u8(st + AU_OFF_TOTP_ON, 1u8)
         let last_v: [u64; 1] = [0u64; 1]
         if Rt.nvs_get_u64(b"kvm_auth", b"totp_last", mut last_v[..]) == ESP_OK {
-            au_wr_u64(st + AU_OFF_TOTP_LAST, last_v[0])
+            mem_wr_u64(st + AU_OFF_TOTP_LAST, last_v[0])
         }
         let rc_buf: [u8; 128] = [0u8; 128]
         let rlen: [u32; 1] = [0u32; 1]
@@ -2839,7 +2744,7 @@ pub fn auth_init_ffi() -> i32 needs { Rt, TaskSyms } {
     Rt.zeroize_slice(mut totp[..])
 
     au_sessions_load(st)
-    au_wr_u8(st + AU_OFF_INITED, 1u8)
+    mem_wr_u8(st + AU_OFF_INITED, 1u8)
     ESP_OK
 }
 

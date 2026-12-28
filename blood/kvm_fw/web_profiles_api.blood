@@ -9,14 +9,6 @@ const WPA_BODY_MAX: u32 = 2048u32
 const WPA_LIST_CAP: u64 = 8192u64
 const WPA_PROFILES_MAX: i32 = 8i32
 
-priv fn wpa_cstr_len(s: [u8]) -> u64 {
-    let n: u64 = 0u64
-    while n < s.len && s[n] != 0u8 {
-        n += 1u64
-    }
-    n
-}
-
 priv fn wpa_is_ws(b: u8) -> bool {
     b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
 }
@@ -124,7 +116,7 @@ priv fn wpa_answer(req: u64, res: i32, err: [u8], reboot: bool) -> i32 needs { R
     if res == ESP_OK {
         return wpa_send_list(req, reboot)
     }
-    let elen = wpa_cstr_len(err)
+    let elen = mem_cstr_len(err)
     if res == ESP_ERR_NOT_FOUND {
         if elen > 0u64 {
             return wh_send_json_err(req, b"404 Not Found", err[0u64..elen])

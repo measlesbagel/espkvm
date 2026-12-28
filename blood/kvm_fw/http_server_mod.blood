@@ -30,33 +30,6 @@ priv const HS_ASSET_ICON_512: u32 = 6u32
 priv const HS_HDR_NO_CACHE: u32 = 2u32
 priv const HS_HDR_GZIP: u32 = 4u32
 
-priv fn hs_rd_u64(addr: u64) -> u64 needs { Rt } {
-    let b: [u8; 8] = [0u8; 8]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u64() |
-        (b[1].to_u64() << 8u64) |
-        (b[2].to_u64() << 16u64) |
-        (b[3].to_u64() << 24u64) |
-        (b[4].to_u64() << 32u64) |
-        (b[5].to_u64() << 40u64) |
-        (b[6].to_u64() << 48u64) |
-        (b[7].to_u64() << 56u64)
-}
-
-priv fn hs_wr_u64(addr: u64, v: u64) needs { Rt } {
-    let b: [u8; 8] = [
-        (v & 0xffu64).to_u8(),
-        ((v >> 8u64) & 0xffu64).to_u8(),
-        ((v >> 16u64) & 0xffu64).to_u8(),
-        ((v >> 24u64) & 0xffu64).to_u8(),
-        ((v >> 32u64) & 0xffu64).to_u8(),
-        ((v >> 40u64) & 0xffu64).to_u8(),
-        ((v >> 48u64) & 0xffu64).to_u8(),
-        ((v >> 56u64) & 0xffu64).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
 priv fn hs_ensure_state() -> u64 needs { Rt } {
     let cur = Rt.slot_get(RT_SLOT_HTTP_SERVER)
     if cur != 0u64 {
@@ -82,20 +55,6 @@ priv fn hs_push_hex2(mut dst: [u8], pos: u64, val: u8) -> u64 {
     p
 }
 
-priv fn hs_bytes_eq(a: [u8], b: [u8]) -> bool {
-    if a.len != b.len {
-        return false
-    }
-    let i: u64 = 0u64
-    while i < a.len {
-        if a[i] != b[i] {
-            return false
-        }
-        i += 1u64
-    }
-    true
-}
-
 priv fn hs_send_embedded_gz(req: u64, ct: [u8], asset_id: u32) -> i32 needs { Rt } {
     let ver: [u8; 40] = [0u8; 40]
     let vlen = Rt.app_version(mut ver[..]).to_u64()
@@ -114,7 +73,7 @@ priv fn hs_send_embedded_gz(req: u64, ct: [u8], asset_id: u32) -> i32 needs { Rt
 
     let inm: [u8; 96] = [0u8; 96]
     let inm_rc = Rt.http_get_hdr(req, b"If-None-Match", mut inm[..])
-    if inm_rc >= 0i32 && hs_bytes_eq(inm[0u64..inm_rc.to_u64()], etag[0u64..ep]) {
+    if inm_rc >= 0i32 && mem_bytes_eq(inm[0u64..inm_rc.to_u64()], etag[0u64..ep]) {
         return Rt.http_send_resp_ex_raw(
             req,
             b"304 Not Modified",
@@ -164,8 +123,8 @@ priv fn hs_send_asset_plain(req: u64, ct: [u8], cache_ctrl: [u8], asset_id: u32)
 
 priv fn hs_send_cert(req: u64) -> i32 needs { Rt } {
     let st = Rt.slot_get(RT_SLOT_HTTP_SERVER)
-    let ca_ptr = if st != 0u64 { hs_rd_u64(st + HS_OFF_CA_PTR) } else { 0u64 }
-    let ca_len = if st != 0u64 { hs_rd_u64(st + HS_OFF_CA_LEN) } else { 0u64 }
+    let ca_ptr = if st != 0u64 { mem_rd_u64(st + HS_OFF_CA_PTR) } else { 0u64 }
+    let ca_len = if st != 0u64 { mem_rd_u64(st + HS_OFF_CA_LEN) } else { 0u64 }
     if ca_ptr == 0u64 || ca_len == 0u64 {
         return wh_send_json_err(req, b"404 Not Found", b"no certificate (TLS is off)")
     }
@@ -453,11 +412,11 @@ priv fn hs_store_ca_pem(st: u64, ca_ptr: u64, ca_len: u64) needs { Rt } {
     if st == 0u64 {
         return
     }
-    let old = hs_rd_u64(st + HS_OFF_CA_PTR)
+    let old = mem_rd_u64(st + HS_OFF_CA_PTR)
     if old != 0u64 {
         Rt.free_mem(old)
-        hs_wr_u64(st + HS_OFF_CA_PTR, 0u64)
-        hs_wr_u64(st + HS_OFF_CA_LEN, 0u64)
+        mem_wr_u64(st + HS_OFF_CA_PTR, 0u64)
+        mem_wr_u64(st + HS_OFF_CA_LEN, 0u64)
     }
     if ca_ptr == 0u64 || ca_len == 0u64 {
         return
@@ -470,8 +429,8 @@ priv fn hs_store_ca_pem(st: u64, ca_ptr: u64, ca_len: u64) needs { Rt } {
     let dup = Rt.psram_calloc(copy_len + 1u64)
     if dup != 0u64 {
         Rt.memcpy_raw(dup, ca_ptr, copy_len)
-        hs_wr_u64(st + HS_OFF_CA_PTR, dup)
-        hs_wr_u64(st + HS_OFF_CA_LEN, copy_len)
+        mem_wr_u64(st + HS_OFF_CA_PTR, dup)
+        mem_wr_u64(st + HS_OFF_CA_LEN, copy_len)
     }
 }
 
@@ -504,7 +463,7 @@ priv fn hs_try_start_https(st: u64) -> u64 needs { Rt, TaskSyms } {
             cap_report_ok_internal(CAP_HTTPS)
             let redir = Rt.httpd_start_redirect()
             if st != 0u64 {
-                hs_wr_u64(st + HS_OFF_REDIRECT, redir)
+                mem_wr_u64(st + HS_OFF_REDIRECT, redir)
             }
             if redir == 0u64 {
                 Rt.log(RT_LOG_WARN, b"web", b"no redirect server on port 80")
@@ -578,7 +537,7 @@ pub fn http_server_start_internal() -> u64 needs { Rt, SysDeps, TaskSyms } {
     }
 
     if st != 0u64 {
-        hs_wr_u64(st + HS_OFF_HTTPD, h)
+        mem_wr_u64(st + HS_OFF_HTTPD, h)
     }
     ws_set_httpd_ffi(h)
     mem_guard_start_ffi()

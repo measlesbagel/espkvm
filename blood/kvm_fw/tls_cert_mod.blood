@@ -61,60 +61,6 @@ priv const TC_JOB_OFF_ERR_CAP: u64 = 128u64
 
 // ---- Little-endian PSRAM helpers ------------------------------------------
 
-priv fn tc_rd_u32(addr: u64) -> u32 needs { Rt } {
-    let b: [u8; 4] = [0u8; 4]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u32()
-        | (b[1].to_u32() << 8u32)
-        | (b[2].to_u32() << 16u32)
-        | (b[3].to_u32() << 24u32)
-}
-
-priv fn tc_wr_u32(addr: u64, val: u32) needs { Rt } {
-    let b: [u8; 4] = [
-        (val & 0xffu32).to_u8(),
-        ((val >> 8u32) & 0xffu32).to_u8(),
-        ((val >> 16u32) & 0xffu32).to_u8(),
-        ((val >> 24u32) & 0xffu32).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn tc_rd_i32(addr: u64) -> i32 needs { Rt } {
-    tc_rd_u32(addr).to_i32()
-}
-
-priv fn tc_wr_i32(addr: u64, val: i32) needs { Rt } {
-    tc_wr_u32(addr, val.to_u32())
-}
-
-priv fn tc_rd_u64(addr: u64) -> u64 needs { Rt } {
-    let b: [u8; 8] = [0u8; 8]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u64()
-        | (b[1].to_u64() << 8u64)
-        | (b[2].to_u64() << 16u64)
-        | (b[3].to_u64() << 24u64)
-        | (b[4].to_u64() << 32u64)
-        | (b[5].to_u64() << 40u64)
-        | (b[6].to_u64() << 48u64)
-        | (b[7].to_u64() << 56u64)
-}
-
-priv fn tc_wr_u64(addr: u64, val: u64) needs { Rt } {
-    let b: [u8; 8] = [
-        (val & 0xffu64).to_u8(),
-        ((val >> 8u64) & 0xffu64).to_u8(),
-        ((val >> 16u64) & 0xffu64).to_u8(),
-        ((val >> 24u64) & 0xffu64).to_u8(),
-        ((val >> 32u64) & 0xffu64).to_u8(),
-        ((val >> 40u64) & 0xffu64).to_u8(),
-        ((val >> 48u64) & 0xffu64).to_u8(),
-        ((val >> 56u64) & 0xffu64).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
 // ---- Byte/string formatting helpers ---------------------------------------
 
 priv fn tc_cstr_slice_len(s: [u8]) -> u64 {
@@ -565,52 +511,52 @@ pub fn tls_worker_task_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
     if job == 0u64 {
         return
     }
-    let kind = tc_rd_u32(job + TC_JOB_OFF_KIND)
-    let done_q = tc_rd_u64(job + TC_JOB_OFF_DONE_Q)
+    let kind = mem_rd_u32(job + TC_JOB_OFF_KIND)
+    let done_q = mem_rd_u64(job + TC_JOB_OFF_DONE_Q)
     let res: i32 = ESP_FAIL
 
     if kind == TC_JOB_CA {
         res = Rt.tls_gen_ca_raw(
             job + TC_JOB_OFF_SUBJECT,
-            tc_rd_u64(job + TC_JOB_OFF_CERT),
-            tc_rd_u32(job + TC_JOB_OFF_CERT_CAP),
-            tc_rd_u64(job + TC_JOB_OFF_KEY),
-            tc_rd_u32(job + TC_JOB_OFF_KEY_CAP),
+            mem_rd_u64(job + TC_JOB_OFF_CERT),
+            mem_rd_u32(job + TC_JOB_OFF_CERT_CAP),
+            mem_rd_u64(job + TC_JOB_OFF_KEY),
+            mem_rd_u32(job + TC_JOB_OFF_KEY_CAP),
         )
     } else if kind == TC_JOB_LEAF {
-        let dns_len = tc_rd_u32(job + TC_JOB_OFF_SAN_DNS_LEN)
+        let dns_len = mem_rd_u32(job + TC_JOB_OFF_SAN_DNS_LEN)
         if dns_len > TC_JOB_OFF_SAN_DNS_CAP.to_u32() {
             dns_len = TC_JOB_OFF_SAN_DNS_CAP.to_u32()
         }
-        let ip_len = tc_rd_u32(job + TC_JOB_OFF_SAN_IP_LEN)
+        let ip_len = mem_rd_u32(job + TC_JOB_OFF_SAN_IP_LEN)
         if ip_len > TC_JOB_OFF_SAN_IP_CAP.to_u32() {
             ip_len = TC_JOB_OFF_SAN_IP_CAP.to_u32()
         }
         res = Rt.tls_gen_leaf_raw(
-            tc_rd_u64(job + TC_JOB_OFF_CA_KEY),
+            mem_rd_u64(job + TC_JOB_OFF_CA_KEY),
             job + TC_JOB_OFF_SUBJECT,
             job + TC_JOB_OFF_ISSUER,
             job + TC_JOB_OFF_SAN_DNS,
             dns_len,
             job + TC_JOB_OFF_SAN_IP,
             ip_len,
-            tc_rd_u64(job + TC_JOB_OFF_CERT),
-            tc_rd_u32(job + TC_JOB_OFF_CERT_CAP),
-            tc_rd_u64(job + TC_JOB_OFF_KEY),
-            tc_rd_u32(job + TC_JOB_OFF_KEY_CAP),
+            mem_rd_u64(job + TC_JOB_OFF_CERT),
+            mem_rd_u32(job + TC_JOB_OFF_CERT_CAP),
+            mem_rd_u64(job + TC_JOB_OFF_KEY),
+            mem_rd_u32(job + TC_JOB_OFF_KEY_CAP),
         )
     } else if kind == TC_JOB_VALIDATE {
         res = Rt.tls_validate_pair_raw(
-            tc_rd_u64(job + TC_JOB_OFF_CERT),
-            tc_rd_u64(job + TC_JOB_OFF_KEY),
-            tc_rd_u64(job + TC_JOB_OFF_NORM),
-            tc_rd_u32(job + TC_JOB_OFF_NORM_CAP),
+            mem_rd_u64(job + TC_JOB_OFF_CERT),
+            mem_rd_u64(job + TC_JOB_OFF_KEY),
+            mem_rd_u64(job + TC_JOB_OFF_NORM),
+            mem_rd_u32(job + TC_JOB_OFF_NORM_CAP),
             job + TC_JOB_OFF_ERR,
             TC_JOB_OFF_ERR_CAP.to_u32(),
         )
     }
 
-    tc_wr_i32(job + TC_JOB_OFF_RESULT, res)
+    mem_wr_i32(job + TC_JOB_OFF_RESULT, res)
     if done_q != 0u64 {
         let sig: [u8; 4] = [1u8, 0u8, 0u8, 0u8]
         let _ = Rt.queue_send_nowait(done_q, sig[..])
@@ -622,8 +568,8 @@ priv fn tc_run_job(job: u64, task_name: [u8]) -> i32 needs { Rt, TaskSyms } {
     if done_q == 0u64 {
         return ESP_ERR_NO_MEM
     }
-    tc_wr_u64(job + TC_JOB_OFF_DONE_Q, done_q)
-    tc_wr_i32(job + TC_JOB_OFF_RESULT, ESP_FAIL)
+    mem_wr_u64(job + TC_JOB_OFF_DONE_Q, done_q)
+    mem_wr_i32(job + TC_JOB_OFF_RESULT, ESP_FAIL)
     let ok = Rt.spawn_task(
         TaskSyms.tls_worker_task().raw(),
         job,
@@ -639,7 +585,7 @@ priv fn tc_run_job(job: u64, task_name: [u8]) -> i32 needs { Rt, TaskSyms } {
     let dummy: [u8; 4] = [0u8; 4]
     let _ = Rt.queue_recv(done_q, mut dummy[..], -1i32)
     Rt.queue_delete(done_q)
-    tc_rd_i32(job + TC_JOB_OFF_RESULT)
+    mem_rd_i32(job + TC_JOB_OFF_RESULT)
 }
 
 priv fn tc_run_validate(
@@ -656,11 +602,11 @@ priv fn tc_run_validate(
     if job == 0u64 {
         return ESP_ERR_NO_MEM
     }
-    tc_wr_u32(job + TC_JOB_OFF_KIND, TC_JOB_VALIDATE)
-    tc_wr_u64(job + TC_JOB_OFF_CERT, cert_addr)
-    tc_wr_u64(job + TC_JOB_OFF_KEY, key_addr)
-    tc_wr_u64(job + TC_JOB_OFF_NORM, norm_addr)
-    tc_wr_u32(job + TC_JOB_OFF_NORM_CAP, norm_cap)
+    mem_wr_u32(job + TC_JOB_OFF_KIND, TC_JOB_VALIDATE)
+    mem_wr_u64(job + TC_JOB_OFF_CERT, cert_addr)
+    mem_wr_u64(job + TC_JOB_OFF_KEY, key_addr)
+    mem_wr_u64(job + TC_JOB_OFF_NORM, norm_addr)
+    mem_wr_u32(job + TC_JOB_OFF_NORM_CAP, norm_cap)
 
     let res = tc_run_job(job, b"tls_byo")
     if res != ESP_OK && out_err.len > 0u64 {
@@ -697,11 +643,11 @@ priv fn tc_run_gen_ca(
     }
     let subj: [u8; 128] = [0u8; 128]
     let slen = tc_format_ca_subject(mut subj[..], ca_host)
-    tc_wr_u32(job + TC_JOB_OFF_KIND, TC_JOB_CA)
-    tc_wr_u64(job + TC_JOB_OFF_CERT, cert_buf)
-    tc_wr_u32(job + TC_JOB_OFF_CERT_CAP, TC_CERT_PEM_MAX)
-    tc_wr_u64(job + TC_JOB_OFF_KEY, key_buf)
-    tc_wr_u32(job + TC_JOB_OFF_KEY_CAP, TC_KEY_PEM_MAX)
+    mem_wr_u32(job + TC_JOB_OFF_KIND, TC_JOB_CA)
+    mem_wr_u64(job + TC_JOB_OFF_CERT, cert_buf)
+    mem_wr_u32(job + TC_JOB_OFF_CERT_CAP, TC_CERT_PEM_MAX)
+    mem_wr_u64(job + TC_JOB_OFF_KEY, key_buf)
+    mem_wr_u32(job + TC_JOB_OFF_KEY_CAP, TC_KEY_PEM_MAX)
     if slen > 0u64 {
         Rt.write_bytes(job + TC_JOB_OFF_SUBJECT, subj[0u64..slen])
     }
@@ -783,23 +729,23 @@ priv fn tc_run_gen_leaf(
     ip_pos = tc_append_san_ip6(mut ips[..], ip_pos, ip6)
     ip_pos = tc_append_san_ip6(mut ips[..], ip_pos, ip6_ula)
 
-    tc_wr_u32(job + TC_JOB_OFF_KIND, TC_JOB_LEAF)
-    tc_wr_u64(job + TC_JOB_OFF_CA_KEY, ca_key_addr)
-    tc_wr_u64(job + TC_JOB_OFF_CERT, cert_buf)
-    tc_wr_u32(job + TC_JOB_OFF_CERT_CAP, TC_CERT_PEM_MAX)
-    tc_wr_u64(job + TC_JOB_OFF_KEY, key_buf)
-    tc_wr_u32(job + TC_JOB_OFF_KEY_CAP, TC_KEY_PEM_MAX)
+    mem_wr_u32(job + TC_JOB_OFF_KIND, TC_JOB_LEAF)
+    mem_wr_u64(job + TC_JOB_OFF_CA_KEY, ca_key_addr)
+    mem_wr_u64(job + TC_JOB_OFF_CERT, cert_buf)
+    mem_wr_u32(job + TC_JOB_OFF_CERT_CAP, TC_CERT_PEM_MAX)
+    mem_wr_u64(job + TC_JOB_OFF_KEY, key_buf)
+    mem_wr_u32(job + TC_JOB_OFF_KEY_CAP, TC_KEY_PEM_MAX)
     if slen > 0u64 && slen < TC_JOB_OFF_SUBJECT_CAP {
         Rt.write_bytes(job + TC_JOB_OFF_SUBJECT, subj[0u64..slen])
     }
     if ilen > 0u64 && ilen < TC_JOB_OFF_ISSUER_CAP {
         Rt.write_bytes(job + TC_JOB_OFF_ISSUER, iss[0u64..ilen])
     }
-    tc_wr_u32(job + TC_JOB_OFF_SAN_DNS_LEN, dp.to_u32())
+    mem_wr_u32(job + TC_JOB_OFF_SAN_DNS_LEN, dp.to_u32())
     if dp > 0u64 {
         Rt.write_bytes(job + TC_JOB_OFF_SAN_DNS, dns[0u64..dp])
     }
-    tc_wr_u32(job + TC_JOB_OFF_SAN_IP_LEN, ip_pos.to_u32())
+    mem_wr_u32(job + TC_JOB_OFF_SAN_IP_LEN, ip_pos.to_u32())
     if ip_pos > 0u64 {
         Rt.write_bytes(job + TC_JOB_OFF_SAN_IP, ips[0u64..ip_pos])
     }

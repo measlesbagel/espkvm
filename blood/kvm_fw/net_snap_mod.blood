@@ -18,20 +18,6 @@ priv fn ns_hex(b: u8) -> i32 {
     -1i32
 }
 
-priv fn ns_bytes_eq(a: [u8], b: [u8]) -> bool {
-    if a.len != b.len {
-        return false
-    }
-    let i: u64 = 0u64
-    while i < a.len {
-        if a[i] != b[i] {
-            return false
-        }
-        i += 1u64
-    }
-    true
-}
-
 /// Parse leading-whitespace, optional-sign decimal integer like C `atoi`,
 /// clamped to `i32` range using `i64` arithmetic so overflow never traps.
 priv fn ns_atoi(s: [u8]) -> i32 {
@@ -271,7 +257,7 @@ pub fn net_snap_value_str_internal(key: [u8], mut out: [u8]) -> u32 needs { Rt }
 pub fn net_snap_hold_internal(snap: [u8]) needs { Rt } {
     let val: [u8; 32] = [0u8; 32]
     let n = kvm_core.json_obj_str(snap, b"usb_net", mut val[..])
-    let holds = n >= 0i32 && !ns_bytes_eq(val[0u64..n.to_u64()], b"0")
+    let holds = n >= 0i32 && !mem_bytes_eq(val[0u64..n.to_u64()], b"0")
     Rt.slot_set(RT_SLOT_NET_SNAP, if holds { 1u64 } else { 0u64 })
 }
 
@@ -353,7 +339,7 @@ pub fn net_snap_put_back_internal(snap: [u8]) -> i32 needs { Rt } {
             }
             let val = val_buf[0u64..val_len.to_u64()]
             let cur_len = ns_value_str_by_type(ty, key, mut cur_buf[..])
-            if ns_bytes_eq(cur_buf[0u64..cur_len.to_u64()], val) {
+            if mem_bytes_eq(cur_buf[0u64..cur_len.to_u64()], val) {
                 continue
             }
             let err: i32 = if ty == 3i32 {

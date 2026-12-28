@@ -93,80 +93,10 @@ const MQ_CMD_RB_CAP: u64 = 48u64
 
 // ---- Little-endian PSRAM scalar accessors ---------------------------------
 
-priv fn mq_rd_u32(addr: u64) -> u32 needs { Rt } {
-    let b: [u8; 4] = [0u8; 4]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u32()
-        | (b[1].to_u32() << 8u32)
-        | (b[2].to_u32() << 16u32)
-        | (b[3].to_u32() << 24u32)
-}
-
-priv fn mq_wr_u32(addr: u64, val: u32) needs { Rt } {
-    let b: [u8; 4] = [
-        (val & 0xffu32).to_u8(),
-        ((val >> 8u32) & 0xffu32).to_u8(),
-        ((val >> 16u32) & 0xffu32).to_u8(),
-        ((val >> 24u32) & 0xffu32).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn mq_rd_i32(addr: u64) -> i32 needs { Rt } {
-    mq_rd_u32(addr).to_i32()
-}
-
-priv fn mq_wr_i32(addr: u64, val: i32) needs { Rt } {
-    mq_wr_u32(addr, val.to_u32())
-}
-
-priv fn mq_rd_u64(addr: u64) -> u64 needs { Rt } {
-    let b: [u8; 8] = [0u8; 8]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u64()
-        | (b[1].to_u64() << 8u64)
-        | (b[2].to_u64() << 16u64)
-        | (b[3].to_u64() << 24u64)
-        | (b[4].to_u64() << 32u64)
-        | (b[5].to_u64() << 40u64)
-        | (b[6].to_u64() << 48u64)
-        | (b[7].to_u64() << 56u64)
-}
-
-priv fn mq_wr_u64(addr: u64, val: u64) needs { Rt } {
-    let b: [u8; 8] = [
-        (val & 0xffu64).to_u8(),
-        ((val >> 8u64) & 0xffu64).to_u8(),
-        ((val >> 16u64) & 0xffu64).to_u8(),
-        ((val >> 24u64) & 0xffu64).to_u8(),
-        ((val >> 32u64) & 0xffu64).to_u8(),
-        ((val >> 40u64) & 0xffu64).to_u8(),
-        ((val >> 48u64) & 0xffu64).to_u8(),
-        ((val >> 56u64) & 0xffu64).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn mq_rd_i64(addr: u64) -> i64 needs { Rt } {
-    mq_rd_u64(addr).to_i64()
-}
-
-priv fn mq_wr_i64(addr: u64, val: i64) needs { Rt } {
-    mq_wr_u64(addr, val.to_u64())
-}
-
 // ---- Stack byte-buffer formatting helpers (zero heap allocs) --------------
 
 priv fn mq_hdr() -> u64 needs { Rt } {
     Rt.slot_get(RT_SLOT_MQTT)
-}
-
-priv fn mq_cstr_len(s: [u8]) -> u64 {
-    let n: u64 = 0u64
-    while n < s.len && s[n] != 0u8 {
-        n += 1u64
-    }
-    n
 }
 
 priv fn mq_hex_lo(nibble: u8) -> u8 {
@@ -257,7 +187,7 @@ priv fn mq_push_2d_u32(mut out: std.bytes.Bytes, v: u32) {
 }
 
 priv fn mq_read_state_cstr(hdr: u64, off: u64, mut dst: [u8]) -> u64 needs { Rt } {
-    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    let smtx = mem_rd_u64(hdr + MQ_OFF_STATE_MTX)
     Rt.mutex_lock(smtx)
     let n = Rt.cstr_read(hdr + off, mut dst).to_u64()
     Rt.mutex_unlock(smtx)
@@ -265,9 +195,9 @@ priv fn mq_read_state_cstr(hdr: u64, off: u64, mut dst: [u8]) -> u64 needs { Rt 
 }
 
 priv fn mq_is_connected(hdr: u64) -> bool needs { Rt } {
-    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    let smtx = mem_rd_u64(hdr + MQ_OFF_STATE_MTX)
     Rt.mutex_lock(smtx)
-    let c = mq_rd_u32(hdr + MQ_OFF_CONNECTED) != 0u32
+    let c = mem_rd_u32(hdr + MQ_OFF_CONNECTED) != 0u32
     Rt.mutex_unlock(smtx)
     c
 }
@@ -303,16 +233,16 @@ priv fn mq_compute_node(hdr: u64) needs { Rt } {
         mq_hex_lo(mac[5] >> 4u8),
         mq_hex_lo(mac[5]),
     ]
-    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    let smtx = mem_rd_u64(hdr + MQ_OFF_STATE_MTX)
     Rt.mutex_lock(smtx)
     Rt.cstr_write(hdr + MQ_OFF_NODE, MQ_NODE_CAP, node[..])
     Rt.mutex_unlock(smtx)
 }
 
 priv fn mq_pub(hdr: u64, topic: [u8], payload: [u8]) needs { Rt } {
-    let pmtx = mq_rd_u64(hdr + MQ_OFF_PUB_MTX)
+    let pmtx = mem_rd_u64(hdr + MQ_OFF_PUB_MTX)
     Rt.mutex_lock(pmtx)
-    let client = mq_rd_u64(hdr + MQ_OFF_CLIENT)
+    let client = mem_rd_u64(hdr + MQ_OFF_CLIENT)
     if client != 0u64 {
         let _ = Rt.mqtt_publish(client, topic, payload, 1i32, true)
     }
@@ -392,7 +322,7 @@ priv fn mq_build_state_json() -> std.bytes.Bytes needs { Rt, SysDeps } {
     let alert_buf: [u8; 384] = [0u8; 384]
     let alert_seq: [u32; 1] = [0u32; 1]
     let alerting = st_alert_get_buf(mut alert_buf[..], mut alert_seq[..])
-    let alert_len = if alerting { mq_cstr_len(alert_buf[..]) } else { 0u64 }
+    let alert_len = if alerting { mem_cstr_len(alert_buf[..]) } else { 0u64 }
 
     let rb_u32: [u32; 4] = [0u32; 4]
     let rb_name: [u8; 48] = [0u8; 48]
@@ -403,8 +333,8 @@ priv fn mq_build_state_json() -> std.bytes.Bytes needs { Rt, SysDeps } {
     let rb_text: [u8; 192] = [0u8; 192]
     let rb_tlen: u64 = 0u64
     if rb_state != 0u32 {
-        let rn_len = mq_cstr_len(rb_name[..])
-        let rm_len = mq_cstr_len(rb_msg[..])
+        let rn_len = mem_cstr_len(rb_name[..])
+        let rm_len = mem_cstr_len(rb_msg[..])
         rb_tlen = mq_buf_bytes(mut rb_text[..], rb_tlen, rb_name[0u64..rn_len])
         rb_tlen = mq_buf_str(mut rb_text[..], rb_tlen, ": step ")
         rb_tlen = mq_buf_u64(mut rb_text[..], rb_tlen, rb_u32[1].to_u64())
@@ -531,9 +461,9 @@ priv fn mq_publish_snapshot(hdr: u64) needs { Rt, SysDeps } {
     let tlen = mq_read_state_cstr(hdr, MQ_OFF_BASE_TOPIC, mut topic[..])
     tlen = mq_buf_str(mut topic[..], tlen, "/snapshot")
 
-    let pmtx = mq_rd_u64(hdr + MQ_OFF_PUB_MTX)
+    let pmtx = mem_rd_u64(hdr + MQ_OFF_PUB_MTX)
     Rt.mutex_lock(pmtx)
-    let client = mq_rd_u64(hdr + MQ_OFF_CLIENT)
+    let client = mem_rd_u64(hdr + MQ_OFF_CLIENT)
     if client != 0u64 {
         let _ = Rt.mqtt_publish_raw(client, topic[0u64..tlen], ptr, jpeg_len, 0i32, false)
     }
@@ -568,7 +498,7 @@ priv fn mq_disco_build_topic(
 ) -> u64 needs { Rt } {
     let disco: [u8; 32] = [0u8; 32]
     let devid: [u8; 24] = [0u8; 24]
-    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    let smtx = mem_rd_u64(hdr + MQ_OFF_STATE_MTX)
     Rt.mutex_lock(smtx)
     let dlen = Rt.cstr_read(hdr + MQ_OFF_DISCO, mut disco[..]).to_u64()
     let idlen = Rt.cstr_read(hdr + MQ_OFF_DEVID, mut devid[..]).to_u64()
@@ -614,7 +544,7 @@ priv fn mq_disco_emit(
     let base: [u8; 80] = [0u8; 80]
     let devid: [u8; 24] = [0u8; 24]
     let dev_json: [u8; 256] = [0u8; 256]
-    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    let smtx = mem_rd_u64(hdr + MQ_OFF_STATE_MTX)
     Rt.mutex_lock(smtx)
     let blen = Rt.cstr_read(hdr + MQ_OFF_BASE_TOPIC, mut base[..]).to_u64()
     let idlen = Rt.cstr_read(hdr + MQ_OFF_DEVID, mut devid[..]).to_u64()
@@ -705,7 +635,7 @@ priv fn mq_disco_runbooks(hdr: u64) needs { Rt, SysDeps } {
     let devid: [u8; 24] = [0u8; 24]
     let disco: [u8; 32] = [0u8; 32]
     let dev_json: [u8; 256] = [0u8; 256]
-    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    let smtx = mem_rd_u64(hdr + MQ_OFF_STATE_MTX)
     Rt.mutex_lock(smtx)
     let blen = Rt.cstr_read(hdr + MQ_OFF_BASE_TOPIC, mut base[..]).to_u64()
     let idlen = Rt.cstr_read(hdr + MQ_OFF_DEVID, mut devid[..]).to_u64()
@@ -839,7 +769,7 @@ priv fn mq_disco_publish_fw(hdr: u64) needs { Rt, SysDeps } {
     let base: [u8; 80] = [0u8; 80]
     let devid: [u8; 24] = [0u8; 24]
     let dev_json: [u8; 256] = [0u8; 256]
-    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    let smtx = mem_rd_u64(hdr + MQ_OFF_STATE_MTX)
     Rt.mutex_lock(smtx)
     let blen = Rt.cstr_read(hdr + MQ_OFF_BASE_TOPIC, mut base[..]).to_u64()
     let idlen = Rt.cstr_read(hdr + MQ_OFF_DEVID, mut devid[..]).to_u64()
@@ -880,7 +810,7 @@ priv fn mq_publish_discovery(hdr: u64) needs { Rt, SysDeps } {
     } else {
         let disco: [u8; 32] = [0u8; 32]
         let devid: [u8; 24] = [0u8; 24]
-        let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+        let smtx = mem_rd_u64(hdr + MQ_OFF_STATE_MTX)
         Rt.mutex_lock(smtx)
         let dlen = Rt.cstr_read(hdr + MQ_OFF_DISCO, mut disco[..]).to_u64()
         let idlen = Rt.cstr_read(hdr + MQ_OFF_DEVID, mut devid[..]).to_u64()
@@ -945,11 +875,11 @@ priv fn mq_publish_update_json(hdr: u64) needs { Rt, SysDeps } {
 }
 
 priv fn mq_fw_task_ensure(hdr: u64) needs { Rt, TaskSyms } {
-    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    let smtx = mem_rd_u64(hdr + MQ_OFF_STATE_MTX)
     Rt.mutex_lock(smtx)
-    let running = mq_rd_u32(hdr + MQ_OFF_FW_TASK_RUNNING) != 0u32
+    let running = mem_rd_u32(hdr + MQ_OFF_FW_TASK_RUNNING) != 0u32
     if !running {
-        mq_wr_u32(hdr + MQ_OFF_FW_TASK_RUNNING, 1u32)
+        mem_wr_u32(hdr + MQ_OFF_FW_TASK_RUNNING, 1u32)
     }
     Rt.mutex_unlock(smtx)
     if running {
@@ -962,17 +892,17 @@ priv fn mq_fw_task_ensure(hdr: u64) needs { Rt, TaskSyms } {
     }
     if !spawned {
         Rt.mutex_lock(smtx)
-        mq_wr_u32(hdr + MQ_OFF_FW_TASK_RUNNING, 0u32)
-        mq_wr_u32(hdr + MQ_OFF_FW_WANT_INSTALL, 0u32)
+        mem_wr_u32(hdr + MQ_OFF_FW_TASK_RUNNING, 0u32)
+        mem_wr_u32(hdr + MQ_OFF_FW_WANT_INSTALL, 0u32)
         Rt.mutex_unlock(smtx)
         Rt.log(RT_LOG_WARN, b"mqtt", b"no memory for the update check")
     }
 }
 
 priv fn mq_fw_task_kick_install(hdr: u64) needs { Rt, TaskSyms } {
-    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    let smtx = mem_rd_u64(hdr + MQ_OFF_STATE_MTX)
     Rt.mutex_lock(smtx)
-    mq_wr_u32(hdr + MQ_OFF_FW_WANT_INSTALL, 1u32)
+    mem_wr_u32(hdr + MQ_OFF_FW_WANT_INSTALL, 1u32)
     Rt.mutex_unlock(smtx)
     mq_fw_task_ensure(hdr)
 }
@@ -981,9 +911,9 @@ priv fn mq_publish_update_state_force(hdr: u64) needs { Rt, SysDeps, TaskSyms } 
     if !mq_is_connected(hdr) || !SysDeps.setting_bool(c"fw_fetch") {
         return
     }
-    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    let smtx = mem_rd_u64(hdr + MQ_OFF_STATE_MTX)
     Rt.mutex_lock(smtx)
-    mq_wr_i64(hdr + MQ_OFF_CHECKED_US, Rt.time_us())
+    mem_wr_i64(hdr + MQ_OFF_CHECKED_US, Rt.time_us())
     Rt.mutex_unlock(smtx)
     mq_fw_task_ensure(hdr)
     mq_publish_update_json(hdr)
@@ -994,12 +924,12 @@ priv fn mq_publish_update_state_periodic(hdr: u64) needs { Rt, SysDeps, TaskSyms
         return
     }
     let now = Rt.time_us()
-    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    let smtx = mem_rd_u64(hdr + MQ_OFF_STATE_MTX)
     Rt.mutex_lock(smtx)
-    let checked = mq_rd_i64(hdr + MQ_OFF_CHECKED_US)
+    let checked = mem_rd_i64(hdr + MQ_OFF_CHECKED_US)
     let due = checked == 0i64 || (now - checked) > MQ_UPDATE_CHECK_US
     if due {
-        mq_wr_i64(hdr + MQ_OFF_CHECKED_US, now)
+        mem_wr_i64(hdr + MQ_OFF_CHECKED_US, now)
     }
     Rt.mutex_unlock(smtx)
     if due {
@@ -1014,21 +944,21 @@ pub fn mqtt_fw_task(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps, TaskSyms
     if hdr == 0u64 {
         return
     }
-    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    let smtx = mem_rd_u64(hdr + MQ_OFF_STATE_MTX)
     let keep_going = true
     while keep_going {
         let latest: [u8; 32] = [0u8; 32]
         let got_ver = fw_latest_version_internal(mut latest[..]) == ESP_OK
-        let lat_len = if got_ver { mq_cstr_len(latest[..]) } else { 0u64 }
+        let lat_len = if got_ver { mem_cstr_len(latest[..]) } else { 0u64 }
         if got_ver {
             Rt.mutex_lock(smtx)
             Rt.cstr_write(hdr + MQ_OFF_LATEST_VER, MQ_LATEST_CAP, latest[0u64..lat_len])
             Rt.mutex_unlock(smtx)
         }
         Rt.mutex_lock(smtx)
-        let want = mq_rd_u32(hdr + MQ_OFF_FW_WANT_INSTALL) != 0u32
+        let want = mem_rd_u32(hdr + MQ_OFF_FW_WANT_INSTALL) != 0u32
         if want {
-            mq_wr_u32(hdr + MQ_OFF_FW_WANT_INSTALL, 0u32)
+            mem_wr_u32(hdr + MQ_OFF_FW_WANT_INSTALL, 0u32)
         }
         Rt.mutex_unlock(smtx)
         if want {
@@ -1048,10 +978,10 @@ pub fn mqtt_fw_task(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps, TaskSyms
         }
         mq_publish_update_json(hdr)
         Rt.mutex_lock(smtx)
-        if mq_rd_u32(hdr + MQ_OFF_FW_WANT_INSTALL) != 0u32 {
+        if mem_rd_u32(hdr + MQ_OFF_FW_WANT_INSTALL) != 0u32 {
             keep_going = true
         } else {
-            mq_wr_u32(hdr + MQ_OFF_FW_TASK_RUNNING, 0u32)
+            mem_wr_u32(hdr + MQ_OFF_FW_TASK_RUNNING, 0u32)
             keep_going = false
         }
         Rt.mutex_unlock(smtx)
@@ -1076,18 +1006,18 @@ priv fn mq_do_on_connect(hdr: u64) needs { Rt, SysDeps, TaskSyms } {
     let hs_len = mq_read_state_cstr(hdr, MQ_OFF_DISCO, mut ha_status[..])
     hs_len = mq_buf_str(mut ha_status[..], hs_len, "/status")
 
-    let pmtx = mq_rd_u64(hdr + MQ_OFF_PUB_MTX)
+    let pmtx = mem_rd_u64(hdr + MQ_OFF_PUB_MTX)
     Rt.mutex_lock(pmtx)
-    let client = mq_rd_u64(hdr + MQ_OFF_CLIENT)
+    let client = mem_rd_u64(hdr + MQ_OFF_CLIENT)
     if client != 0u64 {
         let _ = Rt.mqtt_subscribe(client, sub_cmd[0u64..sc_len], 1i32)
         let _ = Rt.mqtt_subscribe(client, ha_status[0u64..hs_len], 1i32)
     }
     Rt.mutex_unlock(pmtx)
 
-    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    let smtx = mem_rd_u64(hdr + MQ_OFF_STATE_MTX)
     Rt.mutex_lock(smtx)
-    mq_wr_i64(hdr + MQ_OFF_LAST_STATE_US, Rt.time_us())
+    mem_wr_i64(hdr + MQ_OFF_LAST_STATE_US, Rt.time_us())
     Rt.mutex_unlock(smtx)
 
     mq_publish_state(hdr)
@@ -1095,19 +1025,19 @@ priv fn mq_do_on_connect(hdr: u64) needs { Rt, SysDeps, TaskSyms } {
 }
 
 priv fn mq_drain_work(hdr: u64) needs { Rt, SysDeps, TaskSyms } {
-    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    let smtx = mem_rd_u64(hdr + MQ_OFF_STATE_MTX)
     let rb_name: [u8; 48] = [0u8; 48]
     let rb_len: u64 = 0u64
     let jiggle_val: i32 = 0i32
     Rt.mutex_lock(smtx)
-    let bits = mq_rd_u32(hdr + MQ_OFF_WORK_BITS)
+    let bits = mem_rd_u32(hdr + MQ_OFF_WORK_BITS)
     if bits != 0u32 {
-        mq_wr_u32(hdr + MQ_OFF_WORK_BITS, 0u32)
+        mem_wr_u32(hdr + MQ_OFF_WORK_BITS, 0u32)
         if (bits & MQ_WORK_CMD_RUNBOOK) != 0u32 {
             rb_len = Rt.cstr_read(hdr + MQ_OFF_CMD_RB_NAME, mut rb_name[..]).to_u64()
         }
         if (bits & MQ_WORK_CMD_JIGGLE_S) != 0u32 {
-            jiggle_val = mq_rd_i32(hdr + MQ_OFF_CMD_JIGGLE_VAL)
+            jiggle_val = mem_rd_i32(hdr + MQ_OFF_CMD_JIGGLE_VAL)
         }
     }
     Rt.mutex_unlock(smtx)
@@ -1169,13 +1099,13 @@ priv fn mq_drain_work(hdr: u64) needs { Rt, SysDeps, TaskSyms } {
     }
     if (bits & (MQ_WORK_CMD_JIGGLE_ON | MQ_WORK_CMD_JIGGLE_OFF)) != 0u32 {
         let on = (bits & MQ_WORK_CMD_JIGGLE_ON) != 0u32
-        let last_arr: [i32; 1] = [mq_rd_i32(hdr + MQ_OFF_LAST_JIGGLE_S)]
+        let last_arr: [i32; 1] = [mem_rd_i32(hdr + MQ_OFF_LAST_JIGGLE_S)]
         let want = kvm_core.mqtt_jiggler_toggle(
             on,
             SysDeps.setting_int(c"jiggle_s"),
             mut last_arr[..],
         )
-        mq_wr_i32(hdr + MQ_OFF_LAST_JIGGLE_S, last_arr[0])
+        mem_wr_i32(hdr + MQ_OFF_LAST_JIGGLE_S, last_arr[0])
         let _ = SysDeps.setting_set_int(c"jiggle_s", want)
         mq_publish_state(hdr)
     }
@@ -1193,21 +1123,21 @@ priv fn mq_alert_work(hdr: u64) needs { Rt, SysDeps, TaskSyms } {
     let rb_seq = runbook_seq_ffi()
 
     let fw_busy = fw_install_busy_internal()
-    let fw_was_busy = mq_rd_u32(hdr + MQ_OFF_FW_WAS_BUSY) != 0u32
+    let fw_was_busy = mem_rd_u32(hdr + MQ_OFF_FW_WAS_BUSY) != 0u32
     if fw_busy || fw_was_busy {
-        mq_wr_u32(hdr + MQ_OFF_FW_WAS_BUSY, if fw_busy { 1u32 } else { 0u32 })
+        mem_wr_u32(hdr + MQ_OFF_FW_WAS_BUSY, if fw_busy { 1u32 } else { 0u32 })
         mq_publish_update_state_periodic(hdr)
     }
 
-    let rb_seen = mq_rd_u32(hdr + MQ_OFF_RB_SEEN_SEQ)
+    let rb_seen = mem_rd_u32(hdr + MQ_OFF_RB_SEEN_SEQ)
     if rb_seq != rb_seen {
-        mq_wr_u32(hdr + MQ_OFF_RB_SEEN_SEQ, rb_seq)
+        mem_wr_u32(hdr + MQ_OFF_RB_SEEN_SEQ, rb_seq)
         mq_publish_state(hdr)
     }
 
-    let alert_seen = mq_rd_u32(hdr + MQ_OFF_ALERT_SEEN_SEQ)
+    let alert_seen = mem_rd_u32(hdr + MQ_OFF_ALERT_SEEN_SEQ)
     if seq != alert_seen {
-        mq_wr_u32(hdr + MQ_OFF_ALERT_SEEN_SEQ, seq)
+        mem_wr_u32(hdr + MQ_OFF_ALERT_SEEN_SEQ, seq)
         mq_publish_state(hdr)
         if SysDeps.setting_bool(c"mqtt_snap") && alert_active {
             mq_publish_snapshot(hdr)
@@ -1221,7 +1151,7 @@ pub fn mqtt_worker_task(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps, Task
     if hdr == 0u64 {
         return
     }
-    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    let smtx = mem_rd_u64(hdr + MQ_OFF_STATE_MTX)
     let tick: u32 = 0u32
     while true {
         Rt.sleep_ms(MQ_WORKER_TICK_MS)
@@ -1235,14 +1165,14 @@ pub fn mqtt_worker_task(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps, Task
 
         let now_us = Rt.time_us()
         Rt.mutex_lock(smtx)
-        let conn = mq_rd_u32(hdr + MQ_OFF_CONNECTED) != 0u32
-        let iv_s = mq_rd_i32(hdr + MQ_OFF_INTERVAL_S)
-        let last_us = mq_rd_i64(hdr + MQ_OFF_LAST_STATE_US)
+        let conn = mem_rd_u32(hdr + MQ_OFF_CONNECTED) != 0u32
+        let iv_s = mem_rd_i32(hdr + MQ_OFF_INTERVAL_S)
+        let last_us = mem_rd_i64(hdr + MQ_OFF_LAST_STATE_US)
         let due = conn
             && iv_s > 0i32
             && (last_us == 0i64 || (now_us - last_us) >= (iv_s.to_i64() * 1_000_000i64))
         if due {
-            mq_wr_i64(hdr + MQ_OFF_LAST_STATE_US, now_us)
+            mem_wr_i64(hdr + MQ_OFF_LAST_STATE_US, now_us)
         }
         Rt.mutex_unlock(smtx)
         if due {
@@ -1260,21 +1190,21 @@ pub fn mqtt_on_event(ev_id: i32, topic: [u8], data: [u8], flags: u32) needs { Rt
     if hdr == 0u64 {
         return
     }
-    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    let smtx = mem_rd_u64(hdr + MQ_OFF_STATE_MTX)
     if smtx == 0u64 {
         return
     }
     if ev_id == 0i32 {
         Rt.mutex_lock(smtx)
-        if mq_rd_u32(hdr + MQ_OFF_ENABLED) != 0u32 {
-            mq_wr_u32(hdr + MQ_OFF_CONNECTED, 1u32)
-            let w = mq_rd_u32(hdr + MQ_OFF_WORK_BITS) | MQ_WORK_ON_CONNECT
-            mq_wr_u32(hdr + MQ_OFF_WORK_BITS, w)
+        if mem_rd_u32(hdr + MQ_OFF_ENABLED) != 0u32 {
+            mem_wr_u32(hdr + MQ_OFF_CONNECTED, 1u32)
+            let w = mem_rd_u32(hdr + MQ_OFF_WORK_BITS) | MQ_WORK_ON_CONNECT
+            mem_wr_u32(hdr + MQ_OFF_WORK_BITS, w)
         }
         Rt.mutex_unlock(smtx)
     } else if ev_id == 1i32 {
         Rt.mutex_lock(smtx)
-        mq_wr_u32(hdr + MQ_OFF_CONNECTED, 0u32)
+        mem_wr_u32(hdr + MQ_OFF_CONNECTED, 0u32)
         Rt.mutex_unlock(smtx)
     } else if ev_id == 2i32 {
         let retain = (flags & 1u32) != 0u32
@@ -1292,9 +1222,9 @@ pub fn mqtt_on_event(ev_id: i32, topic: [u8], data: [u8], flags: u32) needs { Rt
         if kvm_core.mqtt_is_ha_status(topic, disco[0u64..dlen]) {
             if !retain && kvm_core.mqtt_payload_eq_nocase(data, b"online") {
                 Rt.mutex_lock(smtx)
-                if mq_rd_u32(hdr + MQ_OFF_ENABLED) != 0u32 {
-                    let w = mq_rd_u32(hdr + MQ_OFF_WORK_BITS) | MQ_WORK_HA_ONLINE
-                    mq_wr_u32(hdr + MQ_OFF_WORK_BITS, w)
+                if mem_rd_u32(hdr + MQ_OFF_ENABLED) != 0u32 {
+                    let w = mem_rd_u32(hdr + MQ_OFF_WORK_BITS) | MQ_WORK_HA_ONLINE
+                    mem_wr_u32(hdr + MQ_OFF_WORK_BITS, w)
                 }
                 Rt.mutex_unlock(smtx)
             }
@@ -1352,7 +1282,7 @@ pub fn mqtt_on_event(ev_id: i32, topic: [u8], data: [u8], flags: u32) needs { Rt
             let rlen = if data.len < max_n { data.len } else { max_n }
             Rt.cstr_write(hdr + MQ_OFF_CMD_RB_NAME, MQ_CMD_RB_CAP, data[0u64..rlen])
         } else if bit == MQ_WORK_CMD_JIGGLE_S {
-            mq_wr_i32(hdr + MQ_OFF_CMD_JIGGLE_VAL, jiggle_val)
+            mem_wr_i32(hdr + MQ_OFF_CMD_JIGGLE_VAL, jiggle_val)
         }
         let clear_mask: u32 = if bit == MQ_WORK_CMD_JIGGLE_ON {
             MQ_WORK_CMD_JIGGLE_OFF
@@ -1361,8 +1291,8 @@ pub fn mqtt_on_event(ev_id: i32, topic: [u8], data: [u8], flags: u32) needs { Rt
         } else {
             0u32
         }
-        let next_w = (mq_rd_u32(hdr + MQ_OFF_WORK_BITS) & (0xffffffffu32 ^ clear_mask)) | bit
-        mq_wr_u32(hdr + MQ_OFF_WORK_BITS, next_w)
+        let next_w = (mem_rd_u32(hdr + MQ_OFF_WORK_BITS) & (0xffffffffu32 ^ clear_mask)) | bit
+        mem_wr_u32(hdr + MQ_OFF_WORK_BITS, next_w)
         Rt.mutex_unlock(smtx)
     }
 }
@@ -1387,11 +1317,11 @@ pub fn mqtt_svc_init() -> i32 needs { Rt, TaskSyms } {
             Rt.free_mem(hdr)
             return ESP_ERR_NO_MEM
         }
-        mq_wr_u64(hdr + MQ_OFF_PUB_MTX, pmtx)
-        mq_wr_u64(hdr + MQ_OFF_STATE_MTX, smtx)
+        mem_wr_u64(hdr + MQ_OFF_PUB_MTX, pmtx)
+        mem_wr_u64(hdr + MQ_OFF_STATE_MTX, smtx)
         Rt.slot_set(RT_SLOT_MQTT, hdr)
     }
-    if mq_rd_u32(hdr + MQ_OFF_WORKER_STARTED) == 0u32 {
+    if mem_rd_u32(hdr + MQ_OFF_WORKER_STARTED) == 0u32 {
         let fn_addr = TaskSyms.mqtt_worker_task().raw()
         let spawned = Rt.spawn_task(
             fn_addr,
@@ -1414,7 +1344,7 @@ pub fn mqtt_svc_init() -> i32 needs { Rt, TaskSyms } {
         if !spawned {
             return ESP_ERR_NO_MEM
         }
-        mq_wr_u32(hdr + MQ_OFF_WORKER_STARTED, 1u32)
+        mem_wr_u32(hdr + MQ_OFF_WORKER_STARTED, 1u32)
     }
     mq_compute_node(hdr)
     ESP_OK
@@ -1465,7 +1395,7 @@ priv fn mq_apply_write_topics(hdr: u64, mut avail_out: [u8]) -> u64 needs { Rt, 
     }
     djlen = mq_buf_str(mut dev_json[..], djlen, ".local/\"}")
 
-    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    let smtx = mem_rd_u64(hdr + MQ_OFF_STATE_MTX)
     Rt.mutex_lock(smtx)
     Rt.cstr_write(hdr + MQ_OFF_DEVID, MQ_DEVID_CAP, devid[0u64..idlen])
     Rt.cstr_write(hdr + MQ_OFF_BASE_TOPIC, MQ_BASE_CAP, base[0u64..blen])
@@ -1480,11 +1410,11 @@ priv fn mq_apply_write_topics(hdr: u64, mut avail_out: [u8]) -> u64 needs { Rt, 
 
 pub fn mqtt_svc_apply() -> i32 needs { Rt, SysDeps } {
     let hdr = mq_hdr()
-    if hdr == 0u64 || mq_rd_u32(hdr + MQ_OFF_WORKER_STARTED) == 0u32 {
+    if hdr == 0u64 || mem_rd_u32(hdr + MQ_OFF_WORKER_STARTED) == 0u32 {
         return ESP_ERR_INVALID_STATE
     }
-    let pmtx = mq_rd_u64(hdr + MQ_OFF_PUB_MTX)
-    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    let pmtx = mem_rd_u64(hdr + MQ_OFF_PUB_MTX)
+    let smtx = mem_rd_u64(hdr + MQ_OFF_STATE_MTX)
     if pmtx == 0u64 || smtx == 0u64 {
         return ESP_ERR_INVALID_STATE
     }
@@ -1498,15 +1428,15 @@ pub fn mqtt_svc_apply() -> i32 needs { Rt, SysDeps } {
     }
 
     Rt.mutex_lock(smtx)
-    mq_wr_u32(hdr + MQ_OFF_ENABLED, 0u32)
-    mq_wr_u32(hdr + MQ_OFF_CONNECTED, 0u32)
-    mq_wr_i32(hdr + MQ_OFF_INTERVAL_S, 0i32)
-    mq_wr_u32(hdr + MQ_OFF_WORK_BITS, 0u32)
+    mem_wr_u32(hdr + MQ_OFF_ENABLED, 0u32)
+    mem_wr_u32(hdr + MQ_OFF_CONNECTED, 0u32)
+    mem_wr_i32(hdr + MQ_OFF_INTERVAL_S, 0i32)
+    mem_wr_u32(hdr + MQ_OFF_WORK_BITS, 0u32)
     Rt.mutex_unlock(smtx)
 
     Rt.mutex_lock(pmtx)
-    let old = mq_rd_u64(hdr + MQ_OFF_CLIENT)
-    mq_wr_u64(hdr + MQ_OFF_CLIENT, 0u64)
+    let old = mem_rd_u64(hdr + MQ_OFF_CLIENT)
+    mem_wr_u64(hdr + MQ_OFF_CLIENT, 0u64)
     Rt.mutex_unlock(pmtx)
     if old != 0u64 {
         Rt.mqtt_stop_destroy(old)
@@ -1514,8 +1444,8 @@ pub fn mqtt_svc_apply() -> i32 needs { Rt, SysDeps } {
 
     // Re-clear after old client's task has fully stopped (closes teardown race).
     Rt.mutex_lock(smtx)
-    mq_wr_u32(hdr + MQ_OFF_CONNECTED, 0u32)
-    mq_wr_u32(hdr + MQ_OFF_WORK_BITS, 0u32)
+    mem_wr_u32(hdr + MQ_OFF_CONNECTED, 0u32)
+    mem_wr_u32(hdr + MQ_OFF_WORK_BITS, 0u32)
     Rt.mutex_unlock(smtx)
 
     if !cfg_bool_internal(b"mqtt_enable") {
@@ -1565,25 +1495,25 @@ pub fn mqtt_svc_apply() -> i32 needs { Rt, SysDeps } {
         interval = 30i32
     }
     Rt.mutex_lock(smtx)
-    mq_wr_u32(hdr + MQ_OFF_ENABLED, 1u32)
-    mq_wr_i32(hdr + MQ_OFF_INTERVAL_S, interval)
-    mq_wr_i64(hdr + MQ_OFF_LAST_STATE_US, Rt.time_us())
+    mem_wr_u32(hdr + MQ_OFF_ENABLED, 1u32)
+    mem_wr_i32(hdr + MQ_OFF_INTERVAL_S, interval)
+    mem_wr_i64(hdr + MQ_OFF_LAST_STATE_US, Rt.time_us())
     Rt.mutex_unlock(smtx)
 
     Rt.mutex_lock(pmtx)
-    mq_wr_u64(hdr + MQ_OFF_CLIENT, client)
+    mem_wr_u64(hdr + MQ_OFF_CLIENT, client)
     Rt.mutex_unlock(pmtx)
 
     let err = Rt.mqtt_begin(client)
     if err != ESP_OK {
         Rt.mutex_lock(smtx)
-        mq_wr_u32(hdr + MQ_OFF_ENABLED, 0u32)
-        mq_wr_u32(hdr + MQ_OFF_CONNECTED, 0u32)
-        mq_wr_i32(hdr + MQ_OFF_INTERVAL_S, 0i32)
+        mem_wr_u32(hdr + MQ_OFF_ENABLED, 0u32)
+        mem_wr_u32(hdr + MQ_OFF_CONNECTED, 0u32)
+        mem_wr_i32(hdr + MQ_OFF_INTERVAL_S, 0i32)
         Rt.mutex_unlock(smtx)
         Rt.mutex_lock(pmtx)
-        if mq_rd_u64(hdr + MQ_OFF_CLIENT) == client {
-            mq_wr_u64(hdr + MQ_OFF_CLIENT, 0u64)
+        if mem_rd_u64(hdr + MQ_OFF_CLIENT) == client {
+            mem_wr_u64(hdr + MQ_OFF_CLIENT, 0u64)
         }
         Rt.mutex_unlock(pmtx)
         Rt.mqtt_stop_destroy(client)
@@ -1614,14 +1544,14 @@ pub fn mqtt_svc_notify() needs { Rt } {
     if hdr == 0u64 {
         return
     }
-    let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+    let smtx = mem_rd_u64(hdr + MQ_OFF_STATE_MTX)
     if smtx == 0u64 {
         return
     }
     Rt.mutex_lock(smtx)
-    if mq_rd_u32(hdr + MQ_OFF_CONNECTED) != 0u32 {
-        let w = mq_rd_u32(hdr + MQ_OFF_WORK_BITS) | MQ_WORK_NOTIFY
-        mq_wr_u32(hdr + MQ_OFF_WORK_BITS, w)
+    if mem_rd_u32(hdr + MQ_OFF_CONNECTED) != 0u32 {
+        let w = mem_rd_u32(hdr + MQ_OFF_WORK_BITS) | MQ_WORK_NOTIFY
+        mem_wr_u32(hdr + MQ_OFF_WORK_BITS, w)
     }
     Rt.mutex_unlock(smtx)
 }
@@ -1631,11 +1561,11 @@ pub fn mqtt_svc_status(mut out_flags: [u8]) needs { Rt } {
     let conn: u8 = 0u8
     let hdr = mq_hdr()
     if hdr != 0u64 {
-        let smtx = mq_rd_u64(hdr + MQ_OFF_STATE_MTX)
+        let smtx = mem_rd_u64(hdr + MQ_OFF_STATE_MTX)
         if smtx != 0u64 {
             Rt.mutex_lock(smtx)
-            en = if mq_rd_u32(hdr + MQ_OFF_ENABLED) != 0u32 { 1u8 } else { 0u8 }
-            conn = if mq_rd_u32(hdr + MQ_OFF_CONNECTED) != 0u32 { 1u8 } else { 0u8 }
+            en = if mem_rd_u32(hdr + MQ_OFF_ENABLED) != 0u32 { 1u8 } else { 0u8 }
+            conn = if mem_rd_u32(hdr + MQ_OFF_CONNECTED) != 0u32 { 1u8 } else { 0u8 }
             Rt.mutex_unlock(smtx)
         }
     }

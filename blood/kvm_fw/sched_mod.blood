@@ -59,29 +59,11 @@ struct BtnState {
 
 // --- Small zero-heap byte & formatting helpers -----------------------------
 
-priv fn sched_cstr_len(s: [u8]) -> u64 {
-    let i: u64 = 0u64
-    while i < s.len && s[i] != 0u8 {
-        i += 1u64
-    }
-    i
-}
-
 priv fn sched_eq_lit(s: [u8], lit: str) -> bool {
-    let n = sched_cstr_len(s)
+    let n = mem_cstr_len(s)
     if n != lit.len { return false }
     for i in 0u64..n {
         if s[i] != lit.byte(i) { return false }
-    }
-    true
-}
-
-priv fn sched_bytes_eq(a: [u8], b: [u8]) -> bool {
-    let na = sched_cstr_len(a)
-    let nb = sched_cstr_len(b)
-    if na != nb { return false }
-    for i in 0u64..na {
-        if a[i] != b[i] { return false }
     }
     true
 }
@@ -118,7 +100,7 @@ priv fn sched_buf_put_bytes(mut dst: [u8], pos: u64, src: [u8], max_n: u64) -> u
     if dst.len == 0u64 { return 0u64 }
     let w = if pos < dst.len { pos } else { dst.len - 1u64 }
     let max_w = dst.len - 1u64
-    let slen = sched_cstr_len(src)
+    let slen = mem_cstr_len(src)
     let lim = if slen < max_n { slen } else { max_n }
     let i: u64 = 0u64
     while i < lim && w < max_w {
@@ -297,10 +279,10 @@ priv fn sched_dispatch(
 ) -> bool needs { Rt, SysDeps, TaskSyms } {
     if why.len > 0u64 { why[0] = 0u8 }
     let tag: [u8] = "sched"
-    let nm = name[0..sched_cstr_len(name)]
-    let act = action[0..sched_cstr_len(action)]
-    let ag = arg[0..sched_cstr_len(arg)]
-    let src = source[0..sched_cstr_len(source)]
+    let nm = name[0..mem_cstr_len(name)]
+    let act = action[0..mem_cstr_len(action)]
+    let ag = arg[0..mem_cstr_len(arg)]
+    let src = source[0..mem_cstr_len(source)]
 
     let msg: [u8; 160] = [0u8; 160]
     let mp: u64 = 0u64
@@ -448,7 +430,7 @@ priv fn sched_apply_tz(base: u64, mtx: u64) needs { Rt, SysDeps } {
     if wl == 0u64 { return }
     Rt.mutex_lock(mtx)
     st_read_cstr(base, OFF_TZ, SCHED_TZ_MAX, mut cur[..])
-    let changed = !sched_bytes_eq(want[0..wl], cur[..])
+    let changed = !mem_bytes_eq(want[0..wl], cur[..])
     if changed {
         st_write_cstr(base, OFF_TZ, SCHED_TZ_MAX, want[0..wl])
         st_write_u32(base, OFF_LAST_MIN, SCHED_NO_MIN)
@@ -791,7 +773,7 @@ pub fn sched_status(
 }
 
 pub fn sched_run(name: [u8]) -> i32 needs { Rt, SysDeps, TaskSyms } {
-    let target_len = sched_cstr_len(name)
+    let target_len = mem_cstr_len(name)
     if target_len == 0u64 {
         return ESP_ERR_NOT_FOUND
     }
@@ -828,7 +810,7 @@ pub fn sched_run(name: [u8]) -> i32 needs { Rt, SysDeps, TaskSyms } {
         if nl < 0i32 || al < 0i32 {
             continue
         }
-        if !sched_bytes_eq(name_buf[0..nl.to_u64()], name[0..target_len]) {
+        if !mem_bytes_eq(name_buf[0..nl.to_u64()], name[0..target_len]) {
             continue
         }
         let agl = kvm_core.json_obj_str(obj, k_arg, mut arg_buf[..])

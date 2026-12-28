@@ -43,82 +43,17 @@ const SER_HDR_SIZE: u64 = 128u64
 
 // ---- Little-endian PSRAM header accessors ---------------------------------
 
-priv fn ser_rd_u8(addr: u64) -> u8 needs { Rt } {
-    let b: [u8; 1] = [0u8; 1]
-    Rt.read_bytes(addr, mut b[..])
-    b[0]
-}
-
-priv fn ser_wr_u8(addr: u64, val: u8) needs { Rt } {
-    let b: [u8; 1] = [val]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn ser_rd_u32(addr: u64) -> u32 needs { Rt } {
-    let b: [u8; 4] = [0u8; 4]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u32()
-        | (b[1].to_u32() << 8u32)
-        | (b[2].to_u32() << 16u32)
-        | (b[3].to_u32() << 24u32)
-}
-
-priv fn ser_wr_u32(addr: u64, val: u32) needs { Rt } {
-    let b: [u8; 4] = [
-        (val & 0xffu32).to_u8(),
-        ((val >> 8u32) & 0xffu32).to_u8(),
-        ((val >> 16u32) & 0xffu32).to_u8(),
-        ((val >> 24u32) & 0xffu32).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn ser_rd_i32(addr: u64) -> i32 needs { Rt } {
-    ser_rd_u32(addr).to_i32()
-}
-
-priv fn ser_wr_i32(addr: u64, val: i32) needs { Rt } {
-    ser_wr_u32(addr, val.to_u32())
-}
-
-priv fn ser_rd_u64(addr: u64) -> u64 needs { Rt } {
-    let b: [u8; 8] = [0u8; 8]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u64()
-        | (b[1].to_u64() << 8u64)
-        | (b[2].to_u64() << 16u64)
-        | (b[3].to_u64() << 24u64)
-        | (b[4].to_u64() << 32u64)
-        | (b[5].to_u64() << 40u64)
-        | (b[6].to_u64() << 48u64)
-        | (b[7].to_u64() << 56u64)
-}
-
-priv fn ser_wr_u64(addr: u64, val: u64) needs { Rt } {
-    let b: [u8; 8] = [
-        (val & 0xffu64).to_u8(),
-        ((val >> 8u64) & 0xffu64).to_u8(),
-        ((val >> 16u64) & 0xffu64).to_u8(),
-        ((val >> 24u64) & 0xffu64).to_u8(),
-        ((val >> 32u64) & 0xffu64).to_u8(),
-        ((val >> 40u64) & 0xffu64).to_u8(),
-        ((val >> 48u64) & 0xffu64).to_u8(),
-        ((val >> 56u64) & 0xffu64).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
 priv fn ser_hdr() -> u64 needs { Rt } {
     Rt.slot_get(RT_SLOT_SERIAL)
 }
 
 priv fn ser_head_now(hdr: u64) -> u64 needs { Rt } {
-    let ring_mu = ser_rd_u64(hdr + SER_OFF_RING_MU)
+    let ring_mu = mem_rd_u64(hdr + SER_OFF_RING_MU)
     if ring_mu == 0u64 {
         return 0u64
     }
     Rt.mutex_lock(ring_mu)
-    let head = ser_rd_u64(hdr + SER_OFF_HEAD)
+    let head = mem_rd_u64(hdr + SER_OFF_HEAD)
     Rt.mutex_unlock(ring_mu)
     head
 }
@@ -187,13 +122,13 @@ priv fn ser_ring_append(hdr: u64, data: [u8]) needs { Rt } {
     if hdr == 0u64 || data.len == 0u64 {
         return
     }
-    let ring_ptr = ser_rd_u64(hdr + SER_OFF_RING_PTR)
-    let ring_mu = ser_rd_u64(hdr + SER_OFF_RING_MU)
+    let ring_ptr = mem_rd_u64(hdr + SER_OFF_RING_PTR)
+    let ring_mu = mem_rd_u64(hdr + SER_OFF_RING_MU)
     if ring_ptr == 0u64 || ring_mu == 0u64 {
         return
     }
     Rt.mutex_lock(ring_mu)
-    let head = ser_rd_u64(hdr + SER_OFF_HEAD)
+    let head = mem_rd_u64(hdr + SER_OFF_HEAD)
     let len = data.len
     let keep = if len > SER_RING_BYTES { SER_RING_BYTES } else { len }
     let src_off = len - keep
@@ -204,7 +139,7 @@ priv fn ser_ring_append(hdr: u64, data: [u8]) needs { Rt } {
     if n1 < keep {
         Rt.write_bytes(ring_ptr, data[(src_off + n1)..len])
     }
-    ser_wr_u64(hdr + SER_OFF_HEAD, head + len)
+    mem_wr_u64(hdr + SER_OFF_HEAD, head + len)
     Rt.mutex_unlock(ring_mu)
 }
 
@@ -220,11 +155,11 @@ pub fn serial_usb_rx(data: Option<std.ffi.Ptr<u8>>, len: u32) needs { Rt } {
     if base_addr == 0u64 || len == 0u32 || hdr == 0u64 {
         return
     }
-    if ser_rd_u8(hdr + SER_OFF_USB) == 0u8 || ser_rd_u8(hdr + SER_OFF_RUNNING) == 0u8 {
+    if mem_rd_u8(hdr + SER_OFF_USB) == 0u8 || mem_rd_u8(hdr + SER_OFF_RUNNING) == 0u8 {
         return
     }
-    let ring = ser_rd_u64(hdr + SER_OFF_RING_PTR)
-    let ring_mu = ser_rd_u64(hdr + SER_OFF_RING_MU)
+    let ring = mem_rd_u64(hdr + SER_OFF_RING_PTR)
+    let ring_mu = mem_rd_u64(hdr + SER_OFF_RING_MU)
     if ring == 0u64 || ring_mu == 0u64 {
         return
     }
@@ -232,7 +167,7 @@ pub fn serial_usb_rx(data: Option<std.ffi.Ptr<u8>>, len: u32) needs { Rt } {
     let keep = if total > SER_RING_BYTES { SER_RING_BYTES } else { total }
     let src_addr = base_addr + (total - keep)
     Rt.mutex_lock(ring_mu)
-    let head = ser_rd_u64(hdr + SER_OFF_HEAD)
+    let head = mem_rd_u64(hdr + SER_OFF_HEAD)
     let start_pos = (head + (total - keep)) % SER_RING_BYTES
     let first = SER_RING_BYTES - start_pos
     if keep <= first {
@@ -241,7 +176,7 @@ pub fn serial_usb_rx(data: Option<std.ffi.Ptr<u8>>, len: u32) needs { Rt } {
         Rt.memcpy_raw(ring + start_pos, src_addr, first)
         Rt.memcpy_raw(ring, src_addr + first, keep - first)
     }
-    ser_wr_u64(hdr + SER_OFF_HEAD, head + total)
+    mem_wr_u64(hdr + SER_OFF_HEAD, head + total)
     Rt.mutex_unlock(ring_mu)
 }
 
@@ -253,14 +188,14 @@ pub fn serial_reader_task(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
     }
     let buf: [u8; 256] = [0u8; 256]
     while true {
-        if ser_rd_u8(hdr + SER_OFF_RUNNING) == 0u8 || ser_rd_u8(hdr + SER_OFF_USB) != 0u8 {
+        if mem_rd_u8(hdr + SER_OFF_RUNNING) == 0u8 || mem_rd_u8(hdr + SER_OFF_USB) != 0u8 {
             Rt.sleep_ms(SER_IDLE_SLEEP_MS)
             continue
         }
-        let uart_mu = ser_rd_u64(hdr + SER_OFF_UART_MU)
+        let uart_mu = mem_rd_u64(hdr + SER_OFF_UART_MU)
         let n: i32 = 0i32
         if Rt.mutex_lock_ms(uart_mu, SER_LOCK_WAIT_MS) {
-            if ser_rd_u8(hdr + SER_OFF_RUNNING) != 0u8 && ser_rd_u8(hdr + SER_OFF_USB) == 0u8 {
+            if mem_rd_u8(hdr + SER_OFF_RUNNING) != 0u8 && mem_rd_u8(hdr + SER_OFF_USB) == 0u8 {
                 n = Rt.uart_read(SER_PORT, mut buf[..], SER_READ_WAIT_MS)
             }
             Rt.mutex_unlock(uart_mu)
@@ -301,16 +236,16 @@ pub fn serial_init() -> i32 needs { Rt, TaskSyms } {
         Rt.free_mem(hdr)
         return ESP_ERR_NO_MEM
     }
-    ser_wr_u64(hdr + SER_OFF_RING_PTR, ring)
-    ser_wr_u64(hdr + SER_OFF_RING_MU, ring_mu)
-    ser_wr_u64(hdr + SER_OFF_UART_MU, uart_mu)
-    ser_wr_u64(hdr + SER_OFF_HEAD, 0u64)
-    ser_wr_u64(hdr + SER_OFF_TX_BYTES, 0u64)
-    ser_wr_i32(hdr + SER_OFF_TX_GPIO, -1i32)
-    ser_wr_i32(hdr + SER_OFF_RX_GPIO, -1i32)
-    ser_wr_u32(hdr + SER_OFF_BAUD, SER_DEFAULT_BAUD)
-    ser_wr_u8(hdr + SER_OFF_RUNNING, 0u8)
-    ser_wr_u8(hdr + SER_OFF_USB, 0u8)
+    mem_wr_u64(hdr + SER_OFF_RING_PTR, ring)
+    mem_wr_u64(hdr + SER_OFF_RING_MU, ring_mu)
+    mem_wr_u64(hdr + SER_OFF_UART_MU, uart_mu)
+    mem_wr_u64(hdr + SER_OFF_HEAD, 0u64)
+    mem_wr_u64(hdr + SER_OFF_TX_BYTES, 0u64)
+    mem_wr_i32(hdr + SER_OFF_TX_GPIO, -1i32)
+    mem_wr_i32(hdr + SER_OFF_RX_GPIO, -1i32)
+    mem_wr_u32(hdr + SER_OFF_BAUD, SER_DEFAULT_BAUD)
+    mem_wr_u8(hdr + SER_OFF_RUNNING, 0u8)
+    mem_wr_u8(hdr + SER_OFF_USB, 0u8)
     Rt.slot_set(RT_SLOT_SERIAL, hdr)
 
     // Prefer PSRAM stack to preserve internal RAM for TLS; fall back to DRAM.
@@ -335,12 +270,12 @@ pub fn serial_apply() needs { Rt, SysDeps, TaskSyms } {
     if hdr == 0u64 {
         return
     }
-    let uart_mu = ser_rd_u64(hdr + SER_OFF_UART_MU)
+    let uart_mu = mem_rd_u64(hdr + SER_OFF_UART_MU)
     Rt.mutex_lock(uart_mu)
-    let was_running = ser_rd_u8(hdr + SER_OFF_RUNNING) != 0u8
-    let was_usb = ser_rd_u8(hdr + SER_OFF_USB) != 0u8
-    ser_wr_u8(hdr + SER_OFF_RUNNING, 0u8)
-    ser_wr_u8(hdr + SER_OFF_USB, 0u8)
+    let was_running = mem_rd_u8(hdr + SER_OFF_RUNNING) != 0u8
+    let was_usb = mem_rd_u8(hdr + SER_OFF_USB) != 0u8
+    mem_wr_u8(hdr + SER_OFF_RUNNING, 0u8)
+    mem_wr_u8(hdr + SER_OFF_USB, 0u8)
     if was_running && !was_usb {
         Rt.uart_close(SER_PORT)
     }
@@ -348,8 +283,8 @@ pub fn serial_apply() needs { Rt, SysDeps, TaskSyms } {
 
     if SysDeps.hid_serial_present() && SysDeps.setting_int(c"usb_serial") == 1i32 {
         Rt.mutex_lock(uart_mu)
-        ser_wr_u8(hdr + SER_OFF_USB, 1u8)
-        ser_wr_u8(hdr + SER_OFF_RUNNING, 1u8)
+        mem_wr_u8(hdr + SER_OFF_USB, 1u8)
+        mem_wr_u8(hdr + SER_OFF_RUNNING, 1u8)
         Rt.mutex_unlock(uart_mu)
         if !was_usb {
             SysDeps.hid_serial_set_rx(TaskSyms.serial_usb_rx())
@@ -368,9 +303,9 @@ pub fn serial_apply() needs { Rt, SysDeps, TaskSyms } {
     } else {
         SER_DEFAULT_BAUD
     }
-    ser_wr_i32(hdr + SER_OFF_TX_GPIO, tx)
-    ser_wr_i32(hdr + SER_OFF_RX_GPIO, rx)
-    ser_wr_u32(hdr + SER_OFF_BAUD, baud)
+    mem_wr_i32(hdr + SER_OFF_TX_GPIO, tx)
+    mem_wr_i32(hdr + SER_OFF_RX_GPIO, rx)
+    mem_wr_u32(hdr + SER_OFF_BAUD, baud)
 
     if !enabled {
         cap_report_msg_internal(CAP_SERIAL, false, b"switched off in settings")
@@ -403,7 +338,7 @@ pub fn serial_apply() needs { Rt, SysDeps, TaskSyms } {
         return
     }
 
-    ser_wr_u8(hdr + SER_OFF_RUNNING, 1u8)
+    mem_wr_u8(hdr + SER_OFF_RUNNING, 1u8)
     let ok_msg: [u8; 96] = [0u8; 96]
     let op = ser_buf_push_bytes(mut ok_msg[..], 0u64, b"serial console on TX ")
     op = ser_buf_push_i32(mut ok_msg[..], op, tx)
@@ -433,18 +368,18 @@ pub fn serial_status(mut out_u32: [u32], mut out_u64: [u64]) needs { Rt } {
         return
     }
     if out_u32.len >= 5u64 {
-        out_u32[0] = ser_rd_u8(hdr + SER_OFF_RUNNING).to_u32()
-        out_u32[1] = ser_rd_u8(hdr + SER_OFF_USB).to_u32()
-        out_u32[2] = ser_rd_i32(hdr + SER_OFF_TX_GPIO).to_u32()
-        out_u32[3] = ser_rd_i32(hdr + SER_OFF_RX_GPIO).to_u32()
-        out_u32[4] = ser_rd_u32(hdr + SER_OFF_BAUD)
+        out_u32[0] = mem_rd_u8(hdr + SER_OFF_RUNNING).to_u32()
+        out_u32[1] = mem_rd_u8(hdr + SER_OFF_USB).to_u32()
+        out_u32[2] = mem_rd_i32(hdr + SER_OFF_TX_GPIO).to_u32()
+        out_u32[3] = mem_rd_i32(hdr + SER_OFF_RX_GPIO).to_u32()
+        out_u32[4] = mem_rd_u32(hdr + SER_OFF_BAUD)
     }
     if out_u64.len >= 2u64 {
-        let ring_mu = ser_rd_u64(hdr + SER_OFF_RING_MU)
+        let ring_mu = mem_rd_u64(hdr + SER_OFF_RING_MU)
         if ring_mu != 0u64 {
             Rt.mutex_lock(ring_mu)
-            out_u64[0] = ser_rd_u64(hdr + SER_OFF_HEAD)
-            out_u64[1] = ser_rd_u64(hdr + SER_OFF_TX_BYTES)
+            out_u64[0] = mem_rd_u64(hdr + SER_OFF_HEAD)
+            out_u64[1] = mem_rd_u64(hdr + SER_OFF_TX_BYTES)
             Rt.mutex_unlock(ring_mu)
         } else {
             out_u64[0] = 0u64
@@ -454,26 +389,26 @@ pub fn serial_status(mut out_u32: [u32], mut out_u64: [u64]) needs { Rt } {
 }
 
 priv fn ser_add_tx_bytes(hdr: u64, delta: u64) needs { Rt } {
-    let ring_mu = ser_rd_u64(hdr + SER_OFF_RING_MU)
+    let ring_mu = mem_rd_u64(hdr + SER_OFF_RING_MU)
     if ring_mu == 0u64 || delta == 0u64 {
         return
     }
     Rt.mutex_lock(ring_mu)
-    ser_wr_u64(hdr + SER_OFF_TX_BYTES, ser_rd_u64(hdr + SER_OFF_TX_BYTES) + delta)
+    mem_wr_u64(hdr + SER_OFF_TX_BYTES, mem_rd_u64(hdr + SER_OFF_TX_BYTES) + delta)
     Rt.mutex_unlock(ring_mu)
 }
 
 pub fn serial_write(data: [u8]) -> i32 needs { Rt, SysDeps } {
     let hdr = ser_hdr()
-    if hdr == 0u64 || ser_rd_u8(hdr + SER_OFF_RUNNING) == 0u8 {
+    if hdr == 0u64 || mem_rd_u8(hdr + SER_OFF_RUNNING) == 0u8 {
         return ESP_ERR_INVALID_STATE
     }
-    if ser_rd_u8(hdr + SER_OFF_USB) != 0u8 {
+    if mem_rd_u8(hdr + SER_OFF_USB) != 0u8 {
         let n = SysDeps.hid_serial_write(data)
         ser_add_tx_bytes(hdr, n.to_u64())
         return if n.to_u64() == data.len { ESP_OK } else { ESP_ERR_TIMEOUT }
     }
-    let uart_mu = ser_rd_u64(hdr + SER_OFF_UART_MU)
+    let uart_mu = mem_rd_u64(hdr + SER_OFF_UART_MU)
     if uart_mu == 0u64 {
         return ESP_ERR_INVALID_STATE
     }
@@ -481,7 +416,7 @@ pub fn serial_write(data: [u8]) -> i32 needs { Rt, SysDeps } {
         return ESP_ERR_TIMEOUT
     }
     let err = ESP_ERR_INVALID_STATE
-    if ser_rd_u8(hdr + SER_OFF_RUNNING) != 0u8 && ser_rd_u8(hdr + SER_OFF_USB) == 0u8 {
+    if mem_rd_u8(hdr + SER_OFF_RUNNING) != 0u8 && mem_rd_u8(hdr + SER_OFF_USB) == 0u8 {
         let n = Rt.uart_write(SER_PORT, data)
         if n > 0i32 {
             ser_add_tx_bytes(hdr, n.to_u64())
@@ -506,13 +441,13 @@ pub fn serial_read_from(mut pos_arr: [u64], mut out: [u8]) -> u32 needs { Rt } {
     if hdr == 0u64 || pos_arr.len == 0u64 || out.len == 0u64 {
         return 0u32
     }
-    let ring_ptr = ser_rd_u64(hdr + SER_OFF_RING_PTR)
-    let ring_mu = ser_rd_u64(hdr + SER_OFF_RING_MU)
+    let ring_ptr = mem_rd_u64(hdr + SER_OFF_RING_PTR)
+    let ring_mu = mem_rd_u64(hdr + SER_OFF_RING_MU)
     if ring_ptr == 0u64 || ring_mu == 0u64 {
         return 0u32
     }
     Rt.mutex_lock(ring_mu)
-    let head = ser_rd_u64(hdr + SER_OFF_HEAD)
+    let head = mem_rd_u64(hdr + SER_OFF_HEAD)
     let oldest = if head > SER_RING_BYTES { head - SER_RING_BYTES } else { 0u64 }
     let pos = pos_arr[0]
     if pos < oldest {
@@ -540,7 +475,7 @@ pub fn serial_read_from(mut pos_arr: [u64], mut out: [u8]) -> u32 needs { Rt } {
 
 pub fn serial_wait(seen: u64, timeout_ms: u32) -> bool needs { Rt } {
     let hdr = ser_hdr()
-    if hdr == 0u64 || ser_rd_u64(hdr + SER_OFF_RING_MU) == 0u64 {
+    if hdr == 0u64 || mem_rd_u64(hdr + SER_OFF_RING_MU) == 0u64 {
         return false
     }
     let deadline_us = Rt.time_us() + timeout_ms.to_i64() * 1000i64

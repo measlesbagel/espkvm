@@ -67,71 +67,6 @@ const MEDIA_OFF_CACHE_CHUNK_BYTES: u64 = 320u64
 
 // ---- Little-endian PSRAM & packed-request accessors -----------------------
 
-priv fn med_rd_u8(addr: u64) -> u8 needs { Rt } {
-    let b: [u8; 1] = [0u8; 1]
-    Rt.read_bytes(addr, mut b[..])
-    b[0]
-}
-
-priv fn med_wr_u8(addr: u64, val: u8) needs { Rt } {
-    let b: [u8; 1] = [val]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn med_rd_u32(addr: u64) -> u32 needs { Rt } {
-    let b: [u8; 4] = [0u8; 4]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u32()
-        | (b[1].to_u32() << 8u32)
-        | (b[2].to_u32() << 16u32)
-        | (b[3].to_u32() << 24u32)
-}
-
-priv fn med_wr_u32(addr: u64, val: u32) needs { Rt } {
-    let b: [u8; 4] = [
-        (val & 0xffu32).to_u8(),
-        ((val >> 8u32) & 0xffu32).to_u8(),
-        ((val >> 16u32) & 0xffu32).to_u8(),
-        ((val >> 24u32) & 0xffu32).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn med_rd_u64(addr: u64) -> u64 needs { Rt } {
-    let b: [u8; 8] = [0u8; 8]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u64()
-        | (b[1].to_u64() << 8u64)
-        | (b[2].to_u64() << 16u64)
-        | (b[3].to_u64() << 24u64)
-        | (b[4].to_u64() << 32u64)
-        | (b[5].to_u64() << 40u64)
-        | (b[6].to_u64() << 48u64)
-        | (b[7].to_u64() << 56u64)
-}
-
-priv fn med_wr_u64(addr: u64, val: u64) needs { Rt } {
-    let b: [u8; 8] = [
-        (val & 0xffu64).to_u8(),
-        ((val >> 8u64) & 0xffu64).to_u8(),
-        ((val >> 16u64) & 0xffu64).to_u8(),
-        ((val >> 24u64) & 0xffu64).to_u8(),
-        ((val >> 32u64) & 0xffu64).to_u8(),
-        ((val >> 40u64) & 0xffu64).to_u8(),
-        ((val >> 48u64) & 0xffu64).to_u8(),
-        ((val >> 56u64) & 0xffu64).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn med_rd_i64(addr: u64) -> i64 needs { Rt } {
-    med_rd_u64(addr).to_i64()
-}
-
-priv fn med_wr_i64(addr: u64, val: i64) needs { Rt } {
-    med_wr_u64(addr, val.to_u64())
-}
-
 priv fn med_pack_u32(mut buf: [u8], off: u64, val: u32) {
     if off + 4u64 > buf.len {
         return
@@ -182,14 +117,6 @@ priv fn med_unpack_u64(buf: [u8], off: u64) -> u64 {
 
 // ---- Zero-heap log formatting helpers -------------------------------------
 
-priv fn med_cstr_len(s: [u8]) -> u64 {
-    let n: u64 = 0u64
-    while n < s.len && s[n] != 0u8 {
-        n += 1u64
-    }
-    n
-}
-
 priv fn med_buf_put_str(mut dst: [u8], pos: u64, lit: str) -> u64 {
     let w = pos
     let i: u64 = 0u64
@@ -202,7 +129,7 @@ priv fn med_buf_put_str(mut dst: [u8], pos: u64, lit: str) -> u64 {
 }
 
 priv fn med_buf_put_bytes(mut dst: [u8], pos: u64, src: [u8], max_len: u64) -> u64 {
-    let slen = med_cstr_len(src)
+    let slen = mem_cstr_len(src)
     let limit = if slen < max_len { slen } else { max_len }
     let w = pos
     let i: u64 = 0u64
@@ -299,27 +226,27 @@ priv fn med_block_size(cdrom_flag: u32) -> u32 {
 
 /// Update the lock-free snapshot from the active source. Caller holds `lock`.
 priv fn med_snap_locked(hdr: u64) needs { Rt } {
-    let present = med_rd_u8(hdr + MEDIA_OFF_PRESENT)
+    let present = mem_rd_u8(hdr + MEDIA_OFF_PRESENT)
     let snap_present: u8 = if present != 0u8 { 1u8 } else { 0u8 }
-    let snap_writable: u8 = if present != 0u8 && med_rd_u64(hdr + MEDIA_OFF_WRITE_FN) != 0u64 {
+    let snap_writable: u8 = if present != 0u8 && mem_rd_u64(hdr + MEDIA_OFF_WRITE_FN) != 0u64 {
         1u8
     } else {
         0u8
     }
-    let snap_cdrom: u8 = if present != 0u8 && med_rd_u8(hdr + MEDIA_OFF_CDROM) != 0u8 {
+    let snap_cdrom: u8 = if present != 0u8 && mem_rd_u8(hdr + MEDIA_OFF_CDROM) != 0u8 {
         1u8
     } else {
         0u8
     }
     let bsize = med_block_size(snap_cdrom.to_u32())
     let bcount: u64 = if present != 0u8 {
-        med_rd_u64(hdr + MEDIA_OFF_SIZE) / bsize.to_u64()
+        mem_rd_u64(hdr + MEDIA_OFF_SIZE) / bsize.to_u64()
     } else {
         0u64
     }
-    let snap_ops: u64 = if present != 0u8 { med_rd_u64(hdr + MEDIA_OFF_OPS_PTR) } else { 0u64 }
+    let snap_ops: u64 = if present != 0u8 { mem_rd_u64(hdr + MEDIA_OFF_OPS_PTR) } else { 0u64 }
     let snap_cancel: u64 = if present != 0u8 {
-        med_rd_u64(hdr + MEDIA_OFF_CANCEL_FN)
+        mem_rd_u64(hdr + MEDIA_OFF_CANCEL_FN)
     } else {
         0u64
     }
@@ -329,13 +256,13 @@ priv fn med_snap_locked(hdr: u64) needs { Rt } {
     }
 
     Rt.crit_enter(RT_CRIT_MEDIA)
-    med_wr_u64(hdr + MEDIA_OFF_SNAP_BLOCK_COUNT, bcount)
-    med_wr_u64(hdr + MEDIA_OFF_SNAP_OPS_PTR, snap_ops)
-    med_wr_u64(hdr + MEDIA_OFF_SNAP_CANCEL_FN, snap_cancel)
-    med_wr_u32(hdr + MEDIA_OFF_SNAP_BLOCK_SIZE, bsize)
-    med_wr_u8(hdr + MEDIA_OFF_SNAP_PRESENT, snap_present)
-    med_wr_u8(hdr + MEDIA_OFF_SNAP_WRITABLE, snap_writable)
-    med_wr_u8(hdr + MEDIA_OFF_SNAP_CDROM, snap_cdrom)
+    mem_wr_u64(hdr + MEDIA_OFF_SNAP_BLOCK_COUNT, bcount)
+    mem_wr_u64(hdr + MEDIA_OFF_SNAP_OPS_PTR, snap_ops)
+    mem_wr_u64(hdr + MEDIA_OFF_SNAP_CANCEL_FN, snap_cancel)
+    mem_wr_u32(hdr + MEDIA_OFF_SNAP_BLOCK_SIZE, bsize)
+    mem_wr_u8(hdr + MEDIA_OFF_SNAP_PRESENT, snap_present)
+    mem_wr_u8(hdr + MEDIA_OFF_SNAP_WRITABLE, snap_writable)
+    mem_wr_u8(hdr + MEDIA_OFF_SNAP_CDROM, snap_cdrom)
     Rt.write_bytes(hdr + MEDIA_OFF_SNAP_NAME, name_buf[..])
     Rt.crit_exit(RT_CRIT_MEDIA)
 }
@@ -343,8 +270,8 @@ priv fn med_snap_locked(hdr: u64) needs { Rt } {
 /// Ask an in-flight blocking read to abort before taking `lock`.
 priv fn med_cancel_read(hdr: u64, only_ops: u64) needs { Rt } {
     Rt.crit_enter(RT_CRIT_MEDIA)
-    let ops = med_rd_u64(hdr + MEDIA_OFF_SNAP_OPS_PTR)
-    let cancel_fn = med_rd_u64(hdr + MEDIA_OFF_SNAP_CANCEL_FN)
+    let ops = mem_rd_u64(hdr + MEDIA_OFF_SNAP_OPS_PTR)
+    let cancel_fn = mem_rd_u64(hdr + MEDIA_OFF_SNAP_CANCEL_FN)
     Rt.crit_exit(RT_CRIT_MEDIA)
     if ops != 0u64 && cancel_fn != 0u64 && (only_ops == 0u64 || only_ops == ops) {
         Rt.call_void(cancel_fn)
@@ -352,51 +279,51 @@ priv fn med_cancel_read(hdr: u64, only_ops: u64) needs { Rt } {
 }
 
 priv fn med_cache_drop_locked(hdr: u64) needs { Rt } {
-    med_wr_u32(hdr + MEDIA_OFF_CHUNK_LEN, 0u32)
-    med_wr_u64(hdr + MEDIA_OFF_CHUNK_USED, 0u64)
+    mem_wr_u32(hdr + MEDIA_OFF_CHUNK_LEN, 0u32)
+    mem_wr_u64(hdr + MEDIA_OFF_CHUNK_USED, 0u64)
 }
 
 priv fn med_cache_reset_locked(hdr: u64, size: u64, chunk_bytes: u32) needs { Rt } {
-    med_wr_u64(hdr + MEDIA_OFF_CACHE_SIZE, size)
-    med_wr_u32(hdr + MEDIA_OFF_CACHE_CHUNK_BYTES, chunk_bytes)
-    med_wr_u64(hdr + MEDIA_OFF_CACHE_NEXT, 0u64)
-    med_wr_u64(hdr + MEDIA_OFF_CACHE_CLOCK, 0u64)
+    mem_wr_u64(hdr + MEDIA_OFF_CACHE_SIZE, size)
+    mem_wr_u32(hdr + MEDIA_OFF_CACHE_CHUNK_BYTES, chunk_bytes)
+    mem_wr_u64(hdr + MEDIA_OFF_CACHE_NEXT, 0u64)
+    mem_wr_u64(hdr + MEDIA_OFF_CACHE_CLOCK, 0u64)
     med_cache_drop_locked(hdr)
 }
 
 priv fn med_cache_for_locked(hdr: u64, size: u64, read_ahead: u32) needs { Rt } {
-    let cap = med_rd_u32(hdr + MEDIA_OFF_CHUNK_CAP)
+    let cap = mem_rd_u32(hdr + MEDIA_OFF_CHUNK_CAP)
     if read_ahead > cap {
-        let buf = med_rd_u64(hdr + MEDIA_OFF_CHUNK_BUF)
+        let buf = mem_rd_u64(hdr + MEDIA_OFF_CHUNK_BUF)
         if buf != 0u64 {
             Rt.free_mem(buf)
-            med_wr_u64(hdr + MEDIA_OFF_CHUNK_BUF, 0u64)
+            mem_wr_u64(hdr + MEDIA_OFF_CHUNK_BUF, 0u64)
         }
-        med_wr_u32(hdr + MEDIA_OFF_CHUNK_CAP, read_ahead)
+        mem_wr_u32(hdr + MEDIA_OFF_CHUNK_CAP, read_ahead)
     }
     med_cache_reset_locked(hdr, size, read_ahead)
 }
 
 priv fn med_close_locked(hdr: u64) needs { Rt } {
-    if med_rd_u8(hdr + MEDIA_OFF_PRESENT) != 0u8 {
-        let close_fn = med_rd_u64(hdr + MEDIA_OFF_CLOSE_FN)
-        let ctx = med_rd_u64(hdr + MEDIA_OFF_CTX_PTR)
+    if mem_rd_u8(hdr + MEDIA_OFF_PRESENT) != 0u8 {
+        let close_fn = mem_rd_u64(hdr + MEDIA_OFF_CLOSE_FN)
+        let ctx = mem_rd_u64(hdr + MEDIA_OFF_CTX_PTR)
         if close_fn != 0u64 {
             Rt.call_media_ctx_void(close_fn, ctx)
         }
     }
-    med_wr_u8(hdr + MEDIA_OFF_PRESENT, 0u8)
-    med_wr_u8(hdr + MEDIA_OFF_CDROM, 0u8)
-    med_wr_u64(hdr + MEDIA_OFF_OPS_PTR, 0u64)
-    med_wr_u64(hdr + MEDIA_OFF_CTX_PTR, 0u64)
-    med_wr_u64(hdr + MEDIA_OFF_SIZE, 0u64)
-    med_wr_u64(hdr + MEDIA_OFF_READ_FN, 0u64)
-    med_wr_u64(hdr + MEDIA_OFF_WRITE_FN, 0u64)
-    med_wr_u64(hdr + MEDIA_OFF_CLOSE_FN, 0u64)
-    med_wr_u64(hdr + MEDIA_OFF_IDLE_FN, 0u64)
-    med_wr_u64(hdr + MEDIA_OFF_CANCEL_FN, 0u64)
-    med_wr_u64(hdr + MEDIA_OFF_KIND_PTR, 0u64)
-    med_wr_u32(hdr + MEDIA_OFF_READ_AHEAD, 0u32)
+    mem_wr_u8(hdr + MEDIA_OFF_PRESENT, 0u8)
+    mem_wr_u8(hdr + MEDIA_OFF_CDROM, 0u8)
+    mem_wr_u64(hdr + MEDIA_OFF_OPS_PTR, 0u64)
+    mem_wr_u64(hdr + MEDIA_OFF_CTX_PTR, 0u64)
+    mem_wr_u64(hdr + MEDIA_OFF_SIZE, 0u64)
+    mem_wr_u64(hdr + MEDIA_OFF_READ_FN, 0u64)
+    mem_wr_u64(hdr + MEDIA_OFF_WRITE_FN, 0u64)
+    mem_wr_u64(hdr + MEDIA_OFF_CLOSE_FN, 0u64)
+    mem_wr_u64(hdr + MEDIA_OFF_IDLE_FN, 0u64)
+    mem_wr_u64(hdr + MEDIA_OFF_CANCEL_FN, 0u64)
+    mem_wr_u64(hdr + MEDIA_OFF_KIND_PTR, 0u64)
+    mem_wr_u32(hdr + MEDIA_OFF_READ_AHEAD, 0u32)
     Rt.memset_raw(hdr + MEDIA_OFF_NAME, 0u8, MEDIA_NAME_MAX)
     med_cache_reset_locked(hdr, 0u64, 0u32)
     med_snap_locked(hdr)
@@ -405,10 +332,10 @@ priv fn med_close_locked(hdr: u64) needs { Rt } {
 priv fn med_do_read(hdr: u64, off: u64, buf_addr: u64, len: u32) -> i32 needs { Rt } {
     // A read of the last block can run past the end: the tail is zeros.
     Rt.memset_raw(buf_addr, 0u8, len.to_u64())
-    if med_rd_u8(hdr + MEDIA_OFF_PRESENT) == 0u8 {
+    if mem_rd_u8(hdr + MEDIA_OFF_PRESENT) == 0u8 {
         return MEDIA_ERR_NO_MEDIUM
     }
-    let size = med_rd_u64(hdr + MEDIA_OFF_SIZE)
+    let size = mem_rd_u64(hdr + MEDIA_OFF_SIZE)
     if off >= size {
         return len.to_i32()
     }
@@ -416,23 +343,23 @@ priv fn med_do_read(hdr: u64, off: u64, buf_addr: u64, len: u32) -> i32 needs { 
     let n: u32 = if left < len.to_u64() { left.to_u32() } else { len }
 
     let st: [u64; 4] = [
-        med_rd_u64(hdr + MEDIA_OFF_CACHE_SIZE),
-        med_rd_u64(hdr + MEDIA_OFF_CACHE_NEXT),
-        med_rd_u64(hdr + MEDIA_OFF_CACHE_CLOCK),
-        med_rd_u32(hdr + MEDIA_OFF_CACHE_CHUNK_BYTES).to_u64(),
+        mem_rd_u64(hdr + MEDIA_OFF_CACHE_SIZE),
+        mem_rd_u64(hdr + MEDIA_OFF_CACHE_NEXT),
+        mem_rd_u64(hdr + MEDIA_OFF_CACHE_CLOCK),
+        mem_rd_u32(hdr + MEDIA_OFF_CACHE_CHUNK_BYTES).to_u64(),
     ]
-    let offs: [u64; 1] = [med_rd_u64(hdr + MEDIA_OFF_CHUNK_OFF)]
-    let lens: [u32; 1] = [med_rd_u32(hdr + MEDIA_OFF_CHUNK_LEN)]
-    let used: [u64; 1] = [med_rd_u64(hdr + MEDIA_OFF_CHUNK_USED)]
+    let offs: [u64; 1] = [mem_rd_u64(hdr + MEDIA_OFF_CHUNK_OFF)]
+    let lens: [u32; 1] = [mem_rd_u32(hdr + MEDIA_OFF_CHUNK_LEN)]
+    let used: [u64; 1] = [mem_rd_u64(hdr + MEDIA_OFF_CHUNK_USED)]
 
     let hit = kvm_core.media_cache_lookup(mut st[..], offs[..], lens[..], mut used[..], off, n)
     if hit >= 0i32 {
-        let cbuf = med_rd_u64(hdr + MEDIA_OFF_CHUNK_BUF)
+        let cbuf = mem_rd_u64(hdr + MEDIA_OFF_CHUNK_BUF)
         if cbuf != 0u64 {
             Rt.memcpy_raw(buf_addr, cbuf + (off - offs[0]), n.to_u64())
-            med_wr_u64(hdr + MEDIA_OFF_CHUNK_USED, used[0])
-            med_wr_u64(hdr + MEDIA_OFF_CACHE_CLOCK, st[2])
-            med_wr_u64(hdr + MEDIA_OFF_CACHE_NEXT, st[1])
+            mem_wr_u64(hdr + MEDIA_OFF_CHUNK_USED, used[0])
+            mem_wr_u64(hdr + MEDIA_OFF_CACHE_CLOCK, st[2])
+            mem_wr_u64(hdr + MEDIA_OFF_CACHE_NEXT, st[1])
             return len.to_i32()
         }
     }
@@ -446,20 +373,20 @@ priv fn med_do_read(hdr: u64, off: u64, buf_addr: u64, len: u32) -> i32 needs { 
         n,
         mut fill[..],
     )
-    med_wr_u64(hdr + MEDIA_OFF_CACHE_NEXT, st[1])
+    mem_wr_u64(hdr + MEDIA_OFF_CACHE_NEXT, st[1])
 
-    let read_fn = med_rd_u64(hdr + MEDIA_OFF_READ_FN)
-    let ctx = med_rd_u64(hdr + MEDIA_OFF_CTX_PTR)
-    let kind_ptr = med_rd_u64(hdr + MEDIA_OFF_KIND_PTR)
+    let read_fn = mem_rd_u64(hdr + MEDIA_OFF_READ_FN)
+    let ctx = mem_rd_u64(hdr + MEDIA_OFF_CTX_PTR)
+    let kind_ptr = mem_rd_u64(hdr + MEDIA_OFF_KIND_PTR)
     let err: i32 = ESP_FAIL
 
     if pick >= 0i32 {
-        let cbuf = med_rd_u64(hdr + MEDIA_OFF_CHUNK_BUF)
+        let cbuf = mem_rd_u64(hdr + MEDIA_OFF_CHUNK_BUF)
         if cbuf == 0u64 {
-            let cap = med_rd_u32(hdr + MEDIA_OFF_CHUNK_CAP).to_u64()
+            let cap = mem_rd_u32(hdr + MEDIA_OFF_CHUNK_CAP).to_u64()
             if cap > 0u64 {
                 cbuf = Rt.psram_aligned_alloc(64u64, cap)
-                med_wr_u64(hdr + MEDIA_OFF_CHUNK_BUF, cbuf)
+                mem_wr_u64(hdr + MEDIA_OFF_CHUNK_BUF, cbuf)
             }
         }
         if cbuf != 0u64 {
@@ -467,15 +394,15 @@ priv fn med_do_read(hdr: u64, off: u64, buf_addr: u64, len: u32) -> i32 needs { 
             let fill_len = fill[1].to_u32()
             err = Rt.call_media_read(read_fn, ctx, fill_off, cbuf, fill_len)
             if err == ESP_OK {
-                let clk = med_rd_u64(hdr + MEDIA_OFF_CACHE_CLOCK) + 1u64
-                med_wr_u64(hdr + MEDIA_OFF_CACHE_CLOCK, clk)
-                med_wr_u64(hdr + MEDIA_OFF_CHUNK_OFF, fill_off)
-                med_wr_u32(hdr + MEDIA_OFF_CHUNK_LEN, fill_len)
-                med_wr_u64(hdr + MEDIA_OFF_CHUNK_USED, clk)
+                let clk = mem_rd_u64(hdr + MEDIA_OFF_CACHE_CLOCK) + 1u64
+                mem_wr_u64(hdr + MEDIA_OFF_CACHE_CLOCK, clk)
+                mem_wr_u64(hdr + MEDIA_OFF_CHUNK_OFF, fill_off)
+                mem_wr_u32(hdr + MEDIA_OFF_CHUNK_LEN, fill_len)
+                mem_wr_u64(hdr + MEDIA_OFF_CHUNK_USED, clk)
                 Rt.memcpy_raw(buf_addr, cbuf + (off - fill_off), n.to_u64())
                 return len.to_i32()
             }
-            med_wr_u32(hdr + MEDIA_OFF_CHUNK_LEN, 0u32)
+            mem_wr_u32(hdr + MEDIA_OFF_CHUNK_LEN, 0u32)
         }
     }
 
@@ -496,17 +423,17 @@ priv fn med_do_read(hdr: u64, off: u64, buf_addr: u64, len: u32) -> i32 needs { 
 }
 
 priv fn med_do_write(hdr: u64, off: u64, buf_addr: u64, len: u32) -> i32 needs { Rt } {
-    if med_rd_u8(hdr + MEDIA_OFF_PRESENT) == 0u8 {
+    if mem_rd_u8(hdr + MEDIA_OFF_PRESENT) == 0u8 {
         return MEDIA_ERR_NO_MEDIUM
     }
-    let write_fn = med_rd_u64(hdr + MEDIA_OFF_WRITE_FN)
-    let size = med_rd_u64(hdr + MEDIA_OFF_SIZE)
+    let write_fn = mem_rd_u64(hdr + MEDIA_OFF_WRITE_FN)
+    let size = mem_rd_u64(hdr + MEDIA_OFF_SIZE)
     if write_fn == 0u64 || off > size || len.to_u64() > size - off {
         return MEDIA_ERR_IO
     }
     med_cache_drop_locked(hdr)
-    let ctx = med_rd_u64(hdr + MEDIA_OFF_CTX_PTR)
-    let kind_ptr = med_rd_u64(hdr + MEDIA_OFF_KIND_PTR)
+    let ctx = mem_rd_u64(hdr + MEDIA_OFF_CTX_PTR)
+    let kind_ptr = mem_rd_u64(hdr + MEDIA_OFF_KIND_PTR)
     if Rt.call_media_write(write_fn, ctx, off, buf_addr, len) != ESP_OK {
         med_log_io_fail("write to ", kind_ptr, off)
         return MEDIA_ERR_IO
@@ -522,8 +449,8 @@ pub fn media_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
     if hdr == 0u64 {
         return
     }
-    let lock = med_rd_u64(hdr + MEDIA_OFF_LOCK)
-    let q = med_rd_u64(hdr + MEDIA_OFF_QUEUE)
+    let lock = mem_rd_u64(hdr + MEDIA_OFF_LOCK)
+    let q = mem_rd_u64(hdr + MEDIA_OFF_QUEUE)
     if lock == 0u64 || q == 0u64 {
         return
     }
@@ -533,9 +460,9 @@ pub fn media_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
         let timeout_ms: i32 = if busy { MEDIA_IDLE_MS } else { -1i32 }
         if !Rt.queue_recv(q, mut req[..], timeout_ms) {
             Rt.mutex_lock(lock)
-            if med_rd_u8(hdr + MEDIA_OFF_PRESENT) != 0u8 {
-                let idle_fn = med_rd_u64(hdr + MEDIA_OFF_IDLE_FN)
-                let ctx = med_rd_u64(hdr + MEDIA_OFF_CTX_PTR)
+            if mem_rd_u8(hdr + MEDIA_OFF_PRESENT) != 0u8 {
+                let idle_fn = mem_rd_u64(hdr + MEDIA_OFF_IDLE_FN)
+                let ctx = mem_rd_u64(hdr + MEDIA_OFF_CTX_PTR)
                 if idle_fn != 0u64 {
                     Rt.call_media_ctx_void(idle_fn, ctx)
                 }
@@ -584,9 +511,9 @@ pub fn media_init() -> i32 needs { Rt, TaskSyms } {
         Rt.free_mem(hdr)
         return ESP_ERR_NO_MEM
     }
-    med_wr_u64(hdr + MEDIA_OFF_LOCK, lock)
-    med_wr_u64(hdr + MEDIA_OFF_QUEUE, q)
-    med_wr_u32(hdr + MEDIA_OFF_SNAP_BLOCK_SIZE, MEDIA_BLOCK_DISK)
+    mem_wr_u64(hdr + MEDIA_OFF_LOCK, lock)
+    mem_wr_u64(hdr + MEDIA_OFF_QUEUE, q)
+    mem_wr_u32(hdr + MEDIA_OFF_SNAP_BLOCK_SIZE, MEDIA_BLOCK_DISK)
     Rt.slot_set(RT_SLOT_MEDIA, hdr)
 
     let fn_addr = TaskSyms.media_task().raw()
@@ -618,7 +545,7 @@ pub fn media_insert(meta_u64: [u64], meta_u32: [u32], name: [u8]) -> i32 needs {
     let read_ahead = meta_u32[1]
 
     let hdr = Rt.slot_get(RT_SLOT_MEDIA)
-    let lock: u64 = if hdr != 0u64 { med_rd_u64(hdr + MEDIA_OFF_LOCK) } else { 0u64 }
+    let lock: u64 = if hdr != 0u64 { mem_rd_u64(hdr + MEDIA_OFF_LOCK) } else { 0u64 }
     if hdr == 0u64 || lock == 0u64 {
         if close_fn != 0u64 {
             Rt.call_media_ctx_void(close_fn, ctx_ptr)
@@ -638,19 +565,19 @@ pub fn media_insert(meta_u64: [u64], meta_u32: [u32], name: [u8]) -> i32 needs {
         return ESP_ERR_INVALID_SIZE
     }
 
-    med_wr_u64(hdr + MEDIA_OFF_OPS_PTR, ops_ptr)
-    med_wr_u64(hdr + MEDIA_OFF_CTX_PTR, ctx_ptr)
-    med_wr_u64(hdr + MEDIA_OFF_SIZE, size)
-    med_wr_u64(hdr + MEDIA_OFF_READ_FN, read_fn)
-    med_wr_u64(hdr + MEDIA_OFF_WRITE_FN, write_fn)
-    med_wr_u64(hdr + MEDIA_OFF_CLOSE_FN, close_fn)
-    med_wr_u64(hdr + MEDIA_OFF_IDLE_FN, idle_fn)
-    med_wr_u64(hdr + MEDIA_OFF_CANCEL_FN, cancel_fn)
-    med_wr_u64(hdr + MEDIA_OFF_KIND_PTR, kind_ptr)
-    med_wr_u32(hdr + MEDIA_OFF_READ_AHEAD, read_ahead)
-    med_wr_u8(hdr + MEDIA_OFF_CDROM, if cdrom_flag != 0u32 { 1u8 } else { 0u8 })
+    mem_wr_u64(hdr + MEDIA_OFF_OPS_PTR, ops_ptr)
+    mem_wr_u64(hdr + MEDIA_OFF_CTX_PTR, ctx_ptr)
+    mem_wr_u64(hdr + MEDIA_OFF_SIZE, size)
+    mem_wr_u64(hdr + MEDIA_OFF_READ_FN, read_fn)
+    mem_wr_u64(hdr + MEDIA_OFF_WRITE_FN, write_fn)
+    mem_wr_u64(hdr + MEDIA_OFF_CLOSE_FN, close_fn)
+    mem_wr_u64(hdr + MEDIA_OFF_IDLE_FN, idle_fn)
+    mem_wr_u64(hdr + MEDIA_OFF_CANCEL_FN, cancel_fn)
+    mem_wr_u64(hdr + MEDIA_OFF_KIND_PTR, kind_ptr)
+    mem_wr_u32(hdr + MEDIA_OFF_READ_AHEAD, read_ahead)
+    mem_wr_u8(hdr + MEDIA_OFF_CDROM, if cdrom_flag != 0u32 { 1u8 } else { 0u8 })
     Rt.cstr_write(hdr + MEDIA_OFF_NAME, MEDIA_NAME_MAX, name)
-    med_wr_u8(hdr + MEDIA_OFF_PRESENT, 1u8)
+    mem_wr_u8(hdr + MEDIA_OFF_PRESENT, 1u8)
 
     med_cache_for_locked(hdr, size, read_ahead)
     med_snap_locked(hdr)
@@ -668,13 +595,13 @@ pub fn media_eject() needs { Rt } {
     if hdr == 0u64 {
         return
     }
-    let lock = med_rd_u64(hdr + MEDIA_OFF_LOCK)
+    let lock = mem_rd_u64(hdr + MEDIA_OFF_LOCK)
     if lock == 0u64 {
         return
     }
     med_cancel_read(hdr, 0u64)
     Rt.mutex_lock(lock)
-    let was = med_rd_u8(hdr + MEDIA_OFF_PRESENT) != 0u8
+    let was = mem_rd_u8(hdr + MEDIA_OFF_PRESENT) != 0u8
     med_close_locked(hdr)
     Rt.mutex_unlock(lock)
     if was {
@@ -688,15 +615,15 @@ pub fn media_eject_ops(ops_ptr: u64) needs { Rt } {
     if hdr == 0u64 || ops_ptr == 0u64 {
         return
     }
-    let lock = med_rd_u64(hdr + MEDIA_OFF_LOCK)
+    let lock = mem_rd_u64(hdr + MEDIA_OFF_LOCK)
     if lock == 0u64 {
         return
     }
     med_cancel_read(hdr, ops_ptr)
     Rt.mutex_lock(lock)
-    let matched = med_rd_u8(hdr + MEDIA_OFF_PRESENT) != 0u8
-        && med_rd_u64(hdr + MEDIA_OFF_OPS_PTR) == ops_ptr
-    let kind_ptr: u64 = if matched { med_rd_u64(hdr + MEDIA_OFF_KIND_PTR) } else { 0u64 }
+    let matched = mem_rd_u8(hdr + MEDIA_OFF_PRESENT) != 0u8
+        && mem_rd_u64(hdr + MEDIA_OFF_OPS_PTR) == ops_ptr
+    let kind_ptr: u64 = if matched { mem_rd_u64(hdr + MEDIA_OFF_KIND_PTR) } else { 0u64 }
     if matched {
         med_close_locked(hdr)
     }
@@ -713,7 +640,7 @@ pub fn media_is(ops_ptr: u64) -> bool needs { Rt } {
         return ops_ptr == 0u64
     }
     Rt.crit_enter(RT_CRIT_MEDIA)
-    let snap_ops = med_rd_u64(hdr + MEDIA_OFF_SNAP_OPS_PTR)
+    let snap_ops = mem_rd_u64(hdr + MEDIA_OFF_SNAP_OPS_PTR)
     Rt.crit_exit(RT_CRIT_MEDIA)
     snap_ops == ops_ptr
 }
@@ -738,11 +665,11 @@ pub fn media_info(mut out_u32: [u32], mut out_u64: [u64], mut out_name: [u8]) ne
     }
     let name_buf: [u8; 64] = [0u8; 64]
     Rt.crit_enter(RT_CRIT_MEDIA)
-    let present = med_rd_u8(hdr + MEDIA_OFF_SNAP_PRESENT).to_u32()
-    let writable = med_rd_u8(hdr + MEDIA_OFF_SNAP_WRITABLE).to_u32()
-    let cdrom = med_rd_u8(hdr + MEDIA_OFF_SNAP_CDROM).to_u32()
-    let bsize = med_rd_u32(hdr + MEDIA_OFF_SNAP_BLOCK_SIZE)
-    let bcount = med_rd_u64(hdr + MEDIA_OFF_SNAP_BLOCK_COUNT)
+    let present = mem_rd_u8(hdr + MEDIA_OFF_SNAP_PRESENT).to_u32()
+    let writable = mem_rd_u8(hdr + MEDIA_OFF_SNAP_WRITABLE).to_u32()
+    let cdrom = mem_rd_u8(hdr + MEDIA_OFF_SNAP_CDROM).to_u32()
+    let bsize = mem_rd_u32(hdr + MEDIA_OFF_SNAP_BLOCK_SIZE)
+    let bcount = mem_rd_u64(hdr + MEDIA_OFF_SNAP_BLOCK_COUNT)
     Rt.read_bytes(hdr + MEDIA_OFF_SNAP_NAME, mut name_buf[..])
     Rt.crit_exit(RT_CRIT_MEDIA)
 
@@ -757,7 +684,7 @@ pub fn media_info(mut out_u32: [u32], mut out_u64: [u64], mut out_name: [u8]) ne
         out_u64[0] = bcount
     }
     if out_name.len > 0u64 {
-        let nlen = med_cstr_len(name_buf[..])
+        let nlen = mem_cstr_len(name_buf[..])
         let limit = out_name.len - 1u64
         let copy_n = if nlen < limit { nlen } else { limit }
         let i: u64 = 0u64
@@ -776,7 +703,7 @@ pub fn media_busy(ms: u32) -> bool needs { Rt } {
         return false
     }
     Rt.crit_enter(RT_CRIT_MEDIA)
-    let last = med_rd_i64(hdr + MEDIA_OFF_LAST_IO_US)
+    let last = mem_rd_i64(hdr + MEDIA_OFF_LAST_IO_US)
     Rt.crit_exit(RT_CRIT_MEDIA)
     if last == 0i64 {
         return false
@@ -797,7 +724,7 @@ pub fn media_queue(
     if hdr == 0u64 || buf_addr == 0u64 || done_fn == 0u64 {
         return ESP_ERR_INVALID_STATE
     }
-    let q = med_rd_u64(hdr + MEDIA_OFF_QUEUE)
+    let q = mem_rd_u64(hdr + MEDIA_OFF_QUEUE)
     if q == 0u64 {
         return ESP_ERR_INVALID_STATE
     }
@@ -812,7 +739,7 @@ pub fn media_queue(
     let now = Rt.time_us()
     let stamp: i64 = if now == 0i64 { 1i64 } else { now }
     Rt.crit_enter(RT_CRIT_MEDIA)
-    med_wr_i64(hdr + MEDIA_OFF_LAST_IO_US, stamp)
+    mem_wr_i64(hdr + MEDIA_OFF_LAST_IO_US, stamp)
     Rt.crit_exit(RT_CRIT_MEDIA)
 
     if Rt.queue_send_nowait(q, req[..]) { ESP_OK } else { ESP_ERR_NO_MEM }

@@ -8,14 +8,6 @@ namespace kvm_fw;
 const WA_BODY_MAX: u32 = 4096u32
 const WA_RESP_CAP: u64 = 1536u64
 
-priv fn wa_cstr_len(s: [u8]) -> u64 {
-    let n: u64 = 0u64
-    while n < s.len && s[n] != 0u8 {
-        n += 1u64
-    }
-    n
-}
-
 priv fn wa_rb_state_name(st: u32) -> [u8] {
     if st == 1u32 {
         return b"running"
@@ -106,7 +98,7 @@ priv fn wa_runbooks_run_post(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
         return wh_send_json_err(req, b"409 Conflict", b"no USB target attached")
     }
     if err == ESP_ERR_INVALID_ARG {
-        let wlen = wa_cstr_len(why[..])
+        let wlen = mem_cstr_len(why[..])
         return wh_send_json_err(req, b"400 Bad Request", why[0u64..wlen])
     }
     if err != ESP_OK {

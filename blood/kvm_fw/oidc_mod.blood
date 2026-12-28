@@ -27,30 +27,12 @@ priv fn oc_zero(mut buf: [u8]) needs { Rt } {
     Rt.zeroize_slice(mut buf)
 }
 
-priv fn oc_cstr_len(buf: [u8]) -> u64 {
-    let n: u64 = 0u64
-    while n < buf.len && buf[n] != 0u8 {
-        n += 1u64
-    }
-    n
-}
-
 priv fn oc_field_len(buf: [u8], off: u64, cap: u64) -> u64 {
     let n: u64 = 0u64
     while n < cap && (off + n) < buf.len && buf[off + n] != 0u8 {
         n += 1u64
     }
     n
-}
-
-priv fn oc_bytes_eq(a: [u8], b: [u8]) -> bool {
-    if a.len != b.len { return false }
-    let i: u64 = 0u64
-    while i < a.len {
-        if a[i] != b[i] { return false }
-        i += 1u64
-    }
-    true
 }
 
 priv fn oc_put_i64_le(mut buf: [u8], off: u64, val: i64) {
@@ -63,60 +45,6 @@ priv fn oc_put_i64_le(mut buf: [u8], off: u64, val: i64) {
     buf[off + 5u64] = ((u >> 40u64) & 0xffu64).to_u8()
     buf[off + 6u64] = ((u >> 48u64) & 0xffu64).to_u8()
     buf[off + 7u64] = ((u >> 56u64) & 0xffu64).to_u8()
-}
-
-priv fn oc_rd_u32(addr: u64) -> u32 needs { Rt } {
-    let b: [u8; 4] = [0u8; 4]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u32()
-        | (b[1].to_u32() << 8u32)
-        | (b[2].to_u32() << 16u32)
-        | (b[3].to_u32() << 24u32)
-}
-
-priv fn oc_wr_u32(addr: u64, val: u32) needs { Rt } {
-    let b: [u8; 4] = [
-        (val & 0xffu32).to_u8(),
-        ((val >> 8u32) & 0xffu32).to_u8(),
-        ((val >> 16u32) & 0xffu32).to_u8(),
-        ((val >> 24u32) & 0xffu32).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn oc_rd_u64(addr: u64) -> u64 needs { Rt } {
-    let b: [u8; 8] = [0u8; 8]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u64()
-        | (b[1].to_u64() << 8u64)
-        | (b[2].to_u64() << 16u64)
-        | (b[3].to_u64() << 24u64)
-        | (b[4].to_u64() << 32u64)
-        | (b[5].to_u64() << 40u64)
-        | (b[6].to_u64() << 48u64)
-        | (b[7].to_u64() << 56u64)
-}
-
-priv fn oc_wr_u64(addr: u64, val: u64) needs { Rt } {
-    let b: [u8; 8] = [
-        (val & 0xffu64).to_u8(),
-        ((val >> 8u64) & 0xffu64).to_u8(),
-        ((val >> 16u64) & 0xffu64).to_u8(),
-        ((val >> 24u64) & 0xffu64).to_u8(),
-        ((val >> 32u64) & 0xffu64).to_u8(),
-        ((val >> 40u64) & 0xffu64).to_u8(),
-        ((val >> 48u64) & 0xffu64).to_u8(),
-        ((val >> 56u64) & 0xffu64).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn oc_rd_i64(addr: u64) -> i64 needs { Rt } {
-    oc_rd_u64(addr).to_i64()
-}
-
-priv fn oc_wr_i64(addr: u64, val: i64) needs { Rt } {
-    oc_wr_u64(addr, val.to_u64())
 }
 
 priv fn oc_ensure_state() -> u64 needs { Rt } {
@@ -149,36 +77,36 @@ priv fn oc_cache_jwks(
         return
     }
     Rt.memcpy_raw(copy, raw, raw_len)
-    let old_ptr = oc_rd_u64(st + OC_OFF_KEYS_PTR)
+    let old_ptr = mem_rd_u64(st + OC_OFF_KEYS_PTR)
     if old_ptr != 0u64 {
         Rt.free_mem(old_ptr)
     }
-    oc_wr_u64(st + OC_OFF_KEYS_PTR, copy)
-    oc_wr_u32(st + OC_OFF_KEYS_LEN, raw_len.to_u32())
+    mem_wr_u64(st + OC_OFF_KEYS_PTR, copy)
+    mem_wr_u32(st + OC_OFF_KEYS_LEN, raw_len.to_u32())
     Rt.memset_raw(st + OC_OFF_JWKS_URI, 0u8, kvm_core.OIDC_EP_CAP)
-    let ulen = oc_cstr_len(jwks_uri)
+    let ulen = mem_cstr_len(jwks_uri)
     let lim = if ulen < kvm_core.OIDC_EP_CAP - 1u64 { ulen } else { kvm_core.OIDC_EP_CAP - 1u64 }
     if lim > 0u64 {
         Rt.write_bytes(st + OC_OFF_JWKS_URI, jwks_uri[0u64..lim])
     }
-    oc_wr_i64(st + OC_OFF_KEYS_UNTIL_US, now_us + OC_CACHE_US)
+    mem_wr_i64(st + OC_OFF_KEYS_UNTIL_US, now_us + OC_CACHE_US)
     if update_rotate {
-        oc_wr_i64(st + OC_OFF_ROTATE_AFTER_US, now_us + OC_ROTATE_COOLDOWN_US)
+        mem_wr_i64(st + OC_OFF_ROTATE_AFTER_US, now_us + OC_ROTATE_COOLDOWN_US)
     }
 }
 
 priv fn oc_cached_jwks_matches(st: u64, jwks_uri: [u8], now_us: i64) -> bool needs { Rt } {
-    let ptr = oc_rd_u64(st + OC_OFF_KEYS_PTR)
-    let klen = oc_rd_u32(st + OC_OFF_KEYS_LEN)
-    let until = oc_rd_i64(st + OC_OFF_KEYS_UNTIL_US)
+    let ptr = mem_rd_u64(st + OC_OFF_KEYS_PTR)
+    let klen = mem_rd_u32(st + OC_OFF_KEYS_LEN)
+    let until = mem_rd_i64(st + OC_OFF_KEYS_UNTIL_US)
     if ptr == 0u64 || klen == 0u32 || now_us >= until {
         return false
     }
     let cached_uri: [u8; 321] = [0u8; 321]
     Rt.read_bytes(st + OC_OFF_JWKS_URI, mut cached_uri[..])
-    let clen = oc_cstr_len(cached_uri[..])
-    let ulen = oc_cstr_len(jwks_uri)
-    oc_bytes_eq(cached_uri[0u64..clen], jwks_uri[0u64..ulen])
+    let clen = mem_cstr_len(cached_uri[..])
+    let ulen = mem_cstr_len(jwks_uri)
+    mem_bytes_eq(cached_uri[0u64..clen], jwks_uri[0u64..ulen])
 }
 
 // ---- Shared Internal Blood APIs (contract with web_oidc_api.blood) ---------
@@ -400,12 +328,12 @@ pub fn oidc_discover_internal(
     let cfg_iss = cfg[kvm_core.OIDC_CFG_OFF_ISSUER..(kvm_core.OIDC_CFG_OFF_ISSUER + iss_len)]
 
     if !fresh && st != 0u64 {
-        let until = oc_rd_i64(st + OC_OFF_DISC_UNTIL_US)
+        let until = mem_rd_i64(st + OC_OFF_DISC_UNTIL_US)
         if now_us < until {
             let ciss: [u8; 193] = [0u8; 193]
             Rt.read_bytes(st + OC_OFF_DISC_ISSUER, mut ciss[..])
-            let clen = oc_cstr_len(ciss[..])
-            if oc_bytes_eq(ciss[0u64..clen], cfg_iss) {
+            let clen = mem_cstr_len(ciss[..])
+            if mem_bytes_eq(ciss[0u64..clen], cfg_iss) {
                 Rt.read_bytes(st + OC_OFF_DISC_EP, mut ep[0u64..kvm_core.OIDC_EP_BYTES])
                 return true
             }
@@ -449,7 +377,7 @@ pub fn oidc_discover_internal(
             Rt.write_bytes(st + OC_OFF_DISC_ISSUER, cfg_iss)
         }
         Rt.write_bytes(st + OC_OFF_DISC_EP, ep[0u64..kvm_core.OIDC_EP_BYTES])
-        oc_wr_i64(st + OC_OFF_DISC_UNTIL_US, now_us + OC_CACHE_US)
+        mem_wr_i64(st + OC_OFF_DISC_UNTIL_US, now_us + OC_CACHE_US)
     }
     ok
 }
@@ -474,7 +402,7 @@ pub fn oidc_exchange_internal(
         return false
     }
 
-    let code_len = oc_cstr_len(code)
+    let code_len = mem_cstr_len(code)
     let form_cap = 1024u64 + code_len * 3u64
     let form_buf = std.bytes.Bytes.zeroed(form_cap)
     let flen: i32 = {
@@ -554,8 +482,8 @@ pub fn oidc_exchange_internal(
 
     // Try cached JWKS when not running the live test flow (want_groups == false).
     if !want_groups && st != 0u64 && oc_cached_jwks_matches(st, jwks_uri, now_us) {
-        let kptr = oc_rd_u64(st + OC_OFF_KEYS_PTR)
-        let klen = oc_rd_u32(st + OC_OFF_KEYS_LEN).to_u64()
+        let kptr = mem_rd_u64(st + OC_OFF_KEYS_PTR)
+        let klen = mem_rd_u32(st + OC_OFF_KEYS_LEN).to_u64()
         let kbuf = std.bytes.Bytes.zeroed(klen)
         {
             let dst = kbuf.slice_mut(0u64, klen)
@@ -651,8 +579,8 @@ pub fn oidc_verify_bearer_internal(
     let jwks_uri = ep_view[kvm_core.OIDC_EP_OFF_JWKS..(kvm_core.OIDC_EP_OFF_JWKS + jwks_len)]
 
     if st != 0u64 && oc_cached_jwks_matches(st, jwks_uri, now_us) {
-        let kptr = oc_rd_u64(st + OC_OFF_KEYS_PTR)
-        let klen = oc_rd_u32(st + OC_OFF_KEYS_LEN).to_u64()
+        let kptr = mem_rd_u64(st + OC_OFF_KEYS_PTR)
+        let klen = mem_rd_u32(st + OC_OFF_KEYS_LEN).to_u64()
         let kbuf = std.bytes.Bytes.zeroed(klen)
         {
             let dst = kbuf.slice_mut(0u64, klen)
@@ -660,14 +588,14 @@ pub fn oidc_verify_bearer_internal(
         }
         let kv = kbuf.view_range(0u64, klen)
         let r = oidc_verify_access_internal(cfg, jwt, kv, Rt.unix_sec(), mut out_scopes)
-        let rotate_after = oc_rd_i64(st + OC_OFF_ROTATE_AFTER_US)
+        let rotate_after = mem_rd_i64(st + OC_OFF_ROTATE_AFTER_US)
         if r != kvm_core.OIDC_RES_UNKNOWN_KEY || now_us < rotate_after {
             return r
         }
     }
 
     if st != 0u64 {
-        oc_wr_i64(st + OC_OFF_ROTATE_AFTER_US, now_us + OC_ROTATE_COOLDOWN_US)
+        mem_wr_i64(st + OC_OFF_ROTATE_AFTER_US, now_us + OC_ROTATE_COOLDOWN_US)
     }
 
     let fresh_raw = Rt.psram_calloc(OC_HTTP_BUF_CAP)

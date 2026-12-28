@@ -239,10 +239,10 @@ priv fn boot_init_storage_and_settings() -> bool needs { Rt, TaskSyms } {
         mut btn1[..],
         mut btn2[..],
     )
-    let hlen = boot_cstr_len(host[..])
-    let ulen = boot_cstr_len(upd[..])
-    let b1len = boot_cstr_len(btn1[..])
-    let b2len = boot_cstr_len(btn2[..])
+    let hlen = mem_cstr_len(host[..])
+    let ulen = mem_cstr_len(upd[..])
+    let b1len = mem_cstr_len(btn1[..])
+    let b2len = mem_cstr_len(btn2[..])
     if cfg_svc_init_ffi(
         kcfg_ints[..],
         host[0u64..hlen],
@@ -255,14 +255,6 @@ priv fn boot_init_storage_and_settings() -> bool needs { Rt, TaskSyms } {
     }
     let _ = cfg_subscribe_ffi(TaskSyms.boot_on_setting().raw(), 0u64)
     true
-}
-
-priv fn boot_cstr_len(buf: [u8]) -> u64 {
-    let i: u64 = 0u64
-    while i < buf.len && buf[i] != 0u8 {
-        i += 1u64
-    }
-    i
 }
 
 priv fn boot_confirm_ota_or_trial() needs { Rt, TaskSyms } {

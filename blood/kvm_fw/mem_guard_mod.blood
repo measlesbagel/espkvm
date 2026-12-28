@@ -34,47 +34,6 @@ const MG_LOG_SHED_EVERY_US: i64 = 30000000i64
 
 // ---- Little-endian PSRAM accessors ----------------------------------------
 
-priv fn mg_rd_u32(addr: u64) -> u32 needs { Rt } {
-    let b: [u8; 4] = [0u8; 4]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u32()
-        | (b[1].to_u32() << 8u32)
-        | (b[2].to_u32() << 16u32)
-        | (b[3].to_u32() << 24u32)
-}
-
-priv fn mg_wr_u32(addr: u64, val: u32) needs { Rt } {
-    let b: [u8; 4] = [
-        (val & 0xffu32).to_u8(),
-        ((val >> 8u32) & 0xffu32).to_u8(),
-        ((val >> 16u32) & 0xffu32).to_u8(),
-        ((val >> 24u32) & 0xffu32).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn mg_rd_i32(addr: u64) -> i32 needs { Rt } {
-    mg_rd_u32(addr).to_i32()
-}
-
-priv fn mg_wr_i32(addr: u64, val: i32) needs { Rt } {
-    mg_wr_u32(addr, val.to_u32())
-}
-
-priv fn mg_rd_i64(addr: u64) -> i64 needs { Rt } {
-    let b: [u8; 8] = [0u8; 8]
-    Rt.read_bytes(addr, mut b[..])
-    let v = b[0].to_u64()
-        | (b[1].to_u64() << 8u64)
-        | (b[2].to_u64() << 16u64)
-        | (b[3].to_u64() << 24u64)
-        | (b[4].to_u64() << 32u64)
-        | (b[5].to_u64() << 40u64)
-        | (b[6].to_u64() << 48u64)
-        | (b[7].to_u64() << 56u64)
-    v.to_i64()
-}
-
 priv fn mg_write_state(hdr: u64, mg: [i64], closed: u32) needs { Rt } {
     let raw: [u8; 44] = [0u8; 44]
     let i: u64 = 0u64
@@ -215,7 +174,7 @@ priv fn mg_put_hex32(mut dst: [u8], pos: u64, val: u32) -> u64 {
 priv fn mg_find_async_slot(hdr: u64, fd: i32) -> i32 needs { Rt } {
     let i: u64 = 0u64
     while i < MG_ASYNC_MAX {
-        if mg_rd_i32(hdr + MG_OFF_ASYNC_FDS + i * 4u64) == fd {
+        if mem_rd_i32(hdr + MG_OFF_ASYNC_FDS + i * 4u64) == fd {
             return i.to_i32()
         }
         i += 1u64
@@ -227,7 +186,7 @@ priv fn mg_find_async_slot(hdr: u64, fd: i32) -> i32 needs { Rt } {
 priv fn mg_find_free_async_slot(hdr: u64) -> i32 needs { Rt } {
     let i: u64 = 0u64
     while i < MG_ASYNC_MAX {
-        if mg_rd_i32(hdr + MG_OFF_ASYNC_FDS + i * 4u64) < 0i32 {
+        if mem_rd_i32(hdr + MG_OFF_ASYNC_FDS + i * 4u64) < 0i32 {
             return i.to_i32()
         }
         i += 1u64
@@ -243,14 +202,14 @@ priv fn mg_async_has(hdr: u64, fd: i32) -> bool needs { Rt } {
 }
 
 priv fn mg_socket_idle(hdr: u64, fd: i32, now_ms: u32) -> bool needs { Rt } {
-    let idx = fd - mg_rd_i32(hdr + MG_OFF_SOCK_OFF)
-    let max_s = mg_rd_i32(hdr + MG_OFF_MAX_SOCKS)
+    let idx = fd - mem_rd_i32(hdr + MG_OFF_SOCK_OFF)
+    let max_s = mem_rd_i32(hdr + MG_OFF_MAX_SOCKS)
     if idx < 0i32 || idx >= max_s {
         return false
     }
     let off = MG_OFF_IO_MS + idx.to_u64() * 4u64
     Rt.crit_enter(RT_CRIT_MEM)
-    let last_ms = mg_rd_u32(hdr + off)
+    let last_ms = mem_rd_u32(hdr + off)
     Rt.crit_exit(RT_CRIT_MEM)
     kvm_core.mem_guard_socket_idle(last_ms, now_ms)
 }
@@ -425,8 +384,8 @@ pub fn mem_io_note_ffi(fd: i32) needs { Rt } {
     if hdr == 0u64 {
         return
     }
-    let idx = fd - mg_rd_i32(hdr + MG_OFF_SOCK_OFF)
-    let max_s = mg_rd_i32(hdr + MG_OFF_MAX_SOCKS)
+    let idx = fd - mem_rd_i32(hdr + MG_OFF_SOCK_OFF)
+    let max_s = mem_rd_i32(hdr + MG_OFF_MAX_SOCKS)
     if idx < 0i32 || idx >= max_s {
         return
     }
@@ -434,7 +393,7 @@ pub fn mem_io_note_ffi(fd: i32) needs { Rt } {
     let ms = if raw_ms == 0u32 { 1u32 } else { raw_ms }
     let off = MG_OFF_IO_MS + idx.to_u64() * 4u64
     Rt.crit_enter(RT_CRIT_MEM)
-    mg_wr_u32(hdr + off, ms)
+    mem_wr_u32(hdr + off, ms)
     Rt.crit_exit(RT_CRIT_MEM)
 }
 
@@ -444,14 +403,14 @@ pub fn mem_io_forget_ffi(fd: i32) needs { Rt } {
     if hdr == 0u64 {
         return
     }
-    let idx = fd - mg_rd_i32(hdr + MG_OFF_SOCK_OFF)
-    let max_s = mg_rd_i32(hdr + MG_OFF_MAX_SOCKS)
+    let idx = fd - mem_rd_i32(hdr + MG_OFF_SOCK_OFF)
+    let max_s = mem_rd_i32(hdr + MG_OFF_MAX_SOCKS)
     if idx < 0i32 || idx >= max_s {
         return
     }
     let off = MG_OFF_IO_MS + idx.to_u64() * 4u64
     Rt.crit_enter(RT_CRIT_MEM)
-    mg_wr_u32(hdr + off, 0u32)
+    mem_wr_u32(hdr + off, 0u32)
     Rt.crit_exit(RT_CRIT_MEM)
 }
 
@@ -468,12 +427,12 @@ pub fn mem_async_mark_ffi(fd: i32, on: bool) needs { Rt } {
     if on {
         let slot = mg_find_free_async_slot(hdr)
         if slot >= 0i32 {
-            mg_wr_i32(hdr + MG_OFF_ASYNC_FDS + slot.to_u64() * 4u64, fd)
+            mem_wr_i32(hdr + MG_OFF_ASYNC_FDS + slot.to_u64() * 4u64, fd)
         }
     } else {
         let slot = mg_find_async_slot(hdr, fd)
         if slot >= 0i32 {
-            mg_wr_i32(hdr + MG_OFF_ASYNC_FDS + slot.to_u64() * 4u64, -1i32)
+            mem_wr_i32(hdr + MG_OFF_ASYNC_FDS + slot.to_u64() * 4u64, -1i32)
         }
     }
     Rt.crit_exit(RT_CRIT_MEM)
@@ -498,12 +457,12 @@ pub fn mem_guard_start_ffi() needs { Rt, TaskSyms } {
     } else {
         raw_max
     }
-    mg_wr_i32(hdr + MG_OFF_SOCK_OFF, sock_off)
-    mg_wr_i32(hdr + MG_OFF_MAX_SOCKS, max_socks)
-    mg_wr_u32(hdr + MG_OFF_STARTED, 1u32)
+    mem_wr_i32(hdr + MG_OFF_SOCK_OFF, sock_off)
+    mem_wr_i32(hdr + MG_OFF_MAX_SOCKS, max_socks)
+    mem_wr_u32(hdr + MG_OFF_STARTED, 1u32)
     let i: u64 = 0u64
     while i < MG_ASYNC_MAX {
-        mg_wr_i32(hdr + MG_OFF_ASYNC_FDS + i * 4u64, -1i32)
+        mem_wr_i32(hdr + MG_OFF_ASYNC_FDS + i * 4u64, -1i32)
         i += 1u64
     }
 
@@ -539,10 +498,10 @@ pub fn mem_guard_json_ffi(mut out: [u8]) -> i32 needs { Rt } {
         return mg_put_bytes(mut out, 0u64, b"null").to_i32()
     }
     Rt.crit_enter(RT_CRIT_MEM)
-    let since = mg_rd_i64(hdr + MG_OFF_MG)
-    let low_free = mg_rd_i64(hdr + MG_OFF_MG + 24u64)
-    let failed_at_start = mg_rd_i64(hdr + MG_OFF_MG + 32u64)
-    let closed = mg_rd_u32(hdr + MG_OFF_CLOSED)
+    let since = mem_rd_i64(hdr + MG_OFF_MG)
+    let low_free = mem_rd_i64(hdr + MG_OFF_MG + 24u64)
+    let failed_at_start = mem_rd_i64(hdr + MG_OFF_MG + 32u64)
+    let closed = mem_rd_u32(hdr + MG_OFF_CLOSED)
     Rt.crit_exit(RT_CRIT_MEM)
 
     if since == 0i64 {

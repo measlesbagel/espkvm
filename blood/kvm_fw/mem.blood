@@ -1,0 +1,80 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Shared typed PSRAM/raw-memory scalar accessors and common slice helpers
+/// for `kvm_fw` modules (replaces per-file `*_rd_*`, `*_wr_*`, `*_cstr_len`,
+/// and `*_bytes_eq` boilerplate).
+namespace kvm_fw;
+
+pub fn mem_rd_u8(addr: u64) -> u8 needs { Rt } {
+    Rt.rd_u8(addr)
+}
+
+pub fn mem_wr_u8(addr: u64, val: u8) needs { Rt } {
+    Rt.wr_u8(addr, val)
+}
+
+pub fn mem_rd_u16(addr: u64) -> u16 needs { Rt } {
+    Rt.rd_u16(addr)
+}
+
+pub fn mem_wr_u16(addr: u64, val: u16) needs { Rt } {
+    Rt.wr_u16(addr, val)
+}
+
+pub fn mem_rd_u32(addr: u64) -> u32 needs { Rt } {
+    Rt.rd_u32(addr)
+}
+
+pub fn mem_wr_u32(addr: u64, val: u32) needs { Rt } {
+    Rt.wr_u32(addr, val)
+}
+
+pub fn mem_rd_i32(addr: u64) -> i32 needs { Rt } {
+    Rt.rd_u32(addr).to_i32()
+}
+
+pub fn mem_wr_i32(addr: u64, val: i32) needs { Rt } {
+    Rt.wr_u32(addr, val.to_u32())
+}
+
+pub fn mem_rd_u64(addr: u64) -> u64 needs { Rt } {
+    Rt.rd_u64(addr)
+}
+
+pub fn mem_wr_u64(addr: u64, val: u64) needs { Rt } {
+    Rt.wr_u64(addr, val)
+}
+
+pub fn mem_rd_i64(addr: u64) -> i64 needs { Rt } {
+    Rt.rd_u64(addr).to_i64()
+}
+
+pub fn mem_wr_i64(addr: u64, val: i64) needs { Rt } {
+    Rt.wr_u64(addr, val.to_u64())
+}
+
+pub fn mem_cstr_len(s: [u8]) -> u64 {
+    let i: u64 = 0u64
+    while i < s.len {
+        if s[i] == 0u8 {
+            return i
+        }
+        i += 1u64
+    }
+    s.len
+}
+
+pub fn mem_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}

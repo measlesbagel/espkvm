@@ -18,60 +18,6 @@ const JG_TICK_US: u64 = 1_000_000u64
 
 // ---- PSRAM little-endian scalar accessors ---------------------------------
 
-priv fn jg_rd_u32(addr: u64) -> u32 needs { Rt } {
-    let b: [u8; 4] = [0u8; 4]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u32()
-        | (b[1].to_u32() << 8u32)
-        | (b[2].to_u32() << 16u32)
-        | (b[3].to_u32() << 24u32)
-}
-
-priv fn jg_wr_u32(addr: u64, val: u32) needs { Rt } {
-    let b: [u8; 4] = [
-        (val & 0xffu32).to_u8(),
-        ((val >> 8u32) & 0xffu32).to_u8(),
-        ((val >> 16u32) & 0xffu32).to_u8(),
-        ((val >> 24u32) & 0xffu32).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn jg_rd_u64(addr: u64) -> u64 needs { Rt } {
-    let b: [u8; 8] = [0u8; 8]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u64()
-        | (b[1].to_u64() << 8u64)
-        | (b[2].to_u64() << 16u64)
-        | (b[3].to_u64() << 24u64)
-        | (b[4].to_u64() << 32u64)
-        | (b[5].to_u64() << 40u64)
-        | (b[6].to_u64() << 48u64)
-        | (b[7].to_u64() << 56u64)
-}
-
-priv fn jg_wr_u64(addr: u64, val: u64) needs { Rt } {
-    let b: [u8; 8] = [
-        (val & 0xffu64).to_u8(),
-        ((val >> 8u64) & 0xffu64).to_u8(),
-        ((val >> 16u64) & 0xffu64).to_u8(),
-        ((val >> 24u64) & 0xffu64).to_u8(),
-        ((val >> 32u64) & 0xffu64).to_u8(),
-        ((val >> 40u64) & 0xffu64).to_u8(),
-        ((val >> 48u64) & 0xffu64).to_u8(),
-        ((val >> 56u64) & 0xffu64).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn jg_rd_i64(addr: u64) -> i64 needs { Rt } {
-    jg_rd_u64(addr).to_i64()
-}
-
-priv fn jg_wr_i64(addr: u64, val: i64) needs { Rt } {
-    jg_wr_u64(addr, val.to_u64())
-}
-
 // ---- Small formatting helpers ---------------------------------------------
 
 priv fn jg_buf_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
@@ -132,22 +78,22 @@ pub fn jiggler_tick_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps } {
         last_input_us: Rt.usb_last_input_us(),
     }
     let cur = kvm_core.JigglerState {
-        seen_us: jg_rd_i64(hdr + JG_OFF_SEEN_US),
-        next_us: jg_rd_i64(hdr + JG_OFF_NEXT_US),
+        seen_us: mem_rd_i64(hdr + JG_OFF_SEEN_US),
+        next_us: mem_rd_i64(hdr + JG_OFF_NEXT_US),
         nudge: false,
     }
     let nxt = kvm_core.jiggler_step(inp, cur)
-    jg_wr_i64(hdr + JG_OFF_SEEN_US, nxt.seen_us)
-    jg_wr_i64(hdr + JG_OFF_NEXT_US, nxt.next_us)
+    mem_wr_i64(hdr + JG_OFF_SEEN_US, nxt.seen_us)
+    mem_wr_i64(hdr + JG_OFF_NEXT_US, nxt.next_us)
     if !nxt.nudge {
         return
     }
     Rt.usb_mouse_nudge(1i16, 0i16)
     Rt.usb_mouse_nudge(-1i16, 0i16)
-    jg_wr_i64(hdr + JG_OFF_SEEN_US, Rt.usb_last_input_us())
-    let nudges = jg_rd_u32(hdr + JG_OFF_NUDGES)
+    mem_wr_i64(hdr + JG_OFF_SEEN_US, Rt.usb_last_input_us())
+    let nudges = mem_rd_u32(hdr + JG_OFF_NUDGES)
     let next_nudges = if nudges < 0xffffffffu32 { nudges + 1u32 } else { 0u32 }
-    jg_wr_u32(hdr + JG_OFF_NUDGES, next_nudges)
+    mem_wr_u32(hdr + JG_OFF_NUDGES, next_nudges)
 }
 
 // ---- Public / C FFI API ---------------------------------------------------
@@ -157,7 +103,7 @@ pub fn jiggler_nudges_internal() -> u32 needs { Rt } {
     if hdr == 0u64 {
         return 0u32
     }
-    jg_rd_u32(hdr + JG_OFF_NUDGES)
+    mem_rd_u32(hdr + JG_OFF_NUDGES)
 }
 
 @export("kvm_blood_jiggler_nudges")
@@ -181,7 +127,7 @@ pub fn jiggler_start_ffi() needs { Rt, SysDeps, TaskSyms } {
         Rt.log(RT_LOG_WARN, b"jiggler", b"could not start the jiggler timer")
         return
     }
-    jg_wr_u64(hdr + JG_OFF_TIMER, timer)
+    mem_wr_u64(hdr + JG_OFF_TIMER, timer)
     Rt.slot_set(RT_SLOT_JIGGLER, hdr)
 
     let msg: [u8; 48] = [0u8; 48]

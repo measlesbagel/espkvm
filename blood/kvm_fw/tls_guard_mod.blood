@@ -18,33 +18,6 @@ const TLS_LOG_NONE: i32 = 0i32
 
 // ---- Little-endian PSRAM helpers ------------------------------------------
 
-priv fn tls_rd_u32(addr: u64) -> u32 needs { Rt } {
-    let b: [u8; 4] = [0u8; 4]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u32()
-        | (b[1].to_u32() << 8u32)
-        | (b[2].to_u32() << 16u32)
-        | (b[3].to_u32() << 24u32)
-}
-
-priv fn tls_wr_u32(addr: u64, val: u32) needs { Rt } {
-    let b: [u8; 4] = [
-        (val & 0xffu32).to_u8(),
-        ((val >> 8u32) & 0xffu32).to_u8(),
-        ((val >> 16u32) & 0xffu32).to_u8(),
-        ((val >> 24u32) & 0xffu32).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn tls_rd_i32(addr: u64) -> i32 needs { Rt } {
-    tls_rd_u32(addr).to_i32()
-}
-
-priv fn tls_wr_i32(addr: u64, val: i32) needs { Rt } {
-    tls_wr_u32(addr, val.to_u32())
-}
-
 priv fn tls_read_st(hdr: u64, mut st: [i64]) needs { Rt } {
     let raw: [u8; 56] = [0u8; 56]
     Rt.read_bytes(hdr + TLS_OFF_ST, mut raw[..])
@@ -112,20 +85,20 @@ priv fn tls_ensure() -> u64 needs { Rt } {
 // ---- Log silencing & recovery formatting ----------------------------------
 
 priv fn tls_quiet_on(hdr: u64) needs { Rt } {
-    tls_wr_i32(hdr + TLS_OFF_SAVED_0, Rt.log_level_get(b"esp-tls-mbedtls"))
+    mem_wr_i32(hdr + TLS_OFF_SAVED_0, Rt.log_level_get(b"esp-tls-mbedtls"))
     Rt.log_level_set(b"esp-tls-mbedtls", TLS_LOG_NONE)
 
-    tls_wr_i32(hdr + TLS_OFF_SAVED_1, Rt.log_level_get(b"esp_https_server"))
+    mem_wr_i32(hdr + TLS_OFF_SAVED_1, Rt.log_level_get(b"esp_https_server"))
     Rt.log_level_set(b"esp_https_server", TLS_LOG_NONE)
 
-    tls_wr_i32(hdr + TLS_OFF_SAVED_2, Rt.log_level_get(b"httpd"))
+    mem_wr_i32(hdr + TLS_OFF_SAVED_2, Rt.log_level_get(b"httpd"))
     Rt.log_level_set(b"httpd", TLS_LOG_NONE)
 }
 
 priv fn tls_quiet_off(hdr: u64) needs { Rt } {
-    Rt.log_level_set(b"esp-tls-mbedtls", tls_rd_i32(hdr + TLS_OFF_SAVED_0))
-    Rt.log_level_set(b"esp_https_server", tls_rd_i32(hdr + TLS_OFF_SAVED_1))
-    Rt.log_level_set(b"httpd", tls_rd_i32(hdr + TLS_OFF_SAVED_2))
+    Rt.log_level_set(b"esp-tls-mbedtls", mem_rd_i32(hdr + TLS_OFF_SAVED_0))
+    Rt.log_level_set(b"esp_https_server", mem_rd_i32(hdr + TLS_OFF_SAVED_1))
+    Rt.log_level_set(b"httpd", mem_rd_i32(hdr + TLS_OFF_SAVED_2))
 }
 
 priv fn tls_put_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 {

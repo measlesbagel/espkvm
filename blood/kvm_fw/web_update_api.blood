@@ -20,14 +20,6 @@ priv const WU_TRIAL_MAX_S: i32 = 3600i32
 
 // ---- Small byte, logging, and response helpers ----------------------------
 
-priv fn wu_cstr_len(s: [u8]) -> u64 {
-    let n: u64 = 0u64
-    while n < s.len && s[n] != 0u8 {
-        n += 1u64
-    }
-    n
-}
-
 priv fn wu_log_err_code(prefix: [u8], err: i32) needs { Rt } {
     let ename: [u8; 48] = [0u8; 48]
     let elen = Rt.err_name(err, mut ename[..]).to_u64()
@@ -389,8 +381,8 @@ priv fn wu_install_get(req: u64) -> i32 needs { Rt } {
     let ver: [u8; 32] = [0u8; 32]
     let msg: [u8; 96] = [0u8; 96]
     fw_install_get_status_internal(mut st_pct[..], mut ver[..], mut msg[..])
-    let vlen = wu_cstr_len(ver[..])
-    let mlen = wu_cstr_len(msg[..])
+    let vlen = mem_cstr_len(ver[..])
+    let mlen = mem_cstr_len(msg[..])
     let body: [u8; 512] = [0u8; 512]
     let n = kvm_core.fw_install_status_json(
         st_pct[0].to_u8(),

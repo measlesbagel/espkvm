@@ -28,29 +28,15 @@ priv fn whid_clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
     v
 }
 
-priv fn whid_bytes_eq(a: [u8], b: [u8]) -> bool {
-    if a.len != b.len {
-        return false
-    }
-    let i: u64 = 0u64
-    while i < a.len {
-        if a[i] != b[i] {
-            return false
-        }
-        i += 1u64
-    }
-    true
-}
-
 priv fn whid_parse_button(body: [u8]) -> u8 {
     let bbuf: [u8; 16] = [0u8; 16]
     let blen = kvm_core.json_obj_str(body, b"button", mut bbuf[..])
     if blen >= 0i32 {
         let bstr = bbuf[0u64..blen.to_u64()]
-        if whid_bytes_eq(bstr, b"right") {
+        if mem_bytes_eq(bstr, b"right") {
             return WHID_MOUSE_BTN_RIGHT
         }
-        if whid_bytes_eq(bstr, b"middle") {
+        if mem_bytes_eq(bstr, b"middle") {
             return WHID_MOUSE_BTN_MIDDLE
         }
         return WHID_MOUSE_BTN_LEFT

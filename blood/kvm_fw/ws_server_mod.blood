@@ -75,69 +75,10 @@ priv fn wss_tx_owner_addr(hdr: u64, idx: u64) -> u64 {
     hdr + WSS_OFF_TX_SLOT_OWNER + idx * 8u64
 }
 
-priv fn wss_wr_u8(addr: u64, val: u8) needs { Rt } {
-    let b: [u8; 1] = [val]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn wss_rd_u32(addr: u64) -> u32 needs { Rt } {
-    let b: [u8; 4] = [0u8; 4]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u32()
-        | (b[1].to_u32() << 8u32)
-        | (b[2].to_u32() << 16u32)
-        | (b[3].to_u32() << 24u32)
-}
-
-priv fn wss_wr_u32(addr: u64, val: u32) needs { Rt } {
-    let b: [u8; 4] = [
-        (val & 0xffu32).to_u8(),
-        ((val >> 8u32) & 0xffu32).to_u8(),
-        ((val >> 16u32) & 0xffu32).to_u8(),
-        ((val >> 24u32) & 0xffu32).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn wss_rd_i32(addr: u64) -> i32 needs { Rt } {
-    wss_rd_u32(addr).to_i32()
-}
-
-priv fn wss_wr_i32(addr: u64, val: i32) needs { Rt } {
-    wss_wr_u32(addr, val.to_u32())
-}
-
-priv fn wss_rd_u64(addr: u64) -> u64 needs { Rt } {
-    let b: [u8; 8] = [0u8; 8]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u64()
-        | (b[1].to_u64() << 8u64)
-        | (b[2].to_u64() << 16u64)
-        | (b[3].to_u64() << 24u64)
-        | (b[4].to_u64() << 32u64)
-        | (b[5].to_u64() << 40u64)
-        | (b[6].to_u64() << 48u64)
-        | (b[7].to_u64() << 56u64)
-}
-
-priv fn wss_wr_u64(addr: u64, val: u64) needs { Rt } {
-    let b: [u8; 8] = [
-        (val & 0xffu64).to_u8(),
-        ((val >> 8u64) & 0xffu64).to_u8(),
-        ((val >> 16u64) & 0xffu64).to_u8(),
-        ((val >> 24u64) & 0xffu64).to_u8(),
-        ((val >> 32u64) & 0xffu64).to_u8(),
-        ((val >> 40u64) & 0xffu64).to_u8(),
-        ((val >> 48u64) & 0xffu64).to_u8(),
-        ((val >> 56u64) & 0xffu64).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
 priv fn wss_copy_ctrl_fds(hdr: u64, mut dst: [i32]) needs { Rt } {
     let i: u64 = 0u64
     while i < WSS_MAX_SOCKETS && i < dst.len {
-        dst[i] = wss_rd_i32(wss_ctrl_fd_addr(hdr, i))
+        dst[i] = mem_rd_i32(wss_ctrl_fd_addr(hdr, i))
         i += 1u64
     }
 }
@@ -167,24 +108,24 @@ priv fn wss_tx_slot_take(hdr: u64, slot: u64) needs { Rt } {
     let me = Rt.task_current_handle()
     let owner_addr = wss_tx_owner_addr(hdr, slot)
     let depth_addr = wss_tx_depth_addr(hdr, slot)
-    if me != 0u64 && wss_rd_u64(owner_addr) == me {
-        wss_wr_i32(depth_addr, wss_rd_i32(depth_addr) + 1i32)
+    if me != 0u64 && mem_rd_u64(owner_addr) == me {
+        mem_wr_i32(depth_addr, mem_rd_i32(depth_addr) + 1i32)
         return
     }
-    Rt.bsem_take(wss_rd_u64(wss_tx_mu_addr(hdr, slot)))
-    wss_wr_u64(owner_addr, me)
-    wss_wr_i32(depth_addr, 1i32)
+    Rt.bsem_take(mem_rd_u64(wss_tx_mu_addr(hdr, slot)))
+    mem_wr_u64(owner_addr, me)
+    mem_wr_i32(depth_addr, 1i32)
 }
 
 priv fn wss_tx_slot_give(hdr: u64, slot: u64) needs { Rt } {
     let depth_addr = wss_tx_depth_addr(hdr, slot)
-    let next_depth = wss_rd_i32(depth_addr) - 1i32
+    let next_depth = mem_rd_i32(depth_addr) - 1i32
     if next_depth <= 0i32 {
-        wss_wr_i32(depth_addr, 0i32)
-        wss_wr_u64(wss_tx_owner_addr(hdr, slot), 0u64)
-        Rt.bsem_give(wss_rd_u64(wss_tx_mu_addr(hdr, slot)))
+        mem_wr_i32(depth_addr, 0i32)
+        mem_wr_u64(wss_tx_owner_addr(hdr, slot), 0u64)
+        Rt.bsem_give(mem_rd_u64(wss_tx_mu_addr(hdr, slot)))
     } else {
-        wss_wr_i32(depth_addr, next_depth)
+        mem_wr_i32(depth_addr, next_depth)
     }
 }
 
@@ -193,7 +134,7 @@ priv fn wss_tx_lock(fd: i32) -> i32 needs { Rt } {
     if hdr == 0u64 || fd < 0i32 {
         return -1i32
     }
-    let tx_mu = wss_rd_u64(hdr + WSS_OFF_TX_MU)
+    let tx_mu = mem_rd_u64(hdr + WSS_OFF_TX_MU)
     if tx_mu == 0u64 {
         return -1i32
     }
@@ -202,9 +143,9 @@ priv fn wss_tx_lock(fd: i32) -> i32 needs { Rt } {
     Rt.rmutex_lock(tx_mu)
     let i: u64 = 0u64
     while i < WSS_MAX_SOCKETS {
-        if wss_rd_i32(wss_tx_fd_addr(hdr, i)) == fd {
+        if mem_rd_i32(wss_tx_fd_addr(hdr, i)) == fd {
             slot = i.to_i32()
-            gen = wss_rd_u32(wss_tx_gen_addr(hdr, i))
+            gen = mem_rd_u32(wss_tx_gen_addr(hdr, i))
             break
         }
         i += 1u64
@@ -216,8 +157,8 @@ priv fn wss_tx_lock(fd: i32) -> i32 needs { Rt } {
     let su = slot.to_u64()
     wss_tx_slot_take(hdr, su)
     Rt.rmutex_lock(tx_mu)
-    let same = wss_rd_i32(wss_tx_fd_addr(hdr, su)) == fd
-        && wss_rd_u32(wss_tx_gen_addr(hdr, su)) == gen
+    let same = mem_rd_i32(wss_tx_fd_addr(hdr, su)) == fd
+        && mem_rd_u32(wss_tx_gen_addr(hdr, su)) == gen
     Rt.rmutex_unlock(tx_mu)
     if !same {
         wss_tx_slot_give(hdr, su)
@@ -252,7 +193,7 @@ pub fn ws_send_frame_raw_internal(
         return ESP_FAIL
     }
     let hdr = wss_hdr()
-    if hdr == 0u64 || wss_rd_u64(hdr + WSS_OFF_TX_MU) == 0u64 {
+    if hdr == 0u64 || mem_rd_u64(hdr + WSS_OFF_TX_MU) == 0u64 {
         return ESP_FAIL
     }
     let slot = wss_tx_lock(fd)
@@ -270,8 +211,8 @@ pub fn ws_send_binary_internal(fd: i32, data: [u8]) -> i32 needs { Rt } {
     if hdr == 0u64 || fd < 0i32 {
         return ESP_FAIL
     }
-    let server = wss_rd_u64(hdr + WSS_OFF_HTTPD)
-    if server == 0u64 || wss_rd_u64(hdr + WSS_OFF_TX_MU) == 0u64 {
+    let server = mem_rd_u64(hdr + WSS_OFF_HTTPD)
+    if server == 0u64 || mem_rd_u64(hdr + WSS_OFF_TX_MU) == 0u64 {
         return ESP_FAIL
     }
     let slot = wss_tx_lock(fd)
@@ -289,7 +230,7 @@ pub fn ws_broadcast_update_internal(phase: u8, percent: u8) needs { Rt } {
     if hdr == 0u64 {
         return
     }
-    let ws_mu = wss_rd_u64(hdr + WSS_OFF_WS_MU)
+    let ws_mu = mem_rd_u64(hdr + WSS_OFF_WS_MU)
     if ws_mu == 0u64 || !Rt.mutex_lock_ms(ws_mu, 200u32) {
         return
     }
@@ -339,14 +280,14 @@ priv fn wss_ctrl_client_add(fd: i32) -> bool needs { Rt } {
     if hdr == 0u64 {
         return false
     }
-    let ws_mu = wss_rd_u64(hdr + WSS_OFF_WS_MU)
+    let ws_mu = mem_rd_u64(hdr + WSS_OFF_WS_MU)
     if ws_mu == 0u64 || !Rt.mutex_lock_ms(ws_mu, 200u32) {
         return false
     }
     let free_slot: i32 = -1i32
     let i: u64 = 0u64
     while i < WSS_MAX_SOCKETS {
-        let cur = wss_rd_i32(wss_ctrl_fd_addr(hdr, i))
+        let cur = mem_rd_i32(wss_ctrl_fd_addr(hdr, i))
         if cur == fd {
             free_slot = -1i32
             break
@@ -357,7 +298,7 @@ priv fn wss_ctrl_client_add(fd: i32) -> bool needs { Rt } {
         i += 1u64
     }
     if free_slot >= 0i32 {
-        wss_wr_i32(wss_ctrl_fd_addr(hdr, free_slot.to_u64()), fd)
+        mem_wr_i32(wss_ctrl_fd_addr(hdr, free_slot.to_u64()), fd)
     }
     Rt.mutex_unlock(ws_mu)
     free_slot >= 0i32
@@ -389,7 +330,7 @@ priv fn wss_send_status() needs { Rt, SysDeps } {
     if hdr == 0u64 {
         return
     }
-    let ws_mu = wss_rd_u64(hdr + WSS_OFF_WS_MU)
+    let ws_mu = mem_rd_u64(hdr + WSS_OFF_WS_MU)
     if ws_mu == 0u64 || !Rt.mutex_lock_ms(ws_mu, 200u32) {
         return
     }
@@ -420,11 +361,11 @@ priv fn wss_dispatch_c2d(hdr: u64, my_fd: i32, payload: [u8]) needs { Rt, SysDep
     }
     match kvm_core.decode_c2d(payload) {
         Option.Some(kvm_shared.WsC2dMsg.MouseAbs { buttons, x, y, wheel, pan }) => {
-            wss_wr_u8(hdr + WSS_OFF_WS_BUTTONS, buttons)
+            mem_wr_u8(hdr + WSS_OFF_WS_BUTTONS, buttons)
             Rt.usb_mouse_abs(buttons, x, y, wheel, pan)
         }
         Option.Some(kvm_shared.WsC2dMsg.MouseRel { buttons, dx, dy, wheel, pan }) => {
-            wss_wr_u8(hdr + WSS_OFF_WS_BUTTONS, buttons)
+            mem_wr_u8(hdr + WSS_OFF_WS_BUTTONS, buttons)
             Rt.usb_mouse_rel(buttons, dx, dy, wheel, pan)
         }
         Option.Some(kvm_shared.WsC2dMsg.Keyboard { modifier, keys }) => {
@@ -438,7 +379,7 @@ priv fn wss_dispatch_c2d(hdr: u64, my_fd: i32, payload: [u8]) needs { Rt, SysDep
         }
         Option.Some(kvm_shared.WsC2dMsg.ReleaseAll) => {
             Rt.usb_release_console()
-            wss_wr_u8(hdr + WSS_OFF_WS_BUTTONS, 0u8)
+            mem_wr_u8(hdr + WSS_OFF_WS_BUTTONS, 0u8)
         }
         Option.Some(kvm_shared.WsC2dMsg.Ping) => {
             wss_send_pong(my_fd)
@@ -457,7 +398,7 @@ priv fn wss_cleanup_init(hdr: u64, ws_mu: u64, tls_turn: u64) needs { Rt } {
     }
     let i: u64 = 0u64
     while i < WSS_MAX_SOCKETS {
-        let slot_sem = wss_rd_u64(wss_tx_mu_addr(hdr, i))
+        let slot_sem = mem_rd_u64(wss_tx_mu_addr(hdr, i))
         if slot_sem != 0u64 {
             Rt.bsem_delete(slot_sem)
         }
@@ -480,10 +421,10 @@ pub fn ws_server_init_ffi() -> bool needs { Rt } {
         Rt.log(RT_LOG_ERR, b"web", b"ws mutex")
         return false
     }
-    wss_wr_i32(hdr + WSS_OFF_WS_FD, -1i32)
+    mem_wr_i32(hdr + WSS_OFF_WS_FD, -1i32)
     let i: u64 = 0u64
     while i < WSS_MAX_SOCKETS {
-        wss_wr_i32(wss_tx_fd_addr(hdr, i), -1i32)
+        mem_wr_i32(wss_tx_fd_addr(hdr, i), -1i32)
         i += 1u64
     }
 
@@ -493,13 +434,13 @@ pub fn ws_server_init_ffi() -> bool needs { Rt } {
         Rt.log(RT_LOG_ERR, b"web", b"ws mutex")
         return false
     }
-    wss_wr_u64(hdr + WSS_OFF_WS_MU, ws_mu)
+    mem_wr_u64(hdr + WSS_OFF_WS_MU, ws_mu)
 
     let slots_ok = true
     let j: u64 = 0u64
     while j < WSS_MAX_SOCKETS {
         let sem = Rt.bsem_new_given()
-        wss_wr_u64(wss_tx_mu_addr(hdr, j), sem)
+        mem_wr_u64(wss_tx_mu_addr(hdr, j), sem)
         if sem == 0u64 {
             slots_ok = false
         }
@@ -514,8 +455,8 @@ pub fn ws_server_init_ffi() -> bool needs { Rt } {
         return false
     }
 
-    wss_wr_u64(hdr + WSS_OFF_TX_MU, tx_mu)
-    wss_wr_u64(hdr + WSS_OFF_TLS_TURN, tls_turn)
+    mem_wr_u64(hdr + WSS_OFF_TX_MU, tx_mu)
+    mem_wr_u64(hdr + WSS_OFF_TLS_TURN, tls_turn)
     Rt.slot_set(RT_SLOT_WS_SERVER, hdr)
     Rt.ws_set_tls_turn_sem(tls_turn)
     true
@@ -524,7 +465,7 @@ pub fn ws_server_init_ffi() -> bool needs { Rt } {
 pub fn ws_set_httpd_ffi(hd: u64) needs { Rt } {
     let hdr = wss_hdr()
     if hdr != 0u64 {
-        wss_wr_u64(hdr + WSS_OFF_HTTPD, hd)
+        mem_wr_u64(hdr + WSS_OFF_HTTPD, hd)
     }
 }
 
@@ -555,7 +496,7 @@ pub fn ws_sess_open_ffi(hd: u64, fd: i32) -> i32 needs { Rt } {
     if hdr == 0u64 || fd < 0i32 {
         return ESP_OK
     }
-    let tx_mu = wss_rd_u64(hdr + WSS_OFF_TX_MU)
+    let tx_mu = mem_rd_u64(hdr + WSS_OFF_TX_MU)
     if tx_mu == 0u64 {
         return ESP_OK
     }
@@ -566,7 +507,7 @@ pub fn ws_sess_open_ffi(hd: u64, fd: i32) -> i32 needs { Rt } {
     let listed = false
     let i: u64 = 0u64
     while i < WSS_MAX_SOCKETS {
-        if wss_rd_i32(wss_tx_fd_addr(hdr, i)) == fd {
+        if mem_rd_i32(wss_tx_fd_addr(hdr, i)) == fd {
             listed = true
             break
         }
@@ -575,10 +516,10 @@ pub fn ws_sess_open_ffi(hd: u64, fd: i32) -> i32 needs { Rt } {
     if !listed {
         let j: u64 = 0u64
         while j < WSS_MAX_SOCKETS {
-            if wss_rd_i32(wss_tx_fd_addr(hdr, j)) < 0i32 {
-                wss_wr_i32(wss_tx_fd_addr(hdr, j), fd)
+            if mem_rd_i32(wss_tx_fd_addr(hdr, j)) < 0i32 {
+                mem_wr_i32(wss_tx_fd_addr(hdr, j), fd)
                 let gen_addr = wss_tx_gen_addr(hdr, j)
-                wss_wr_u32(gen_addr, wss_inc_u32(wss_rd_u32(gen_addr)))
+                mem_wr_u32(gen_addr, wss_inc_u32(mem_rd_u32(gen_addr)))
                 break
             }
             j += 1u64
@@ -597,10 +538,10 @@ pub fn ws_sess_close_ffi(_hd: u64, fd: i32) needs { Rt } {
     let slot = wss_tx_lock(fd)
     if slot >= 0i32 {
         if hdr != 0u64 {
-            let tx_mu = wss_rd_u64(hdr + WSS_OFF_TX_MU)
+            let tx_mu = mem_rd_u64(hdr + WSS_OFF_TX_MU)
             if tx_mu != 0u64 {
                 Rt.rmutex_lock(tx_mu)
-                wss_wr_i32(wss_tx_fd_addr(hdr, slot.to_u64()), -1i32)
+                mem_wr_i32(wss_tx_fd_addr(hdr, slot.to_u64()), -1i32)
                 Rt.rmutex_unlock(tx_mu)
             }
         }
@@ -610,17 +551,17 @@ pub fn ws_sess_close_ffi(_hd: u64, fd: i32) needs { Rt } {
     // Must block unconditionally: giving up on the lock would leave control
     // held by a closed fd that the OS can immediately reassign.
     if hdr != 0u64 {
-        let ws_mu = wss_rd_u64(hdr + WSS_OFF_WS_MU)
+        let ws_mu = mem_rd_u64(hdr + WSS_OFF_WS_MU)
         if ws_mu != 0u64 {
             Rt.mutex_lock(ws_mu)
-            was_control = wss_rd_i32(hdr + WSS_OFF_WS_FD) == fd
+            was_control = mem_rd_i32(hdr + WSS_OFF_WS_FD) == fd
             if was_control {
-                wss_wr_i32(hdr + WSS_OFF_WS_FD, -1i32)
+                mem_wr_i32(hdr + WSS_OFF_WS_FD, -1i32)
             }
             let i: u64 = 0u64
             while i < WSS_MAX_SOCKETS {
-                if wss_rd_i32(wss_ctrl_fd_addr(hdr, i)) == fd {
-                    wss_wr_i32(wss_ctrl_fd_addr(hdr, i), 0i32)
+                if mem_rd_i32(wss_ctrl_fd_addr(hdr, i)) == fd {
+                    mem_wr_i32(wss_ctrl_fd_addr(hdr, i), 0i32)
                 }
                 i += 1u64
             }
@@ -683,25 +624,25 @@ pub fn ws_input_handler_ffi(req: u64) -> i32 needs { Rt, SysDeps } {
     if hdr == 0u64 {
         return ESP_OK
     }
-    let ws_mu = wss_rd_u64(hdr + WSS_OFF_WS_MU)
+    let ws_mu = mem_rd_u64(hdr + WSS_OFF_WS_MU)
     if ws_mu == 0u64 || !Rt.mutex_lock_ms(ws_mu, 500u32) {
         return ESP_OK
     }
 
     let demoted: i32 = -1i32
-    let cur_fd = wss_rd_i32(hdr + WSS_OFF_WS_FD)
+    let cur_fd = mem_rd_i32(hdr + WSS_OFF_WS_FD)
     let ctrl_state: u8 = kvm_shared.CTRL_HELD_OTHER
     if op == kvm_shared.WS_C2D_TAKEOVER {
         if cur_fd >= 0i32 && cur_fd != my_fd {
             demoted = cur_fd
         }
-        wss_wr_i32(hdr + WSS_OFF_WS_FD, my_fd)
+        mem_wr_i32(hdr + WSS_OFF_WS_FD, my_fd)
         ctrl_state = kvm_shared.CTRL_YOU
     } else if cur_fd == my_fd {
         ctrl_state = kvm_shared.CTRL_YOU
     } else if cur_fd < 0i32 {
         if is_input {
-            wss_wr_i32(hdr + WSS_OFF_WS_FD, my_fd)
+            mem_wr_i32(hdr + WSS_OFF_WS_FD, my_fd)
             ctrl_state = kvm_shared.CTRL_YOU
         } else {
             ctrl_state = kvm_shared.CTRL_FREE
@@ -714,7 +655,7 @@ pub fn ws_input_handler_ffi(req: u64) -> i32 needs { Rt, SysDeps } {
     if demoted >= 0i32 {
         wss_send_control(demoted, kvm_shared.CTRL_HELD_OTHER)
         Rt.usb_release_console()
-        wss_wr_u8(hdr + WSS_OFF_WS_BUTTONS, 0u8)
+        mem_wr_u8(hdr + WSS_OFF_WS_BUTTONS, 0u8)
     }
 
     wss_send_control(my_fd, ctrl_state)
@@ -739,13 +680,13 @@ pub fn ws_viewers_get_ffi(req: u64) -> i32 needs { Rt } {
     let know_mine = auth_required_internal() && auth_session_of_internal(req, mut mine[..])
 
     let hdr = wss_hdr()
-    let ws_mu: u64 = if hdr != 0u64 { wss_rd_u64(hdr + WSS_OFF_WS_MU) } else { 0u64 }
+    let ws_mu: u64 = if hdr != 0u64 { mem_rd_u64(hdr + WSS_OFF_WS_MU) } else { 0u64 }
     if hdr == 0u64 || ws_mu == 0u64 || !Rt.mutex_lock_ms(ws_mu, 200u32) {
         return wh_send_json_err(req, b"503 Service Unavailable", b"busy")
     }
     let fds: [i32; 16] = [0i32; 16]
     wss_copy_ctrl_fds(hdr, mut fds[..])
-    let holder = wss_rd_i32(hdr + WSS_OFF_WS_FD)
+    let holder = mem_rd_i32(hdr + WSS_OFF_WS_FD)
     Rt.mutex_unlock(ws_mu)
 
     let buf = Rt.psram_calloc(WSS_VIEWERS_JSON_CAP)

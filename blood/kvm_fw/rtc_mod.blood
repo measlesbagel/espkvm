@@ -41,71 +41,6 @@ priv layer RtI2cBus(dev: u64): kvm_drivers.I2cBus needs { Rt } {
 
 // ---- PSRAM little-endian scalar accessors ---------------------------------
 
-priv fn rtc_rd_u8(addr: u64) -> u8 needs { Rt } {
-    let b: [u8; 1] = [0u8; 1]
-    Rt.read_bytes(addr, mut b[..])
-    b[0]
-}
-
-priv fn rtc_wr_u8(addr: u64, val: u8) needs { Rt } {
-    let b: [u8; 1] = [val]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn rtc_rd_u32(addr: u64) -> u32 needs { Rt } {
-    let b: [u8; 4] = [0u8; 4]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u32()
-        | (b[1].to_u32() << 8u32)
-        | (b[2].to_u32() << 16u32)
-        | (b[3].to_u32() << 24u32)
-}
-
-priv fn rtc_wr_u32(addr: u64, val: u32) needs { Rt } {
-    let b: [u8; 4] = [
-        (val & 0xffu32).to_u8(),
-        ((val >> 8u32) & 0xffu32).to_u8(),
-        ((val >> 16u32) & 0xffu32).to_u8(),
-        ((val >> 24u32) & 0xffu32).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn rtc_rd_i32(addr: u64) -> i32 needs { Rt } {
-    rtc_rd_u32(addr).to_i32()
-}
-
-priv fn rtc_wr_i32(addr: u64, val: i32) needs { Rt } {
-    rtc_wr_u32(addr, val.to_u32())
-}
-
-priv fn rtc_rd_u64(addr: u64) -> u64 needs { Rt } {
-    let b: [u8; 8] = [0u8; 8]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u64()
-        | (b[1].to_u64() << 8u64)
-        | (b[2].to_u64() << 16u64)
-        | (b[3].to_u64() << 24u64)
-        | (b[4].to_u64() << 32u64)
-        | (b[5].to_u64() << 40u64)
-        | (b[6].to_u64() << 48u64)
-        | (b[7].to_u64() << 56u64)
-}
-
-priv fn rtc_wr_u64(addr: u64, val: u64) needs { Rt } {
-    let b: [u8; 8] = [
-        (val & 0xffu64).to_u8(),
-        ((val >> 8u64) & 0xffu64).to_u8(),
-        ((val >> 16u64) & 0xffu64).to_u8(),
-        ((val >> 24u64) & 0xffu64).to_u8(),
-        ((val >> 32u64) & 0xffu64).to_u8(),
-        ((val >> 40u64) & 0xffu64).to_u8(),
-        ((val >> 48u64) & 0xffu64).to_u8(),
-        ((val >> 56u64) & 0xffu64).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
 // ---- Small byte-buffer formatting helpers ---------------------------------
 
 priv fn rtc_put_byte(mut dst: [u8], pos: u64, b: u8) -> u64 {
@@ -264,20 +199,20 @@ priv fn rtc_select_bus(capture_bus: u64) -> u64 needs { Rt, SysDeps } {
 /// Whether a battery-backed RTC chip is currently attached.
 pub fn rtc_present() -> bool needs { Rt } {
     let hdr = Rt.slot_get(RT_SLOT_RTC)
-    hdr != 0u64 && rtc_rd_u64(hdr + RTC_OFF_DEV) != 0u64
+    hdr != 0u64 && mem_rd_u64(hdr + RTC_OFF_DEV) != 0u64
 }
 
 /// Read the latest cached RTC temperature in quarter-degrees Celsius (DS3231 only).
 pub fn rtc_temp_q_internal(mut out_q: [i32]) -> bool needs { Rt } {
     let hdr = Rt.slot_get(RT_SLOT_RTC)
-    if hdr == 0u64 || rtc_rd_u64(hdr + RTC_OFF_DEV) == 0u64 {
+    if hdr == 0u64 || mem_rd_u64(hdr + RTC_OFF_DEV) == 0u64 {
         return false
     }
-    if rtc_rd_u8(hdr + RTC_OFF_TEMP_VALID) == 0u8 {
+    if mem_rd_u8(hdr + RTC_OFF_TEMP_VALID) == 0u8 {
         return false
     }
     if out_q.len >= 1u64 {
-        out_q[0] = rtc_rd_i32(hdr + RTC_OFF_TEMP_Q)
+        out_q[0] = mem_rd_i32(hdr + RTC_OFF_TEMP_Q)
     }
     true
 }
@@ -288,7 +223,7 @@ pub fn rtc_temp_q_internal(mut out_q: [i32]) -> bool needs { Rt } {
 /// the system clock is unset, and start the periodic sync task.
 pub fn rtc_svc_init(capture_bus: u64) needs { Rt, SysDeps, TaskSyms } {
     let existing = Rt.slot_get(RT_SLOT_RTC)
-    if existing != 0u64 && rtc_rd_u64(existing + RTC_OFF_DEV) != 0u64 {
+    if existing != 0u64 && mem_rd_u64(existing + RTC_OFF_DEV) != 0u64 {
         return
     }
     let choice = SysDeps.setting_int(c"rtc_chip")
@@ -343,11 +278,11 @@ pub fn rtc_svc_init(capture_bus: u64) needs { Rt, SysDeps, TaskSyms } {
         Rt.i2c_rm_dev(dev)
         return
     }
-    rtc_wr_u64(hdr + RTC_OFF_DEV, dev)
-    rtc_wr_u8(hdr + RTC_OFF_CHIP_ID, chip_id)
-    rtc_wr_u8(hdr + RTC_OFF_HAS_TEMP, rtc_chip_has_temp(chip_id))
-    rtc_wr_u8(hdr + RTC_OFF_TEMP_VALID, 0u8)
-    rtc_wr_i32(hdr + RTC_OFF_TEMP_Q, 0i32)
+    mem_wr_u64(hdr + RTC_OFF_DEV, dev)
+    mem_wr_u8(hdr + RTC_OFF_CHIP_ID, chip_id)
+    mem_wr_u8(hdr + RTC_OFF_HAS_TEMP, rtc_chip_has_temp(chip_id))
+    mem_wr_u8(hdr + RTC_OFF_TEMP_VALID, 0u8)
+    mem_wr_i32(hdr + RTC_OFF_TEMP_Q, 0i32)
     Rt.slot_set(RT_SLOT_RTC, hdr)
 
     if (provide { RtI2cBus(dev) } { kvm_drivers.rtc_setup(chip_id) }) {
@@ -400,10 +335,10 @@ pub fn rtc_svc_init(capture_bus: u64) needs { Rt, SysDeps, TaskSyms } {
 
 pub fn rtc_svc_chip_id() -> u8 needs { Rt } {
     let hdr = Rt.slot_get(RT_SLOT_RTC)
-    if hdr == 0u64 || rtc_rd_u64(hdr + RTC_OFF_DEV) == 0u64 {
+    if hdr == 0u64 || mem_rd_u64(hdr + RTC_OFF_DEV) == 0u64 {
         return 0u8
     }
-    rtc_rd_u8(hdr + RTC_OFF_CHIP_ID)
+    mem_rd_u8(hdr + RTC_OFF_CHIP_ID)
 }
 
 // ---- Background sync task entry -------------------------------------------
@@ -414,9 +349,9 @@ pub fn rtc_task(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
     if hdr == 0u64 {
         return
     }
-    let dev = rtc_rd_u64(hdr + RTC_OFF_DEV)
-    let chip_id = rtc_rd_u8(hdr + RTC_OFF_CHIP_ID)
-    let has_temp = rtc_rd_u8(hdr + RTC_OFF_HAS_TEMP) != 0u8
+    let dev = mem_rd_u64(hdr + RTC_OFF_DEV)
+    let chip_id = mem_rd_u8(hdr + RTC_OFF_CHIP_ID)
+    let has_temp = mem_rd_u8(hdr + RTC_OFF_HAS_TEMP) != 0u8
     if dev == 0u64 || chip_id == 0u8 {
         return
     }
@@ -428,8 +363,8 @@ pub fn rtc_task(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
             }
             match temp_opt {
                 Option.Some(q) => {
-                    rtc_wr_i32(hdr + RTC_OFF_TEMP_Q, q)
-                    rtc_wr_u8(hdr + RTC_OFF_TEMP_VALID, 1u8)
+                    mem_wr_i32(hdr + RTC_OFF_TEMP_Q, q)
+                    mem_wr_u8(hdr + RTC_OFF_TEMP_VALID, 1u8)
                 }
                 Option.None => {}
             }

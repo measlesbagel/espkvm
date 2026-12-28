@@ -115,7 +115,7 @@ priv fn pm_preset_set_json(i: u32) -> [u8] {
 priv fn pm_find_preset(id: [u8]) -> i32 {
     let i: u32 = 0u32
     while i < PM_N_PRESETS {
-        if pm_bytes_eq(id, pm_preset_id(i)) {
+        if mem_bytes_eq(id, pm_preset_id(i)) {
             return i.to_i32()
         }
         i += 1u32
@@ -125,115 +125,13 @@ priv fn pm_find_preset(id: [u8]) -> i32 {
 
 // ---- Little-endian PSRAM accessors ----------------------------------------
 
-priv fn pm_rd_u8(addr: u64) -> u8 needs { Rt } {
-    let b: [u8; 1] = [0u8; 1]
-    Rt.read_bytes(addr, mut b[..])
-    b[0]
-}
-
-priv fn pm_wr_u8(addr: u64, val: u8) needs { Rt } {
-    let b: [u8; 1] = [val]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn pm_rd_u16(addr: u64) -> u16 needs { Rt } {
-    let b: [u8; 2] = [0u8; 2]
-    Rt.read_bytes(addr, mut b[..])
-    (b[0].to_u32() | (b[1].to_u32() << 8u32)).to_u16()
-}
-
-priv fn pm_wr_u16(addr: u64, val: u16) needs { Rt } {
-    let u = val.to_u32()
-    let b: [u8; 2] = [
-        (u & 0xffu32).to_u8(),
-        ((u >> 8u32) & 0xffu32).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn pm_rd_u32(addr: u64) -> u32 needs { Rt } {
-    let b: [u8; 4] = [0u8; 4]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u32()
-        | (b[1].to_u32() << 8u32)
-        | (b[2].to_u32() << 16u32)
-        | (b[3].to_u32() << 24u32)
-}
-
-priv fn pm_wr_u32(addr: u64, val: u32) needs { Rt } {
-    let b: [u8; 4] = [
-        (val & 0xffu32).to_u8(),
-        ((val >> 8u32) & 0xffu32).to_u8(),
-        ((val >> 16u32) & 0xffu32).to_u8(),
-        ((val >> 24u32) & 0xffu32).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
-priv fn pm_rd_i32(addr: u64) -> i32 needs { Rt } {
-    pm_rd_u32(addr).to_i32()
-}
-
-priv fn pm_wr_i32(addr: u64, val: i32) needs { Rt } {
-    pm_wr_u32(addr, val.to_u32())
-}
-
-priv fn pm_rd_u64(addr: u64) -> u64 needs { Rt } {
-    let b: [u8; 8] = [0u8; 8]
-    Rt.read_bytes(addr, mut b[..])
-    b[0].to_u64()
-        | (b[1].to_u64() << 8u64)
-        | (b[2].to_u64() << 16u64)
-        | (b[3].to_u64() << 24u64)
-        | (b[4].to_u64() << 32u64)
-        | (b[5].to_u64() << 40u64)
-        | (b[6].to_u64() << 48u64)
-        | (b[7].to_u64() << 56u64)
-}
-
-priv fn pm_wr_u64(addr: u64, val: u64) needs { Rt } {
-    let b: [u8; 8] = [
-        (val & 0xffu64).to_u8(),
-        ((val >> 8u64) & 0xffu64).to_u8(),
-        ((val >> 16u64) & 0xffu64).to_u8(),
-        ((val >> 24u64) & 0xffu64).to_u8(),
-        ((val >> 32u64) & 0xffu64).to_u8(),
-        ((val >> 40u64) & 0xffu64).to_u8(),
-        ((val >> 48u64) & 0xffu64).to_u8(),
-        ((val >> 56u64) & 0xffu64).to_u8(),
-    ]
-    Rt.write_bytes(addr, b[..])
-}
-
 // ---- Byte-slice & formatting helpers --------------------------------------
-
-priv fn pm_cstr_len(s: [u8]) -> u64 {
-    let n: u64 = 0u64
-    while n < s.len && s[n] != 0u8 {
-        n += 1u64
-    }
-    n
-}
-
-priv fn pm_bytes_eq(a: [u8], b: [u8]) -> bool {
-    if a.len != b.len {
-        return false
-    }
-    let i: u64 = 0u64
-    while i < a.len {
-        if a[i] != b[i] {
-            return false
-        }
-        i += 1u64
-    }
-    true
-}
 
 priv fn pm_copy_cstr(mut dst: [u8], src: [u8]) -> u32 {
     if dst.len == 0u64 {
         return 0u32
     }
-    let slen = pm_cstr_len(src)
+    let slen = mem_cstr_len(src)
     let lim = dst.len - 1u64
     let n = if slen < lim { slen } else { lim }
     let i: u64 = 0u64
@@ -256,7 +154,7 @@ priv fn pm_clear_err(mut out_err: [u8]) {
 }
 
 priv fn pm_alloc_cstr(src: [u8]) -> u64 needs { Rt } {
-    let n = pm_cstr_len(src)
+    let n = mem_cstr_len(src)
     let p = Rt.psram_calloc(n + 1u64)
     if p == 0u64 {
         return 0u64
@@ -285,7 +183,7 @@ priv fn pm_slot_used(hdr: u64, id: u8) -> bool needs { Rt } {
     if id > PM_PROFILES_MAX {
         return false
     }
-    pm_rd_u8(pm_slot_addr(hdr, id) + PM_S_OFF_USED) != 0u8
+    mem_rd_u8(pm_slot_addr(hdr, id) + PM_S_OFF_USED) != 0u8
 }
 
 priv fn pm_used_mask_locked(hdr: u64) -> u32 needs { Rt } {
@@ -303,14 +201,14 @@ priv fn pm_used_mask_locked(hdr: u64) -> u32 needs { Rt } {
 // ---- Locking (exact order: settings_apply_lock THEN profiles.mu) ----------
 
 priv fn pm_lock(hdr: u64) needs { Rt } {
-    let mu = pm_rd_u64(hdr + PM_OFF_MU)
+    let mu = mem_rd_u64(hdr + PM_OFF_MU)
     if mu != 0u64 {
         Rt.mutex_lock(mu)
     }
 }
 
 priv fn pm_unlock(hdr: u64) needs { Rt } {
-    let mu = pm_rd_u64(hdr + PM_OFF_MU)
+    let mu = mem_rd_u64(hdr + PM_OFF_MU)
     if mu != 0u64 {
         Rt.mutex_unlock(mu)
     }
@@ -329,16 +227,16 @@ priv fn pm_switch_unlock(hdr: u64) needs { Rt } {
 // ---- Override table management (on any PSRAM slot block) ------------------
 
 priv fn pm_slot_free_strs(slot_addr: u64) needs { Rt } {
-    let count = pm_rd_u32(slot_addr + PM_S_OFF_OV_COUNT)
+    let count = mem_rd_u32(slot_addr + PM_S_OFF_OV_COUNT)
     let lim = if count > PM_OV_MAX { PM_OV_MAX } else { count }
     let i: u32 = 0u32
     while i < lim {
         let oaddr = pm_ov_addr(slot_addr, i)
-        if pm_rd_u8(oaddr + PM_OV_OFF_IS_STR) != 0u8 {
-            let p = pm_rd_u64(oaddr + PM_OV_OFF_STR_PTR)
+        if mem_rd_u8(oaddr + PM_OV_OFF_IS_STR) != 0u8 {
+            let p = mem_rd_u64(oaddr + PM_OV_OFF_STR_PTR)
             if p != 0u64 {
                 Rt.free_mem(p)
-                pm_wr_u64(oaddr + PM_OV_OFF_STR_PTR, 0u64)
+                mem_wr_u64(oaddr + PM_OV_OFF_STR_PTR, 0u64)
             }
         }
         i += 1u32
@@ -348,7 +246,7 @@ priv fn pm_slot_free_strs(slot_addr: u64) needs { Rt } {
 priv fn pm_slot_clear_overrides(slot_addr: u64) needs { Rt } {
     pm_slot_free_strs(slot_addr)
     Rt.memset_raw(slot_addr + PM_S_OFF_OVS, 0u8, PM_OV_MAX.to_u64() * PM_OV_SIZE)
-    pm_wr_u32(slot_addr + PM_S_OFF_OV_COUNT, 0u32)
+    mem_wr_u32(slot_addr + PM_S_OFF_OV_COUNT, 0u32)
 }
 
 /// Set or overwrite an override taking ownership of `str_ptr` (when `is_str != 0`).
@@ -360,20 +258,20 @@ priv fn pm_slot_set_owned(
     val_i: i32,
     str_ptr: u64,
 ) -> bool needs { Rt } {
-    let count = pm_rd_u32(slot_addr + PM_S_OFF_OV_COUNT)
+    let count = mem_rd_u32(slot_addr + PM_S_OFF_OV_COUNT)
     let i: u32 = 0u32
     while i < count {
         let oaddr = pm_ov_addr(slot_addr, i)
-        if pm_rd_u16(oaddr + PM_OV_OFF_ROW).to_u32() == row_idx {
-            if pm_rd_u8(oaddr + PM_OV_OFF_IS_STR) != 0u8 {
-                let old_p = pm_rd_u64(oaddr + PM_OV_OFF_STR_PTR)
+        if mem_rd_u16(oaddr + PM_OV_OFF_ROW).to_u32() == row_idx {
+            if mem_rd_u8(oaddr + PM_OV_OFF_IS_STR) != 0u8 {
+                let old_p = mem_rd_u64(oaddr + PM_OV_OFF_STR_PTR)
                 if old_p != 0u64 {
                     Rt.free_mem(old_p)
                 }
             }
-            pm_wr_u8(oaddr + PM_OV_OFF_IS_STR, is_str)
-            pm_wr_i32(oaddr + PM_OV_OFF_VAL_I, val_i)
-            pm_wr_u64(oaddr + PM_OV_OFF_STR_PTR, str_ptr)
+            mem_wr_u8(oaddr + PM_OV_OFF_IS_STR, is_str)
+            mem_wr_i32(oaddr + PM_OV_OFF_VAL_I, val_i)
+            mem_wr_u64(oaddr + PM_OV_OFF_STR_PTR, str_ptr)
             return true
         }
         i += 1u32
@@ -385,12 +283,12 @@ priv fn pm_slot_set_owned(
         return false
     }
     let oaddr = pm_ov_addr(slot_addr, count)
-    pm_wr_u16(oaddr + PM_OV_OFF_ROW, row_idx.to_u16())
-    pm_wr_u8(oaddr + PM_OV_OFF_IS_STR, is_str)
-    pm_wr_u8(oaddr + 3u64, 0u8)
-    pm_wr_i32(oaddr + PM_OV_OFF_VAL_I, val_i)
-    pm_wr_u64(oaddr + PM_OV_OFF_STR_PTR, str_ptr)
-    pm_wr_u32(slot_addr + PM_S_OFF_OV_COUNT, count + 1u32)
+    mem_wr_u16(oaddr + PM_OV_OFF_ROW, row_idx.to_u16())
+    mem_wr_u8(oaddr + PM_OV_OFF_IS_STR, is_str)
+    mem_wr_u8(oaddr + 3u64, 0u8)
+    mem_wr_i32(oaddr + PM_OV_OFF_VAL_I, val_i)
+    mem_wr_u64(oaddr + PM_OV_OFF_STR_PTR, str_ptr)
+    mem_wr_u32(slot_addr + PM_S_OFF_OV_COUNT, count + 1u32)
     true
 }
 
@@ -399,7 +297,7 @@ priv fn pm_slot_set_int(slot_addr: u64, row_idx: u32, val: i32) -> bool needs { 
 }
 
 priv fn pm_slot_set_str(slot_addr: u64, row_idx: u32, val: [u8]) -> bool needs { Rt } {
-    let n = pm_cstr_len(val)
+    let n = mem_cstr_len(val)
     let p = pm_alloc_cstr(val[0u64..n])
     if p == 0u64 {
         return false
@@ -408,15 +306,15 @@ priv fn pm_slot_set_str(slot_addr: u64, row_idx: u32, val: [u8]) -> bool needs {
 }
 
 priv fn pm_slot_delete_key(slot_addr: u64, key: [u8]) needs { Rt } {
-    let count = pm_rd_u32(slot_addr + PM_S_OFF_OV_COUNT)
+    let count = mem_rd_u32(slot_addr + PM_S_OFF_OV_COUNT)
     let i: u32 = 0u32
     while i < count {
         let oaddr = pm_ov_addr(slot_addr, i)
-        let row_idx = pm_rd_u16(oaddr + PM_OV_OFF_ROW).to_u32()
+        let row_idx = mem_rd_u16(oaddr + PM_OV_OFF_ROW).to_u32()
         let rkey = kvm_core.cfg_row_key(row_idx)
-        if pm_bytes_eq(rkey, key) {
-            if pm_rd_u8(oaddr + PM_OV_OFF_IS_STR) != 0u8 {
-                let p = pm_rd_u64(oaddr + PM_OV_OFF_STR_PTR)
+        if mem_bytes_eq(rkey, key) {
+            if mem_rd_u8(oaddr + PM_OV_OFF_IS_STR) != 0u8 {
+                let p = mem_rd_u64(oaddr + PM_OV_OFF_STR_PTR)
                 if p != 0u64 {
                     Rt.free_mem(p)
                 }
@@ -427,7 +325,7 @@ priv fn pm_slot_delete_key(slot_addr: u64, key: [u8]) needs { Rt } {
                 j += 1u32
             }
             Rt.memset_raw(pm_ov_addr(slot_addr, count - 1u32), 0u8, PM_OV_SIZE)
-            pm_wr_u32(slot_addr + PM_S_OFF_OV_COUNT, count - 1u32)
+            mem_wr_u32(slot_addr + PM_S_OFF_OV_COUNT, count - 1u32)
             return
         }
         i += 1u32
@@ -437,17 +335,17 @@ priv fn pm_slot_delete_key(slot_addr: u64, key: [u8]) needs { Rt } {
 /// Deep-clone all overrides from `src_slot` into `dst_slot` (replacing `dst_slot`'s overrides).
 priv fn pm_slot_clone_overrides(dst_slot: u64, src_slot: u64) -> bool needs { Rt } {
     pm_slot_clear_overrides(dst_slot)
-    let count = pm_rd_u32(src_slot + PM_S_OFF_OV_COUNT)
+    let count = mem_rd_u32(src_slot + PM_S_OFF_OV_COUNT)
     let lim = if count > PM_OV_MAX { PM_OV_MAX } else { count }
     let i: u32 = 0u32
     while i < lim {
         let s_ov = pm_ov_addr(src_slot, i)
-        let row_idx = pm_rd_u16(s_ov + PM_OV_OFF_ROW).to_u32()
-        let is_str = pm_rd_u8(s_ov + PM_OV_OFF_IS_STR)
-        let val_i = pm_rd_i32(s_ov + PM_OV_OFF_VAL_I)
+        let row_idx = mem_rd_u16(s_ov + PM_OV_OFF_ROW).to_u32()
+        let is_str = mem_rd_u8(s_ov + PM_OV_OFF_IS_STR)
+        let val_i = mem_rd_i32(s_ov + PM_OV_OFF_VAL_I)
         let new_p: u64 = 0u64
         if is_str != 0u8 {
-            let old_p = pm_rd_u64(s_ov + PM_OV_OFF_STR_PTR)
+            let old_p = mem_rd_u64(s_ov + PM_OV_OFF_STR_PTR)
             let slen = if old_p != 0u64 { Rt.cstr_len(old_p) } else { 0u64 }
             new_p = Rt.psram_calloc(slen + 1u64)
             if new_p == 0u64 {
@@ -470,27 +368,27 @@ priv fn pm_slot_clone_overrides(dst_slot: u64, src_slot: u64) -> bool needs { Rt
 /// Deep-clone an entire profile slot (metadata + overrides).
 priv fn pm_slot_clone(dst_slot: u64, src_slot: u64) -> bool needs { Rt } {
     Rt.memcpy_raw(dst_slot, src_slot, PM_S_OFF_OVS)
-    pm_wr_u32(dst_slot + PM_S_OFF_OV_COUNT, 0u32)
+    mem_wr_u32(dst_slot + PM_S_OFF_OV_COUNT, 0u32)
     Rt.memset_raw(dst_slot + PM_S_OFF_OVS, 0u8, PM_OV_MAX.to_u64() * PM_OV_SIZE)
     pm_slot_clone_overrides(dst_slot, src_slot)
 }
 
 /// Move all overrides from `src_slot` into `dst_slot`, transferring string ownership.
 priv fn pm_slot_move_overrides(dst_slot: u64, src_slot: u64) needs { Rt } {
-    let count = pm_rd_u32(src_slot + PM_S_OFF_OV_COUNT)
+    let count = mem_rd_u32(src_slot + PM_S_OFF_OV_COUNT)
     let lim = if count > PM_OV_MAX { PM_OV_MAX } else { count }
     let i: u32 = 0u32
     while i < lim {
         let s_ov = pm_ov_addr(src_slot, i)
-        let row_idx = pm_rd_u16(s_ov + PM_OV_OFF_ROW).to_u32()
-        let is_str = pm_rd_u8(s_ov + PM_OV_OFF_IS_STR)
-        let val_i = pm_rd_i32(s_ov + PM_OV_OFF_VAL_I)
-        let sptr = pm_rd_u64(s_ov + PM_OV_OFF_STR_PTR)
-        pm_wr_u64(s_ov + PM_OV_OFF_STR_PTR, 0u64)
+        let row_idx = mem_rd_u16(s_ov + PM_OV_OFF_ROW).to_u32()
+        let is_str = mem_rd_u8(s_ov + PM_OV_OFF_IS_STR)
+        let val_i = mem_rd_i32(s_ov + PM_OV_OFF_VAL_I)
+        let sptr = mem_rd_u64(s_ov + PM_OV_OFF_STR_PTR)
+        mem_wr_u64(s_ov + PM_OV_OFF_STR_PTR, 0u64)
         let _ = pm_slot_set_owned(dst_slot, row_idx, is_str, val_i, sptr)
         i += 1u32
     }
-    pm_wr_u32(src_slot + PM_S_OFF_OV_COUNT, 0u32)
+    mem_wr_u32(src_slot + PM_S_OFF_OV_COUNT, 0u32)
 }
 
 // ---- Pure-Blood zero-cJSON JSON scanner/parser ----------------------------
@@ -711,7 +609,7 @@ priv fn pm_js_next_member(src: [u8], pos: u64, end: u64, mut out_spans: [u32]) -
 
 /// Validate and locate the outer `{ ... }` bounds of a JSON object string.
 priv fn pm_js_parse_object(src: [u8], mut out_bounds: [u32]) -> bool {
-    let n = pm_cstr_len(src)
+    let n = mem_cstr_len(src)
     if !kvm_core.oidc_json_valid_object(src[0u64..n]) {
         return false
     }
@@ -902,7 +800,7 @@ priv fn pm_js_key_eq(src: [u8], ks: u64, ke: u64, want: [u8]) -> bool {
     if klen < 0i32 {
         return false
     }
-    pm_bytes_eq(kbuf[0u64..klen.to_u64()], want)
+    mem_bytes_eq(kbuf[0u64..klen.to_u64()], want)
 }
 
 /// Find top-level member `key` inside object span `src[obj_s..obj_e)`.
@@ -1197,7 +1095,7 @@ priv fn pm_push_match_buf(
 
 priv fn pm_push_slot_set_buf(mut buf: [u8], pos: u64, slot_addr: u64) -> u64 needs { Rt } {
     let p = wh_push_bytes(mut buf, pos, b"{")
-    let count = pm_rd_u32(slot_addr + PM_S_OFF_OV_COUNT)
+    let count = mem_rd_u32(slot_addr + PM_S_OFF_OV_COUNT)
     let lim = if count > PM_OV_MAX { PM_OV_MAX } else { count }
     let sval = std.bytes.Bytes.zeroed(PM_VAL_STR_CAP)
     let i: u32 = 0u32
@@ -1206,12 +1104,12 @@ priv fn pm_push_slot_set_buf(mut buf: [u8], pos: u64, slot_addr: u64) -> u64 nee
             p = wh_push_bytes(mut buf, p, b",")
         }
         let oaddr = pm_ov_addr(slot_addr, i)
-        let row_idx = pm_rd_u16(oaddr + PM_OV_OFF_ROW).to_u32()
+        let row_idx = mem_rd_u16(oaddr + PM_OV_OFF_ROW).to_u32()
         let key = kvm_core.cfg_row_key(row_idx)
         p = wh_push_json_str(mut buf, p, key)
         p = wh_push_bytes(mut buf, p, b":")
-        if pm_rd_u8(oaddr + PM_OV_OFF_IS_STR) != 0u8 {
-            let sptr = pm_rd_u64(oaddr + PM_OV_OFF_STR_PTR)
+        if mem_rd_u8(oaddr + PM_OV_OFF_IS_STR) != 0u8 {
+            let sptr = mem_rd_u64(oaddr + PM_OV_OFF_STR_PTR)
             let slen: u64 = 0u64
             {
                 let dst = sval.slice_mut(0u64, PM_VAL_STR_CAP)
@@ -1219,7 +1117,7 @@ priv fn pm_push_slot_set_buf(mut buf: [u8], pos: u64, slot_addr: u64) -> u64 nee
             }
             p = wh_push_json_str(mut buf, p, sval.view_range(0u64, slen))
         } else {
-            let v = pm_rd_i32(oaddr + PM_OV_OFF_VAL_I)
+            let v = mem_rd_i32(oaddr + PM_OV_OFF_VAL_I)
             p = wh_push_i64(mut buf, p, v.to_i64())
         }
         i += 1u32
@@ -1267,7 +1165,7 @@ priv fn pm_psram_push_slot_profile(
         p = wh_psram_push_bytes(base, cap, p, b",\"match\":")
         p = pm_psram_push_match(base, cap, p, cn[0u64..cn_len], cv[0u64..cv_len], uo[0u64..uo_len])
         p = wh_psram_push_bytes(base, cap, p, b",\"set\":{")
-        let count = pm_rd_u32(slot_addr + PM_S_OFF_OV_COUNT)
+        let count = mem_rd_u32(slot_addr + PM_S_OFF_OV_COUNT)
         let lim = if count > PM_OV_MAX { PM_OV_MAX } else { count }
         let sval = std.bytes.Bytes.zeroed(PM_VAL_STR_CAP)
         let i: u32 = 0u32
@@ -1276,12 +1174,12 @@ priv fn pm_psram_push_slot_profile(
                 p = wh_psram_push_bytes(base, cap, p, b",")
             }
             let oaddr = pm_ov_addr(slot_addr, i)
-            let row_idx = pm_rd_u16(oaddr + PM_OV_OFF_ROW).to_u32()
+            let row_idx = mem_rd_u16(oaddr + PM_OV_OFF_ROW).to_u32()
             let key = kvm_core.cfg_row_key(row_idx)
             p = wh_psram_push_json_str(base, cap, p, key)
             p = wh_psram_push_bytes(base, cap, p, b":")
-            if pm_rd_u8(oaddr + PM_OV_OFF_IS_STR) != 0u8 {
-                let sptr = pm_rd_u64(oaddr + PM_OV_OFF_STR_PTR)
+            if mem_rd_u8(oaddr + PM_OV_OFF_IS_STR) != 0u8 {
+                let sptr = mem_rd_u64(oaddr + PM_OV_OFF_STR_PTR)
                 let slen: u64 = 0u64
                 {
                     let dst = sval.slice_mut(0u64, PM_VAL_STR_CAP)
@@ -1289,7 +1187,7 @@ priv fn pm_psram_push_slot_profile(
                 }
                 p = wh_psram_push_json_str(base, cap, p, sval.view_range(0u64, slen))
             } else {
-                let v = pm_rd_i32(oaddr + PM_OV_OFF_VAL_I)
+                let v = mem_rd_i32(oaddr + PM_OV_OFF_VAL_I)
                 p = wh_psram_push_i64(base, cap, p, v.to_i64())
             }
             i += 1u32
@@ -1344,17 +1242,17 @@ priv fn pm_save_profile(hdr: u64, id: u8) -> i32 needs { Rt } {
 }
 
 priv fn pm_save_active(hdr: u64) -> i32 needs { Rt } {
-    let e1 = Rt.nvs_set_u8(b"kvm_prof", b"active", pm_rd_u8(hdr + PM_OFF_ACTIVE))
-    let e2 = Rt.nvs_set_u8(b"kvm_prof", b"manual", pm_rd_u8(hdr + PM_OFF_MANUAL))
+    let e1 = Rt.nvs_set_u8(b"kvm_prof", b"active", mem_rd_u8(hdr + PM_OFF_ACTIVE))
+    let e2 = Rt.nvs_set_u8(b"kvm_prof", b"manual", mem_rd_u8(hdr + PM_OFF_MANUAL))
     if e1 != ESP_OK { e1 } else { e2 }
 }
 
 priv fn pm_write_asks(hdr: u64) -> i32 needs { Rt } {
-    let e1 = Rt.nvs_set_u8(b"kvm_prof", b"welcome", pm_rd_u8(hdr + PM_OFF_WELCOME))
+    let e1 = Rt.nvs_set_u8(b"kvm_prof", b"welcome", mem_rd_u8(hdr + PM_OFF_WELCOME))
     let tour: [u8; 24] = [0u8; 24]
     let tlen = Rt.cstr_read(hdr + PM_OFF_TOUR_VER, mut tour[..]).to_u64()
     let e2 = Rt.nvs_set_str(b"kvm_prof", b"tour_ver", tour[0u64..tlen])
-    let e3 = Rt.nvs_set_u8(b"kvm_prof", b"declined", pm_rd_u8(hdr + PM_OFF_DECLINED))
+    let e3 = Rt.nvs_set_u8(b"kvm_prof", b"declined", mem_rd_u8(hdr + PM_OFF_DECLINED))
     if e1 != ESP_OK { return e1 }
     if e2 != ESP_OK { return e2 }
     e3
@@ -1403,7 +1301,7 @@ priv fn pm_restarts_new_source(fp: [u8]) needs { Rt } {
 // ---- Overlay switch & suggestion helpers ----------------------------------
 
 priv fn pm_switch_to(hdr: u64, id: u8, mut changed: [u8]) -> bool needs { Rt } {
-    pm_wr_u8(hdr + PM_OFF_ACTIVE, id)
+    mem_wr_u8(hdr + PM_OFF_ACTIVE, id)
     cfg_overlay_load_internal(id, mut changed)
 }
 
@@ -1418,8 +1316,8 @@ priv fn pm_suggestion_locked(hdr: u64) -> i32 needs { Rt } {
     if sn_len == 0u64 && sv_len == 0u64 {
         return -1i32
     }
-    let manual = pm_rd_u8(hdr + PM_OFF_MANUAL) != 0u8
-    let active = pm_rd_u8(hdr + PM_OFF_ACTIVE)
+    let manual = mem_rd_u8(hdr + PM_OFF_MANUAL) != 0u8
+    let active = mem_rd_u8(hdr + PM_OFF_ACTIVE)
     if manual && active != PM_PROFILE_DEFAULT {
         return -1i32
     }
@@ -1447,7 +1345,7 @@ priv fn pm_suggestion_locked(hdr: u64) -> i32 needs { Rt } {
         }
         id += 1u8
     }
-    let declined = pm_rd_u8(hdr + PM_OFF_DECLINED)
+    let declined = mem_rd_u8(hdr + PM_OFF_DECLINED)
     let i: u32 = 0u32
     while i < PM_N_PRESETS {
         let bit = (1u32 << i).to_u8()
@@ -1479,7 +1377,7 @@ pub fn profiles_init_internal() needs { Rt } {
             return
         }
         let mu = Rt.mutex_new()
-        pm_wr_u64(hdr + PM_OFF_MU, mu)
+        mem_wr_u64(hdr + PM_OFF_MU, mu)
         Rt.slot_set(RT_SLOT_PROFILES, hdr)
     } else {
         // Clear any pre-existing custom slot strings on re-init.
@@ -1489,16 +1387,16 @@ pub fn profiles_init_internal() needs { Rt } {
             Rt.memset_raw(pm_slot_addr(hdr, cid), 0u8, PM_SLOT_SIZE)
             cid += 1u8
         }
-        pm_wr_u8(hdr + PM_OFF_ACTIVE, PM_PROFILE_DEFAULT)
-        pm_wr_u8(hdr + PM_OFF_MANUAL, 0u8)
-        pm_wr_u8(hdr + PM_OFF_WELCOME, 0u8)
-        pm_wr_u8(hdr + PM_OFF_DECLINED, 0u8)
+        mem_wr_u8(hdr + PM_OFF_ACTIVE, PM_PROFILE_DEFAULT)
+        mem_wr_u8(hdr + PM_OFF_MANUAL, 0u8)
+        mem_wr_u8(hdr + PM_OFF_WELCOME, 0u8)
+        mem_wr_u8(hdr + PM_OFF_DECLINED, 0u8)
         Rt.cstr_write(hdr + PM_OFF_TOUR_VER, PM_TOUR_VER_CAP, b"")
     }
     // Slot 0 is always Default.
     let s0 = pm_slot_addr(hdr, PM_PROFILE_DEFAULT)
-    pm_wr_u8(s0 + PM_S_OFF_USED, 1u8)
-    pm_wr_u32(s0 + PM_S_OFF_OV_COUNT, 0u32)
+    mem_wr_u8(s0 + PM_S_OFF_USED, 1u8)
+    mem_wr_u32(s0 + PM_S_OFF_OV_COUNT, 0u32)
     Rt.cstr_write(s0 + PM_S_OFF_NAME, PM_NAME_CAP, b"Default")
 
     // Do not create or touch NVS namespace "kvm_prof" if it has never been written.
@@ -1603,7 +1501,7 @@ pub fn profiles_init_internal() needs { Rt } {
                 }
             }
         }
-        pm_wr_u8(saddr + PM_S_OFF_USED, 1u8)
+        mem_wr_u8(saddr + PM_S_OFF_USED, 1u8)
         id += 1u8
     }
 
@@ -1631,13 +1529,13 @@ pub fn profiles_init_internal() needs { Rt } {
     } else {
         Rt.cstr_write(hdr + PM_OFF_TOUR_VER, PM_TOUR_VER_CAP, b"")
     }
-    pm_wr_u8(hdr + PM_OFF_WELCOME, if welcome != 0u8 { 1u8 } else { 0u8 })
-    pm_wr_u8(hdr + PM_OFF_DECLINED, declined)
+    mem_wr_u8(hdr + PM_OFF_WELCOME, if welcome != 0u8 { 1u8 } else { 0u8 })
+    mem_wr_u8(hdr + PM_OFF_DECLINED, declined)
 
     if active <= PM_PROFILES_MAX && pm_slot_used(hdr, active) && active != PM_PROFILE_DEFAULT {
         let changed: [u8; 128] = [0u8; 128]
         let _ = pm_switch_to(hdr, active, mut changed[..])
-        pm_wr_u8(hdr + PM_OFF_MANUAL, if manual != 0u8 { 1u8 } else { 0u8 })
+        mem_wr_u8(hdr + PM_OFF_MANUAL, if manual != 0u8 { 1u8 } else { 0u8 })
         let pname: [u8; 32] = [0u8; 32]
         let pn_len = Rt.cstr_read(pm_slot_addr(hdr, active) + PM_S_OFF_NAME, mut pname[..]).to_u64()
         let log_b: [u8; 96] = [0u8; 96]
@@ -1670,18 +1568,18 @@ pub fn profiles_get_override_internal(
         return false
     }
     let saddr = pm_slot_addr(hdr, prof_id)
-    if pm_rd_u8(saddr + PM_S_OFF_USED) == 0u8 {
+    if mem_rd_u8(saddr + PM_S_OFF_USED) == 0u8 {
         return false
     }
-    let count = pm_rd_u32(saddr + PM_S_OFF_OV_COUNT)
+    let count = mem_rd_u32(saddr + PM_S_OFF_OV_COUNT)
     let lim = if count > PM_OV_MAX { PM_OV_MAX } else { count }
     let i: u32 = 0u32
     while i < lim {
         let oaddr = pm_ov_addr(saddr, i)
-        if pm_rd_u16(oaddr + PM_OV_OFF_ROW).to_u32() == row_idx {
-            let is_str = pm_rd_u8(oaddr + PM_OV_OFF_IS_STR)
+        if mem_rd_u16(oaddr + PM_OV_OFF_ROW).to_u32() == row_idx {
+            let is_str = mem_rd_u8(oaddr + PM_OV_OFF_IS_STR)
             if is_str != 0u8 {
-                let sptr = pm_rd_u64(oaddr + PM_OV_OFF_STR_PTR)
+                let sptr = mem_rd_u64(oaddr + PM_OV_OFF_STR_PTR)
                 let slen: u32 = if out_str.len > 0u64 {
                     Rt.cstr_read(sptr, mut out_str)
                 } else {
@@ -1692,7 +1590,7 @@ pub fn profiles_get_override_internal(
                     out_meta[1] = slen.to_i32()
                 }
             } else {
-                let val_i = pm_rd_i32(oaddr + PM_OV_OFF_VAL_I)
+                let val_i = mem_rd_i32(oaddr + PM_OV_OFF_VAL_I)
                 if out_meta.len >= 2u64 {
                     out_meta[0] = 0i32
                     out_meta[1] = val_i
@@ -1712,7 +1610,7 @@ pub fn profiles_store_int_internal(row_idx: u32, val: i32) -> i32 needs { Rt } {
     }
     pm_lock(hdr)
     let err = ESP_ERR_INVALID_STATE
-    let active = pm_rd_u8(hdr + PM_OFF_ACTIVE)
+    let active = mem_rd_u8(hdr + PM_OFF_ACTIVE)
     if active != PM_PROFILE_DEFAULT && active <= PM_PROFILES_MAX && pm_slot_used(hdr, active) {
         if pm_slot_set_int(pm_slot_addr(hdr, active), row_idx, val) {
             err = pm_save_profile(hdr, active)
@@ -1731,7 +1629,7 @@ pub fn profiles_store_str_internal(row_idx: u32, val: [u8]) -> i32 needs { Rt } 
     }
     pm_lock(hdr)
     let err = ESP_ERR_INVALID_STATE
-    let active = pm_rd_u8(hdr + PM_OFF_ACTIVE)
+    let active = mem_rd_u8(hdr + PM_OFF_ACTIVE)
     if active != PM_PROFILE_DEFAULT && active <= PM_PROFILES_MAX && pm_slot_used(hdr, active) {
         if pm_slot_set_str(pm_slot_addr(hdr, active), row_idx, val) {
             err = pm_save_profile(hdr, active)
@@ -1756,11 +1654,11 @@ pub fn profiles_reset_internal() needs { Rt } {
         Rt.memset_raw(saddr, 0u8, PM_SLOT_SIZE)
         id += 1u8
     }
-    pm_wr_u8(hdr + PM_OFF_ACTIVE, PM_PROFILE_DEFAULT)
-    pm_wr_u8(hdr + PM_OFF_MANUAL, 0u8)
-    pm_wr_u8(hdr + PM_OFF_WELCOME, 0u8)
+    mem_wr_u8(hdr + PM_OFF_ACTIVE, PM_PROFILE_DEFAULT)
+    mem_wr_u8(hdr + PM_OFF_MANUAL, 0u8)
+    mem_wr_u8(hdr + PM_OFF_WELCOME, 0u8)
     Rt.cstr_write(hdr + PM_OFF_TOUR_VER, PM_TOUR_VER_CAP, b"")
-    pm_wr_u8(hdr + PM_OFF_DECLINED, 0u8)
+    mem_wr_u8(hdr + PM_OFF_DECLINED, 0u8)
     if Rt.nvs_ns_exists(b"kvm_prof") {
         let _ = Rt.nvs_erase_all(b"kvm_prof")
     }
@@ -1772,7 +1670,7 @@ pub fn profiles_active_internal() -> u8 needs { Rt } {
     if hdr == 0u64 {
         return PM_PROFILE_DEFAULT
     }
-    pm_rd_u8(hdr + PM_OFF_ACTIVE)
+    mem_rd_u8(hdr + PM_OFF_ACTIVE)
 }
 
 pub fn profiles_active_name_internal(mut out: [u8]) -> u32 needs { Rt } {
@@ -1784,7 +1682,7 @@ pub fn profiles_active_name_internal(mut out: [u8]) -> u32 needs { Rt } {
         return pm_copy_cstr(mut out, b"Default")
     }
     pm_lock(hdr)
-    let active = pm_rd_u8(hdr + PM_OFF_ACTIVE)
+    let active = mem_rd_u8(hdr + PM_OFF_ACTIVE)
     let written = if active == PM_PROFILE_DEFAULT || !pm_slot_used(hdr, active) {
         pm_copy_cstr(mut out, b"Default")
     } else {
@@ -1799,7 +1697,7 @@ pub fn profiles_manual_internal() -> bool needs { Rt } {
     if hdr == 0u64 {
         return false
     }
-    pm_rd_u8(hdr + PM_OFF_MANUAL) != 0u8
+    mem_rd_u8(hdr + PM_OFF_MANUAL) != 0u8
 }
 
 pub fn profiles_any_internal() -> bool needs { Rt } {
@@ -1829,9 +1727,9 @@ pub fn profiles_json_alloc_internal() -> u64 needs { Rt } {
     let pos: u64 = 0u64
 
     pm_lock(hdr)
-    let active = pm_rd_u8(hdr + PM_OFF_ACTIVE)
-    let manual = pm_rd_u8(hdr + PM_OFF_MANUAL) != 0u8
-    let welcome = pm_rd_u8(hdr + PM_OFF_WELCOME) != 0u8
+    let active = mem_rd_u8(hdr + PM_OFF_ACTIVE)
+    let manual = mem_rd_u8(hdr + PM_OFF_MANUAL) != 0u8
+    let welcome = mem_rd_u8(hdr + PM_OFF_WELCOME) != 0u8
     let sn: [u8; 16] = [0u8; 16]
     let sv: [u8; 8] = [0u8; 8]
     let so: [u8; 12] = [0u8; 12]
@@ -1999,8 +1897,8 @@ pub fn profiles_create_internal(
         from_len = pm_copy_cstr(mut from_buf[..], b"current").to_u64()
     }
     let from_slice = from_buf[0u64..from_len]
-    let is_current = pm_bytes_eq(from_slice, b"current")
-    let is_empty = pm_bytes_eq(from_slice, b"empty")
+    let is_current = mem_bytes_eq(from_slice, b"current")
+    let is_empty = mem_bytes_eq(from_slice, b"empty")
     let preset: i32 = -1i32
     if !is_current && !is_empty {
         preset = pm_find_preset(from_slice)
@@ -2021,7 +1919,7 @@ pub fn profiles_create_internal(
         if extra != 0u64 { Rt.free_mem(extra) }
         return ESP_ERR_NO_MEM
     }
-    pm_wr_u8(tmp + PM_S_OFF_USED, 1u8)
+    mem_wr_u8(tmp + PM_S_OFF_USED, 1u8)
     let res = ESP_OK
     if preset >= 0i32 {
         let pidx = preset.to_u32()
@@ -2068,7 +1966,7 @@ pub fn profiles_create_internal(
         pm_set_err(mut out_err, b"there are already 8 profiles")
         return ESP_ERR_NO_MEM
     }
-    let cur_active = pm_rd_u8(hdr + PM_OFF_ACTIVE)
+    let cur_active = mem_rd_u8(hdr + PM_OFF_ACTIVE)
     if is_current && cur_active != PM_PROFILE_DEFAULT && pm_slot_used(hdr, cur_active) {
         if !pm_slot_clone_overrides(tmp, pm_slot_addr(hdr, cur_active)) {
             pm_switch_unlock(hdr)
@@ -2096,7 +1994,7 @@ pub fn profiles_create_internal(
             out_reboot[0] = if rb { 1u8 } else { 0u8 }
         }
         did_switch = true
-        pm_wr_u8(hdr + PM_OFF_MANUAL, 1u8)
+        mem_wr_u8(hdr + PM_OFF_MANUAL, 1u8)
         let _ = pm_save_active(hdr)
         pm_hold_for_this_device(hdr)
     }
@@ -2230,7 +2128,7 @@ pub fn profiles_update_internal(
     res = pm_save_profile(hdr, uid)
     let changed: [u8; 128] = [0u8; 128]
     let did_switch = false
-    if uid == pm_rd_u8(hdr + PM_OFF_ACTIVE) {
+    if uid == mem_rd_u8(hdr + PM_OFF_ACTIVE) {
         let rb = pm_switch_to(hdr, uid, mut changed[..])
         if out_reboot.len > 0u64 {
             out_reboot[0] = if rb { 1u8 } else { 0u8 }
@@ -2264,13 +2162,13 @@ pub fn profiles_delete_internal(id: u8, mut out_reboot: [u8]) -> i32 needs { Rt 
     }
     let changed: [u8; 128] = [0u8; 128]
     let did_switch = false
-    if id == pm_rd_u8(hdr + PM_OFF_ACTIVE) {
+    if id == mem_rd_u8(hdr + PM_OFF_ACTIVE) {
         let rb = pm_switch_to(hdr, PM_PROFILE_DEFAULT, mut changed[..])
         if out_reboot.len > 0u64 {
             out_reboot[0] = if rb { 1u8 } else { 0u8 }
         }
         did_switch = true
-        pm_wr_u8(hdr + PM_OFF_MANUAL, 0u8)
+        mem_wr_u8(hdr + PM_OFF_MANUAL, 0u8)
         let _ = pm_save_active(hdr)
     }
     let saddr = pm_slot_addr(hdr, id)
@@ -2299,8 +2197,8 @@ pub fn profiles_select_internal(id: u8, manual: bool, mut out_reboot: [u8]) -> i
     }
     let changed: [u8; 128] = [0u8; 128]
     let did_switch = false
-    let cur_active = pm_rd_u8(hdr + PM_OFF_ACTIVE)
-    let cur_manual = pm_rd_u8(hdr + PM_OFF_MANUAL) != 0u8
+    let cur_active = mem_rd_u8(hdr + PM_OFF_ACTIVE)
+    let cur_manual = mem_rd_u8(hdr + PM_OFF_MANUAL) != 0u8
     let should_log = false
     let pname: [u8; 32] = [0u8; 32]
     let pn_len: u64 = 0u64
@@ -2312,7 +2210,7 @@ pub fn profiles_select_internal(id: u8, manual: bool, mut out_reboot: [u8]) -> i
             }
             did_switch = true
         }
-        pm_wr_u8(hdr + PM_OFF_MANUAL, if manual { 1u8 } else { 0u8 })
+        mem_wr_u8(hdr + PM_OFF_MANUAL, if manual { 1u8 } else { 0u8 })
         let _ = pm_save_active(hdr)
         if manual {
             pm_hold_for_this_device(hdr)
@@ -2341,9 +2239,9 @@ pub fn profiles_pick_internal(cec_name: [u8], cec_vendor: [u8], usb_os: [u8]) ->
     if hdr == 0u64 {
         return PM_PROFILE_DEFAULT
     }
-    let sn = cec_name[0u64..pm_cstr_len(cec_name)]
-    let sv = cec_vendor[0u64..pm_cstr_len(cec_vendor)]
-    let so = usb_os[0u64..pm_cstr_len(usb_os)]
+    let sn = cec_name[0u64..mem_cstr_len(cec_name)]
+    let sv = cec_vendor[0u64..mem_cstr_len(cec_vendor)]
+    let so = usb_os[0u64..mem_cstr_len(usb_os)]
     let rn: [u8; 16] = [0u8; 16]
     let rv: [u8; 8] = [0u8; 8]
     let ro: [u8; 12] = [0u8; 12]
@@ -2384,7 +2282,7 @@ pub fn profiles_welcome_internal() needs { Rt } {
         return
     }
     pm_lock(hdr)
-    pm_wr_u8(hdr + PM_OFF_WELCOME, 1u8)
+    mem_wr_u8(hdr + PM_OFF_WELCOME, 1u8)
     let _ = pm_write_asks(hdr)
     pm_unlock(hdr)
 }
@@ -2457,15 +2355,15 @@ pub fn profiles_dismiss_internal(json: [u8], mut out_err: [u8]) -> i32 needs { R
 
     pm_lock(hdr)
     if welcome_true {
-        pm_wr_u8(hdr + PM_OFF_WELCOME, 0u8)
+        mem_wr_u8(hdr + PM_OFF_WELCOME, 0u8)
     }
     if has_tour {
         Rt.cstr_write(hdr + PM_OFF_TOUR_VER, PM_TOUR_VER_CAP, tour_buf[0u64..tour_len])
     }
     if preset_idx >= 0i32 {
-        let dec = pm_rd_u8(hdr + PM_OFF_DECLINED)
+        let dec = mem_rd_u8(hdr + PM_OFF_DECLINED)
         let bit = (1u32 << preset_idx.to_u32()).to_u8()
-        pm_wr_u8(hdr + PM_OFF_DECLINED, dec | bit)
+        mem_wr_u8(hdr + PM_OFF_DECLINED, dec | bit)
     }
     let res = pm_write_asks(hdr)
     pm_unlock(hdr)
@@ -2513,7 +2411,7 @@ pub fn profiles_device_settled_internal(
     if hdr == 0u64 {
         return false
     }
-    let fp_len = pm_cstr_len(fp)
+    let fp_len = mem_cstr_len(fp)
     let fp_clean = fp[0u64..fp_len]
     pm_restarts_new_source(fp_clean)
 
@@ -2523,9 +2421,9 @@ pub fn profiles_device_settled_internal(
     if Rt.nvs_get_str(b"kvm_prof", b"seen", mut last[..], mut last_len_arr[..]) == ESP_OK {
         last_len = last_len_arr[0].to_u64()
     }
-    let same = pm_bytes_eq(last[0u64..last_len], fp_clean)
-    let manual = pm_rd_u8(hdr + PM_OFF_MANUAL) != 0u8
-    let was = pm_rd_u8(hdr + PM_OFF_ACTIVE)
+    let same = mem_bytes_eq(last[0u64..last_len], fp_clean)
+    let manual = mem_rd_u8(hdr + PM_OFF_MANUAL) != 0u8
+    let was = mem_rd_u8(hdr + PM_OFF_ACTIVE)
     let id = if same && manual {
         was
     } else {
