@@ -1,0 +1,1773 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood, zero-heap, zero-cJSON OIDC & MCP Bearer JSON parser, strict
+/// object validator, config/discovery/metadata/URL/form formatters, callback
+/// query parser, and JWT/JWKS claims verifiers.
+namespace kvm_core;
+
+// --- Fixed packed byte layouts (shared contract with web_oidc_api & oidc.h) -
+
+pub const OIDC_CFG_BYTES: u64 = 704u64
+pub const OIDC_CFG_OFF_ENABLED: u64 = 0u64
+pub const OIDC_CFG_OFF_MCP: u64 = 1u64
+pub const OIDC_CFG_OFF_LABEL: u64 = 4u64
+pub const OIDC_CFG_OFF_ISSUER: u64 = 56u64
+pub const OIDC_CFG_OFF_CLIENT: u64 = 252u64
+pub const OIDC_CFG_OFF_ORIGIN: u64 = 384u64
+pub const OIDC_CFG_OFF_OWNER: u64 = 492u64
+pub const OIDC_CFG_OFF_VIEWER: u64 = 592u64
+
+pub const OIDC_CFG_CAP_LABEL: u64 = 49u64
+pub const OIDC_CFG_CAP_ISSUER: u64 = 193u64
+pub const OIDC_CFG_CAP_CLIENT: u64 = 129u64
+pub const OIDC_CFG_CAP_ORIGIN: u64 = 105u64
+pub const OIDC_CFG_CAP_OWNER: u64 = 97u64
+pub const OIDC_CFG_CAP_VIEWER: u64 = 97u64
+
+pub const OIDC_EP_BYTES: u64 = 976u64
+pub const OIDC_EP_OFF_AUTHORIZE: u64 = 0u64
+pub const OIDC_EP_OFF_TOKEN: u64 = 324u64
+pub const OIDC_EP_OFF_JWKS: u64 = 648u64
+pub const OIDC_EP_CAP: u64 = 321u64
+
+pub const OIDC_FLOW_BYTES: u64 = 192u64
+pub const OIDC_FLOW_OFF_STATE: u64 = 0u64
+pub const OIDC_FLOW_OFF_BINDING: u64 = 44u64
+pub const OIDC_FLOW_OFF_VERIFIER: u64 = 88u64
+pub const OIDC_FLOW_OFF_NONCE: u64 = 132u64
+pub const OIDC_FLOW_OFF_DEADLINE_US: u64 = 176u64
+
+pub const OIDC_ID_BYTES: u64 = 384u64
+pub const OIDC_ID_OFF_ROLE: u64 = 0u64
+pub const OIDC_ID_OFF_EXPIRES_AT: u64 = 8u64
+pub const OIDC_ID_OFF_SUBJECT: u64 = 16u64
+pub const OIDC_ID_OFF_USERNAME: u64 = 272u64
+pub const OIDC_ID_CAP_SUBJECT: u64 = 256u64
+pub const OIDC_ID_CAP_USERNAME: u64 = 97u64
+
+pub const OIDC_ROLE_DENIED: i32 = 0i32
+pub const OIDC_ROLE_VIEWER: i32 = 1i32
+pub const OIDC_ROLE_OWNER: i32 = 2i32
+
+pub const OIDC_RES_INVALID: i32 = 0i32
+pub const OIDC_RES_UNKNOWN_KEY: i32 = 1i32
+pub const OIDC_RES_INSUFFICIENT_SCOPE: i32 = 2i32
+pub const OIDC_RES_VERIFIED: i32 = 3i32
+
+pub const OIDC_TOKEN_MAX: u64 = 4096u64
+
+// --- Low-level byte & packed struct helpers ---------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn oj_zero(mut buf: [u8], len: u64) {
+    let lim = if len < buf.len { len } else { buf.len }
+    let i: u64 = 0u64
+    while i < lim {
+        buf[i] = 0u8
+        i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn oj_cstr_len(buf: [u8]) -> u64 {
+    let n: u64 = 0u64
+    while n < buf.len && buf[n] != 0u8 {
+        n += 1u64
+    }
+    n
+}
+
+@budget(max_heap_allocs: 0)
+priv fn oj_field_len(buf: [u8], off: u64, cap: u64) -> u64 {
+    let n: u64 = 0u64
+    while n < cap && (off + n) < buf.len && buf[off + n] != 0u8 {
+        n += 1u64
+    }
+    n
+}
+
+@budget(max_heap_allocs: 0)
+priv fn oj_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    let i: u64 = 0u64
+    while i < a.len {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn oj_put_i32_le(mut buf: [u8], off: u64, val: i32) {
+    let u = val.to_u32()
+    buf[off] = (u & 0xffu32).to_u8()
+    buf[off + 1u64] = ((u >> 8u32) & 0xffu32).to_u8()
+    buf[off + 2u64] = ((u >> 16u32) & 0xffu32).to_u8()
+    buf[off + 3u64] = ((u >> 24u32) & 0xffu32).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn oj_get_i64_le(buf: [u8], off: u64) -> i64 {
+    let u: u64 = buf[off].to_u64()
+        | (buf[off + 1u64].to_u64() << 8u64)
+        | (buf[off + 2u64].to_u64() << 16u64)
+        | (buf[off + 3u64].to_u64() << 24u64)
+        | (buf[off + 4u64].to_u64() << 32u64)
+        | (buf[off + 5u64].to_u64() << 40u64)
+        | (buf[off + 6u64].to_u64() << 48u64)
+        | (buf[off + 7u64].to_u64() << 56u64)
+    u.to_i64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn oj_put_i64_le(mut buf: [u8], off: u64, val: i64) {
+    let u = val.to_u64()
+    buf[off] = (u & 0xffu64).to_u8()
+    buf[off + 1u64] = ((u >> 8u64) & 0xffu64).to_u8()
+    buf[off + 2u64] = ((u >> 16u64) & 0xffu64).to_u8()
+    buf[off + 3u64] = ((u >> 24u64) & 0xffu64).to_u8()
+    buf[off + 4u64] = ((u >> 32u64) & 0xffu64).to_u8()
+    buf[off + 5u64] = ((u >> 40u64) & 0xffu64).to_u8()
+    buf[off + 6u64] = ((u >> 48u64) & 0xffu64).to_u8()
+    buf[off + 7u64] = ((u >> 56u64) & 0xffu64).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn oj_push_raw(mut out: [u8], mut pos_out: [u64], src: [u8]) -> bool {
+    let w = pos_out[0]
+    if out.len == 0u64 || src.len >= out.len || w > (out.len - 1u64 - src.len) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < src.len {
+        out[w + i] = src[i]
+        i += 1u64
+    }
+    let nw = w + src.len
+    out[nw] = 0u8
+    pos_out[0] = nw
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn oj_push_json_str(mut out: [u8], mut pos_out: [u64], src: [u8]) -> bool {
+    if !oj_push_raw(mut out, mut pos_out, b"\"") { return false }
+    let esc: [u8; 196] = [0u8; 196]
+    let i: u64 = 0u64
+    while i < src.len {
+        let ce = if i + 32u64 < src.len { i + 32u64 } else { src.len }
+        let elen = json_escape_full(src[i..ce], mut esc[..]).to_u64()
+        if !oj_push_raw(mut out, mut pos_out, esc[0u64..elen]) { return false }
+        i = ce
+    }
+    oj_push_raw(mut out, mut pos_out, b"\"")
+}
+
+// --- Strict RFC 8259 JSON lexer, unescaper & iterative object validator -----
+
+@budget(max_heap_allocs: 0)
+priv fn oj_is_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn oj_skip_ws(buf: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos
+    while i < end && oj_is_ws(buf[i]) {
+        i += 1u64
+    }
+    i
+}
+
+@budget(max_heap_allocs: 0)
+priv fn oj_hex(c: u8) -> i32 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i32() }
+    if c >= 97u8 && c <= 102u8 { return (c - 97u8).to_i32() + 10i32 }
+    if c >= 65u8 && c <= 70u8 { return (c - 65u8).to_i32() + 10i32 }
+    -1i32
+}
+
+/// Validate a JSON string starting at opening quote `pos`.
+/// Returns index immediately after closing quote, or `0` on syntax error.
+@budget(max_heap_allocs: 0)
+priv fn oj_validate_str(buf: [u8], pos: u64, end: u64) -> u64 {
+    if pos >= end || buf[pos] != 34u8 { return 0u64 }
+    let i = pos + 1u64
+    while i < end {
+        let c = buf[i]
+        if c == 34u8 { return i + 1u64 }
+        if c < 32u8 { return 0u64 }
+        if c == 92u8 {
+            if i + 1u64 >= end { return 0u64 }
+            let esc = buf[i + 1u64]
+            if esc == 34u8 || esc == 92u8 || esc == 47u8 || esc == 98u8
+                || esc == 102u8 || esc == 110u8 || esc == 114u8 || esc == 116u8
+            {
+                i += 2u64
+            } else if esc == 117u8 {
+                if i + 6u64 > end { return 0u64 }
+                let h0 = oj_hex(buf[i + 2u64])
+                let h1 = oj_hex(buf[i + 3u64])
+                let h2 = oj_hex(buf[i + 4u64])
+                let h3 = oj_hex(buf[i + 5u64])
+                if h0 < 0i32 || h1 < 0i32 || h2 < 0i32 || h3 < 0i32 { return 0u64 }
+                if h0 == 0i32 && h1 == 0i32 && h2 == 0i32 && h3 == 0i32 { return 0u64 }
+                i += 6u64
+            } else {
+                return 0u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    0u64
+}
+
+/// Validate an RFC 8259 JSON number starting at `pos`.
+/// Returns index after the number, or `0` on syntax error.
+@budget(max_heap_allocs: 0)
+priv fn oj_validate_num(buf: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos
+    if i < end && buf[i] == 45u8 { i += 1u64 }
+    if i >= end { return 0u64 }
+    if buf[i] == 48u8 {
+        i += 1u64
+        if i < end && buf[i] >= 48u8 && buf[i] <= 57u8 { return 0u64 }
+    } else if buf[i] >= 49u8 && buf[i] <= 57u8 {
+        while i < end && buf[i] >= 48u8 && buf[i] <= 57u8 { i += 1u64 }
+    } else {
+        return 0u64
+    }
+    if i < end && buf[i] == 46u8 {
+        i += 1u64
+        if i >= end || buf[i] < 48u8 || buf[i] > 57u8 { return 0u64 }
+        while i < end && buf[i] >= 48u8 && buf[i] <= 57u8 { i += 1u64 }
+    }
+    if i < end && (buf[i] == 101u8 || buf[i] == 69u8) {
+        i += 1u64
+        if i < end && (buf[i] == 43u8 || buf[i] == 45u8) { i += 1u64 }
+        if i >= end || buf[i] < 48u8 || buf[i] > 57u8 { return 0u64 }
+        while i < end && buf[i] >= 48u8 && buf[i] <= 57u8 { i += 1u64 }
+    }
+    i
+}
+
+/// Decode the next UTF-8 character (1..=4 bytes) from JSON string inner range `[pos..end)`.
+/// Writes bytes into `out4[0..count]` and next cursor into `out_next[0]`. Returns `0` on EOF/error.
+@budget(max_heap_allocs: 0)
+priv fn oj_next_utf8(
+    buf: [u8],
+    pos: u64,
+    end: u64,
+    mut out4: [u8],
+    mut out_next: [u64],
+) -> u64 {
+    if pos >= end { return 0u64 }
+    let c = buf[pos]
+    if c != 92u8 {
+        out4[0] = c
+        out_next[0] = pos + 1u64
+        return 1u64
+    }
+    if pos + 1u64 >= end { return 0u64 }
+    let esc = buf[pos + 1u64]
+    if esc == 117u8 {
+        if pos + 6u64 > end { return 0u64 }
+        let h0 = oj_hex(buf[pos + 2u64])
+        let h1 = oj_hex(buf[pos + 3u64])
+        let h2 = oj_hex(buf[pos + 4u64])
+        let h3 = oj_hex(buf[pos + 5u64])
+        if h0 < 0i32 || h1 < 0i32 || h2 < 0i32 || h3 < 0i32 { return 0u64 }
+        let cp: u32 = ((h0 << 12i32) | (h1 << 8i32) | (h2 << 4i32) | h3).to_u32()
+        let step: u64 = 6u64
+        if cp >= 0xd800u32 && cp <= 0xdbffu32
+            && pos + 12u64 <= end
+            && buf[pos + 6u64] == 92u8
+            && buf[pos + 7u64] == 117u8
+        {
+            let l0 = oj_hex(buf[pos + 8u64])
+            let l1 = oj_hex(buf[pos + 9u64])
+            let l2 = oj_hex(buf[pos + 10u64])
+            let l3 = oj_hex(buf[pos + 11u64])
+            if l0 >= 0i32 && l1 >= 0i32 && l2 >= 0i32 && l3 >= 0i32 {
+                let lo: u32 = ((l0 << 12i32) | (l1 << 8i32) | (l2 << 4i32) | l3).to_u32()
+                if lo >= 0xdc00u32 && lo <= 0xdfffu32 {
+                    cp = 0x10000u32 + ((cp - 0xd800u32) << 10u32) + (lo - 0xdc00u32)
+                    step = 12u64
+                }
+            }
+        }
+        out_next[0] = pos + step
+        if cp < 0x80u32 {
+            out4[0] = cp.to_u8()
+            return 1u64
+        }
+        if cp < 0x800u32 {
+            out4[0] = (0xc0u32 | (cp >> 6u32)).to_u8()
+            out4[1] = (0x80u32 | (cp & 0x3fu32)).to_u8()
+            return 2u64
+        }
+        if cp < 0x10000u32 {
+            out4[0] = (0xe0u32 | (cp >> 12u32)).to_u8()
+            out4[1] = (0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8()
+            out4[2] = (0x80u32 | (cp & 0x3fu32)).to_u8()
+            return 3u64
+        }
+        out4[0] = (0xf0u32 | (cp >> 18u32)).to_u8()
+        out4[1] = (0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8()
+        out4[2] = (0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8()
+        out4[3] = (0x80u32 | (cp & 0x3fu32)).to_u8()
+        return 4u64
+    }
+    let mapped: u8 = if esc == 34u8 { 34u8 }
+        else if esc == 92u8 { 92u8 }
+        else if esc == 47u8 { 47u8 }
+        else if esc == 98u8 { 8u8 }
+        else if esc == 102u8 { 12u8 }
+        else if esc == 110u8 { 10u8 }
+        else if esc == 114u8 { 13u8 }
+        else if esc == 116u8 { 9u8 }
+        else { return 0u64 }
+    out4[0] = mapped
+    out_next[0] = pos + 2u64
+    1u64
+}
+
+/// Compare two JSON string inner spans `[s1..e1)` and `[s2..e2)` after full unescaping.
+@budget(max_heap_allocs: 0)
+priv fn oj_json_str_eq_json_str(buf: [u8], s1: u64, e1: u64, s2: u64, e2: u64) -> bool {
+    let b1: [u8; 4] = [0u8; 4]
+    let b2: [u8; 4] = [0u8; 4]
+    let nxt1: [u64; 1] = [s1]
+    let nxt2: [u64; 1] = [s2]
+    let p1 = s1
+    let p2 = s2
+    let i1: u64 = 0u64
+    let n1: u64 = 0u64
+    let i2: u64 = 0u64
+    let n2: u64 = 0u64
+    let done = false
+    while !done {
+        if i1 == n1 {
+            i1 = 0u64
+            if p1 < e1 {
+                n1 = oj_next_utf8(buf, p1, e1, mut b1[..], mut nxt1[..])
+                if n1 == 0u64 { return false }
+                p1 = nxt1[0]
+            } else {
+                n1 = 0u64
+            }
+        }
+        if i2 == n2 {
+            i2 = 0u64
+            if p2 < e2 {
+                n2 = oj_next_utf8(buf, p2, e2, mut b2[..], mut nxt2[..])
+                if n2 == 0u64 { return false }
+                p2 = nxt2[0]
+            } else {
+                n2 = 0u64
+            }
+        }
+        if n1 == 0u64 && n2 == 0u64 {
+            done = true
+        } else if n1 == 0u64 || n2 == 0u64 {
+            return false
+        } else if b1[i1] != b2[i2] {
+            return false
+        } else {
+            i1 += 1u64
+            i2 += 1u64
+        }
+    }
+    true
+}
+
+/// Compare JSON string inner span `[qs..qe)` (unescaped) against raw byte slice `target`.
+@budget(max_heap_allocs: 0)
+priv fn oj_json_str_eq_bytes(buf: [u8], qs: u64, qe: u64, target: [u8]) -> bool {
+    let b: [u8; 4] = [0u8; 4]
+    let nxt: [u64; 1] = [qs]
+    let p = qs
+    let ti: u64 = 0u64
+    while p < qe {
+        let n = oj_next_utf8(buf, p, qe, mut b[..], mut nxt[..])
+        if n == 0u64 { return false }
+        p = nxt[0]
+        let k: u64 = 0u64
+        while k < n {
+            if ti >= target.len || target[ti] != b[k] { return false }
+            ti += 1u64
+            k += 1u64
+        }
+    }
+    ti == target.len
+}
+
+/// Unescape JSON string inner span `[qs..qe)` into NUL-terminated `out`.
+/// Returns unescaped byte length >= 0, or -1 on error/overflow.
+@budget(max_heap_allocs: 0)
+priv fn oj_unesc_to_buf(buf: [u8], qs: u64, qe: u64, mut out: [u8]) -> i32 {
+    if out.len == 0u64 { return -1i32 }
+    out[0] = 0u8
+    let b: [u8; 4] = [0u8; 4]
+    let nxt: [u64; 1] = [qs]
+    let p = qs
+    let w: u64 = 0u64
+    let max_w = out.len - 1u64
+    while p < qe {
+        let n = oj_next_utf8(buf, p, qe, mut b[..], mut nxt[..])
+        if n == 0u64 || w + n > max_w {
+            out[0] = 0u8
+            return -1i32
+        }
+        let k: u64 = 0u64
+        while k < n {
+            out[w] = b[k]
+            w += 1u64
+            k += 1u64
+        }
+        p = nxt[0]
+    }
+    out[w] = 0u8
+    w.to_i32()
+}
+
+/// Fast skip over an already-validated JSON string starting at opening quote `pos`.
+@budget(max_heap_allocs: 0)
+priv fn oj_skip_str_fast(buf: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos + 1u64
+    while i < end {
+        let c = buf[i]
+        if c == 92u8 {
+            i += 2u64
+        } else if c == 34u8 {
+            return i + 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    end
+}
+
+/// Fast skip over an already-validated JSON value starting at `pos`.
+@budget(max_heap_allocs: 0)
+priv fn oj_skip_val_fast(buf: [u8], pos: u64, end: u64) -> u64 {
+    if pos >= end { return end }
+    let c = buf[pos]
+    if c == 34u8 { return oj_skip_str_fast(buf, pos, end) }
+    if c == 123u8 || c == 91u8 {
+        let depth: i32 = 0i32
+        let i = pos
+        while i < end {
+            let b = buf[i]
+            if b == 34u8 {
+                i = oj_skip_str_fast(buf, i, end)
+            } else if b == 123u8 || b == 91u8 {
+                depth += 1i32
+                i += 1u64
+            } else if b == 125u8 || b == 93u8 {
+                depth -= 1i32
+                i += 1u64
+                if depth == 0i32 { return i }
+            } else {
+                i += 1u64
+            }
+        }
+        return end
+    }
+    let i = pos
+    while i < end && !oj_is_ws(buf[i]) && buf[i] != 44u8 && buf[i] != 125u8 && buf[i] != 93u8 {
+        i += 1u64
+    }
+    i
+}
+
+/// Check if key `[k_s..k_e)` duplicates any earlier member key in the object opened at `obj_open`.
+@budget(max_heap_allocs: 0)
+priv fn oj_obj_has_dup_key(
+    buf: [u8],
+    obj_open: u64,
+    cur_key_open: u64,
+    k_s: u64,
+    k_e: u64,
+) -> bool {
+    let p = obj_open + 1u64
+    while p < cur_key_open {
+        while p < cur_key_open && (oj_is_ws(buf[p]) || buf[p] == 44u8) {
+            p += 1u64
+        }
+        if p >= cur_key_open { return false }
+        if buf[p] != 34u8 { return true }
+        let ke = oj_skip_str_fast(buf, p, cur_key_open)
+        if ke <= p + 1u64 { return true }
+        if oj_json_str_eq_json_str(buf, p + 1u64, ke - 1u64, k_s, k_e) {
+            return true
+        }
+        p = oj_skip_ws(buf, ke, cur_key_open)
+        if p >= cur_key_open || buf[p] != 58u8 { return true }
+        p = oj_skip_ws(buf, p + 1u64, cur_key_open)
+        let ve = oj_skip_val_fast(buf, p, cur_key_open)
+        if ve <= p { return true }
+        p = ve
+    }
+    false
+}
+
+/// Strict OIDC JSON object validator:
+/// - Runs `oidc_json_preflight` (non-empty, <= 16 KiB, no NUL / `\u0000`, depth <= 8, no control chars)
+/// - Verifies a single complete top-level JSON object `{...}` with no trailing tokens
+/// - Verifies RFC 8259 syntax throughout (strings, escapes, numbers, keywords, commas)
+/// - Verifies every object (top-level and nested) has <= 128 members and no duplicate unescaped keys.
+@budget(max_heap_allocs: 0)
+pub fn oidc_json_valid_object(json: [u8]) -> bool {
+    if !oidc_json_preflight(json) { return false }
+    let n = json.len
+    let pos = oj_skip_ws(json, 0u64, n)
+    if pos >= n || json[pos] != 123u8 { return false }
+
+    let f_kind: [u8; 8] = [0u8; 8]
+    let f_state: [u8; 8] = [0u8; 8]
+    let f_count: [u32; 8] = [0u32; 8]
+    let f_start: [u32; 8] = [0u32; 8]
+
+    f_kind[0] = 1u8
+    f_state[0] = 0u8
+    f_count[0] = 0u32
+    f_start[0] = pos.to_u32()
+    let sp: u64 = 1u64
+    pos += 1u64
+
+    while sp > 0u64 {
+        let top = sp - 1u64
+        pos = oj_skip_ws(json, pos, n)
+        if pos >= n { return false }
+        let c = json[pos]
+        let need_val = false
+
+        if f_kind[top] == 1u8 {
+            if f_state[top] == 0u8 && c == 125u8 {
+                pos += 1u64
+                sp -= 1u64
+            } else if f_state[top] == 1u8 {
+                if c == 125u8 {
+                    pos += 1u64
+                    sp -= 1u64
+                } else if c == 44u8 {
+                    f_state[top] = 2u8
+                    pos += 1u64
+                } else {
+                    return false
+                }
+            } else {
+                if c != 34u8 { return false }
+                let ke = oj_validate_str(json, pos, n)
+                if ke == 0u64 { return false }
+                f_count[top] += 1u32
+                if f_count[top] > 128u32 { return false }
+                if oj_obj_has_dup_key(json, f_start[top].to_u64(), pos, pos + 1u64, ke - 1u64) {
+                    return false
+                }
+                pos = oj_skip_ws(json, ke, n)
+                if pos >= n || json[pos] != 58u8 { return false }
+                pos = oj_skip_ws(json, pos + 1u64, n)
+                f_state[top] = 1u8
+                need_val = true
+            }
+        } else {
+            if f_state[top] == 0u8 && c == 93u8 {
+                pos += 1u64
+                sp -= 1u64
+            } else if f_state[top] == 1u8 {
+                if c == 93u8 {
+                    pos += 1u64
+                    sp -= 1u64
+                } else if c == 44u8 {
+                    f_state[top] = 2u8
+                    pos += 1u64
+                } else {
+                    return false
+                }
+            } else {
+                f_state[top] = 1u8
+                need_val = true
+            }
+        }
+
+        if need_val {
+            if pos >= n { return false }
+            let vc = json[pos]
+            if vc == 123u8 {
+                if sp >= 8u64 { return false }
+                f_kind[sp] = 1u8
+                f_state[sp] = 0u8
+                f_count[sp] = 0u32
+                f_start[sp] = pos.to_u32()
+                sp += 1u64
+                pos += 1u64
+            } else if vc == 91u8 {
+                if sp >= 8u64 { return false }
+                f_kind[sp] = 2u8
+                f_state[sp] = 0u8
+                f_count[sp] = 0u32
+                f_start[sp] = pos.to_u32()
+                sp += 1u64
+                pos += 1u64
+            } else if vc == 34u8 {
+                let se = oj_validate_str(json, pos, n)
+                if se == 0u64 { return false }
+                pos = se
+            } else if vc == 116u8 {
+                if pos + 4u64 > n
+                    || json[pos + 1u64] != 114u8
+                    || json[pos + 2u64] != 117u8
+                    || json[pos + 3u64] != 101u8
+                {
+                    return false
+                }
+                pos += 4u64
+            } else if vc == 102u8 {
+                if pos + 5u64 > n
+                    || json[pos + 1u64] != 97u8
+                    || json[pos + 2u64] != 108u8
+                    || json[pos + 3u64] != 115u8
+                    || json[pos + 4u64] != 101u8
+                {
+                    return false
+                }
+                pos += 5u64
+            } else if vc == 110u8 {
+                if pos + 4u64 > n
+                    || json[pos + 1u64] != 117u8
+                    || json[pos + 2u64] != 108u8
+                    || json[pos + 3u64] != 108u8
+                {
+                    return false
+                }
+                pos += 4u64
+            } else if vc == 45u8 || (vc >= 48u8 && vc <= 57u8) {
+                let ne = oj_validate_num(json, pos, n)
+                if ne == 0u64 { return false }
+                pos = ne
+            } else {
+                return false
+            }
+        }
+    }
+
+    pos = oj_skip_ws(json, pos, n)
+    pos == n
+}
+
+// --- Strict JSON object member lookup & typed accessors ---------------------
+
+/// Find the raw value span `[val_start, val_end]` of top-level key `key` in validated object `obj`.
+@budget(max_heap_allocs: 0)
+priv fn oj_find_member(obj: [u8], key: [u8], mut out_span: [u32]) -> bool {
+    let n = obj.len
+    let i = oj_skip_ws(obj, 0u64, n)
+    if i >= n || obj[i] != 123u8 { return false }
+    i += 1u64
+    while i < n {
+        while i < n && (oj_is_ws(obj[i]) || obj[i] == 44u8) { i += 1u64 }
+        if i >= n || obj[i] == 125u8 { return false }
+        if obj[i] != 34u8 { return false }
+        let ke = oj_skip_str_fast(obj, i, n)
+        if ke <= i + 1u64 || obj[ke - 1u64] != 34u8 { return false }
+        let matched = oj_json_str_eq_bytes(obj, i + 1u64, ke - 1u64, key)
+        i = oj_skip_ws(obj, ke, n)
+        if i >= n || obj[i] != 58u8 { return false }
+        i = oj_skip_ws(obj, i + 1u64, n)
+        let vs = i
+        let ve = oj_skip_val_fast(obj, vs, n)
+        if matched {
+            out_span[0] = vs.to_u32()
+            out_span[1] = ve.to_u32()
+            return true
+        }
+        if ve <= vs { return false }
+        i = ve
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn oj_has_key(obj: [u8], key: [u8]) -> bool {
+    let sp: [u32; 2] = [0u32; 2]
+    oj_find_member(obj, key, mut sp[..])
+}
+
+/// Strict JSON boolean field: returns `1` for true, `0` for false, `-1` for absent/non-bool.
+@budget(max_heap_allocs: 0)
+priv fn oj_get_bool_strict(obj: [u8], key: [u8]) -> i32 {
+    let sp: [u32; 2] = [0u32; 2]
+    if !oj_find_member(obj, key, mut sp[..]) { return -1i32 }
+    let vs = sp[0].to_u64()
+    let ve = sp[1].to_u64()
+    if (ve - vs) == 4u64
+        && obj[vs] == 116u8
+        && obj[vs + 1u64] == 114u8
+        && obj[vs + 2u64] == 117u8
+        && obj[vs + 3u64] == 101u8
+    {
+        return 1i32
+    }
+    if (ve - vs) == 5u64
+        && obj[vs] == 102u8
+        && obj[vs + 1u64] == 97u8
+        && obj[vs + 2u64] == 108u8
+        && obj[vs + 3u64] == 115u8
+        && obj[vs + 4u64] == 101u8
+    {
+        return 0i32
+    }
+    -1i32
+}
+
+/// Extract strict JSON string member `key` into NUL-terminated `out`.
+/// Returns unescaped byte length >= 0, or -1 if absent, non-string, malformed, or overflow.
+@budget(max_heap_allocs: 0)
+priv fn oj_get_str(obj: [u8], key: [u8], mut out: [u8]) -> i32 {
+    if out.len == 0u64 { return -1i32 }
+    out[0] = 0u8
+    let sp: [u32; 2] = [0u32; 2]
+    if !oj_find_member(obj, key, mut sp[..]) { return -1i32 }
+    let vs = sp[0].to_u64()
+    let ve = sp[1].to_u64()
+    if ve < vs + 2u64 || obj[vs] != 34u8 || obj[ve - 1u64] != 34u8 { return -1i32 }
+    oj_unesc_to_buf(obj, vs + 1u64, ve - 1u64, mut out)
+}
+
+/// Extract strict JSON string member `key` and validate with `oidc_text_ok(..., cap, optional)`.
+@budget(max_heap_allocs: 0)
+priv fn oj_copy_text(obj: [u8], key: [u8], mut out: [u8], cap: u64, optional: bool) -> bool {
+    if cap == 0u64 || out.len < cap { return false }
+    let n = oj_get_str(obj, key, mut out[0u64..cap])
+    if n < 0i32 { return false }
+    if !oidc_text_ok(out[0u64..n.to_u64()], cap, optional) {
+        out[0] = 0u8
+        return false
+    }
+    true
+}
+
+/// True iff member `key` exists, is a JSON string, and equals `expected` after unescaping.
+@budget(max_heap_allocs: 0)
+priv fn oj_str_matches(obj: [u8], key: [u8], expected: [u8]) -> bool {
+    let sp: [u32; 2] = [0u32; 2]
+    if !oj_find_member(obj, key, mut sp[..]) { return false }
+    let vs = sp[0].to_u64()
+    let ve = sp[1].to_u64()
+    if ve < vs + 2u64 || obj[vs] != 34u8 || obj[ve - 1u64] != 34u8 { return false }
+    oj_json_str_eq_bytes(obj, vs + 1u64, ve - 1u64, expected)
+}
+
+/// True iff member `key` is absent OR is a JSON string equal to `expected`.
+@budget(max_heap_allocs: 0)
+priv fn oj_if_present_matches(obj: [u8], key: [u8], expected: [u8]) -> bool {
+    let sp: [u32; 2] = [0u32; 2]
+    if !oj_find_member(obj, key, mut sp[..]) { return true }
+    let vs = sp[0].to_u64()
+    let ve = sp[1].to_u64()
+    if ve < vs + 2u64 || obj[vs] != 34u8 || obj[ve - 1u64] != 34u8 { return false }
+    oj_json_str_eq_bytes(obj, vs + 1u64, ve - 1u64, expected)
+}
+
+/// True iff raw JSON value at `[vs..ve)` is a JSON array containing a string equal to `expected`.
+@budget(max_heap_allocs: 0)
+priv fn oj_arr_contains(buf: [u8], vs: u64, ve: u64, expected: [u8]) -> bool {
+    if ve < vs + 2u64 || buf[vs] != 91u8 || buf[ve - 1u64] != 93u8 { return false }
+    let i = vs + 1u64
+    let end = ve - 1u64
+    while i < end {
+        while i < end && (oj_is_ws(buf[i]) || buf[i] == 44u8) { i += 1u64 }
+        if i >= end { return false }
+        let ee = oj_skip_val_fast(buf, i, end)
+        if ee <= i { return false }
+        if ee >= i + 2u64 && buf[i] == 34u8 && buf[ee - 1u64] == 34u8 {
+            if oj_json_str_eq_bytes(buf, i + 1u64, ee - 1u64, expected) {
+                return true
+            }
+        }
+        i = ee
+    }
+    false
+}
+
+/// Parse an exact integer JSON timestamp in `0..=253402300799` (no fractions, null, strings).
+/// Returns `-1` if absent or invalid.
+@budget(max_heap_allocs: 0)
+priv fn oj_timestamp(obj: [u8], key: [u8]) -> i64 {
+    let sp: [u32; 2] = [0u32; 2]
+    if !oj_find_member(obj, key, mut sp[..]) { return -1i64 }
+    let vs = sp[0].to_u64()
+    let ve = sp[1].to_u64()
+    if ve <= vs { return -1i64 }
+    let acc: i64 = 0i64
+    let i = vs
+    while i < ve {
+        let c = obj[i]
+        if c < 48u8 || c > 57u8 { return -1i64 }
+        let d = (c - 48u8).to_i64()
+        if acc > 25340230079i64 || (acc == 25340230079i64 && d > 9i64) {
+            return -1i64
+        }
+        acc = acc * 10i64 + d
+        i += 1u64
+    }
+    if acc < 0i64 || acc > 253402300799i64 { return -1i64 }
+    acc
+}
+
+// --- Public OIDC config, metadata, discovery, URL, form & query APIs --------
+
+/// Strictly parse and validate OIDC configuration JSON into packed `out_cfg[0..704]`.
+@budget(max_heap_allocs: 0)
+pub fn oidc_cfg_read(json: [u8], mut out_cfg: [u8]) -> bool {
+    if out_cfg.len < OIDC_CFG_BYTES { return false }
+    oj_zero(mut out_cfg, OIDC_CFG_BYTES)
+    if !oidc_json_valid_object(json) { return false }
+
+    let en = oj_get_bool_strict(json, b"enabled")
+    if en < 0i32 { return false }
+    let has_mcp = oj_has_key(json, b"mcp")
+    let mcp_v: i32 = if has_mcp { oj_get_bool_strict(json, b"mcp") } else { 0i32 }
+    if mcp_v < 0i32 { return false }
+
+    out_cfg[OIDC_CFG_OFF_ENABLED] = if en != 0i32 { 1u8 } else { 0u8 }
+    out_cfg[OIDC_CFG_OFF_MCP] = if mcp_v != 0i32 { 1u8 } else { 0u8 }
+
+    if !oj_copy_text(
+        json,
+        b"issuer",
+        mut out_cfg[OIDC_CFG_OFF_ISSUER..(OIDC_CFG_OFF_ISSUER + OIDC_CFG_CAP_ISSUER)],
+        OIDC_CFG_CAP_ISSUER,
+        false,
+    ) {
+        return false
+    }
+    if !oj_copy_text(
+        json,
+        b"clientId",
+        mut out_cfg[OIDC_CFG_OFF_CLIENT..(OIDC_CFG_OFF_CLIENT + OIDC_CFG_CAP_CLIENT)],
+        OIDC_CFG_CAP_CLIENT,
+        false,
+    ) {
+        return false
+    }
+    if !oj_copy_text(
+        json,
+        b"origin",
+        mut out_cfg[OIDC_CFG_OFF_ORIGIN..(OIDC_CFG_OFF_ORIGIN + OIDC_CFG_CAP_ORIGIN)],
+        OIDC_CFG_CAP_ORIGIN,
+        false,
+    ) {
+        return false
+    }
+    if !oj_copy_text(
+        json,
+        b"label",
+        mut out_cfg[OIDC_CFG_OFF_LABEL..(OIDC_CFG_OFF_LABEL + OIDC_CFG_CAP_LABEL)],
+        OIDC_CFG_CAP_LABEL,
+        false,
+    ) {
+        return false
+    }
+    if !oj_copy_text(
+        json,
+        b"ownerGroup",
+        mut out_cfg[OIDC_CFG_OFF_OWNER..(OIDC_CFG_OFF_OWNER + OIDC_CFG_CAP_OWNER)],
+        OIDC_CFG_CAP_OWNER,
+        true,
+    ) {
+        return false
+    }
+    if !oj_copy_text(
+        json,
+        b"viewerGroup",
+        mut out_cfg[OIDC_CFG_OFF_VIEWER..(OIDC_CFG_OFF_VIEWER + OIDC_CFG_CAP_VIEWER)],
+        OIDC_CFG_CAP_VIEWER,
+        true,
+    ) {
+        return false
+    }
+
+    let iss_len = oj_field_len(out_cfg, OIDC_CFG_OFF_ISSUER, OIDC_CFG_CAP_ISSUER)
+    let org_len = oj_field_len(out_cfg, OIDC_CFG_OFF_ORIGIN, OIDC_CFG_CAP_ORIGIN)
+    let cli_len = oj_field_len(out_cfg, OIDC_CFG_OFF_CLIENT, OIDC_CFG_CAP_CLIENT)
+    let own_len = oj_field_len(out_cfg, OIDC_CFG_OFF_OWNER, OIDC_CFG_CAP_OWNER)
+    let viw_len = oj_field_len(out_cfg, OIDC_CFG_OFF_VIEWER, OIDC_CFG_CAP_VIEWER)
+
+    let iss = out_cfg[OIDC_CFG_OFF_ISSUER..(OIDC_CFG_OFF_ISSUER + iss_len)]
+    let org = out_cfg[OIDC_CFG_OFF_ORIGIN..(OIDC_CFG_OFF_ORIGIN + org_len)]
+    let cli = out_cfg[OIDC_CFG_OFF_CLIENT..(OIDC_CFG_OFF_CLIENT + cli_len)]
+    let own = out_cfg[OIDC_CFG_OFF_OWNER..(OIDC_CFG_OFF_OWNER + own_len)]
+    let viw = out_cfg[OIDC_CFG_OFF_VIEWER..(OIDC_CFG_OFF_VIEWER + viw_len)]
+
+    if oidc_https_origin_len(iss) == 0u32 { return false }
+    if oidc_https_origin_len(org).to_u64() != org_len { return false }
+    if own_len == 0u64 && viw_len == 0u64 { return false }
+    if oj_bytes_eq(own, viw) { return false }
+
+    if mcp_v != 0i32 {
+        let res: [u8; 112] = [0u8; 112]
+        let rpos: [u64; 1] = [0u64]
+        if !oj_push_raw(mut res[..], mut rpos[..], org) { return false }
+        if !oj_push_raw(mut res[..], mut rpos[..], b"/mcp") { return false }
+        if oj_bytes_eq(cli, res[0u64..rpos[0]]) { return false }
+    }
+    true
+}
+
+/// Allowlisted serialization of packed `cfg` to JSON into NUL-terminated `out`.
+/// Returns written length >= 0, or -1 on error/overflow.
+@budget(max_heap_allocs: 0)
+pub fn oidc_cfg_to_json(cfg: [u8], mut out: [u8]) -> i32 {
+    if cfg.len < OIDC_CFG_BYTES || out.len == 0u64 { return -1i32 }
+    out[0] = 0u8
+    let pos: [u64; 1] = [0u64]
+    let en = cfg[OIDC_CFG_OFF_ENABLED] != 0u8
+    let mcp = cfg[OIDC_CFG_OFF_MCP] != 0u8
+
+    let lab_len = oj_field_len(cfg, OIDC_CFG_OFF_LABEL, OIDC_CFG_CAP_LABEL)
+    let iss_len = oj_field_len(cfg, OIDC_CFG_OFF_ISSUER, OIDC_CFG_CAP_ISSUER)
+    let cli_len = oj_field_len(cfg, OIDC_CFG_OFF_CLIENT, OIDC_CFG_CAP_CLIENT)
+    let org_len = oj_field_len(cfg, OIDC_CFG_OFF_ORIGIN, OIDC_CFG_CAP_ORIGIN)
+    let own_len = oj_field_len(cfg, OIDC_CFG_OFF_OWNER, OIDC_CFG_CAP_OWNER)
+    let viw_len = oj_field_len(cfg, OIDC_CFG_OFF_VIEWER, OIDC_CFG_CAP_VIEWER)
+
+    if !oj_push_raw(mut out, mut pos[..], b"{\"enabled\":") { return -1i32 }
+    if !oj_push_raw(mut out, mut pos[..], if en { b"true"[..] } else { b"false"[..] }) { return -1i32 }
+    if !oj_push_raw(mut out, mut pos[..], b",\"mcp\":") { return -1i32 }
+    if !oj_push_raw(mut out, mut pos[..], if mcp { b"true"[..] } else { b"false"[..] }) { return -1i32 }
+    if !oj_push_raw(mut out, mut pos[..], b",\"label\":") { return -1i32 }
+    if !oj_push_json_str(mut out, mut pos[..], cfg[OIDC_CFG_OFF_LABEL..(OIDC_CFG_OFF_LABEL + lab_len)]) {
+        return -1i32
+    }
+    if !oj_push_raw(mut out, mut pos[..], b",\"issuer\":") { return -1i32 }
+    if !oj_push_json_str(mut out, mut pos[..], cfg[OIDC_CFG_OFF_ISSUER..(OIDC_CFG_OFF_ISSUER + iss_len)]) {
+        return -1i32
+    }
+    if !oj_push_raw(mut out, mut pos[..], b",\"clientId\":") { return -1i32 }
+    if !oj_push_json_str(mut out, mut pos[..], cfg[OIDC_CFG_OFF_CLIENT..(OIDC_CFG_OFF_CLIENT + cli_len)]) {
+        return -1i32
+    }
+    if !oj_push_raw(mut out, mut pos[..], b",\"origin\":") { return -1i32 }
+    if !oj_push_json_str(mut out, mut pos[..], cfg[OIDC_CFG_OFF_ORIGIN..(OIDC_CFG_OFF_ORIGIN + org_len)]) {
+        return -1i32
+    }
+    if !oj_push_raw(mut out, mut pos[..], b",\"ownerGroup\":") { return -1i32 }
+    if !oj_push_json_str(mut out, mut pos[..], cfg[OIDC_CFG_OFF_OWNER..(OIDC_CFG_OFF_OWNER + own_len)]) {
+        return -1i32
+    }
+    if !oj_push_raw(mut out, mut pos[..], b",\"viewerGroup\":") { return -1i32 }
+    if !oj_push_json_str(mut out, mut pos[..], cfg[OIDC_CFG_OFF_VIEWER..(OIDC_CFG_OFF_VIEWER + viw_len)]) {
+        return -1i32
+    }
+    if !oj_push_raw(mut out, mut pos[..], b"}") { return -1i32 }
+    pos[0].to_i32()
+}
+
+/// Format RFC 9728 Protected Resource Metadata JSON for `/mcp`.
+/// Returns written length >= 0, or -1 on error/overflow.
+@budget(max_heap_allocs: 0)
+pub fn oidc_resource_metadata_json(cfg: [u8], mut out: [u8]) -> i32 {
+    if cfg.len < OIDC_CFG_BYTES || out.len == 0u64 { return -1i32 }
+    out[0] = 0u8
+    let org_len = oj_field_len(cfg, OIDC_CFG_OFF_ORIGIN, OIDC_CFG_CAP_ORIGIN)
+    let iss_len = oj_field_len(cfg, OIDC_CFG_OFF_ISSUER, OIDC_CFG_CAP_ISSUER)
+    if org_len == 0u64 || iss_len == 0u64 { return -1i32 }
+
+    let res: [u8; 112] = [0u8; 112]
+    let rpos: [u64; 1] = [0u64]
+    if !oj_push_raw(mut res[..], mut rpos[..], cfg[OIDC_CFG_OFF_ORIGIN..(OIDC_CFG_OFF_ORIGIN + org_len)]) {
+        return -1i32
+    }
+    if !oj_push_raw(mut res[..], mut rpos[..], b"/mcp") { return -1i32 }
+
+    let pos: [u64; 1] = [0u64]
+    if !oj_push_raw(mut out, mut pos[..], b"{\"resource\":") { return -1i32 }
+    if !oj_push_json_str(mut out, mut pos[..], res[0u64..rpos[0]]) { return -1i32 }
+    if !oj_push_raw(mut out, mut pos[..], b",\"authorization_servers\":[") { return -1i32 }
+    if !oj_push_json_str(mut out, mut pos[..], cfg[OIDC_CFG_OFF_ISSUER..(OIDC_CFG_OFF_ISSUER + iss_len)]) {
+        return -1i32
+    }
+    if !oj_push_raw(
+        mut out,
+        mut pos[..],
+        b"],\"bearer_methods_supported\":[\"header\"],\"scopes_supported\":[\"kvm:read\",\"kvm:input\",\"kvm:power\"]}",
+    ) {
+        return -1i32
+    }
+    pos[0].to_i32()
+}
+
+/// Format MCP Bearer `WWW-Authenticate` challenge header value.
+/// Returns written length > 0, or -1 on error/overflow.
+@budget(max_heap_allocs: 0)
+pub fn oidc_www_authenticate_fmt(cfg: [u8], err: [u8], scope: [u8], mut out: [u8]) -> i32 {
+    if cfg.len < OIDC_CFG_BYTES || out.len == 0u64 { return -1i32 }
+    out[0] = 0u8
+    let org_len = oj_field_len(cfg, OIDC_CFG_OFF_ORIGIN, OIDC_CFG_CAP_ORIGIN)
+    if org_len == 0u64 { return -1i32 }
+    let org = cfg[OIDC_CFG_OFF_ORIGIN..(OIDC_CFG_OFF_ORIGIN + org_len)]
+    let elen = oj_cstr_len(err)
+    let slen = oj_cstr_len(scope)
+    let pos: [u64; 1] = [0u64]
+
+    if elen > 0u64 {
+        if !oj_push_raw(mut out, mut pos[..], b"Bearer error=\"") { return -1i32 }
+        if !oj_push_raw(mut out, mut pos[..], err[0u64..elen]) { return -1i32 }
+        if !oj_push_raw(mut out, mut pos[..], b"\", resource_metadata=\"") { return -1i32 }
+    } else {
+        if !oj_push_raw(mut out, mut pos[..], b"Bearer resource_metadata=\"") { return -1i32 }
+    }
+    if !oj_push_raw(mut out, mut pos[..], org) { return -1i32 }
+    if !oj_push_raw(mut out, mut pos[..], b"/.well-known/oauth-protected-resource/mcp\", scope=\"") {
+        return -1i32
+    }
+    if slen > 0u64 {
+        if !oj_push_raw(mut out, mut pos[..], scope[0u64..slen]) { return -1i32 }
+    } else {
+        if !oj_push_raw(mut out, mut pos[..], b"kvm:read") { return -1i32 }
+    }
+    if !oj_push_raw(mut out, mut pos[..], b"\"") { return -1i32 }
+    pos[0].to_i32()
+}
+
+/// Check that packed `cfg.origin` matches `"https://<host>"` and optional `origin` header.
+@budget(max_heap_allocs: 0)
+pub fn oidc_origin_matches_cfg(cfg: [u8], host: [u8], origin: [u8], has_origin: bool) -> bool {
+    if cfg.len < OIDC_CFG_BYTES { return false }
+    oidc_origin_matches(
+        cfg[OIDC_CFG_OFF_ORIGIN..(OIDC_CFG_OFF_ORIGIN + OIDC_CFG_CAP_ORIGIN)],
+        host,
+        origin,
+        has_origin,
+    )
+}
+
+/// Validate OIDC discovery JSON against `cfg` and write endpoints into packed `out_ep[0..976]`.
+@budget(max_heap_allocs: 0)
+pub fn oidc_discovery_read(cfg: [u8], json: [u8], mut out_ep: [u8]) -> bool {
+    if cfg.len < OIDC_CFG_BYTES || out_ep.len < OIDC_EP_BYTES { return false }
+    oj_zero(mut out_ep, OIDC_EP_BYTES)
+    if !oidc_json_valid_object(json) { return false }
+
+    let iss_len = oj_field_len(cfg, OIDC_CFG_OFF_ISSUER, OIDC_CFG_CAP_ISSUER)
+    if iss_len == 0u64 { return false }
+    let cfg_iss = cfg[OIDC_CFG_OFF_ISSUER..(OIDC_CFG_OFF_ISSUER + iss_len)]
+
+    if !oj_str_matches(json, b"issuer", cfg_iss) { return false }
+
+    let mspan: [u32; 2] = [0u32; 2]
+    if oj_find_member(json, b"code_challenge_methods_supported", mut mspan[..]) {
+        if !oj_arr_contains(json, mspan[0].to_u64(), mspan[1].to_u64(), b"S256") {
+            return false
+        }
+    }
+    let rspan: [u32; 2] = [0u32; 2]
+    if !oj_find_member(json, b"response_types_supported", mut rspan[..])
+        || !oj_arr_contains(json, rspan[0].to_u64(), rspan[1].to_u64(), b"code")
+    {
+        return false
+    }
+    let aspan: [u32; 2] = [0u32; 2]
+    if !oj_find_member(json, b"id_token_signing_alg_values_supported", mut aspan[..])
+        || !oj_arr_contains(json, aspan[0].to_u64(), aspan[1].to_u64(), b"RS256")
+    {
+        return false
+    }
+
+    if !oj_copy_text(
+        json,
+        b"authorization_endpoint",
+        mut out_ep[OIDC_EP_OFF_AUTHORIZE..(OIDC_EP_OFF_AUTHORIZE + OIDC_EP_CAP)],
+        OIDC_EP_CAP,
+        false,
+    ) {
+        return false
+    }
+    if !oidc_same_https_origin(
+        cfg_iss,
+        out_ep[OIDC_EP_OFF_AUTHORIZE..(OIDC_EP_OFF_AUTHORIZE + OIDC_EP_CAP)],
+    ) {
+        return false
+    }
+
+    if !oj_copy_text(
+        json,
+        b"token_endpoint",
+        mut out_ep[OIDC_EP_OFF_TOKEN..(OIDC_EP_OFF_TOKEN + OIDC_EP_CAP)],
+        OIDC_EP_CAP,
+        false,
+    ) {
+        return false
+    }
+    if !oidc_same_https_origin(
+        cfg_iss,
+        out_ep[OIDC_EP_OFF_TOKEN..(OIDC_EP_OFF_TOKEN + OIDC_EP_CAP)],
+    ) {
+        return false
+    }
+
+    if !oj_copy_text(
+        json,
+        b"jwks_uri",
+        mut out_ep[OIDC_EP_OFF_JWKS..(OIDC_EP_OFF_JWKS + OIDC_EP_CAP)],
+        OIDC_EP_CAP,
+        false,
+    ) {
+        return false
+    }
+    oidc_same_https_origin(
+        cfg_iss,
+        out_ep[OIDC_EP_OFF_JWKS..(OIDC_EP_OFF_JWKS + OIDC_EP_CAP)],
+    )
+}
+
+/// Format discovery URL `<issuer_no_trailing_slash>/.well-known/openid-configuration`.
+@budget(max_heap_allocs: 0)
+pub fn oidc_discovery_url_fmt(cfg: [u8], mut out: [u8]) -> i32 {
+    if cfg.len < OIDC_CFG_BYTES || out.len == 0u64 { return -1i32 }
+    out[0] = 0u8
+    let ilen = oj_field_len(cfg, OIDC_CFG_OFF_ISSUER, OIDC_CFG_CAP_ISSUER)
+    if ilen == 0u64 { return -1i32 }
+    let trim_len = if cfg[OIDC_CFG_OFF_ISSUER + ilen - 1u64] == 47u8 { ilen - 1u64 } else { ilen }
+    let pos: [u64; 1] = [0u64]
+    if !oj_push_raw(
+        mut out,
+        mut pos[..],
+        cfg[OIDC_CFG_OFF_ISSUER..(OIDC_CFG_OFF_ISSUER + trim_len)],
+    ) {
+        return -1i32
+    }
+    if !oj_push_raw(mut out, mut pos[..], b"/.well-known/openid-configuration") { return -1i32 }
+    pos[0].to_i32()
+}
+
+/// Format OIDC PKCE `S256` authorization URL into NUL-terminated `out`.
+/// Returns written length >= 0, or -1 on error/overflow.
+@budget(max_heap_allocs: 0)
+pub fn oidc_authorize_url_fmt(cfg: [u8], ep: [u8], flow: [u8], mut out: [u8]) -> i32 {
+    if cfg.len < OIDC_CFG_BYTES || ep.len < OIDC_EP_BYTES || flow.len < OIDC_FLOW_BYTES || out.len == 0u64 {
+        return -1i32
+    }
+    out[0] = 0u8
+
+    let org_len = oj_field_len(cfg, OIDC_CFG_OFF_ORIGIN, OIDC_CFG_CAP_ORIGIN)
+    let cli_len = oj_field_len(cfg, OIDC_CFG_OFF_CLIENT, OIDC_CFG_CAP_CLIENT)
+    let auth_len = oj_field_len(ep, OIDC_EP_OFF_AUTHORIZE, OIDC_EP_CAP)
+    let st_len = oj_field_len(flow, OIDC_FLOW_OFF_STATE, OIDC_RANDOM_CHARS + 1u64)
+    let ver_len = oj_field_len(flow, OIDC_FLOW_OFF_VERIFIER, OIDC_RANDOM_CHARS + 1u64)
+    let non_len = oj_field_len(flow, OIDC_FLOW_OFF_NONCE, OIDC_RANDOM_CHARS + 1u64)
+
+    let redirect: [u8; 136] = [0u8; 136]
+    let rpos: [u64; 1] = [0u64]
+    if !oj_push_raw(mut redirect[..], mut rpos[..], cfg[OIDC_CFG_OFF_ORIGIN..(OIDC_CFG_OFF_ORIGIN + org_len)]) {
+        return -1i32
+    }
+    if !oj_push_raw(mut redirect[..], mut rpos[..], b"/api/v1/auth/oidc/callback") { return -1i32 }
+
+    let esc_client: [u8; 392] = [0u8; 392]
+    let ec_len = oidc_url_escape(
+        cfg[OIDC_CFG_OFF_CLIENT..(OIDC_CFG_OFF_CLIENT + cli_len)],
+        mut esc_client[..],
+    )
+    if ec_len < 0i32 { return -1i32 }
+
+    let esc_uri: [u8; 412] = [0u8; 412]
+    let eu_len = oidc_url_escape(redirect[0u64..rpos[0]], mut esc_uri[..])
+    if eu_len < 0i32 { return -1i32 }
+
+    let digest: [u8; 32] = [0u8; 32]
+    if !oidc_sha256(
+        flow[OIDC_FLOW_OFF_VERIFIER..(OIDC_FLOW_OFF_VERIFIER + ver_len)],
+        mut digest[..],
+    ) {
+        return -1i32
+    }
+    let challenge: [u8; 44] = [0u8; 44]
+    if !oidc_b64url_encode32(digest[..], mut challenge[..]) { return -1i32 }
+
+    let pos: [u64; 1] = [0u64]
+    if !oj_push_raw(mut out, mut pos[..], ep[OIDC_EP_OFF_AUTHORIZE..(OIDC_EP_OFF_AUTHORIZE + auth_len)]) {
+        return -1i32
+    }
+    if !oj_push_raw(mut out, mut pos[..], b"?response_type=code&scope=openid%20profile%20groups&client_id=") {
+        return -1i32
+    }
+    if !oj_push_raw(mut out, mut pos[..], esc_client[0u64..ec_len.to_u64()]) { return -1i32 }
+    if !oj_push_raw(mut out, mut pos[..], b"&redirect_uri=") { return -1i32 }
+    if !oj_push_raw(mut out, mut pos[..], esc_uri[0u64..eu_len.to_u64()]) { return -1i32 }
+    if !oj_push_raw(mut out, mut pos[..], b"&state=") { return -1i32 }
+    if !oj_push_raw(mut out, mut pos[..], flow[OIDC_FLOW_OFF_STATE..(OIDC_FLOW_OFF_STATE + st_len)]) {
+        return -1i32
+    }
+    if !oj_push_raw(mut out, mut pos[..], b"&nonce=") { return -1i32 }
+    if !oj_push_raw(mut out, mut pos[..], flow[OIDC_FLOW_OFF_NONCE..(OIDC_FLOW_OFF_NONCE + non_len)]) {
+        return -1i32
+    }
+    if !oj_push_raw(mut out, mut pos[..], b"&code_challenge=") { return -1i32 }
+    if !oj_push_raw(mut out, mut pos[..], challenge[0u64..OIDC_RANDOM_CHARS]) { return -1i32 }
+    if !oj_push_raw(mut out, mut pos[..], b"&code_challenge_method=S256") { return -1i32 }
+    pos[0].to_i32()
+}
+
+/// Format OIDC authorization_code token POST form body into NUL-terminated `out`.
+/// Returns written length >= 0, or -1 on error/overflow.
+@budget(max_heap_allocs: 0)
+pub fn oidc_token_form_fmt(cfg: [u8], flow: [u8], code: [u8], mut out: [u8]) -> i32 {
+    if cfg.len < OIDC_CFG_BYTES || flow.len < OIDC_FLOW_BYTES || out.len == 0u64 {
+        return -1i32
+    }
+    out[0] = 0u8
+
+    let org_len = oj_field_len(cfg, OIDC_CFG_OFF_ORIGIN, OIDC_CFG_CAP_ORIGIN)
+    let cli_len = oj_field_len(cfg, OIDC_CFG_OFF_CLIENT, OIDC_CFG_CAP_CLIENT)
+    let ver_len = oj_field_len(flow, OIDC_FLOW_OFF_VERIFIER, OIDC_RANDOM_CHARS + 1u64)
+    let code_len = oj_cstr_len(code)
+
+    let redirect: [u8; 136] = [0u8; 136]
+    let rpos: [u64; 1] = [0u64]
+    if !oj_push_raw(mut redirect[..], mut rpos[..], cfg[OIDC_CFG_OFF_ORIGIN..(OIDC_CFG_OFF_ORIGIN + org_len)]) {
+        return -1i32
+    }
+    if !oj_push_raw(mut redirect[..], mut rpos[..], b"/api/v1/auth/oidc/callback") { return -1i32 }
+
+    let esc_client: [u8; 392] = [0u8; 392]
+    let ec_len = oidc_url_escape(
+        cfg[OIDC_CFG_OFF_CLIENT..(OIDC_CFG_OFF_CLIENT + cli_len)],
+        mut esc_client[..],
+    )
+    if ec_len < 0i32 { return -1i32 }
+
+    let esc_uri: [u8; 412] = [0u8; 412]
+    let eu_len = oidc_url_escape(redirect[0u64..rpos[0]], mut esc_uri[..])
+    if eu_len < 0i32 { return -1i32 }
+
+    let pos: [u64; 1] = [0u64]
+    if !oj_push_raw(mut out, mut pos[..], b"grant_type=authorization_code&client_id=") { return -1i32 }
+    if !oj_push_raw(mut out, mut pos[..], esc_client[0u64..ec_len.to_u64()]) { return -1i32 }
+    if !oj_push_raw(mut out, mut pos[..], b"&redirect_uri=") { return -1i32 }
+    if !oj_push_raw(mut out, mut pos[..], esc_uri[0u64..eu_len.to_u64()]) { return -1i32 }
+    if !oj_push_raw(mut out, mut pos[..], b"&code=") { return -1i32 }
+
+    let w = pos[0]
+    let out_cap = out.len
+    let ec_code = oidc_url_escape(code[0u64..code_len], mut out[w..out_cap])
+    if ec_code < 0i32 {
+        out[0] = 0u8
+        return -1i32
+    }
+    pos[0] = w + ec_code.to_u64()
+
+    if !oj_push_raw(mut out, mut pos[..], b"&code_verifier=") { return -1i32 }
+    if !oj_push_raw(mut out, mut pos[..], flow[OIDC_FLOW_OFF_VERIFIER..(OIDC_FLOW_OFF_VERIFIER + ver_len)]) {
+        return -1i32
+    }
+    pos[0].to_i32()
+}
+
+/// Strictly unescape a form-query segment `src` into NUL-terminated `out` (when `write_out` is true).
+/// Returns unescaped length >= 0, or -1 on invalid percent-escape, control char, or overflow.
+@budget(max_heap_allocs: 0)
+priv fn oj_query_unesc(src: [u8], mut out: [u8], write_out: bool) -> i32 {
+    if write_out && out.len == 0u64 { return -1i32 }
+    let r: u64 = 0u64
+    let w: u64 = 0u64
+    let slen = src.len
+    while r < slen {
+        let c = src[r]
+        r += 1u64
+        if c == 37u8 {
+            if r + 1u64 >= slen { return -1i32 }
+            let hi = oj_hex(src[r])
+            let lo = oj_hex(src[r + 1u64])
+            if hi < 0i32 || lo < 0i32 { return -1i32 }
+            c = ((hi * 16i32) + lo).to_u8()
+            r += 2u64
+        } else if c == 43u8 {
+            c = 32u8
+        }
+        if c < 32u8 || c == 127u8 { return -1i32 }
+        if write_out {
+            if w + 1u64 >= out.len {
+                out[0] = 0u8
+                return -1i32
+            }
+            out[w] = c
+        }
+        w += 1u64
+    }
+    if write_out {
+        out[w] = 0u8
+    }
+    w.to_i32()
+}
+
+/// Parse an OIDC callback query string (`state=...&code=...` or `state=...&error=...`).
+/// `out_flags[0]`: bit 0 = has_code, bit 1 = has_iss.
+/// Rejects missing `=`, invalid `%`, control chars, duplicate keys (including `%73tate`),
+/// empty values, both `code` and `error`, or neither.
+@budget(max_heap_allocs: 0)
+pub fn oidc_callback_query_parse(
+    query: [u8],
+    mut out_code: [u8],
+    mut out_state: [u8],
+    mut out_iss: [u8],
+    mut out_flags: [u8],
+) -> bool {
+    if out_flags.len < 1u64 { return false }
+    out_flags[0] = 0u8
+    if out_code.len > 0u64 { out_code[0] = 0u8 }
+    if out_state.len > 0u64 { out_state[0] = 0u8 }
+    if out_iss.len > 0u64 { out_iss[0] = 0u8 }
+
+    let qlen = oj_cstr_len(query)
+    let has_code = false
+    let has_state = false
+    let has_iss = false
+    let has_error = false
+    let dummy: [u8; 1] = [0u8]
+    let kbuf: [u8; 16] = [0u8; 16]
+
+    let pos: u64 = 0u64
+    while pos < qlen {
+        let seg_end = pos
+        while seg_end < qlen && query[seg_end] != 38u8 { seg_end += 1u64 }
+        let eq = pos
+        while eq < seg_end && query[eq] != 61u8 { eq += 1u64 }
+        if eq >= seg_end { return false }
+
+        let raw_k = query[pos..eq]
+        let raw_v = query[(eq + 1u64)..seg_end]
+
+        // Validate key unescaping completely; capture into kbuf when small enough to match known keys.
+        let klen = oj_query_unesc(raw_k, mut dummy[..], false)
+        if klen < 0i32 { return false }
+        let kind: u8 = 0u8
+        if klen > 0i32 && klen <= 8i32 {
+            let kl2 = oj_query_unesc(raw_k, mut kbuf[..], true)
+            if kl2 != klen { return false }
+            let ks = kbuf[0u64..kl2.to_u64()]
+            if oj_bytes_eq(ks, b"code") { kind = 1u8 }
+            else if oj_bytes_eq(ks, b"state") { kind = 2u8 }
+            else if oj_bytes_eq(ks, b"iss") { kind = 3u8 }
+            else if oj_bytes_eq(ks, b"error") { kind = 4u8 }
+        }
+
+        if kind == 1u8 {
+            if has_code { return false }
+            let vl = oj_query_unesc(raw_v, mut out_code, true)
+            if vl <= 0i32 { return false }
+            has_code = true
+        } else if kind == 2u8 {
+            if has_state { return false }
+            let vl = oj_query_unesc(raw_v, mut out_state, true)
+            if vl <= 0i32 { return false }
+            has_state = true
+        } else if kind == 3u8 {
+            if has_iss { return false }
+            let vl = oj_query_unesc(raw_v, mut out_iss, true)
+            if vl <= 0i32 { return false }
+            has_iss = true
+        } else if kind == 4u8 {
+            if has_error { return false }
+            let vl = oj_query_unesc(raw_v, mut dummy[..], false)
+            if vl <= 0i32 { return false }
+            has_error = true
+        } else {
+            let vl = oj_query_unesc(raw_v, mut dummy[..], false)
+            if vl < 0i32 { return false }
+        }
+
+        pos = if seg_end < qlen { seg_end + 1u64 } else { qlen }
+    }
+
+    if !has_state || (has_code == has_error) { return false }
+    out_flags[0] = (if has_code { 1u8 } else { 0u8 }) | (if has_iss { 2u8 } else { 0u8 })
+    true
+}
+
+/// Constant-time OIDC transaction state+binding+deadline check on packed `flow`.
+@budget(max_heap_allocs: 0)
+pub fn oidc_flow_bound(flow: [u8], state: [u8], binding: [u8], now_us: i64) -> bool {
+    if flow.len < OIDC_FLOW_BYTES { return false }
+    let deadline_us = oj_get_i64_le(flow, OIDC_FLOW_OFF_DEADLINE_US)
+    oidc_bound_ct(
+        flow[OIDC_FLOW_OFF_STATE..(OIDC_FLOW_OFF_STATE + OIDC_RANDOM_CHARS)],
+        flow[OIDC_FLOW_OFF_BINDING..(OIDC_FLOW_OFF_BINDING + OIDC_RANDOM_CHARS)],
+        state,
+        binding,
+        now_us,
+        deadline_us,
+    )
+}
+
+/// Extract `"id_token"` from a token endpoint JSON reply, rejecting any reply with `"error"`.
+/// Returns token byte length > 0, or -1 on error/missing/overflow.
+@budget(max_heap_allocs: 0)
+pub fn oidc_token_reply_id_token(reply_json: [u8], mut out_jwt: [u8]) -> i32 {
+    if out_jwt.len == 0u64 { return -1i32 }
+    out_jwt[0] = 0u8
+    if !oidc_json_valid_object(reply_json) { return -1i32 }
+    if oj_has_key(reply_json, b"error") { return -1i32 }
+    let n = oj_get_str(reply_json, b"id_token", mut out_jwt)
+    if n <= 0i32 { return -1i32 }
+    n
+}
+
+// --- JWT header, JWKS RSA key selection, and ID/access claims verifiers -----
+
+/// Validate JWT compact structure, protected header, and unique JWKS RSA key for `kid`,
+/// decoding RSA modulus `n`, exponent `e`, and signature `sig`.
+/// `out_meta` (len >= 5): `[nlen, elen, slen, first_dot, last_dot]`.
+/// Returns `OIDC_RES_VERIFIED` when ready for RS256 verification, else `OIDC_RES_UNKNOWN_KEY`
+/// or `OIDC_RES_INVALID`.
+@budget(max_heap_allocs: 0)
+pub fn oidc_jwt_extract_key_and_sig(
+    jwt: [u8],
+    keys_json: [u8],
+    is_access: bool,
+    mut out_n: [u8],
+    mut out_e: [u8],
+    mut out_sig: [u8],
+    mut out_meta: [u32],
+) -> i32 {
+    if out_n.len < 512u64 || out_e.len < 4u64 || out_sig.len < 512u64 || out_meta.len < 5u64 {
+        return OIDC_RES_INVALID
+    }
+    let max_len = if is_access { OIDC_TOKEN_MAX } else { OIDC_RESPONSE_MAX }
+    let dots: [u32; 2] = [0u32; 2]
+    if !oidc_jwt_split(jwt, max_len, mut dots[..]) {
+        return OIDC_RES_INVALID
+    }
+    let first = dots[0].to_u64()
+    let last = dots[1].to_u64()
+    let jlen = oj_cstr_len(jwt)
+
+    let hdr_buf: [u8; 768] = [0u8; 768]
+    let hdr_len = oidc_b64url_decode(jwt[0u64..first], mut hdr_buf[..]).to_u64()
+    if hdr_len == 0u64 || !oidc_json_valid_object(hdr_buf[0u64..hdr_len]) {
+        return OIDC_RES_INVALID
+    }
+    let hdr = hdr_buf[0u64..hdr_len]
+
+    let kid_buf: [u8; 257] = [0u8; 257]
+    let kid_len = oj_get_str(hdr, b"kid", mut kid_buf[..])
+    if kid_len <= 0i32 || kid_len > 256i32 { return OIDC_RES_INVALID }
+    if !oj_str_matches(hdr, b"alg", b"RS256") { return OIDC_RES_INVALID }
+    if oj_has_key(hdr, b"crit") || oj_has_key(hdr, b"b64") { return OIDC_RES_INVALID }
+
+    if is_access {
+        let typ_buf: [u8; 32] = [0u8; 32]
+        let tlen = oj_get_str(hdr, b"typ", mut typ_buf[..])
+        if tlen <= 0i32 || !oidc_access_token_typ_ok(typ_buf[0u64..tlen.to_u64()]) {
+            return OIDC_RES_INVALID
+        }
+    } else {
+        if !oj_if_present_matches(hdr, b"typ", b"JWT") { return OIDC_RES_INVALID }
+    }
+
+    if !oidc_json_valid_object(keys_json) { return OIDC_RES_INVALID }
+    let kspan: [u32; 2] = [0u32; 2]
+    if !oj_find_member(keys_json, b"keys", mut kspan[..]) { return OIDC_RES_INVALID }
+    let ks = kspan[0].to_u64()
+    let ke = kspan[1].to_u64()
+    if ke < ks + 2u64 || keys_json[ks] != 91u8 || keys_json[ke - 1u64] != 93u8 {
+        return OIDC_RES_INVALID
+    }
+
+    let kid = kid_buf[0u64..kid_len.to_u64()]
+    let found = false
+    let match_s: u64 = 0u64
+    let match_e: u64 = 0u64
+
+    let p = ks + 1u64
+    let arr_end = ke - 1u64
+    while p < arr_end {
+        while p < arr_end && (oj_is_ws(keys_json[p]) || keys_json[p] == 44u8) { p += 1u64 }
+        if p >= arr_end { break }
+        let ee = oj_skip_val_fast(keys_json, p, arr_end)
+        if ee < p + 2u64 || keys_json[p] != 123u8 || keys_json[ee - 1u64] != 125u8 {
+            return OIDC_RES_INVALID
+        }
+        if oj_str_matches(keys_json[p..ee], b"kid", kid) {
+            if found { return OIDC_RES_INVALID }
+            found = true
+            match_s = p
+            match_e = ee
+        }
+        p = ee
+    }
+    if !found { return OIDC_RES_UNKNOWN_KEY }
+
+    let key = keys_json[match_s..match_e]
+    if !oj_str_matches(key, b"kty", b"RSA")
+        || !oj_if_present_matches(key, b"use", b"sig")
+        || !oj_if_present_matches(key, b"alg", b"RS256")
+    {
+        return OIDC_RES_INVALID
+    }
+    let ops_sp: [u32; 2] = [0u32; 2]
+    if oj_find_member(key, b"key_ops", mut ops_sp[..]) {
+        if !oj_arr_contains(key, ops_sp[0].to_u64(), ops_sp[1].to_u64(), b"verify") {
+            return OIDC_RES_INVALID
+        }
+    }
+
+    let mod_b64: [u8; 700] = [0u8; 700]
+    let exp_b64: [u8; 16] = [0u8; 16]
+    let mlen = oj_get_str(key, b"n", mut mod_b64[..])
+    let elen_s = oj_get_str(key, b"e", mut exp_b64[..])
+    if mlen <= 0i32 || elen_s <= 0i32 { return OIDC_RES_INVALID }
+
+    let nlen = oidc_b64url_decode(mod_b64[0u64..mlen.to_u64()], mut out_n[0u64..512u64])
+    let elen = oidc_b64url_decode(exp_b64[0u64..elen_s.to_u64()], mut out_e[0u64..4u64])
+    let slen = oidc_b64url_decode(jwt[(last + 1u64)..jlen], mut out_sig[0u64..512u64])
+    if nlen < 256u32 || (out_n[0] & 0x80u8) == 0u8 || elen == 0u32 || out_e[0] == 0u8 || slen != nlen {
+        return OIDC_RES_INVALID
+    }
+
+    out_meta[0] = nlen
+    out_meta[1] = elen
+    out_meta[2] = slen
+    out_meta[3] = dots[0]
+    out_meta[4] = dots[1]
+    OIDC_RES_VERIFIED
+}
+
+/// Verify decoded ID-token claims JSON against `cfg`, `flow`, and `now_s`.
+/// Writes packed `oidc_identity_t` into `out_id[0..384]` and, when `want_groups`,
+/// copies the validated `"groups"` JSON array (or `"[]"`) into NUL-terminated `out_groups_json`.
+@budget(max_heap_allocs: 0)
+pub fn oidc_verify_id_claims(
+    cfg: [u8],
+    flow: [u8],
+    claims_json: [u8],
+    now_s: i64,
+    mut out_id: [u8],
+    mut out_groups_json: [u8],
+    want_groups: bool,
+) -> bool {
+    if cfg.len < OIDC_CFG_BYTES || flow.len < OIDC_FLOW_BYTES || out_id.len < OIDC_ID_BYTES {
+        return false
+    }
+    oj_zero(mut out_id, OIDC_ID_BYTES)
+    if want_groups && out_groups_json.len > 0u64 {
+        out_groups_json[0] = 0u8
+    }
+    if !oidc_json_valid_object(claims_json) { return false }
+
+    let iss_len = oj_field_len(cfg, OIDC_CFG_OFF_ISSUER, OIDC_CFG_CAP_ISSUER)
+    let cli_len = oj_field_len(cfg, OIDC_CFG_OFF_CLIENT, OIDC_CFG_CAP_CLIENT)
+    let non_len = oj_field_len(flow, OIDC_FLOW_OFF_NONCE, OIDC_RANDOM_CHARS + 1u64)
+    let own_len = oj_field_len(cfg, OIDC_CFG_OFF_OWNER, OIDC_CFG_CAP_OWNER)
+    let viw_len = oj_field_len(cfg, OIDC_CFG_OFF_VIEWER, OIDC_CFG_CAP_VIEWER)
+
+    let cfg_iss = cfg[OIDC_CFG_OFF_ISSUER..(OIDC_CFG_OFF_ISSUER + iss_len)]
+    let cfg_cli = cfg[OIDC_CFG_OFF_CLIENT..(OIDC_CFG_OFF_CLIENT + cli_len)]
+    let flow_nonce = flow[OIDC_FLOW_OFF_NONCE..(OIDC_FLOW_OFF_NONCE + non_len)]
+
+    // Single-audience check: string equal to clientId, or 1-element string array equal to clientId.
+    let aud_sp: [u32; 2] = [0u32; 2]
+    if !oj_find_member(claims_json, b"aud", mut aud_sp[..]) { return false }
+    let as0 = aud_sp[0].to_u64()
+    let ae0 = aud_sp[1].to_u64()
+    let aud_ok = false
+    if ae0 >= as0 + 2u64 && claims_json[as0] == 34u8 && claims_json[ae0 - 1u64] == 34u8 {
+        aud_ok = oj_json_str_eq_bytes(claims_json, as0 + 1u64, ae0 - 1u64, cfg_cli)
+    } else if ae0 >= as0 + 2u64 && claims_json[as0] == 91u8 && claims_json[ae0 - 1u64] == 93u8 {
+        let p = oj_skip_ws(claims_json, as0 + 1u64, ae0 - 1u64)
+        if p < ae0 - 1u64 && claims_json[p] == 34u8 {
+            let e1 = oj_skip_val_fast(claims_json, p, ae0 - 1u64)
+            let p2 = oj_skip_ws(claims_json, e1, ae0 - 1u64)
+            if p2 == ae0 - 1u64 && e1 >= p + 2u64 && claims_json[e1 - 1u64] == 34u8 {
+                aud_ok = oj_json_str_eq_bytes(claims_json, p + 1u64, e1 - 1u64, cfg_cli)
+            }
+        }
+    }
+    if !aud_ok { return false }
+
+    let exp = oj_timestamp(claims_json, b"exp")
+    let iat = oj_timestamp(claims_json, b"iat")
+    let has_nbf = oj_has_key(claims_json, b"nbf")
+    let nbf = if has_nbf { oj_timestamp(claims_json, b"nbf") } else { 0i64 }
+    let expires_at = oidc_id_times_ok(now_s, exp, iat, nbf, has_nbf)
+
+    if !oj_str_matches(claims_json, b"iss", cfg_iss)
+        || !oj_if_present_matches(claims_json, b"azp", cfg_cli)
+        || !oj_str_matches(claims_json, b"nonce", flow_nonce)
+        || expires_at == 0i64
+    {
+        return false
+    }
+
+    if !oj_copy_text(
+        claims_json,
+        b"sub",
+        mut out_id[OIDC_ID_OFF_SUBJECT..(OIDC_ID_OFF_SUBJECT + OIDC_ID_CAP_SUBJECT)],
+        OIDC_ID_CAP_SUBJECT,
+        false,
+    ) {
+        return false
+    }
+
+    // preferred_username is display-only; ignore missing/invalid values without failing.
+    let _ = oj_copy_text(
+        claims_json,
+        b"preferred_username",
+        mut out_id[OIDC_ID_OFF_USERNAME..(OIDC_ID_OFF_USERNAME + OIDC_ID_CAP_USERNAME)],
+        OIDC_ID_CAP_USERNAME,
+        false,
+    )
+    oj_put_i64_le(mut out_id, OIDC_ID_OFF_EXPIRES_AT, expires_at)
+
+    let gspan: [u32; 2] = [0u32; 2]
+    let has_groups = oj_find_member(claims_json, b"groups", mut gspan[..])
+    let has_owner = false
+    let has_viewer = false
+    if has_groups {
+        let gs = gspan[0].to_u64()
+        let ge = gspan[1].to_u64()
+        if ge < gs + 2u64 || claims_json[gs] != 91u8 || claims_json[ge - 1u64] != 93u8 {
+            return false
+        }
+        let own = cfg[OIDC_CFG_OFF_OWNER..(OIDC_CFG_OFF_OWNER + own_len)]
+        let viw = cfg[OIDC_CFG_OFF_VIEWER..(OIDC_CFG_OFF_VIEWER + viw_len)]
+        let p = gs + 1u64
+        let gend = ge - 1u64
+        while p < gend {
+            while p < gend && (oj_is_ws(claims_json[p]) || claims_json[p] == 44u8) { p += 1u64 }
+            if p >= gend { break }
+            let ee = oj_skip_val_fast(claims_json, p, gend)
+            if ee < p + 2u64 || claims_json[p] != 34u8 || claims_json[ee - 1u64] != 34u8 {
+                return false
+            }
+            if own_len > 0u64 && oj_json_str_eq_bytes(claims_json, p + 1u64, ee - 1u64, own) {
+                has_owner = true
+            }
+            if viw_len > 0u64 && oj_json_str_eq_bytes(claims_json, p + 1u64, ee - 1u64, viw) {
+                has_viewer = true
+            }
+            p = ee
+        }
+    }
+
+    let role: i32 = if own_len > 0u64 && has_owner {
+        OIDC_ROLE_OWNER
+    } else if viw_len > 0u64 && has_viewer {
+        OIDC_ROLE_VIEWER
+    } else {
+        OIDC_ROLE_DENIED
+    }
+    oj_put_i32_le(mut out_id, OIDC_ID_OFF_ROLE, role)
+
+    if want_groups {
+        let gpos: [u64; 1] = [0u64]
+        if has_groups {
+            let gs = gspan[0].to_u64()
+            let ge = gspan[1].to_u64()
+            if !oj_push_raw(mut out_groups_json, mut gpos[..], claims_json[gs..ge]) {
+                return false
+            }
+        } else {
+            if !oj_push_raw(mut out_groups_json, mut gpos[..], b"[]") {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Verify decoded RFC 9068 MCP access-token claims JSON against `cfg` and `now_s`.
+/// Writes scope bits (input=0x01, power=0x02) into `out_scopes[0]`.
+@budget(max_heap_allocs: 0)
+pub fn oidc_verify_access_claims(
+    cfg: [u8],
+    claims_json: [u8],
+    now_s: i64,
+    mut out_scopes: [u8],
+) -> i32 {
+    if out_scopes.len > 0u64 { out_scopes[0] = 0u8 }
+    if cfg.len < OIDC_CFG_BYTES || !oidc_json_valid_object(claims_json) {
+        return OIDC_RES_INVALID
+    }
+
+    let iss_len = oj_field_len(cfg, OIDC_CFG_OFF_ISSUER, OIDC_CFG_CAP_ISSUER)
+    let org_len = oj_field_len(cfg, OIDC_CFG_OFF_ORIGIN, OIDC_CFG_CAP_ORIGIN)
+    if iss_len == 0u64 || org_len == 0u64 { return OIDC_RES_INVALID }
+    let cfg_iss = cfg[OIDC_CFG_OFF_ISSUER..(OIDC_CFG_OFF_ISSUER + iss_len)]
+
+    let res: [u8; 112] = [0u8; 112]
+    let rpos: [u64; 1] = [0u64]
+    if !oj_push_raw(mut res[..], mut rpos[..], cfg[OIDC_CFG_OFF_ORIGIN..(OIDC_CFG_OFF_ORIGIN + org_len)]) {
+        return OIDC_RES_INVALID
+    }
+    if !oj_push_raw(mut res[..], mut rpos[..], b"/mcp") { return OIDC_RES_INVALID }
+    let resource = res[0u64..rpos[0]]
+
+    if !oj_str_matches(claims_json, b"iss", cfg_iss) { return OIDC_RES_INVALID }
+
+    // Audience: string == resource, or non-empty all-string array containing resource.
+    let aud_sp: [u32; 2] = [0u32; 2]
+    if !oj_find_member(claims_json, b"aud", mut aud_sp[..]) { return OIDC_RES_INVALID }
+    let as0 = aud_sp[0].to_u64()
+    let ae0 = aud_sp[1].to_u64()
+    let aud_ok = false
+    if ae0 >= as0 + 2u64 && claims_json[as0] == 34u8 && claims_json[ae0 - 1u64] == 34u8 {
+        aud_ok = oj_json_str_eq_bytes(claims_json, as0 + 1u64, ae0 - 1u64, resource)
+    } else if ae0 >= as0 + 2u64 && claims_json[as0] == 91u8 && claims_json[ae0 - 1u64] == 93u8 {
+        let p = as0 + 1u64
+        let aend = ae0 - 1u64
+        let count: u32 = 0u32
+        while p < aend {
+            while p < aend && (oj_is_ws(claims_json[p]) || claims_json[p] == 44u8) { p += 1u64 }
+            if p >= aend { break }
+            let ee = oj_skip_val_fast(claims_json, p, aend)
+            if ee < p + 2u64 || claims_json[p] != 34u8 || claims_json[ee - 1u64] != 34u8 {
+                return OIDC_RES_INVALID
+            }
+            if oj_json_str_eq_bytes(claims_json, p + 1u64, ee - 1u64, resource) {
+                aud_ok = true
+            }
+            count += 1u32
+            p = ee
+        }
+        if count == 0u32 { aud_ok = false }
+    }
+    if !aud_ok { return OIDC_RES_INVALID }
+
+    let exp = oj_timestamp(claims_json, b"exp")
+    let has_iat = oj_has_key(claims_json, b"iat")
+    let iat = if has_iat { oj_timestamp(claims_json, b"iat") } else { 0i64 }
+    let has_nbf = oj_has_key(claims_json, b"nbf")
+    let nbf = if has_nbf { oj_timestamp(claims_json, b"nbf") } else { 0i64 }
+    let tflags: u32 = (if has_iat { 1u32 } else { 0u32 }) | (if has_nbf { 2u32 } else { 0u32 })
+    if !oidc_access_times_ok(now_s, exp, iat, nbf, tflags) { return OIDC_RES_INVALID }
+
+    let subj: [u8; 256] = [0u8; 256]
+    if !oj_copy_text(claims_json, b"sub", mut subj[..], 256u64, false) {
+        return OIDC_RES_INVALID
+    }
+
+    let bits: u8 = 0u8
+    let has_read = false
+    if oj_has_key(claims_json, b"scope") {
+        let sbuf: [u8; 1024] = [0u8; 1024]
+        let slen = oj_get_str(claims_json, b"scope", mut sbuf[..])
+        if slen < 0i32 { return OIDC_RES_INVALID }
+        match oidc_parse_scopes(sbuf[0u64..slen.to_u64()]) {
+            Option.Some(flags) => {
+                bits = flags & (OIDC_SCOPE_BIT_INPUT | OIDC_SCOPE_BIT_POWER)
+                has_read = (flags & OIDC_SCOPE_BIT_READ) != 0u8
+            }
+            Option.None => { return OIDC_RES_INVALID }
+        }
+    }
+
+    if !has_read { return OIDC_RES_INSUFFICIENT_SCOPE }
+    if out_scopes.len > 0u64 { out_scopes[0] = bits }
+    OIDC_RES_VERIFIED
+}

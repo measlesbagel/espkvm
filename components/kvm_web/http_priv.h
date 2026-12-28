@@ -32,14 +32,7 @@ cJSON *read_json_body(httpd_req_t *req);
 bool viewing_allowed(httpd_req_t *req, esp_err_t *out);
 extern httpd_handle_t s_httpd;
 
-/* mcp_api.c: MCP for agents, and the agent token it takes. */
-esp_err_t api_mcp_post(httpd_req_t *req);
-esp_err_t api_mcp_other(httpd_req_t *req);
-esp_err_t api_agent_token_get(httpd_req_t *req);
-esp_err_t api_agent_token_post(httpd_req_t *req);
-esp_err_t api_agent_token_delete(httpd_req_t *req);
-
-/* screentext JSON helpers shared with video_ws.c and mcp_api.c
+/* screentext JSON helpers shared with video_ws.c
  * (REST endpoint GET /api/v1/screen/text lives in blood/kvm_fw/web_screentext_api.blood). */
 _Static_assert(offsetof(screentext_grid_t, marks) == 32656 && sizeof(screentext_grid_t) == 34696,
                "screentext_grid_t layout must match blood/kvm_fw/web_screentext_api.blood");

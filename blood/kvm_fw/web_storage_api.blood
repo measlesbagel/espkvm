@@ -32,13 +32,13 @@ pub fn web_storage_images_get(req: u64) -> i32 needs { Rt, SysDeps } {
             ulen = Rt.cstr_read(SysDeps.setting_str(c"msc_url").raw(), mut dst).to_u64()
         }
         let uview = url_buf.view_range(0u64, ulen)
-        shown_len = Rt.url_media_shown(uview, mut shown[..])
+        shown_len = kvm_core.url_media_shown(uview, mut shown[0u64..159u64])
     }
 
     let u_state: [u8; 24] = [0u8; 24]
     let u_msg: [u8; 96] = [0u8; 96]
     let u_size: [u64; 1] = [0u64; 1]
-    Rt.url_media_status(mut u_state[..], mut u_msg[..], mut u_size[..])
+    url_media_status_internal(mut u_state[..], mut u_msg[..], mut u_size[..])
 
     let b_state: [u8; 24] = [0u8; 24]
     let b_name: [u8; 64] = [0u8; 64]

@@ -27,7 +27,7 @@ cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/.." "$here/test_net_heal
 "$out/test_net_health"
 cc -std=gnu11 -pthread -Wall -Wextra -O2 -I "$out/blood" -I "$here/url_stub" -I "$here/.." \
    -I "$here/../include" -I "$here/../../kvm_media/include" \
-   "$here/test_url_media.c" "$here/../url_media.c" "$rt_c" "$out/blood/libkvm_blood.a" -lm \
+   "$here/test_url_media.c" "$here/url_stub/url_rt_bridge.c" "$rt_c" "$out/blood/libkvm_blood.a" -lm \
    -o "$out/test_url_media"
 "$out/test_url_media"
 
@@ -51,11 +51,11 @@ if [ -f "$cjson/cJSON.c" ] && [ -f "$cjson/cJSON.h" ]; then
        "$rt_c" "$cjson/cJSON.c" "$out/blood/libkvm_blood.a" -lm -o "$out/test_net_snap"
     "$out/test_net_snap"
     cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/.." -I "$cjson" \
-       "$here/test_mcp_rpc.c" "$here/../mcp_rpc.c" "$rt_c" "$cjson/cJSON.c" \
+       "$here/test_mcp_rpc.c" "$rt_c" "$cjson/cJSON.c" \
        "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_mcp_rpc"
     "$out/test_mcp_rpc"
     cc -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -O2 -I "$out/blood" -I "$here/.." -I "$cjson" \
-       "$here/test_oidc.c" "$here/../oidc.c" "$here/../oidc_client.c" "$rt_c" "$cjson/cJSON.c" \
+       "$here/test_oidc.c" "$here/oidc_rt_bridge.c" "$rt_c" "$cjson/cJSON.c" \
        "$out/blood/libkvm_blood.a" -lcrypto -lpthread -lm -o "$out/test_oidc"
     "$out/test_oidc"
 else

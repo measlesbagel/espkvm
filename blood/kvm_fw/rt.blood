@@ -31,6 +31,11 @@ pub const RT_SLOT_FW_INSTALL: u32 = 20u32
 pub const RT_SLOT_RESTART_TIMER: u32 = 21u32
 pub const RT_SLOT_SYSTEM_API: u32 = 22u32
 pub const RT_SLOT_MEDIA_WS: u32 = 23u32
+pub const RT_SLOT_URL_MEDIA_LOCK: u32 = 24u32
+pub const RT_SLOT_URL_MEDIA: u32 = 25u32
+pub const RT_SLOT_MCP_API: u32 = 26u32
+pub const RT_SLOT_OIDC_CLIENT: u32 = 27u32
+pub const RT_SLOT_OIDC_API: u32 = 28u32
 
 // Spinlock IDs in `kvm_rt_crit_enter/exit` (0..15).
 pub const RT_CRIT_TIMING: u32 = 0u32
@@ -41,6 +46,9 @@ pub const RT_CRIT_NET: u32 = 4u32
 pub const RT_CRIT_TLS: u32 = 5u32
 pub const RT_CRIT_FW_INSTALL: u32 = 6u32
 pub const RT_CRIT_MEDIA_SLOW: u32 = 7u32
+pub const RT_CRIT_URL_MEDIA: u32 = 8u32
+pub const RT_CRIT_MCP: u32 = 9u32
+pub const RT_CRIT_OIDC: u32 = 10u32
 
 // Log levels matching `kvm_rt_log`.
 pub const RT_LOG_ERR: i32 = 1i32
@@ -53,6 +61,7 @@ pub const CAP_RUNBOOK: u32 = 15u32
 pub const CAP_SCHED: u32 = 16u32
 pub const CAP_NOTIFY: u32 = 17u32
 pub const CAP_SERIAL: u32 = 19u32
+pub const CAP_OIDC: u32 = 27u32
 
 // Common ESP-IDF error codes (`esp_err.h`).
 pub const ESP_OK: i32 = 0i32
@@ -74,6 +83,7 @@ pub const HTTP_HDR_NO_STORE: u32 = 1u32
 shareable extern service Rt {
     fn slot_get(id: u32) -> u64 = "kvm_rt_slot_get";
     fn slot_set(id: u32, val: u64) = "kvm_rt_slot_set";
+    fn slot_cas(id: u32, expected: u64, desired: u64) -> bool = "kvm_rt_slot_cas";
 
     fn mutex_new() -> u64 = "kvm_rt_mutex_new";
     fn mutex_lock(h: u64) = "kvm_rt_mutex_lock";
@@ -88,6 +98,7 @@ shareable extern service Rt {
     fn queue_send_nowait(q: u64, item: [u8]) -> bool = "kvm_rt_queue_send_nowait";
     fn queue_send(q: u64, item: [u8], timeout_ms: i32) -> bool = "kvm_rt_queue_send";
     fn queue_recv(q: u64, mut out: [u8], timeout_ms: i32) -> bool = "kvm_rt_queue_recv";
+    fn queue_waiting(q: u64) -> u32 = "kvm_rt_queue_waiting";
 
     fn dram_calloc(bytes: u64) -> u64 = "kvm_rt_dram_calloc";
     fn psram_calloc(bytes: u64) -> u64 = "kvm_rt_psram_calloc";
@@ -111,6 +122,7 @@ shareable extern service Rt {
     fn gmtime(epoch: i64, mut out: [i32]) = "kvm_rt_gmtime";
     fn set_tz(tz: [u8]) = "kvm_rt_set_tz";
     fn sleep_ms(ms: u32) = "kvm_rt_sleep_ms";
+    fn ticks_ms() -> u32 = "kvm_rt_ticks_ms";
 
     fn app_version(mut dst: [u8]) -> u32 = "kvm_rt_app_version";
     fn running_slot(mut dst: [u8]) -> u32 = "kvm_rt_running_slot";
@@ -333,8 +345,6 @@ shareable extern service Rt {
 
     fn capture_reconnect() -> i32 = "kvm_rt_capture_reconnect";
     fn capture_snapshot_jpeg_timeout(timeout_ms: u32, mut out_ptr_len: [u64]) -> i32 = "kvm_rt_capture_snapshot_jpeg_timeout";
-    fn url_media_status(mut out_state: [u8], mut out_msg: [u8], mut out_size: [u64]) = "kvm_rt_url_media_status";
-    fn url_media_shown(url: [u8], mut out: [u8]) -> u32 = "kvm_rt_url_media_shown";
 
     fn profiles_json_alloc() -> u64 = "kvm_rt_profiles_json_alloc";
     fn profiles_create(body: [u8], mut out_flags: [u32], mut out_err: [u8]) -> i32 = "kvm_rt_profiles_create";
@@ -486,6 +496,95 @@ shareable extern service Rt {
     fn usb_probe_trace(mut out: [u8]) -> u32 = "kvm_rt_usb_probe_trace";
     fn usb_pad_kind(mut out: [u8]) -> u32 = "kvm_rt_usb_pad_kind";
     fn usb_msc_set_type(cdrom: bool) = "kvm_rt_usb_msc_set_type";
+
+    fn zeroize_raw(addr: u64, len: u64) = "kvm_rt_zeroize_raw";
+    fn zeroize_slice(mut buf: [u8]) = "kvm_rt_zeroize_slice";
+    fn sntp_synced() -> bool = "kvm_rt_sntp_synced";
+    fn random_bytes(mut out: [u8]) -> bool = "kvm_rt_random_bytes";
+    fn oidc_rs256(n: [u8], e: [u8], data: [u8], sig: [u8]) -> bool = "kvm_rt_oidc_rs256";
+    fn oidc_https_raw(
+        url: [u8],
+        form: [u8],
+        has_form: bool,
+        dst_addr: u64,
+        dst_cap: u32,
+    ) -> i32 = "kvm_rt_oidc_https_raw";
+
+    fn url_http_open(
+        url: [u8],
+        timeout_ms: i32,
+        buf_sz: i32,
+        no_chacha: bool,
+    ) -> u64 = "kvm_rt_url_http_open";
+    fn url_http_request(
+        h: u64,
+        off: u64,
+        len: u32,
+        reuse: bool,
+        mut out_meta: [i64],
+    ) -> i32 = "kvm_rt_url_http_request";
+    fn url_http_redirect(h: u64) = "kvm_rt_url_http_redirect";
+    fn url_http_read_raw(h: u64, dst_addr: u64, want: u32) -> i32 = "kvm_rt_url_http_read_raw";
+    fn url_http_is_persistent(h: u64) -> bool = "kvm_rt_url_http_is_persistent";
+    fn url_http_close(h: u64) = "kvm_rt_url_http_close";
+    fn url_http_drop(h: u64) = "kvm_rt_url_http_drop";
+    fn url_media_insert(
+        meta_u64: [u64],
+        meta_u32: [u32],
+        name: [u8],
+    ) -> i32 = "kvm_rt_url_media_insert";
+    fn url_media_eject(ops_id: u64) = "kvm_rt_url_media_eject";
+
+    fn http_get_hdr(req: u64, name: [u8], mut out: [u8]) -> i32 = "kvm_rt_http_get_hdr";
+    fn http_get_hdr_len(req: u64, name: [u8]) -> u32 = "kvm_rt_http_get_hdr_len";
+    fn http_get_hdr_raw(
+        req: u64,
+        name: [u8],
+        dst_addr: u64,
+        dst_cap: u32,
+    ) -> i32 = "kvm_rt_http_get_hdr_raw";
+    fn http_query_str_raw(req: u64, dst_addr: u64, dst_cap: u32) -> i32 = "kvm_rt_http_query_str_raw";
+    fn http_req_handle(req: u64) -> u64 = "kvm_rt_http_req_handle";
+    fn http_async_begin(req: u64, mut out_req: [u64]) -> i32 = "kvm_rt_http_async_begin";
+    fn http_async_complete(req: u64) -> i32 = "kvm_rt_http_async_complete";
+    fn httpd_queue_work(hd: u64, fn_addr: u64, arg: u64) -> i32 = "kvm_rt_httpd_queue_work";
+    fn http_send_chunk_json_first(
+        req: u64,
+        flags: u32,
+        data: [u8],
+    ) -> i32 = "kvm_rt_http_send_chunk_json_first";
+
+    fn capture_snapshot_jpeg_region(
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        timeout_ms: u32,
+        mut out_ptr_len: [u64],
+    ) -> i32 = "kvm_rt_capture_snapshot_jpeg_region";
+    fn profiles_active_name(mut out: [u8]) -> u32 = "kvm_rt_profiles_active_name";
+    fn auth_origin_ok(req: u64) -> bool = "kvm_rt_auth_origin_ok";
+    fn auth_required() -> bool = "kvm_rt_auth_required";
+    fn auth_password_set() -> bool = "kvm_rt_auth_password_set";
+    fn auth_attempt_locked() -> bool = "kvm_rt_auth_attempt_locked";
+    fn auth_cookie(req: u64, name: [u8], mut out: [u8]) -> bool = "kvm_rt_auth_cookie";
+    fn auth_session_of(req: u64, mut out32: [u8]) -> bool = "kvm_rt_auth_session_of";
+    fn auth_session_alive(hash32: [u8]) -> bool = "kvm_rt_auth_session_alive";
+    fn auth_agent_token_ok(req: u64, mut out_scopes: [u8]) -> bool = "kvm_rt_auth_agent_token_ok";
+    fn auth_agent_token_info(mut out_scopes: [u8]) -> bool = "kvm_rt_auth_agent_token_info";
+    fn auth_agent_token_create(scopes: u8, mut out: [u8]) -> i32 = "kvm_rt_auth_agent_token_create";
+    fn auth_agent_token_revoke() -> i32 = "kvm_rt_auth_agent_token_revoke";
+    fn auth_oidc_password(cur: [u8]) -> bool = "kvm_rt_auth_oidc_password";
+    fn auth_oidc_login_and_redirect(
+        req: u64,
+        role: i32,
+        subject: [u8],
+        username: [u8],
+        expires_at: i64,
+        clear_cookie: [u8],
+        fallback_loc: [u8],
+    ) -> i32 = "kvm_rt_auth_oidc_login_and_redirect";
+    fn auth_oidc_revoke(hd: u64) = "kvm_rt_auth_oidc_revoke";
 }
 
 shareable extern service SysDeps {
@@ -572,4 +671,24 @@ shareable extern service TaskSyms {
     fn mws_grace_over() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
     @c_symbol("kvm_blood_mws_slow_tick")
     fn mws_slow_tick() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_url_media_task")
+    fn url_media_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_url_src_read")
+    fn url_src_read() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, u64, Option<std.ffi.Ptr<u8>>, u32) -> i32>;
+    @c_symbol("kvm_blood_url_src_close")
+    fn url_src_close() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_url_src_idle")
+    fn url_src_idle() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_url_src_cancel")
+    fn url_src_cancel() -> std.ffi.CFn<fn() -> ()>;
+    @c_symbol("kvm_blood_mcp_slow_task")
+    fn mcp_slow_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_oidc_login_worker")
+    fn oidc_login_worker() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_oidc_login_finish")
+    fn oidc_login_finish() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_oidc_mcp_worker")
+    fn oidc_mcp_worker() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_oidc_mcp_finish")
+    fn oidc_mcp_finish() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
 }

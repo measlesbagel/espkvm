@@ -1,14 +1,11 @@
 idf_component_register(
     SRCS
         "http_server.c"
-        "mcp_api.c"
-        "mcp_rpc.c"
         "ws_server.c"
         "video_ws.c"
         "tls_cert.c"
         "auth.c"
         "net_snap.c"
-        "url_media.c"
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "."
     REQUIRES
@@ -56,10 +53,6 @@ idf_component_register(
         "assets/icon-192.png"
         "assets/icon-512.png"
 )
-
-if(CONFIG_KVM_ENABLE_OIDC)
-    target_sources(${COMPONENT_LIB} PRIVATE oidc.c oidc_crypto.c oidc_http.c oidc_client.c oidc_api.c)
-endif()
 
 # `net_guard_mod.blood` (in `kvm_blood`) calls `net_snap_*`; keep `net_snap.c.obj`
 # linked even though no other C file in `kvm_web` references it directly.

@@ -192,6 +192,20 @@ static esp_err_t blood_media_ws_handler(httpd_req_t *req)
     return (esp_err_t)kvm_blood_media_ws_handler((uint64_t)(uintptr_t)req);
 }
 
+static esp_err_t blood_mcp_route(httpd_req_t *req)
+{
+    return (esp_err_t)kvm_blood_web_mcp_route((uint32_t)(uintptr_t)req->user_ctx,
+                                              (uint64_t)(uintptr_t)req);
+}
+
+#if CONFIG_KVM_ENABLE_OIDC
+static esp_err_t blood_oidc_route(httpd_req_t *req)
+{
+    return (esp_err_t)kvm_blood_web_oidc_route((uint32_t)(uintptr_t)req->user_ctx,
+                                               (uint64_t)(uintptr_t)req);
+}
+#endif
+
 void kvm_web_clock_from_browser(long long t)
 {
     if (!kvm_blood_http_clock_accept((int64_t)time(NULL), (int64_t)t)) {
@@ -596,6 +610,7 @@ httpd_handle_t http_server_start(void)
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     /* Browsers send >1 KiB of headers; Vite dev proxy forwards them. Default 1024 -> 431. */
     cfg.max_req_hdr_len = 8192;
+    cfg.max_resp_headers = 12;
     cfg.server_port = 80;
     /* Peak 7.2 KB over hours of use with TLS (2026-10-10); certificates are
      * made on a task of their own. Internal RAM is what runs out. */
@@ -782,12 +797,12 @@ httpd_handle_t http_server_start(void)
         {.uri = "/api/v1/tls", .method = HTTP_GET, .handler = blood_tls_route, .user_ctx = (void *)0},
         {.uri = "/api/v1/auth/token", .method = HTTP_POST, .handler = blood_system_route, .user_ctx = (void *)3},
         {.uri = "/api/v1/auth/token", .method = HTTP_DELETE, .handler = blood_system_route, .user_ctx = (void *)4},
-        {.uri = "/api/v1/auth/agent-token", .method = HTTP_GET, .handler = api_agent_token_get},
-        {.uri = "/api/v1/auth/agent-token", .method = HTTP_POST, .handler = api_agent_token_post},
-        {.uri = "/api/v1/auth/agent-token", .method = HTTP_DELETE, .handler = api_agent_token_delete},
-        {.uri = "/mcp", .method = HTTP_POST, .handler = api_mcp_post},
-        {.uri = "/mcp", .method = HTTP_GET, .handler = api_mcp_other},
-        {.uri = "/mcp", .method = HTTP_DELETE, .handler = api_mcp_other},
+        {.uri = "/api/v1/auth/agent-token", .method = HTTP_GET, .handler = blood_mcp_route, .user_ctx = (void *)2},
+        {.uri = "/api/v1/auth/agent-token", .method = HTTP_POST, .handler = blood_mcp_route, .user_ctx = (void *)3},
+        {.uri = "/api/v1/auth/agent-token", .method = HTTP_DELETE, .handler = blood_mcp_route, .user_ctx = (void *)4},
+        {.uri = "/mcp", .method = HTTP_POST, .handler = blood_mcp_route, .user_ctx = (void *)0},
+        {.uri = "/mcp", .method = HTTP_GET, .handler = blood_mcp_route, .user_ctx = (void *)1},
+        {.uri = "/mcp", .method = HTTP_DELETE, .handler = blood_mcp_route, .user_ctx = (void *)1},
         {.uri = "/api/v1/tls/cert", .method = HTTP_PUT, .handler = blood_tls_route, .user_ctx = (void *)1},
         {.uri = "/api/v1/tls/cert", .method = HTTP_DELETE, .handler = blood_tls_route, .user_ctx = (void *)2},
         {.uri = "/api/v1/power/wake", .method = HTTP_POST, .handler = blood_system_route, .user_ctx = (void *)15},
@@ -851,10 +866,20 @@ httpd_handle_t http_server_start(void)
      * password store is still loading must not be served. */
     kvm_auth_register(h);
 #if CONFIG_KVM_ENABLE_OIDC
-    size_t n_oidc = 0;
-    const httpd_uri_t *oidc = oidc_routes(&n_oidc, tls);
-    for (size_t i = 0; i < n_oidc; ++i) {
-        register_route(h, &oidc[i]);
+    kvm_blood_web_oidc_init(tls);
+    if (tls) {
+        static const httpd_uri_t oidc_uris[] = {
+            {.uri = OIDC_PATH, .method = HTTP_GET, .handler = blood_oidc_route, .user_ctx = (void *)0},
+            {.uri = OIDC_PATH, .method = HTTP_PUT, .handler = blood_oidc_route, .user_ctx = (void *)1},
+            {.uri = OIDC_PATH "/start", .method = HTTP_POST, .handler = blood_oidc_route, .user_ctx = (void *)2},
+            {.uri = OIDC_CALLBACK, .method = HTTP_GET, .handler = blood_oidc_route, .user_ctx = (void *)3},
+            {.uri = OIDC_PATH "/test", .method = HTTP_GET, .handler = blood_oidc_route, .user_ctx = (void *)4},
+            {.uri = OIDC_RESOURCE_METADATA, .method = HTTP_GET, .handler = blood_oidc_route, .user_ctx = (void *)5},
+            {.uri = OIDC_MCP_METADATA, .method = HTTP_GET, .handler = blood_oidc_route, .user_ctx = (void *)5},
+        };
+        for (size_t i = 0; i < sizeof(oidc_uris) / sizeof(oidc_uris[0]); ++i) {
+            register_route(h, &oidc_uris[i]);
+        }
     }
 #endif
 

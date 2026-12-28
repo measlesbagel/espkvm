@@ -1,0 +1,1925 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood MCP HTTP server handler (`POST/GET/DELETE /mcp`), agent-token
+/// endpoints (`/api/v1/auth/agent-token`), all 12 MCP tools, background slow
+/// task (`wait_for_screen_text`, long `type_text`), and host-test C FFI bridge.
+/// Replaces `components/kvm_web/mcp_rpc.c` and `components/kvm_web/mcp_api.c`
+/// with zero `cJSON` dependency.
+namespace kvm_fw;
+
+priv const MCP_BODY_MAX: u32 = 16384u32
+priv const MCP_TYPE_NOW: u64 = 80u64
+priv const MCP_TYPE_MAX: u64 = 2000u64
+priv const MCP_WAIT_MAX_S: i32 = 120i32
+priv const MCP_WORKER_STACK: u32 = 12288u32
+priv const MCP_WORKER_DRAM_STACK: u32 = 10240u32
+priv const MCP_WORKER_PRIO: i32 = 4i32
+priv const MCP_ABS_MAX: i64 = 32767i64
+priv const MCP_SNAP_TIMEOUT_MS: u32 = 3000u32
+
+priv const MCP_SCOPE_INPUT: u8 = 0x01u8
+priv const MCP_SCOPE_POWER: u8 = 0x02u8
+priv const MCP_SCOPE_ALL: u8 = 0x03u8
+
+priv const MCP_FLAG_OAUTH: u32 = 1u32
+priv const MCP_FLAG_ASYNC: u32 = 2u32
+
+// Screentext grid constants (matching `components/kvm_screentext/include/screentext.h`).
+priv const MCP_ST_MAX_COLS: u16 = 240u16
+priv const MCP_ST_MAX_ROWS: u16 = 68u16
+priv const MCP_ST_UNPROMPTED_MAX_COLS: u16 = 128u16
+priv const MCP_ST_OFF_CELLS: u64 = 16u64
+priv const MCP_ST_GRID_BYTES: u64 = 34696u64
+priv const MCP_ST_WAIT_STEP_MS: u32 = 100u32
+priv const MCP_ST_WAIT_MAX_MS: u32 = 1200u32
+
+// State block layout in PSRAM anchored at `RT_SLOT_MCP_API` (16 B).
+priv const MCP_STATE_SIZE: u64 = 16u64
+priv const MCP_OFF_SLOW_BUSY: u64 = 0u64
+
+// Slow-task job block layout in PSRAM (144 B):
+//   0..8:    req: u64
+//   8..16:   text_ptr: u64
+//   16..24:  text_len: u64
+//   24..28:  timeout_s: i32
+//   28..32:  typing: u32 (0 = wait, 1 = type)
+//   32..36:  id_len: u32
+//   36..132: id_raw: [u8; 96]
+priv const MCP_JOB_SIZE: u64 = 144u64
+priv const MCP_JOB_OFF_REQ: u64 = 0u64
+priv const MCP_JOB_OFF_TEXT_PTR: u64 = 8u64
+priv const MCP_JOB_OFF_TEXT_LEN: u64 = 16u64
+priv const MCP_JOB_OFF_TIMEOUT_S: u64 = 24u64
+priv const MCP_JOB_OFF_TYPING: u64 = 28u64
+priv const MCP_JOB_OFF_ID_LEN: u64 = 32u64
+priv const MCP_JOB_OFF_ID_RAW: u64 = 36u64
+priv const MCP_JOB_ID_MAX: u64 = 96u64
+
+// ---- Little-endian PSRAM & small string helpers ---------------------------
+
+priv fn mcp_rd_u16(addr: u64) -> u16 needs { Rt } {
+    let b: [u8; 2] = [0u8; 2]
+    Rt.read_bytes(addr, mut b[..])
+    (b[0].to_u32() | (b[1].to_u32() << 8u32)).to_u16()
+}
+
+priv fn mcp_rd_u32(addr: u64) -> u32 needs { Rt } {
+    let b: [u8; 4] = [0u8; 4]
+    Rt.read_bytes(addr, mut b[..])
+    b[0].to_u32()
+        | (b[1].to_u32() << 8u32)
+        | (b[2].to_u32() << 16u32)
+        | (b[3].to_u32() << 24u32)
+}
+
+priv fn mcp_wr_u32(addr: u64, val: u32) needs { Rt } {
+    let b: [u8; 4] = [
+        (val & 0xffu32).to_u8(),
+        ((val >> 8u32) & 0xffu32).to_u8(),
+        ((val >> 16u32) & 0xffu32).to_u8(),
+        ((val >> 24u32) & 0xffu32).to_u8(),
+    ]
+    Rt.write_bytes(addr, b[..])
+}
+
+priv fn mcp_rd_i32(addr: u64) -> i32 needs { Rt } {
+    mcp_rd_u32(addr).to_i32()
+}
+
+priv fn mcp_wr_i32(addr: u64, val: i32) needs { Rt } {
+    mcp_wr_u32(addr, val.to_u32())
+}
+
+priv fn mcp_rd_u64(addr: u64) -> u64 needs { Rt } {
+    let b: [u8; 8] = [0u8; 8]
+    Rt.read_bytes(addr, mut b[..])
+    b[0].to_u64()
+        | (b[1].to_u64() << 8u64)
+        | (b[2].to_u64() << 16u64)
+        | (b[3].to_u64() << 24u64)
+        | (b[4].to_u64() << 32u64)
+        | (b[5].to_u64() << 40u64)
+        | (b[6].to_u64() << 48u64)
+        | (b[7].to_u64() << 56u64)
+}
+
+priv fn mcp_wr_u64(addr: u64, val: u64) needs { Rt } {
+    let b: [u8; 8] = [
+        (val & 0xffu64).to_u8(),
+        ((val >> 8u64) & 0xffu64).to_u8(),
+        ((val >> 16u64) & 0xffu64).to_u8(),
+        ((val >> 24u64) & 0xffu64).to_u8(),
+        ((val >> 32u64) & 0xffu64).to_u8(),
+        ((val >> 40u64) & 0xffu64).to_u8(),
+        ((val >> 48u64) & 0xffu64).to_u8(),
+        ((val >> 56u64) & 0xffu64).to_u8(),
+    ]
+    Rt.write_bytes(addr, b[..])
+}
+
+priv fn mcp_cstr_len(s: [u8]) -> u64 {
+    let n: u64 = 0u64
+    while n < s.len && s[n] != 0u8 {
+        n += 1u64
+    }
+    n
+}
+
+priv fn mcp_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn mcp_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    let i: u64 = 0u64
+    while i < a.len {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mcp_bytes_eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    let i: u64 = 0u64
+    while i < a.len {
+        if mcp_ascii_lower(a[i]) != mcp_ascii_lower(b[i]) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mcp_starts_with(s: [u8], pfx: [u8]) -> bool {
+    if s.len < pfx.len { return false }
+    let i: u64 = 0u64
+    while i < pfx.len {
+        if s[i] != pfx[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mcp_hex_lo(nibble: u8) -> u8 {
+    let v = nibble & 0x0fu8
+    if v < 10u8 { 48u8 + v } else { 97u8 + (v - 10u8) }
+}
+
+priv fn mcp_copy_str_to_buf(s: str, mut dst: [u8]) -> u32 {
+    if dst.len == 0u64 { return 0u32 }
+    let lim = dst.len - 1u64
+    let n = if s.len < lim { s.len } else { lim }
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = s.byte(i)
+        i += 1u64
+    }
+    dst[n] = 0u8
+    n.to_u32()
+}
+
+// ---- Slow-task mutex/state slot (`RT_SLOT_MCP_API` / `RT_CRIT_MCP`) -------
+
+priv fn mcp_state_ptr() -> u64 needs { Rt } {
+    let cur = Rt.slot_get(RT_SLOT_MCP_API)
+    if cur != 0u64 {
+        return cur
+    }
+    let blk = Rt.psram_calloc(MCP_STATE_SIZE)
+    if blk == 0u64 {
+        return 0u64
+    }
+    if Rt.slot_cas(RT_SLOT_MCP_API, 0u64, blk) {
+        return blk
+    }
+    Rt.free_mem(blk)
+    Rt.slot_get(RT_SLOT_MCP_API)
+}
+
+priv fn mcp_slow_try_acquire() -> bool needs { Rt } {
+    let st = mcp_state_ptr()
+    if st == 0u64 {
+        return false
+    }
+    let acquired = false
+    Rt.crit_enter(RT_CRIT_MCP)
+    if mcp_rd_u32(st + MCP_OFF_SLOW_BUSY) == 0u32 {
+        mcp_wr_u32(st + MCP_OFF_SLOW_BUSY, 1u32)
+        acquired = true
+    }
+    Rt.crit_exit(RT_CRIT_MCP)
+    acquired
+}
+
+priv fn mcp_slow_release() needs { Rt } {
+    let st = Rt.slot_get(RT_SLOT_MCP_API)
+    if st == 0u64 {
+        return
+    }
+    Rt.crit_enter(RT_CRIT_MCP)
+    mcp_wr_u32(st + MCP_OFF_SLOW_BUSY, 0u32)
+    Rt.crit_exit(RT_CRIT_MCP)
+}
+
+// ---- JSON-RPC response and PSRAM streaming helpers ------------------------
+
+priv fn mcp_psram_push_json_escaped(
+    base: u64,
+    cap: u64,
+    pos: u64,
+    src: [u8],
+) -> u64 needs { Rt } {
+    let chunk: [u8; 128] = [0u8; 128]
+    let cw: u64 = 0u64
+    let w = pos
+    let i: u64 = 0u64
+    while i < src.len {
+        if cw + 8u64 > 128u64 {
+            w = wh_psram_push_bytes(base, cap, w, chunk[0u64..cw])
+            cw = 0u64
+        }
+        let c = src[i]
+        if c == 34u8 || c == 92u8 {
+            chunk[cw] = 92u8
+            chunk[cw + 1u64] = c
+            cw += 2u64
+        } else if c == 8u8 {
+            chunk[cw] = 92u8
+            chunk[cw + 1u64] = 98u8
+            cw += 2u64
+        } else if c == 12u8 {
+            chunk[cw] = 92u8
+            chunk[cw + 1u64] = 102u8
+            cw += 2u64
+        } else if c == 10u8 {
+            chunk[cw] = 92u8
+            chunk[cw + 1u64] = 110u8
+            cw += 2u64
+        } else if c == 13u8 {
+            chunk[cw] = 92u8
+            chunk[cw + 1u64] = 114u8
+            cw += 2u64
+        } else if c == 9u8 {
+            chunk[cw] = 92u8
+            chunk[cw + 1u64] = 116u8
+            cw += 2u64
+        } else if c < 0x20u8 {
+            chunk[cw] = 92u8
+            chunk[cw + 1u64] = 117u8
+            chunk[cw + 2u64] = 48u8
+            chunk[cw + 3u64] = 48u8
+            chunk[cw + 4u64] = mcp_hex_lo(c >> 4u8)
+            chunk[cw + 5u64] = mcp_hex_lo(c)
+            cw += 6u64
+        } else {
+            chunk[cw] = c
+            cw += 1u64
+        }
+        i += 1u64
+    }
+    if cw > 0u64 {
+        w = wh_psram_push_bytes(base, cap, w, chunk[0u64..cw])
+    }
+    w
+}
+
+/// Send a JSON error response with an optional extra header (e.g. `WWW-Authenticate`)
+/// and `Cache-Control: no-store`.
+priv fn mcp_send_json_err_hdr(
+    req: u64,
+    status: [u8],
+    hk: [u8],
+    hv: [u8],
+    msg: [u8],
+) -> i32 needs { Rt } {
+    let body: [u8; 256] = [0u8; 256]
+    let p = wh_push_bytes(mut body[..], 0u64, b"{\"error\":")
+    p = wh_push_json_str(mut body[..], p, msg)
+    p = wh_push_bytes(mut body[..], p, b"}")
+    if hk.len == 0u64 {
+        return Rt.http_send_resp(req, status, b"application/json", HTTP_HDR_NO_STORE, body[0u64..p])
+    }
+    let pb = Rt.psram_calloc(p + 1u64)
+    if pb == 0u64 {
+        return wh_send_json_err(req, status, msg)
+    }
+    Rt.write_bytes(pb, body[0u64..p])
+    let rc = Rt.http_send_resp_ex_raw(
+        req,
+        status,
+        b"application/json",
+        HTTP_HDR_NO_STORE,
+        hk,
+        hv,
+        b"",
+        b"",
+        pb,
+        p,
+    )
+    Rt.free_mem(pb)
+    rc
+}
+
+/// Send a JSON-RPC text tool result built from an in-slice `text`.
+priv fn mcp_send_text(req: u64, id_raw: [u8], text: [u8], is_error: bool) -> i32 needs { Rt } {
+    if text.len <= 160u64 && id_raw.len <= 64u64 {
+        let small: [u8; 512] = [0u8; 512]
+        let n = kvm_core.mcp_fmt_text_result(id_raw, text, is_error, mut small[..]).to_u64()
+        if n > 0u64 {
+            return Rt.http_send_resp(
+                req,
+                b"200 OK",
+                b"application/json",
+                HTTP_HDR_NO_STORE,
+                small[0u64..n],
+            )
+        }
+    }
+    let cap = id_raw.len + text.len * 6u64 + 160u64
+    let buf = Rt.psram_calloc(cap)
+    if buf == 0u64 {
+        return wh_send_json_err(req, b"500 Internal Server Error", b"out of memory")
+    }
+    let p = wh_psram_push_bytes(buf, cap, 0u64, b"{\"jsonrpc\":\"2.0\",\"id\":")
+    if id_raw.len > 0u64 {
+        p = wh_psram_push_bytes(buf, cap, p, id_raw)
+    } else {
+        p = wh_psram_push_bytes(buf, cap, p, b"null")
+    }
+    p = wh_psram_push_bytes(buf, cap, p, b",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"")
+    p = mcp_psram_push_json_escaped(buf, cap, p, text)
+    if is_error {
+        p = wh_psram_push_bytes(buf, cap, p, b"\"}],\"isError\":true}}")
+    } else {
+        p = wh_psram_push_bytes(buf, cap, p, b"\"}]}}")
+    }
+    let rc = Rt.http_send_resp_raw(req, b"200 OK", b"application/json", HTTP_HDR_NO_STORE, buf, p)
+    Rt.free_mem(buf)
+    rc
+}
+
+/// Send a JSON-RPC text tool result whose content is `prefix` followed by
+/// PSRAM text (`body_ptr[0..body_len]`) or `fallback` when `body_ptr == 0`.
+priv fn mcp_send_text_prefix_psram(
+    req: u64,
+    id_raw: [u8],
+    prefix: [u8],
+    body_ptr: u64,
+    body_len: u64,
+    fallback: [u8],
+) -> i32 needs { Rt } {
+    let extra = if body_ptr != 0u64 { body_len } else { fallback.len }
+    let cap = id_raw.len + prefix.len * 6u64 + extra * 6u64 + 192u64
+    let buf = Rt.psram_calloc(cap)
+    if buf == 0u64 {
+        return wh_send_json_err(req, b"500 Internal Server Error", b"out of memory")
+    }
+    let p = wh_psram_push_bytes(buf, cap, 0u64, b"{\"jsonrpc\":\"2.0\",\"id\":")
+    if id_raw.len > 0u64 {
+        p = wh_psram_push_bytes(buf, cap, p, id_raw)
+    } else {
+        p = wh_psram_push_bytes(buf, cap, p, b"null")
+    }
+    p = wh_psram_push_bytes(buf, cap, p, b",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"")
+    p = mcp_psram_push_json_escaped(buf, cap, p, prefix)
+    if body_ptr != 0u64 {
+        let blk: [u8; 128] = [0u8; 128]
+        let off: u64 = 0u64
+        while off < body_len {
+            let rem = body_len - off
+            let take = if rem < 128u64 { rem } else { 128u64 }
+            Rt.read_bytes(body_ptr + off, mut blk[0u64..take])
+            p = mcp_psram_push_json_escaped(buf, cap, p, blk[0u64..take])
+            off += take
+        }
+    } else {
+        p = mcp_psram_push_json_escaped(buf, cap, p, fallback)
+    }
+    p = wh_psram_push_bytes(buf, cap, p, b"\"}]}}")
+    let rc = Rt.http_send_resp_raw(req, b"200 OK", b"application/json", HTTP_HDR_NO_STORE, buf, p)
+    Rt.free_mem(buf)
+    rc
+}
+
+// ---- Screentext reading & PSRAM case-insensitive search -------------------
+
+/// Convert a PSRAM `screentext_grid_t` into a newly allocated PSRAM UTF-8 buffer.
+/// Writes `[ptr, len]` into `out_ptr_len[0..2]`. Keeps stack usage small.
+priv fn mcp_grid_to_utf8_psram(
+    grid_ptr: u64,
+    cols: u16,
+    rows: u16,
+    mut out_ptr_len: [u64],
+) needs { Rt } {
+    out_ptr_len[0] = 0u64
+    out_ptr_len[1] = 0u64
+    let cu = if cols > MCP_ST_MAX_COLS { MCP_ST_MAX_COLS.to_u64() } else { cols.to_u64() }
+    let ru = if rows > MCP_ST_MAX_ROWS { MCP_ST_MAX_ROWS.to_u64() } else { rows.to_u64() }
+    if cu == 0u64 || ru == 0u64 {
+        return
+    }
+    let cap = cu * ru * 3u64 + ru + 16u64
+    let out_ptr = Rt.psram_calloc(cap)
+    if out_ptr == 0u64 {
+        return
+    }
+    let row_cells: [u16; 240] = [0u16; 240]
+    let raw_blk: [u8; 64] = [0u8; 64]
+    let row_utf8 = std.bytes.Bytes.zeroed(736u64)
+    let nbytes = cu * 2u64
+    let w: u64 = 0u64
+    let r: u64 = 0u64
+    while r < ru {
+        let row_addr = grid_ptr + MCP_ST_OFF_CELLS + r * nbytes
+        let c: u64 = 0u64
+        while c < cu {
+            let rem_c = cu - c
+            let chunk_c = if rem_c < 32u64 { rem_c } else { 32u64 }
+            let chunk_b = chunk_c * 2u64
+            Rt.read_bytes(row_addr + c * 2u64, mut raw_blk[0u64..chunk_b])
+            let k: u64 = 0u64
+            while k < chunk_c {
+                let lo = raw_blk[k * 2u64].to_u32()
+                let hi = raw_blk[k * 2u64 + 1u64].to_u32()
+                row_cells[c + k] = (lo | (hi << 8u32)).to_u16()
+                k += 1u64
+            }
+            c += chunk_c
+        }
+        let rlen: u64 = 0u64
+        {
+            let dst = row_utf8.slice_mut(0u64, 736u64)
+            rlen = kvm_core.screentext_to_utf8(
+                row_cells[0u64..cu],
+                cu.to_u16(),
+                1u16,
+                mut dst,
+            ).to_u64()
+        }
+        if rlen > 0u64 {
+            let view = row_utf8.view_range(0u64, rlen)
+            w = wh_psram_push_bytes(out_ptr, cap, w, view)
+        }
+        r += 1u64
+    }
+    out_ptr_len[0] = out_ptr
+    out_ptr_len[1] = w
+}
+
+/// Request a fresh screen reading and return it as a PSRAM UTF-8 buffer.
+/// `out_meta[0..3]` receives `[cols, rows, age_ms]`; `out_ptr_len[0..2]` receives `[ptr, len]`.
+priv fn mcp_screen_text_now(
+    mut out_meta: [u32],
+    mut out_ptr_len: [u64],
+) needs { Rt, SysDeps } {
+    out_meta[0] = 0u32
+    out_meta[1] = 0u32
+    out_meta[2] = 0u32
+    out_ptr_len[0] = 0u64
+    out_ptr_len[1] = 0u64
+
+    st_request()
+    let grid_ptr = Rt.psram_calloc(MCP_ST_GRID_BYTES)
+    if grid_ptr == 0u64 {
+        return
+    }
+    let vflat: [u32; 7] = [0u32; 7]
+    SysDeps.capture_status_flat(mut vflat[..])
+    let signal = vflat[0] != 0u32
+    let hres = vflat[1]
+    let vres = vflat[2]
+    let wakes_on_ask = signal
+        && kvm_core.screentext_mode_ok(hres, vres, MCP_ST_MAX_COLS)
+        && !kvm_core.screentext_mode_ok(hres, vres, MCP_ST_UNPROMPTED_MAX_COLS)
+
+    let age_arr: [u32; 1] = [0u32; 1]
+    let waited: u32 = 0u32
+    while !st_latest(grid_ptr, mut age_arr[..]) {
+        if !wakes_on_ask || waited >= MCP_ST_WAIT_MAX_MS {
+            Rt.free_mem(grid_ptr)
+            return
+        }
+        Rt.sleep_ms(MCP_ST_WAIT_STEP_MS)
+        waited += MCP_ST_WAIT_STEP_MS
+    }
+
+    let cols = mcp_rd_u16(grid_ptr)
+    let rows = mcp_rd_u16(grid_ptr + 2u64)
+    out_meta[0] = cols.to_u32()
+    out_meta[1] = rows.to_u32()
+    out_meta[2] = age_arr[0]
+    mcp_grid_to_utf8_psram(grid_ptr, cols, rows, mut out_ptr_len)
+    Rt.free_mem(grid_ptr)
+}
+
+/// Sliding-window ASCII case-insensitive substring search across a PSRAM buffer.
+/// `want.len` must be <= 200.
+priv fn mcp_psram_contains_nocase(ptr: u64, len: u64, want: [u8]) -> bool needs { Rt } {
+    if want.len == 0u64 { return true }
+    if ptr == 0u64 || want.len > len || want.len > 256u64 { return false }
+    let win: [u8; 512] = [0u8; 512]
+    let off: u64 = 0u64
+    let overlap = want.len - 1u64
+    while off < len {
+        let rem = len - off
+        let take = if rem < 512u64 { rem } else { 512u64 }
+        Rt.read_bytes(ptr + off, mut win[0u64..take])
+        if kvm_core.mcp_contains_nocase(win[0u64..take], want) {
+            return true
+        }
+        if off + take >= len {
+            return false
+        }
+        off += take - overlap
+    }
+    false
+}
+
+// ---- Tool implementations (all 12 tools) ----------------------------------
+
+priv fn mcp_tool_read_screen(req: u64, id_raw: [u8]) -> i32 needs { Rt, SysDeps } {
+    let meta: [u32; 3] = [0u32; 3]
+    let ptr_len: [u64; 2] = [0u64; 2]
+    mcp_screen_text_now(mut meta[..], mut ptr_len[..])
+    if ptr_len[0] == 0u64 {
+        return mcp_send_text(
+            req,
+            id_raw,
+            b"The screen is not made of text right now: it is a picture (a desktop, or a graphical UEFI setup). Use screenshot to look at it.",
+            false,
+        )
+    }
+    let pfx: [u8; 96] = [0u8; 96]
+    let p = wh_push_u64(mut pfx[..], 0u64, meta[1].to_u64())
+    p = wh_push_bytes(mut pfx[..], p, b"x")
+    p = wh_push_u64(mut pfx[..], p, meta[0].to_u64())
+    p = wh_push_bytes(mut pfx[..], p, b" characters, read ")
+    p = wh_push_u64(mut pfx[..], p, meta[2].to_u64())
+    p = wh_push_bytes(mut pfx[..], p, b" ms ago:\n\n")
+    let rc = mcp_send_text_prefix_psram(
+        req,
+        id_raw,
+        pfx[0u64..p],
+        ptr_len[0],
+        ptr_len[1],
+        b"",
+    )
+    Rt.free_mem(ptr_len[0])
+    rc
+}
+
+priv fn mcp_tool_screenshot(req: u64, id_raw: [u8], args: [u8]) -> i32 needs { Rt, SysDeps } {
+    let x: u32 = 0u32
+    let y: u32 = 0u32
+    let w: u32 = 0u32
+    let h: u32 = 0u32
+    if kvm_core.json_obj_has_key(args, b"width") || kvm_core.json_obj_has_key(args, b"height") {
+        let vflat: [u32; 7] = [0u32; 7]
+        SysDeps.capture_status_flat(mut vflat[..])
+        let hres = vflat[1].to_u64()
+        let vres = vflat[2].to_u64()
+        let fx = kvm_core.mcp_json_obj_frac(args, b"x", 0i32)
+        let fy = kvm_core.mcp_json_obj_frac(args, b"y", 0i32)
+        let fw = kvm_core.mcp_json_obj_frac(args, b"width", 1_000_000i32 - fx)
+        let fh = kvm_core.mcp_json_obj_frac(args, b"height", 1_000_000i32 - fy)
+        x = ((fx.to_u64() * hres) / 1_000_000u64).to_u32()
+        y = ((fy.to_u64() * vres) / 1_000_000u64).to_u32()
+        w = ((fw.to_u64() * hres + 500_000u64) / 1_000_000u64).to_u32()
+        h = ((fh.to_u64() * vres + 500_000u64) / 1_000_000u64).to_u32()
+        if w < 16u32 || h < 16u32 {
+            return mcp_send_text(
+                req,
+                id_raw,
+                b"The area is too small: at least 16 pixels each way.",
+                true,
+            )
+        }
+    }
+    let ptr_len: [u64; 2] = [0u64; 2]
+    let err = Rt.capture_snapshot_jpeg_region(x, y, w, h, MCP_SNAP_TIMEOUT_MS, mut ptr_len[..])
+    if err != ESP_OK {
+        let emsg: [u8] = if err == ESP_ERR_NOT_FOUND {
+            b"No video signal from the target."
+        } else if err == ESP_ERR_NOT_SUPPORTED {
+            b"Screenshots are unavailable during USB screen sharing."
+        } else {
+            b"No frame came."
+        }
+        return mcp_send_text(req, id_raw, emsg, true)
+    }
+    let jpeg_ptr = ptr_len[0]
+    let jpeg_len = ptr_len[1]
+
+    let head: [u8; 256] = [0u8; 256]
+    let hlen = kvm_core.mcp_fmt_image_head(id_raw, b"image/jpeg", mut head[..]).to_u64()
+    if hlen == 0u64 {
+        Rt.free_mem(jpeg_ptr)
+        return wh_send_json_err(req, b"500 Internal Server Error", b"out of memory")
+    }
+
+    let raw_buf = std.bytes.Bytes.zeroed(3072u64)
+    let b64_buf = std.bytes.Bytes.zeroed(4112u64)
+
+    let r = Rt.http_send_chunk_json_first(req, HTTP_HDR_NO_STORE, head[0u64..hlen])
+    let off: u64 = 0u64
+    while r == ESP_OK && off < jpeg_len {
+        let rem = jpeg_len - off
+        let part = if rem < 3072u64 { rem } else { 3072u64 }
+        {
+            let rdst = raw_buf.slice_mut(0u64, part)
+            Rt.read_bytes(jpeg_ptr + off, mut rdst)
+        }
+        let olen: u64 = 0u64
+        {
+            let rview = raw_buf.view_range(0u64, part)
+            let bdst = b64_buf.slice_mut(0u64, 4112u64)
+            olen = kvm_core.b64_std_encode(rview, mut bdst).to_u64()
+        }
+        if olen == 0u64 {
+            r = ESP_FAIL
+            break
+        }
+        r = Rt.http_send_chunk_next(req, b64_buf.view_range(0u64, olen))
+        off += 3072u64
+    }
+    if r == ESP_OK {
+        r = Rt.http_send_chunk_next(req, b"\"}]}}")
+    }
+    if r == ESP_OK {
+        r = Rt.http_send_chunk_end(req)
+    }
+    Rt.free_mem(jpeg_ptr)
+    r
+}
+
+priv fn mcp_tool_device_status(req: u64, id_raw: [u8]) -> i32 needs { Rt, SysDeps } {
+    let vflat: [u32; 7] = [0u32; 7]
+    SysDeps.capture_status_flat(mut vflat[..])
+    let out: [u8; 384] = [0u8; 384]
+    let p = wh_push_bytes(mut out[..], 0u64, b"Target video: ")
+    if vflat[0] != 0u32 {
+        let fps = vflat[3].to_u64()
+        let frac = fps % 100u64
+        p = wh_push_u64(mut out[..], p, vflat[1].to_u64())
+        p = wh_push_bytes(mut out[..], p, b"x")
+        p = wh_push_u64(mut out[..], p, vflat[2].to_u64())
+        p = wh_push_bytes(mut out[..], p, b" at ")
+        p = wh_push_u64(mut out[..], p, fps / 100u64)
+        p = wh_push_bytes(mut out[..], p, b".")
+        if frac < 10u64 {
+            p = wh_push_bytes(mut out[..], p, b"0")
+        }
+        p = wh_push_u64(mut out[..], p, frac)
+        p = wh_push_bytes(mut out[..], p, b" fps")
+    } else {
+        p = wh_push_bytes(mut out[..], p, b"no signal from the target")
+    }
+
+    p = wh_push_bytes(mut out[..], p, b"\nCodec: ")
+    if SysDeps.setting_int(c"vid_codec") == 1i32 {
+        p = wh_push_bytes(mut out[..], p, b"H.264")
+    } else {
+        p = wh_push_bytes(mut out[..], p, b"MJPEG")
+    }
+
+    p = wh_push_bytes(mut out[..], p, b"\nUSB: ")
+    if SysDeps.hid_ready() {
+        p = wh_push_bytes(mut out[..], p, b"the target has the keyboard and mouse")
+    } else {
+        p = wh_push_bytes(mut out[..], p, b"no USB target attached")
+    }
+
+    let ver: [u8; 40] = [0u8; 40]
+    let vlen = Rt.app_version(mut ver[..]).to_u64()
+    p = wh_push_bytes(mut out[..], p, b"\nFirmware ")
+    p = wh_push_bytes(mut out[..], p, ver[0u64..vlen])
+    p = wh_push_bytes(mut out[..], p, b", chip at ")
+    let mc = thermal_svc_mc()
+    let deg_c = if mc >= 0i32 { (mc + 500i32) / 1000i32 } else { (mc - 500i32) / 1000i32 }
+    p = wh_push_i64(mut out[..], p, deg_c.to_i64())
+    p = wh_push_bytes(mut out[..], p, b" C\nDevice profile: ")
+
+    let prof: [u8; 48] = [0u8; 48]
+    let plen = Rt.profiles_active_name(mut prof[..]).to_u64()
+    if plen > 0u64 {
+        p = wh_push_bytes(mut out[..], p, prof[0u64..plen])
+    } else {
+        p = wh_push_bytes(mut out[..], p, b"Default")
+    }
+    if Rt.profiles_active() != 0u8 {
+        if Rt.profiles_manual() {
+            p = wh_push_bytes(mut out[..], p, b" (by hand)")
+        } else {
+            p = wh_push_bytes(mut out[..], p, b" (picked by itself)")
+        }
+    }
+    mcp_send_text(req, id_raw, out[0u64..p], false)
+}
+
+priv fn mcp_need_usb(req: u64, id_raw: [u8], mut out_rc: [i32]) -> bool needs { Rt, SysDeps } {
+    if SysDeps.hid_ready() {
+        return true
+    }
+    out_rc[0] = mcp_send_text(
+        req,
+        id_raw,
+        b"No USB target attached: the target has not taken the keyboard.",
+        true,
+    )
+    false
+}
+
+priv fn mcp_tool_press_key(req: u64, id_raw: [u8], args: [u8]) -> i32 needs { Rt, SysDeps } {
+    let key: [u8; 32] = [0u8; 32]
+    let klen = kvm_core.json_obj_str(args, b"key", mut key[..])
+    if klen <= 0i32 || klen > 24i32 {
+        return mcp_send_text(
+            req,
+            id_raw,
+            b"key is required: a name like f2, del, enter or a.",
+            true,
+        )
+    }
+    let chord: [u8; 96] = [0u8; 96]
+    let clen: u64 = 0u64
+    let mbuf: [u8; 16] = [0u8; 16]
+    if kvm_core.json_obj_has_key(args, b"modifiers") {
+        let idx: u32 = 0u32
+        while idx < 16u32 {
+            let mlen = kvm_core.json_obj_str_array_item(args, b"modifiers", idx, mut mbuf[..])
+            if mlen == -2i32 {
+                break
+            }
+            if mlen >= 0i32 && mlen <= 8i32 && clen < 60u64 {
+                clen = wh_push_bytes(mut chord[..], clen, mbuf[0u64..mlen.to_u64()])
+                clen = wh_push_bytes(mut chord[..], clen, b"+")
+            }
+            idx += 1u32
+        }
+    }
+    clen = wh_push_bytes(mut chord[..], clen, key[0u64..klen.to_u64()])
+    let res = kvm_core.rb_parse_chord(chord[0u64..clen])
+    if res.err_code != kvm_core.RB_CHORD_OK {
+        let msg: [u8; 128] = [0u8; 128]
+        let p = wh_push_bytes(mut msg[..], 0u64, b"Unknown key '")
+        p = wh_push_bytes(mut msg[..], p, chord[0u64..clen])
+        p = wh_push_bytes(mut msg[..], p, b"'.")
+        return mcp_send_text(req, id_raw, msg[0u64..p], true)
+    }
+    let gate: [i32; 1] = [0i32; 1]
+    if !mcp_need_usb(req, id_raw, mut gate[..]) {
+        return gate[0]
+    }
+    let kc: [u8; 6] = [res.code, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let none: [u8; 6] = [0u8; 6]
+    SysDeps.hid_keyboard(res.mod_bits, kc[..])
+    SysDeps.hid_keyboard(0u8, none[..])
+
+    let msg: [u8; 128] = [0u8; 128]
+    let p = wh_push_bytes(mut msg[..], 0u64, b"Pressed ")
+    p = wh_push_bytes(mut msg[..], p, chord[0u64..clen])
+    p = wh_push_bytes(mut msg[..], p, b".")
+    mcp_send_text(req, id_raw, msg[0u64..p], false)
+}
+
+priv fn mcp_type_chars(text: [u8]) -> u64 needs { SysDeps } {
+    let none: [u8; 6] = [0u8; 6]
+    let typed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len {
+        let (usage, shift) = kvm_core.hid_usage_from_ascii(text[i])
+        if usage != 0u8 {
+            let mod_bits: u8 = if shift { 0x02u8 } else { 0x00u8 }
+            let kc: [u8; 6] = [usage, 0u8, 0u8, 0u8, 0u8, 0u8]
+            SysDeps.hid_keyboard(mod_bits, kc[..])
+            SysDeps.hid_keyboard(0u8, none[..])
+            typed += 1u64
+        }
+        i += 1u64
+    }
+    typed
+}
+
+priv fn mcp_tool_pointer(
+    req: u64,
+    id_raw: [u8],
+    args: [u8],
+    click: bool,
+) -> i32 needs { Rt, SysDeps } {
+    if !kvm_core.mcp_json_obj_has_num(args, b"x")
+        || !kvm_core.mcp_json_obj_has_num(args, b"y")
+    {
+        return mcp_send_text(req, id_raw, b"x and y are required, each from 0 to 1.", true)
+    }
+    let fx = kvm_core.mcp_json_obj_frac(args, b"x", 0i32).to_i64()
+    let fy = kvm_core.mcp_json_obj_frac(args, b"y", 0i32).to_i64()
+    let x = ((fx * MCP_ABS_MAX + 500_000i64) / 1_000_000i64).to_u16()
+    let y = ((fy * MCP_ABS_MAX + 500_000i64) / 1_000_000i64).to_u16()
+    let gate: [i32; 1] = [0i32; 1]
+    if !mcp_need_usb(req, id_raw, mut gate[..]) {
+        return gate[0]
+    }
+    if !click {
+        Rt.usb_mouse_abs(0u8, x, y, 0i8, 0i8)
+        return mcp_send_text(req, id_raw, b"Moved.", false)
+    }
+    let bbuf: [u8; 16] = [0u8; 16]
+    let blen = kvm_core.json_obj_str(args, b"button", mut bbuf[..])
+    let btn: u8 = if blen >= 0i32 && mcp_bytes_eq(bbuf[0u64..blen.to_u64()], b"right") {
+        0x02u8
+    } else if blen >= 0i32 && mcp_bytes_eq(bbuf[0u64..blen.to_u64()], b"middle") {
+        0x04u8
+    } else {
+        0x01u8
+    }
+    Rt.usb_mouse_abs(btn, x, y, 0i8, 0i8)
+    Rt.usb_mouse_abs(0u8, x, y, 0i8, 0i8)
+    mcp_send_text(req, id_raw, b"Clicked.", false)
+}
+
+priv fn mcp_tool_list_media(req: u64, id_raw: [u8]) -> i32 needs { Rt, SysDeps } {
+    let mtype = SysDeps.setting_int(c"msc_mode")
+    let scratch = std.bytes.Bytes.zeroed(1024u64)
+    // Layout inside scratch:
+    //   0..128:   active
+    //   128..328: in_drive
+    //   328..488: shown
+    //   512..1024: text
+    let alen: u64 = 0u64
+    {
+        let adst = scratch.slice_mut(0u64, 128u64)
+        alen = Rt.cstr_read(SysDeps.setting_str(c"msc_image").raw(), mut adst).to_u64()
+    }
+
+    let ip: u64 = 0u64
+    if alen == 0u64 {
+        let dst = scratch.slice_mut(128u64, 328u64)
+        ip = wh_push_bytes(mut dst, 0u64, b"nothing")
+    } else if mcp_bytes_eq(scratch.view_range(0u64, alen), b"@url") {
+        let url_buf = std.bytes.Bytes.zeroed(512u64)
+        let ulen: u64 = 0u64
+        {
+            let dst = url_buf.slice_mut(0u64, 512u64)
+            ulen = Rt.cstr_read(SysDeps.setting_str(c"msc_url").raw(), mut dst).to_u64()
+        }
+        let slen: u64 = 0u64
+        {
+            let sdst = scratch.slice_mut(328u64, 487u64)
+            slen = kvm_core.url_media_shown(url_buf.view_range(0u64, ulen), mut sdst).to_u64()
+        }
+        let u_state: [u8; 24] = [0u8; 24]
+        let u_msg: [u8; 96] = [0u8; 96]
+        let u_size: [u64; 1] = [0u64; 1]
+        url_media_status_internal(mut u_state[..], mut u_msg[..], mut u_size[..])
+        let shown_copy: [u8; 160] = [0u8; 160]
+        let sv = scratch.view_range(328u64, 328u64 + slen)
+        let si: u64 = 0u64
+        while si < slen {
+            shown_copy[si] = sv[si]
+            si += 1u64
+        }
+        let dst = scratch.slice_mut(128u64, 328u64)
+        ip = wh_push_bytes(mut dst, 0u64, b"the image at ")
+        ip = wh_push_bytes(mut dst, ip, shown_copy[0u64..slen])
+        ip = wh_push_bytes(mut dst, ip, b" (")
+        ip = wh_push_cstr(mut dst, ip, u_state[..])
+        ip = wh_push_bytes(mut dst, ip, b")")
+    } else if mcp_bytes_eq(scratch.view_range(0u64, alen), b"@browser") {
+        let dst = scratch.slice_mut(128u64, 328u64)
+        ip = wh_push_bytes(mut dst, 0u64, b"a file served by a console tab")
+    } else {
+        let acopy: [u8; 128] = [0u8; 128]
+        let av = scratch.view_range(0u64, alen)
+        let ai: u64 = 0u64
+        while ai < alen {
+            acopy[ai] = av[ai]
+            ai += 1u64
+        }
+        let dst = scratch.slice_mut(128u64, 328u64)
+        ip = wh_push_bytes(mut dst, 0u64, acopy[0u64..alen])
+    }
+
+    let in_copy = std.bytes.Bytes.zeroed(200u64)
+    {
+        let iv = scratch.view_range(128u64, 128u64 + ip)
+        let idst = in_copy.slice_mut(0u64, ip)
+        let ii: u64 = 0u64
+        while ii < ip {
+            idst[ii] = iv[ii]
+            ii += 1u64
+        }
+    }
+
+    let p: u64 = 0u64
+    {
+        let text = scratch.slice_mut(512u64, 1024u64)
+        p = wh_push_bytes(mut text, 0u64, b"Virtual media: ")
+        if SysDeps.setting_bool(c"msc_enable") {
+            p = wh_push_bytes(mut text, p, b"on")
+        } else {
+            p = wh_push_bytes(
+                mut text,
+                p,
+                b"off (Settings > Storage > Expose virtual media, then a restart)",
+            )
+        }
+        p = wh_push_bytes(mut text, p, b". Type: ")
+        if mtype == 1i32 {
+            p = wh_push_bytes(mut text, p, b"CD-ROM")
+        } else if mtype == 2i32 {
+            p = wh_push_bytes(mut text, p, b"disk")
+        } else {
+            p = wh_push_bytes(mut text, p, b"auto (.iso as a CD-ROM, other files as a disk)")
+        }
+        p = wh_push_bytes(mut text, p, b".\nIn the drive: ")
+        p = wh_push_bytes(mut text, p, in_copy.view_range(0u64, ip))
+        p = wh_push_bytes(
+            mut text,
+            p,
+            b".\nStorage mode: network URL (@url) or browser-served (@browser) only (no microSD).",
+        )
+    }
+    mcp_send_text(req, id_raw, scratch.view_range(512u64, 512u64 + p), false)
+}
+
+priv fn mcp_json_has_str(obj: [u8], key: [u8]) -> bool {
+    let sp: [u32; 2] = [0u32; 2]
+    if !kvm_core.mcp_json_obj_val_span(obj, key, mut sp[..]) {
+        return false
+    }
+    let s = sp[0].to_u64()
+    let e = sp[1].to_u64()
+    e >= s + 2u64 && obj[s] == 34u8 && obj[e - 1u64] == 34u8
+}
+
+priv fn mcp_tool_select_media(req: u64, id_raw: [u8], args: [u8]) -> i32 needs { Rt, SysDeps } {
+    let has_img = mcp_json_has_str(args, b"image")
+    let has_url = mcp_json_has_str(args, b"url")
+    if has_img == has_url {
+        return mcp_send_text(req, id_raw, b"Give one of image or url.", true)
+    }
+    if !SysDeps.setting_bool(c"msc_enable") {
+        return mcp_send_text(
+            req,
+            id_raw,
+            b"Virtual media is off: turn on Settings > Storage > Expose virtual media and restart the device.",
+            true,
+        )
+    }
+    if has_url {
+        let ubuf = std.bytes.Bytes.zeroed(512u64)
+        let ulen: i32 = 0i32
+        {
+            let dst = ubuf.slice_mut(0u64, 512u64)
+            ulen = kvm_core.json_obj_str(args, b"url", mut dst)
+        }
+        if ulen < 0i32 || ulen > 500i32 {
+            return mcp_send_text(
+                req,
+                id_raw,
+                b"url must be an http:// or https:// link of at most 500 characters.",
+                true,
+            )
+        }
+        let uview = ubuf.view_range(0u64, ulen.to_u64())
+        if !mcp_starts_with(uview, b"http://") && !mcp_starts_with(uview, b"https://") {
+            return mcp_send_text(
+                req,
+                id_raw,
+                b"url must be an http:// or https:// link of at most 500 characters.",
+                true,
+            )
+        }
+        if Rt.setting_set_str(b"msc_url", uview) != ESP_OK
+            || Rt.setting_set_str(b"msc_image", b"@url") != ESP_OK
+        {
+            return mcp_send_text(req, id_raw, b"Could not save the link.", true)
+        }
+        Rt.log(RT_LOG_WARN, b"mcp", b"virtual media: a URL picked over MCP")
+        return mcp_send_text(
+            req,
+            id_raw,
+            b"The drive now reads the image at that link. list_virtual_media shows whether the server answered.",
+            false,
+        )
+    }
+    let ibuf: [u8; 128] = [0u8; 128]
+    let ilen = kvm_core.json_obj_str(args, b"image", mut ibuf[..])
+    if ilen == 0i32 || (ilen > 0i32 && mcp_bytes_eq_ci(ibuf[0u64..ilen.to_u64()], b"none")) {
+        let _ = Rt.setting_set_str(b"msc_image", b"")
+        Rt.log(RT_LOG_WARN, b"mcp", b"virtual media: ejected over MCP")
+        return mcp_send_text(req, id_raw, b"The drive is empty now.", false)
+    }
+    mcp_send_text(
+        req,
+        id_raw,
+        b"Only network URL images or 'none' (eject) are supported in this build.",
+        true,
+    )
+}
+
+priv fn mcp_tool_select_profile(req: u64, id_raw: [u8], args: [u8]) -> i32 needs { Rt } {
+    let want: [u8; 64] = [0u8; 64]
+    let wlen = kvm_core.json_obj_str(args, b"profile", mut want[..])
+    if wlen < 0i32 {
+        return mcp_send_text(req, id_raw, b"profile is required: a profile's name.", true)
+    }
+    let want_slice = want[0u64..wlen.to_u64()]
+    let found: i32 = -1i32
+    let names: [u8; 256] = [0u8; 256]
+    let npos: u64 = 0u64
+
+    let raw_ptr = Rt.profiles_json_alloc()
+    if raw_ptr != 0u64 {
+        let raw_len = Rt.cstr_len(raw_ptr)
+        let cap = if raw_len < 16384u64 { raw_len + 1u64 } else { 16384u64 }
+        let jbuf = std.bytes.Bytes.zeroed(cap)
+        let got: u64 = 0u64
+        {
+            let dst = jbuf.slice_mut(0u64, cap)
+            got = Rt.cstr_read(raw_ptr, mut dst).to_u64()
+        }
+        Rt.free_mem(raw_ptr)
+        let jview = jbuf.view_range(0u64, got)
+        let pspan: [u32; 2] = [0u32; 2]
+        if kvm_core.mcp_json_obj_val_span(jview, b"profiles", mut pspan[..]) {
+            let ps = pspan[0].to_u64()
+            let pe = pspan[1].to_u64()
+            if pe > ps {
+                let arr = jview[ps..pe]
+                let iter: u64 = 0u64
+                let item_span: [u32; 2] = [0u32; 2]
+                let pname: [u8; 64] = [0u8; 64]
+                let pid: [i32; 1] = [0i32; 1]
+                while kvm_core.json_arr_next_obj(arr, iter, mut item_span[..]) {
+                    iter = item_span[1].to_u64()
+                    let pobj = arr[item_span[0].to_u64()..item_span[1].to_u64()]
+                    let pnlen = kvm_core.json_obj_str(pobj, b"name", mut pname[..])
+                    if pnlen >= 0i32 && kvm_core.json_obj_int(pobj, b"id", mut pid[..]) {
+                        let pns = pname[0u64..pnlen.to_u64()]
+                        if mcp_bytes_eq_ci(pns, want_slice) {
+                            found = pid[0]
+                        }
+                        if npos > 0u64 {
+                            npos = wh_push_bytes(mut names[..], npos, b", ")
+                        }
+                        npos = wh_push_bytes(mut names[..], npos, pns)
+                    }
+                }
+            }
+        }
+    }
+
+    if found < 0i32 {
+        let msg: [u8; 320] = [0u8; 320]
+        let p = wh_push_bytes(mut msg[..], 0u64, b"No profile with that name. There are: ")
+        p = wh_push_bytes(mut msg[..], p, names[0u64..npos])
+        p = wh_push_bytes(mut msg[..], p, b".")
+        return mcp_send_text(req, id_raw, msg[0u64..p], true)
+    }
+    let rflags: [u32; 1] = [0u32; 1]
+    if Rt.profiles_select(found.to_u8(), true, mut rflags[..]) != ESP_OK {
+        return mcp_send_text(req, id_raw, b"Could not switch the profile.", true)
+    }
+    let lmsg: [u8; 64] = [0u8; 64]
+    let lp = wh_push_bytes(mut lmsg[..], 0u64, b"profile ")
+    lp = wh_push_i64(mut lmsg[..], lp, found.to_i64())
+    lp = wh_push_bytes(mut lmsg[..], lp, b" picked over MCP")
+    Rt.log(RT_LOG_WARN, b"mcp", lmsg[0u64..lp])
+    if (rflags[0] & 1u32) != 0u32 {
+        return mcp_send_text(
+            req,
+            id_raw,
+            b"Selected. Its gamepad or EDID setting applies after the device restarts.",
+            false,
+        )
+    }
+    mcp_send_text(req, id_raw, b"Selected.", false)
+}
+
+priv fn mcp_tool_power(req: u64, id_raw: [u8], args: [u8]) -> i32 needs { Rt, SysDeps } {
+    let act: [u8; 32] = [0u8; 32]
+    let alen = kvm_core.json_obj_str(args, b"action", mut act[..])
+    if alen < 0i32 || !mcp_bytes_eq(act[0u64..alen.to_u64()], b"wake") {
+        return mcp_send_text(
+            req,
+            id_raw,
+            b"Only action 'wake' (Wake-on-LAN) is enabled in this build.",
+            true,
+        )
+    }
+    let mac_ptr = SysDeps.setting_str(c"pwr_wol_mac")
+    let mac_buf: [u8; 32] = [0u8; 32]
+    let mlen = Rt.cstr_read(mac_ptr.raw(), mut mac_buf[..])
+    if mlen == 0u32 {
+        return mcp_send_text(
+            req,
+            id_raw,
+            b"No target MAC address is set for Wake-on-LAN (Settings > Power).",
+            true,
+        )
+    }
+    if SysDeps.wol_send(mac_ptr) != ESP_OK {
+        return mcp_send_text(req, id_raw, b"The Wake-on-LAN packet could not be sent.", true)
+    }
+    Rt.log(RT_LOG_WARN, b"mcp", b"power wake over MCP")
+    mcp_send_text(req, id_raw, b"Sent.", false)
+}
+
+// ---- Slow background worker task (`wait_for_screen_text`, long `type_text`)
+
+priv fn mcp_slow_run_type(
+    req: u64,
+    id_raw: [u8],
+    tptr: u64,
+    tlen: u64,
+) needs { Rt, SysDeps } {
+    let chunk: [u8; 80] = [0u8; 80]
+    let typed: u64 = 0u64
+    let off: u64 = 0u64
+    while off < tlen {
+        let rem = tlen - off
+        let part = if rem < MCP_TYPE_NOW { rem } else { MCP_TYPE_NOW }
+        Rt.read_bytes(tptr + off, mut chunk[0u64..part])
+        typed += mcp_type_chars(chunk[0u64..part])
+        Rt.sleep_ms((part * 2u64 * 12u64).to_u32())
+        off += MCP_TYPE_NOW
+    }
+    let msg: [u8; 64] = [0u8; 64]
+    let p = wh_push_bytes(mut msg[..], 0u64, b"Typed ")
+    p = wh_push_u64(mut msg[..], p, typed)
+    p = wh_push_bytes(mut msg[..], p, b" characters.")
+    let _ = mcp_send_text(req, id_raw, msg[0u64..p], false)
+}
+
+priv fn mcp_slow_run_wait(
+    req: u64,
+    id_raw: [u8],
+    tptr: u64,
+    tlen: u64,
+    timeout_s: i32,
+) needs { Rt, SysDeps } {
+    let want: [u8; 204] = [0u8; 204]
+    let wlen = if tlen < 200u64 { tlen } else { 200u64 }
+    if wlen > 0u64 {
+        Rt.read_bytes(tptr, mut want[0u64..wlen])
+    }
+    let want_slice = want[0u64..wlen]
+    let end_us = Rt.time_us() + timeout_s.to_i64() * 1_000_000i64
+    let last_ptr: u64 = 0u64
+    let last_len: u64 = 0u64
+    let found = false
+    let meta: [u32; 3] = [0u32; 3]
+    let now_pl: [u64; 2] = [0u64; 2]
+    while !found && Rt.time_us() < end_us {
+        mcp_screen_text_now(mut meta[..], mut now_pl[..])
+        if now_pl[0] != 0u64 {
+            if last_ptr != 0u64 {
+                Rt.free_mem(last_ptr)
+            }
+            last_ptr = now_pl[0]
+            last_len = now_pl[1]
+            found = mcp_psram_contains_nocase(last_ptr, last_len, want_slice)
+        }
+        if !found {
+            Rt.sleep_ms(700u32)
+        }
+    }
+    let pfx: [u8; 320] = [0u8; 320]
+    let p: u64 = 0u64
+    if found {
+        p = wh_push_bytes(mut pfx[..], p, b"Found '")
+        p = wh_push_bytes(mut pfx[..], p, want_slice)
+        p = wh_push_bytes(mut pfx[..], p, b"'. The screen now says:\n\n")
+    } else {
+        p = wh_push_bytes(mut pfx[..], p, b"'")
+        p = wh_push_bytes(mut pfx[..], p, want_slice)
+        p = wh_push_bytes(mut pfx[..], p, b"' did not appear within ")
+        p = wh_push_i64(mut pfx[..], p, timeout_s.to_i64())
+        p = wh_push_bytes(mut pfx[..], p, b" s. The screen now says:\n\n")
+    }
+    let _ = mcp_send_text_prefix_psram(
+        req,
+        id_raw,
+        pfx[0u64..p],
+        last_ptr,
+        last_len,
+        b"nothing readable",
+    )
+    if last_ptr != 0u64 {
+        Rt.free_mem(last_ptr)
+    }
+}
+
+@c_fn("kvm_blood_mcp_slow_task")
+pub fn mcp_slow_task_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps } {
+    let job = match arg {
+        Option.Some(p) => p.raw(),
+        Option.None => 0u64,
+    }
+    if job == 0u64 {
+        mcp_slow_release()
+        return
+    }
+    let req = mcp_rd_u64(job + MCP_JOB_OFF_REQ)
+    let tptr = mcp_rd_u64(job + MCP_JOB_OFF_TEXT_PTR)
+    let tlen = mcp_rd_u64(job + MCP_JOB_OFF_TEXT_LEN)
+    let timeout_s = mcp_rd_i32(job + MCP_JOB_OFF_TIMEOUT_S)
+    let typing = mcp_rd_u32(job + MCP_JOB_OFF_TYPING)
+    let id_len_raw = mcp_rd_u32(job + MCP_JOB_OFF_ID_LEN).to_u64()
+    let id_len = if id_len_raw < MCP_JOB_ID_MAX { id_len_raw } else { MCP_JOB_ID_MAX }
+    let id_buf: [u8; 96] = [0u8; 96]
+    if id_len > 0u64 {
+        Rt.read_bytes(job + MCP_JOB_OFF_ID_RAW, mut id_buf[0u64..id_len])
+    }
+    let id_raw = id_buf[0u64..id_len]
+
+    if typing != 0u32 {
+        mcp_slow_run_type(req, id_raw, tptr, tlen)
+    } else {
+        mcp_slow_run_wait(req, id_raw, tptr, tlen, timeout_s)
+    }
+
+    let _ = Rt.http_async_complete(req)
+    if tptr != 0u64 {
+        Rt.free_mem(tptr)
+    }
+    Rt.free_mem(job)
+    mcp_slow_release()
+}
+
+priv fn mcp_go_slow(
+    req: u64,
+    id_raw: [u8],
+    text: [u8],
+    timeout_s: i32,
+    mode_flags: u32,
+    mut out_adopted: [u8],
+) -> i32 needs { Rt, TaskSyms } {
+    // mode_flags: bit 0 = typing, bit 1 = already_async
+    let typing = (mode_flags & 1u32) != 0u32
+    let already_async = (mode_flags & 2u32) != 0u32
+    if !mcp_slow_try_acquire() {
+        return mcp_send_text(
+            req,
+            id_raw,
+            b"Another wait or long typing is still running; try again when it ends.",
+            true,
+        )
+    }
+    if id_raw.len > MCP_JOB_ID_MAX {
+        mcp_slow_release()
+        return mcp_send_text(req, id_raw, b"out of memory", true)
+    }
+    let job = Rt.psram_calloc(MCP_JOB_SIZE)
+    let tptr = Rt.psram_calloc(text.len + 1u64)
+    if job == 0u64 || tptr == 0u64 {
+        if tptr != 0u64 { Rt.free_mem(tptr) }
+        if job != 0u64 { Rt.free_mem(job) }
+        mcp_slow_release()
+        return mcp_send_text(req, id_raw, b"out of memory", true)
+    }
+    if text.len > 0u64 {
+        Rt.write_bytes(tptr, text)
+    }
+    mcp_wr_u64(job + MCP_JOB_OFF_TEXT_PTR, tptr)
+    mcp_wr_u64(job + MCP_JOB_OFF_TEXT_LEN, text.len)
+    mcp_wr_i32(job + MCP_JOB_OFF_TIMEOUT_S, timeout_s)
+    mcp_wr_u32(job + MCP_JOB_OFF_TYPING, if typing { 1u32 } else { 0u32 })
+    mcp_wr_u32(job + MCP_JOB_OFF_ID_LEN, id_raw.len.to_u32())
+    if id_raw.len > 0u64 {
+        Rt.write_bytes(job + MCP_JOB_OFF_ID_RAW, id_raw)
+    }
+
+    let async_req = req
+    if !already_async {
+        let out_req: [u64; 1] = [0u64; 1]
+        if Rt.http_async_begin(req, mut out_req[..]) != ESP_OK || out_req[0] == 0u64 {
+            Rt.free_mem(tptr)
+            Rt.free_mem(job)
+            mcp_slow_release()
+            return mcp_send_text(req, id_raw, b"The device is busy. Try again.", true)
+        }
+        async_req = out_req[0]
+    }
+    mcp_wr_u64(job + MCP_JOB_OFF_REQ, async_req)
+    if out_adopted.len > 0u64 {
+        out_adopted[0] = 1u8
+    }
+
+    let ok = Rt.spawn_task(
+        TaskSyms.mcp_slow_task().raw(),
+        job,
+        b"mcp_slow",
+        MCP_WORKER_STACK,
+        MCP_WORKER_PRIO,
+        true,
+    )
+    if !ok {
+        ok = Rt.spawn_task(
+            TaskSyms.mcp_slow_task().raw(),
+            job,
+            b"mcp_slow",
+            MCP_WORKER_DRAM_STACK,
+            MCP_WORKER_PRIO,
+            false,
+        )
+    }
+    if !ok {
+        let _ = wh_send_json_err(async_req, b"503 Service Unavailable", b"no task for it")
+        let _ = Rt.http_async_complete(async_req)
+        Rt.free_mem(tptr)
+        Rt.free_mem(job)
+        mcp_slow_release()
+    }
+    ESP_OK
+}
+
+priv fn mcp_tool_wait(
+    req: u64,
+    id_raw: [u8],
+    args: [u8],
+    already_async: bool,
+    mut out_adopted: [u8],
+) -> i32 needs { Rt, TaskSyms } {
+    let want: [u8; 204] = [0u8; 204]
+    let wlen = kvm_core.json_obj_str(args, b"contains", mut want[..])
+    if wlen <= 0i32 || wlen > 200i32 {
+        return mcp_send_text(req, id_raw, b"contains is required: the text to wait for.", true)
+    }
+    let tval: [i32; 1] = [0i32; 1]
+    let timeout = if kvm_core.json_obj_int(args, b"timeout_seconds", mut tval[..]) {
+        tval[0]
+    } else {
+        30i32
+    }
+    if timeout < 1i32 {
+        timeout = 1i32
+    } else if timeout > MCP_WAIT_MAX_S {
+        timeout = MCP_WAIT_MAX_S
+    }
+    let mflags: u32 = if already_async { 2u32 } else { 0u32 }
+    mcp_go_slow(req, id_raw, want[0u64..wlen.to_u64()], timeout, mflags, mut out_adopted)
+}
+
+priv fn mcp_tool_type(
+    req: u64,
+    id_raw: [u8],
+    args: [u8],
+    already_async: bool,
+    mut out_adopted: [u8],
+) -> i32 needs { Rt, SysDeps, TaskSyms } {
+    if !mcp_json_has_str(args, b"text") {
+        return mcp_send_text(req, id_raw, b"text is required.", true)
+    }
+    let tbuf = std.bytes.Bytes.zeroed(2004u64)
+    let tlen: i32 = 0i32
+    {
+        let dst = tbuf.slice_mut(0u64, 2004u64)
+        tlen = kvm_core.json_obj_str(args, b"text", mut dst)
+    }
+    if tlen < 0i32 || tlen.to_u64() > MCP_TYPE_MAX {
+        return mcp_send_text(req, id_raw, b"At most 2000 characters at a time.", true)
+    }
+    let gate: [i32; 1] = [0i32; 1]
+    if !mcp_need_usb(req, id_raw, mut gate[..]) {
+        return gate[0]
+    }
+    let tview = tbuf.view_range(0u64, tlen.to_u64())
+    if tview.len > MCP_TYPE_NOW {
+        let mflags: u32 = 1u32 | (if already_async { 2u32 } else { 0u32 })
+        return mcp_go_slow(req, id_raw, tview, 0i32, mflags, mut out_adopted)
+    }
+    let typed = mcp_type_chars(tview)
+    let msg: [u8; 64] = [0u8; 64]
+    let p = wh_push_bytes(mut msg[..], 0u64, b"Typed ")
+    p = wh_push_u64(mut msg[..], p, typed)
+    p = wh_push_bytes(mut msg[..], p, b" characters.")
+    mcp_send_text(req, id_raw, msg[0u64..p], false)
+}
+
+priv fn mcp_run_tool(
+    req: u64,
+    tool_idx: u32,
+    id_raw: [u8],
+    args: [u8],
+    already_async: bool,
+    mut out_adopted: [u8],
+) -> i32 needs { Rt, SysDeps, TaskSyms } {
+    if tool_idx == 0u32 { return mcp_tool_read_screen(req, id_raw) }
+    if tool_idx == 1u32 { return mcp_tool_screenshot(req, id_raw, args) }
+    if tool_idx == 2u32 { return mcp_tool_wait(req, id_raw, args, already_async, mut out_adopted) }
+    if tool_idx == 3u32 { return mcp_tool_device_status(req, id_raw) }
+    if tool_idx == 4u32 { return mcp_tool_list_media(req, id_raw) }
+    if tool_idx == 5u32 { return mcp_tool_select_media(req, id_raw, args) }
+    if tool_idx == 6u32 { return mcp_tool_press_key(req, id_raw, args) }
+    if tool_idx == 7u32 { return mcp_tool_type(req, id_raw, args, already_async, mut out_adopted) }
+    if tool_idx == 8u32 { return mcp_tool_pointer(req, id_raw, args, true) }
+    if tool_idx == 9u32 { return mcp_tool_pointer(req, id_raw, args, false) }
+    if tool_idx == 10u32 { return mcp_tool_select_profile(req, id_raw, args) }
+    if tool_idx == 11u32 { return mcp_tool_power(req, id_raw, args) }
+    mcp_send_text(req, id_raw, b"This tool is not on this firmware.", true)
+}
+
+// ---- Core MCP dispatcher (called by POST /mcp and `web_oidc_api.blood`) ---
+
+priv fn mcp_send_oauth_step_up(req: u64, scopes: u8, missing_scope: u8) -> i32 needs { Rt, SysDeps } {
+    let want = scopes | missing_scope
+    let need: [u8] = if want == MCP_SCOPE_ALL {
+        b"kvm:read kvm:input kvm:power"
+    } else if (want & MCP_SCOPE_POWER) != 0u8 {
+        b"kvm:read kvm:power"
+    } else {
+        b"kvm:read kvm:input"
+    }
+    let hdr: [u8; 320] = [0u8; 320]
+    let hlen = oidc_mcp_challenge_internal(req, b"insufficient_scope", need, mut hdr[..]).to_u64()
+    let hk: [u8] = if hlen > 0u64 { b"WWW-Authenticate" } else { b"" }
+    mcp_send_json_err_hdr(
+        req,
+        b"403 Forbidden",
+        hk,
+        hdr[0u64..hlen],
+        b"additional OAuth scope required for this tool",
+    )
+}
+
+priv fn mcp_send_rpc_error(req: u64, id_raw: [u8], err_code: i32, detail: u32) -> i32 needs { Rt } {
+    let emsg: [u8; 64] = [0u8; 64]
+    let elen = mcp_copy_str_to_buf(
+        kvm_core.mcp_err_message(err_code, detail),
+        mut emsg[..],
+    ).to_u64()
+    let out: [u8; 320] = [0u8; 320]
+    let n = kvm_core.mcp_fmt_error(id_raw, err_code, emsg[0u64..elen], mut out[..]).to_u64()
+    if n > 0u64 {
+        return Rt.http_send_resp(
+            req,
+            b"200 OK",
+            b"application/json",
+            HTTP_HDR_NO_STORE,
+            out[0u64..n],
+        )
+    }
+    wh_send_json_err(req, b"500 Internal Server Error", b"out of memory")
+}
+
+priv fn mcp_send_ping(req: u64, id_raw: [u8]) -> i32 needs { Rt } {
+    let out: [u8; 256] = [0u8; 256]
+    let n = kvm_core.mcp_fmt_ping(id_raw, mut out[..]).to_u64()
+    if n > 0u64 {
+        return Rt.http_send_resp(
+            req,
+            b"200 OK",
+            b"application/json",
+            HTTP_HDR_NO_STORE,
+            out[0u64..n],
+        )
+    }
+    wh_send_json_err(req, b"500 Internal Server Error", b"out of memory")
+}
+
+priv fn mcp_send_init(req: u64, id_raw: [u8], want_ver: [u8]) -> i32 needs { Rt } {
+    let ver: [u8; 40] = [0u8; 40]
+    let vlen = Rt.app_version(mut ver[..]).to_u64()
+    let out_buf = std.bytes.Bytes.zeroed(1024u64)
+    let n: u64 = 0u64
+    {
+        let dst = out_buf.slice_mut(0u64, 1024u64)
+        n = kvm_core.mcp_fmt_initialize(id_raw, want_ver, ver[0u64..vlen], mut dst).to_u64()
+    }
+    if n > 0u64 {
+        return Rt.http_send_resp(
+            req,
+            b"200 OK",
+            b"application/json",
+            HTTP_HDR_NO_STORE,
+            out_buf.view_range(0u64, n),
+        )
+    }
+    wh_send_json_err(req, b"500 Internal Server Error", b"out of memory")
+}
+
+priv fn mcp_send_tools_list(req: u64, scopes: u8, id_raw: [u8]) -> i32 needs { Rt } {
+    let out_buf = std.bytes.Bytes.zeroed(8192u64)
+    let n: u64 = 0u64
+    {
+        let dst = out_buf.slice_mut(0u64, 8192u64)
+        n = kvm_core.mcp_fmt_tools_list(scopes, id_raw, mut dst).to_u64()
+    }
+    if n > 0u64 {
+        return Rt.http_send_resp(
+            req,
+            b"200 OK",
+            b"application/json",
+            HTTP_HDR_NO_STORE,
+            out_buf.view_range(0u64, n),
+        )
+    }
+    wh_send_json_err(req, b"500 Internal Server Error", b"out of memory")
+}
+
+priv fn mcp_dispatch_slice(
+    req: u64,
+    body: [u8],
+    scopes: u8,
+    flags: u32,
+    mut out_rc: [i32],
+) -> bool needs { Rt, SysDeps, TaskSyms } {
+    let oauth = (flags & MCP_FLAG_OAUTH) != 0u32
+    let already_async = (flags & MCP_FLAG_ASYNC) != 0u32
+
+    let meta: [u32; 4] = [0u32; 4]
+    let spans: [u32; 4] = [0u32; 4]
+    kvm_core.mcp_parse_rpc(body, scopes, mut meta[..], mut spans[..])
+
+    let kind = meta[0]
+    let err_code = meta[1].to_i32()
+    let missing_scope = meta[2].to_u8()
+    let detail_or_tool = meta[3]
+    let id_raw = body[spans[0].to_u64()..spans[1].to_u64()]
+
+    if oauth && missing_scope != 0u8 {
+        out_rc[0] = mcp_send_oauth_step_up(req, scopes, missing_scope)
+        return false
+    }
+
+    if kind == kvm_core.MCP_KIND_NONE {
+        out_rc[0] = Rt.http_send_resp(req, b"202 Accepted", b"", 0u32, b"")
+        return false
+    }
+
+    if kind == kvm_core.MCP_KIND_REPLY {
+        out_rc[0] = mcp_send_rpc_error(req, id_raw, err_code, detail_or_tool)
+        return false
+    }
+
+    if kind == kvm_core.MCP_KIND_PING {
+        out_rc[0] = mcp_send_ping(req, id_raw)
+        return false
+    }
+
+    if kind == kvm_core.MCP_KIND_INIT {
+        let want_ver = body[spans[2].to_u64()..spans[3].to_u64()]
+        out_rc[0] = mcp_send_init(req, id_raw, want_ver)
+        return false
+    }
+
+    if kind == kvm_core.MCP_KIND_TOOLS_LIST {
+        out_rc[0] = mcp_send_tools_list(req, scopes, id_raw)
+        return false
+    }
+
+    // MCP_KIND_CALL
+    let adopted: [u8; 1] = [0u8; 1]
+    if spans[3] > spans[2] {
+        let args = body[spans[2].to_u64()..spans[3].to_u64()]
+        out_rc[0] = mcp_run_tool(req, detail_or_tool, id_raw, args, already_async, mut adopted[..])
+    } else {
+        out_rc[0] = mcp_run_tool(req, detail_or_tool, id_raw, b"{}", already_async, mut adopted[..])
+    }
+    adopted[0] != 0u8
+}
+
+priv fn mcp_dispatch_internal_rc(
+    req: u64,
+    body_addr: u64,
+    body_len: u64,
+    scopes: u8,
+    flags: u32,
+    mut out_rc: [i32],
+) -> bool needs { Rt, SysDeps, TaskSyms } {
+    out_rc[0] = ESP_OK
+    if body_addr == 0u64 || body_len == 0u64 {
+        if body_addr != 0u64 {
+            Rt.free_mem(body_addr)
+        }
+        return mcp_dispatch_slice(req, b"", scopes, flags, mut out_rc)
+    }
+    let cap = if body_len <= MCP_BODY_MAX.to_u64() { body_len } else { MCP_BODY_MAX.to_u64() }
+    let copy = std.bytes.Bytes.zeroed(cap + 1u64)
+    {
+        let dst = copy.slice_mut(0u64, cap)
+        Rt.read_bytes(body_addr, mut dst)
+    }
+    Rt.free_mem(body_addr)
+    mcp_dispatch_slice(req, copy.view_range(0u64, cap), scopes, flags, mut out_rc)
+}
+
+/// Cross-module MCP request dispatcher used by both `POST /mcp` and OIDC async
+/// verification (`web_oidc_api.blood`). Always frees `body_addr` when non-zero.
+/// Returns `true` iff a background slow task adopted the async request.
+pub fn mcp_dispatch_internal(
+    req: u64,
+    body_addr: u64,
+    body_len: u64,
+    scopes: u8,
+    flags: u32,
+) -> bool needs { Rt, SysDeps, TaskSyms } {
+    let rc: [i32; 1] = [ESP_OK; 1]
+    mcp_dispatch_internal_rc(req, body_addr, body_len, scopes, flags, mut rc[..])
+}
+
+// ---- HTTP route handlers (`POST/GET/DELETE /mcp`, `/api/v1/auth/agent-token`)
+
+priv fn mcp_read_body_psram(
+    req: u64,
+    mut out_ptr_len: [u64],
+    mut out_err: [i32],
+) -> bool needs { Rt } {
+    out_ptr_len[0] = 0u64
+    out_ptr_len[1] = 0u64
+    out_err[0] = ESP_OK
+    let clen = Rt.http_content_len(req)
+    if clen == 0u32 || clen > MCP_BODY_MAX {
+        out_err[0] = wh_send_json_err(
+            req,
+            b"413 Content Too Large",
+            b"one JSON-RPC message, up to 16 KB",
+        )
+        return false
+    }
+    let body = Rt.psram_calloc(clen.to_u64() + 1u64)
+    if body == 0u64 {
+        out_err[0] = wh_send_json_err(req, b"500 Internal Server Error", b"out of memory")
+        return false
+    }
+    let got = Rt.http_recv_body_raw(req, body, clen)
+    if got != clen.to_i32() {
+        Rt.free_mem(body)
+        out_err[0] = ESP_FAIL
+        return false
+    }
+    out_ptr_len[0] = body
+    out_ptr_len[1] = clen.to_u64()
+    true
+}
+
+priv fn mcp_handle_post(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
+    if !Rt.auth_origin_ok(req) {
+        return wh_send_json_err(req, b"403 Forbidden", b"not from this device")
+    }
+    let sc_arr: [u8; 1] = [0u8; 1]
+    let authed = Rt.auth_agent_token_ok(req, mut sc_arr[..])
+    let scopes = sc_arr[0]
+    if !authed && Rt.http_auth_check(req) {
+        scopes = MCP_SCOPE_ALL
+        authed = true
+    }
+    if !authed {
+        if oidc_mcp_active_internal(req) && oidc_mcp_has_jwt_bearer_internal(req) {
+            let pl: [u64; 2] = [0u64; 2]
+            let err: [i32; 1] = [ESP_OK; 1]
+            if !mcp_read_body_psram(req, mut pl[..], mut err[..]) {
+                return err[0]
+            }
+            return oidc_mcp_verify_async_internal(req, pl[0], pl[1])
+        }
+        let hdr: [u8; 320] = [0u8; 320]
+        let hlen = oidc_mcp_challenge_internal(req, b"", b"kvm:read", mut hdr[..]).to_u64()
+        if hlen > 0u64 {
+            return mcp_send_json_err_hdr(
+                req,
+                b"401 Unauthorized",
+                b"WWW-Authenticate",
+                hdr[0u64..hlen],
+                b"send the agent token as Authorization: Bearer (Settings > Security)",
+            )
+        }
+        return mcp_send_json_err_hdr(
+            req,
+            b"401 Unauthorized",
+            b"WWW-Authenticate",
+            b"Bearer",
+            b"send the agent token as Authorization: Bearer (Settings > Security)",
+        )
+    }
+    if !SysDeps.setting_bool(c"agent_api") {
+        return wh_send_json_err(
+            req,
+            b"403 Forbidden",
+            b"the agent API is off (enable it in Settings > Security)",
+        )
+    }
+    let pl: [u64; 2] = [0u64; 2]
+    let err: [i32; 1] = [ESP_OK; 1]
+    if !mcp_read_body_psram(req, mut pl[..], mut err[..]) {
+        return err[0]
+    }
+    let rc: [i32; 1] = [ESP_OK; 1]
+    let _ = mcp_dispatch_internal_rc(req, pl[0], pl[1], scopes, 0u32, mut rc[..])
+    rc[0]
+}
+
+priv fn mcp_handle_other(req: u64) -> i32 needs { Rt } {
+    Rt.http_send_resp_ex_raw(
+        req,
+        b"405 Method Not Allowed",
+        b"",
+        0u32,
+        b"Allow",
+        b"POST",
+        b"",
+        b"",
+        0u64,
+        0u64,
+    )
+}
+
+priv fn mcp_handle_agent_token_get(req: u64) -> i32 needs { Rt } {
+    if !Rt.http_auth_check(req) {
+        return Rt.http_auth_challenge(req)
+    }
+    let sc: [u8; 1] = [0u8; 1]
+    let exists = Rt.auth_agent_token_info(mut sc[..])
+    let body: [u8; 96] = [0u8; 96]
+    let p = wh_push_bytes(mut body[..], 0u64, b"{\"exists\":")
+    p = wh_push_bool(mut body[..], p, exists)
+    p = wh_push_bytes(mut body[..], p, b",\"input\":")
+    p = wh_push_bool(mut body[..], p, exists && (sc[0] & MCP_SCOPE_INPUT) != 0u8)
+    p = wh_push_bytes(mut body[..], p, b",\"power\":")
+    p = wh_push_bool(mut body[..], p, exists && (sc[0] & MCP_SCOPE_POWER) != 0u8)
+    p = wh_push_bytes(mut body[..], p, b"}")
+    Rt.http_send_resp(req, b"200 OK", b"application/json", 0u32, body[0u64..p])
+}
+
+priv fn mcp_handle_agent_token_post(req: u64) -> i32 needs { Rt } {
+    if !Rt.http_auth_check(req) {
+        return Rt.http_auth_challenge(req)
+    }
+    let scopes: u8 = 0u8
+    let clen = Rt.http_content_len(req)
+    if clen > 0u32 && clen <= 512u32 {
+        let jbuf: [u8; 513] = [0u8; 513]
+        let got = Rt.http_recv_body(req, mut jbuf[..])
+        if got > 0i32 {
+            let jv = jbuf[0u64..got.to_u64()]
+            if kvm_core.json_obj_bool_default(jv, b"input", false) {
+                scopes |= MCP_SCOPE_INPUT
+            }
+            if kvm_core.json_obj_bool_default(jv, b"power", false) {
+                scopes |= MCP_SCOPE_POWER
+            }
+        }
+    } else if clen > 512u32 && clen <= 4096u32 {
+        let cap = clen.to_u64() + 1u64
+        let jbuf = std.bytes.Bytes.zeroed(cap)
+        let got: i32 = 0i32
+        {
+            let dst = jbuf.slice_mut(0u64, cap)
+            got = Rt.http_recv_body(req, mut dst)
+        }
+        if got > 0i32 {
+            let jv = jbuf.view_range(0u64, got.to_u64())
+            if kvm_core.json_obj_bool_default(jv, b"input", false) {
+                scopes |= MCP_SCOPE_INPUT
+            }
+            if kvm_core.json_obj_bool_default(jv, b"power", false) {
+                scopes |= MCP_SCOPE_POWER
+            }
+        }
+    }
+    let tok: [u8; 68] = [0u8; 68]
+    if Rt.auth_agent_token_create(scopes, mut tok[..]) != ESP_OK {
+        return wh_send_json_err(req, b"500 Internal Server Error", b"could not store the token")
+    }
+    let lmsg: [u8; 64] = [0u8; 64]
+    let lp = wh_push_bytes(mut lmsg[..], 0u64, b"an agent token was made (input ")
+    lp = wh_push_bytes(
+        mut lmsg[..],
+        lp,
+        if (scopes & MCP_SCOPE_INPUT) != 0u8 { b"yes"[..] } else { b"no"[..] },
+    )
+    lp = wh_push_bytes(mut lmsg[..], lp, b", power ")
+    lp = wh_push_bytes(
+        mut lmsg[..],
+        lp,
+        if (scopes & MCP_SCOPE_POWER) != 0u8 { b"yes"[..] } else { b"no"[..] },
+    )
+    lp = wh_push_bytes(mut lmsg[..], lp, b")")
+    Rt.log(RT_LOG_WARN, b"mcp", lmsg[0u64..lp])
+
+    let tlen = mcp_cstr_len(tok[..])
+    let body: [u8; 128] = [0u8; 128]
+    let p = wh_push_bytes(mut body[..], 0u64, b"{\"token\":")
+    p = wh_push_json_str(mut body[..], p, tok[0u64..tlen])
+    p = wh_push_bytes(mut body[..], p, b"}")
+    let rc = Rt.http_send_resp(req, b"200 OK", b"application/json", HTTP_HDR_NO_STORE, body[0u64..p])
+    Rt.zeroize_slice(mut tok[..])
+    Rt.zeroize_slice(mut body[..])
+    rc
+}
+
+priv fn mcp_handle_agent_token_delete(req: u64) -> i32 needs { Rt } {
+    if !Rt.http_auth_check(req) {
+        return Rt.http_auth_challenge(req)
+    }
+    if Rt.auth_agent_token_revoke() != ESP_OK {
+        return wh_send_json_err(req, b"500 Internal Server Error", b"could not revoke the token")
+    }
+    Rt.log(RT_LOG_WARN, b"mcp", b"the agent token was revoked")
+    wh_send_ok(req)
+}
+
+@export("kvm_blood_web_mcp_route")
+pub fn web_mcp_route(action: u32, req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
+    if action == 0u32 { return mcp_handle_post(req) }
+    if action == 1u32 { return mcp_handle_other(req) }
+    if action == 2u32 { return mcp_handle_agent_token_get(req) }
+    if action == 3u32 { return mcp_handle_agent_token_post(req) }
+    if action == 4u32 { return mcp_handle_agent_token_delete(req) }
+    wh_send_json_err(req, b"404 Not Found", b"unknown mcp route")
+}
+
+// ---- Host-test C FFI exports (used by `components/kvm_web/mcp_rpc.h`) -----
+
+@export("kvm_blood_mcp_rpc_take_json")
+@budget(max_heap_allocs: 0)
+pub fn mcp_rpc_take_json_ffi(
+    body: [u8],
+    scopes: u8,
+    version: [u8],
+    mut out_meta: [u32],
+    mut out_spans: [u32],
+    mut out_json: [u8],
+) -> u32 {
+    if out_meta.len < 4u64 || out_spans.len < 4u64 {
+        return 0u32
+    }
+    kvm_core.mcp_parse_rpc(body, scopes, mut out_meta, mut out_spans)
+    let kind = out_meta[0]
+    if kind == kvm_core.MCP_KIND_NONE || kind == kvm_core.MCP_KIND_CALL {
+        return 0u32
+    }
+    let id_raw = body[out_spans[0].to_u64()..out_spans[1].to_u64()]
+    out_meta[0] = kvm_core.MCP_KIND_REPLY
+    if kind == kvm_core.MCP_KIND_PING {
+        return kvm_core.mcp_fmt_ping(id_raw, mut out_json)
+    }
+    if kind == kvm_core.MCP_KIND_INIT {
+        let want_ver = body[out_spans[2].to_u64()..out_spans[3].to_u64()]
+        return kvm_core.mcp_fmt_initialize(id_raw, want_ver, version, mut out_json)
+    }
+    if kind == kvm_core.MCP_KIND_TOOLS_LIST {
+        return kvm_core.mcp_fmt_tools_list(scopes, id_raw, mut out_json)
+    }
+    let err_code = out_meta[1].to_i32()
+    let emsg: [u8; 64] = [0u8; 64]
+    let elen = mcp_copy_str_to_buf(
+        kvm_core.mcp_err_message(err_code, out_meta[3]),
+        mut emsg[..],
+    ).to_u64()
+    kvm_core.mcp_fmt_error(id_raw, err_code, emsg[0u64..elen], mut out_json)
+}
+
+@export("kvm_blood_mcp_rpc_text_result")
+@budget(max_heap_allocs: 0)
+pub fn mcp_rpc_text_result_ffi(
+    id_raw: [u8],
+    text: [u8],
+    is_error: bool,
+    mut out: [u8],
+) -> u32 {
+    kvm_core.mcp_fmt_text_result(id_raw, text, is_error, mut out)
+}
+
+@export("kvm_blood_mcp_rpc_image_head")
+@budget(max_heap_allocs: 0)
+pub fn mcp_rpc_image_head_ffi(
+    id_raw: [u8],
+    mime: [u8],
+    mut out: [u8],
+) -> u32 {
+    kvm_core.mcp_fmt_image_head(id_raw, mime, mut out)
+}
+
+@export("kvm_blood_mcp_rpc_tool_meta")
+@budget(max_heap_allocs: 0)
+pub fn mcp_rpc_tool_meta_ffi(
+    idx: u32,
+    field: u32,
+    mut out_scope: [u8],
+    mut out_str: [u8],
+) -> u32 {
+    if field == 3u32 {
+        return kvm_core.mcp_tool_count()
+    }
+    if idx >= kvm_core.mcp_tool_count() {
+        if out_str.len > 0u64 { out_str[0] = 0u8 }
+        return 0u32
+    }
+    if out_scope.len > 0u64 {
+        out_scope[0] = kvm_core.mcp_tool_scope(idx)
+    }
+    if field == 0u32 {
+        return mcp_copy_str_to_buf(kvm_core.mcp_tool_name(idx), mut out_str)
+    }
+    if field == 1u32 {
+        return mcp_copy_str_to_buf(kvm_core.mcp_tool_desc(idx), mut out_str)
+    }
+    if field == 2u32 {
+        return mcp_copy_str_to_buf(kvm_core.mcp_tool_schema(idx), mut out_str)
+    }
+    if out_str.len > 0u64 { out_str[0] = 0u8 }
+    0u32
+}
