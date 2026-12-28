@@ -24,7 +24,6 @@ Package {
             "kvm_log_*",
             "usb_hid_*",
             "capture_*",
-            "video_frame_*",
             "fw_*",
             "esp_restart",
         ]

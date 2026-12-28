@@ -424,6 +424,17 @@ void kvm_rt_memset(uint64_t dst, uint8_t val, uint64_t len)
     }
 }
 
+bool kvm_rt_memcmp_raw(uint64_t a, uint64_t b, uint64_t len)
+{
+    if (!a || !b) {
+        return false;
+    }
+    if (len == 0) {
+        return true;
+    }
+    return memcmp((const void *)(uintptr_t)a, (const void *)(uintptr_t)b, (size_t)len) == 0;
+}
+
 void kvm_rt_read_bytes(uint64_t src, uint8_t *dst, size_t len)
 {
     if (src && dst && len) {
@@ -1309,6 +1320,16 @@ void kvm_rt_call_media_done(uint64_t fn_addr, int32_t result, uint64_t arg)
     typedef void (*done_fn)(int32_t, void *);
     done_fn fn = (done_fn)(uintptr_t)fn_addr;
     fn(result, (void *)(uintptr_t)arg);
+}
+
+bool kvm_rt_call_demand_cb(uint64_t fn_addr, int64_t lead_us)
+{
+    if (!fn_addr) {
+        return true;
+    }
+    typedef bool (*demand_fn_t)(int64_t);
+    demand_fn_t fn = (demand_fn_t)(uintptr_t)fn_addr;
+    return fn(lead_us);
 }
 
 /* ---- Thin esp-mqtt client bridge for blood/kvm_fw/mqtt_mod.blood --------- */
@@ -3772,8 +3793,6 @@ void kvm_rt_netif_ip4_mac(uint8_t *out_ip4, size_t ip4_cap, uint8_t *out_mac, si
 extern void kvm_net_name_taken(char *lan, size_t lan_len, char *tailnet, size_t tailnet_len);
 extern bool capture_csi_link_last_flat(uint32_t *out, size_t len);
 extern bool capture_source_power_known(void);
-extern void video_frame_upload_begin(void);
-extern void video_frame_upload_end(void);
 extern size_t kvm_log_tail_capacity(void);
 extern size_t kvm_log_capacity(void);
 extern size_t kvm_log_tail(uint64_t *pos, char *out, size_t cap, uint64_t *head);
@@ -3855,9 +3874,6 @@ bool kvm_rt_capture_csi_link(uint32_t *out6, size_t len)
 }
 
 bool kvm_rt_capture_source_power_known(void) { return capture_source_power_known(); }
-
-void kvm_rt_video_upload_begin(void) { video_frame_upload_begin(); }
-void kvm_rt_video_upload_end(void) { video_frame_upload_end(); }
 
 uint32_t kvm_rt_log_tail_cap(void) { return (uint32_t)kvm_log_tail_capacity(); }
 uint32_t kvm_rt_log_cap(void) { return (uint32_t)kvm_log_capacity(); }
@@ -4617,6 +4633,20 @@ KVM_RT_HOST_WEAK void kvm_rt_rmutex_unlock(uint64_t h)
 #endif
 }
 
+KVM_RT_HOST_WEAK uint64_t kvm_rt_bsem_new(void)
+{
+#ifdef ESP_PLATFORM
+    return (uint64_t)(uintptr_t)xSemaphoreCreateBinary();
+#else
+    pthread_mutex_t *m = calloc(1, sizeof(*m));
+    if (m) {
+        pthread_mutex_init(m, NULL);
+        pthread_mutex_lock(m);
+    }
+    return (uint64_t)(uintptr_t)m;
+#endif
+}
+
 KVM_RT_HOST_WEAK uint64_t kvm_rt_bsem_new_given(void)
 {
 #ifdef ESP_PLATFORM
@@ -4643,6 +4673,26 @@ KVM_RT_HOST_WEAK void kvm_rt_bsem_take(uint64_t h)
     (void)xSemaphoreTake((SemaphoreHandle_t)(uintptr_t)h, portMAX_DELAY);
 #else
     pthread_mutex_lock((pthread_mutex_t *)(uintptr_t)h);
+#endif
+}
+
+KVM_RT_HOST_WEAK bool kvm_rt_bsem_take_ms(uint64_t h, uint32_t timeout_ms)
+{
+    if (!h) {
+        return false;
+    }
+#ifdef ESP_PLATFORM
+    return xSemaphoreTake((SemaphoreHandle_t)(uintptr_t)h, pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
+#else
+    pthread_mutex_t *m = (pthread_mutex_t *)(uintptr_t)h;
+    if (pthread_mutex_trylock(m) == 0) {
+        return true;
+    }
+    if (timeout_ms == 0) {
+        return false;
+    }
+    kvm_rt_sleep_ms(timeout_ms);
+    return pthread_mutex_trylock(m) == 0;
 #endif
 }
 
@@ -5069,97 +5119,9 @@ void kvm_rt_sleep_ticks(uint32_t ticks)
 #endif
 }
 
-/* Video frame store bindings (`components/video_pipeline/video_frame.c`). */
-typedef struct {
-    int slot;
-    const uint8_t *data;
-    size_t len;
-    uint32_t seq;
-    int payload;
-    bool keyframe;
-    int64_t at_us;
-    int64_t src_us;
-} rt_video_frame_ref_t;
-
-#ifdef ESP_PLATFORM
-_Static_assert(sizeof(rt_video_frame_ref_t) == 40 &&
-                   offsetof(rt_video_frame_ref_t, slot) == 0 &&
-                   offsetof(rt_video_frame_ref_t, data) == 4 &&
-                   offsetof(rt_video_frame_ref_t, len) == 8 &&
-                   offsetof(rt_video_frame_ref_t, seq) == 12 &&
-                   offsetof(rt_video_frame_ref_t, payload) == 16 &&
-                   offsetof(rt_video_frame_ref_t, keyframe) == 20 &&
-                   offsetof(rt_video_frame_ref_t, at_us) == 24 &&
-                   offsetof(rt_video_frame_ref_t, src_us) == 32,
-               "rt_video_frame_ref_t must match video_frame_ref_t on RV32");
-#endif
-
-extern bool video_frame_store_ready(void);
-extern uint32_t video_frame_seq(void);
-extern bool video_frame_wait_new(uint32_t seen, uint32_t timeout_ms);
-extern bool video_frame_acquire(rt_video_frame_ref_t *out);
-extern void video_frame_release(const rt_video_frame_ref_t *ref);
-extern void video_frame_viewer_enter(void);
-extern void video_frame_viewer_leave(void);
-extern void video_frame_watch(int kind, int delta);
-extern void video_frame_request_keyframe(void);
-extern void video_frame_request_repair_keyframe(void);
-extern void video_frame_set_demand_cb(bool (*cb)(int64_t));
+/* Capture telemetry adapters (`components/video_pipeline/capture.c`). */
 extern void capture_link_miss(void);
 extern void capture_status_add_sent(uint32_t send_us, uint32_t total_us);
-
-bool kvm_rt_vf_store_ready(void) { return video_frame_store_ready(); }
-uint32_t kvm_rt_vf_seq(void) { return video_frame_seq(); }
-bool kvm_rt_vf_wait_new(uint32_t seen, uint32_t timeout_ms)
-{
-    return video_frame_wait_new(seen, timeout_ms);
-}
-
-bool kvm_rt_vf_acquire(uint64_t *out_u64, size_t u64_len, int64_t *out_i64, size_t i64_len)
-{
-    if (out_u64 && u64_len >= 6) {
-        memset(out_u64, 0, 6 * sizeof(uint64_t));
-    }
-    if (out_i64 && i64_len >= 2) {
-        out_i64[0] = 0;
-        out_i64[1] = 0;
-    }
-    rt_video_frame_ref_t f = {0};
-    if (!video_frame_acquire(&f)) {
-        return false;
-    }
-    if (out_u64 && u64_len >= 6) {
-        out_u64[0] = (uint64_t)(uint32_t)f.slot;
-        out_u64[1] = (uint64_t)(uintptr_t)f.data;
-        out_u64[2] = (uint64_t)f.len;
-        out_u64[3] = (uint64_t)f.seq;
-        out_u64[4] = (uint64_t)(uint32_t)f.payload;
-        out_u64[5] = f.keyframe ? 1u : 0u;
-    }
-    if (out_i64 && i64_len >= 2) {
-        out_i64[0] = f.at_us;
-        out_i64[1] = f.src_us;
-    }
-    return true;
-}
-
-void kvm_rt_vf_release(int32_t slot)
-{
-    rt_video_frame_ref_t r = {0};
-    r.slot = (int)slot;
-    video_frame_release(&r);
-}
-
-void kvm_rt_vf_viewer_enter(void) { video_frame_viewer_enter(); }
-void kvm_rt_vf_viewer_leave(void) { video_frame_viewer_leave(); }
-void kvm_rt_vf_watch(int32_t watcher, int32_t delta) { video_frame_watch((int)watcher, (int)delta); }
-void kvm_rt_vf_req_keyframe(void) { video_frame_request_keyframe(); }
-void kvm_rt_vf_req_repair_keyframe(void) { video_frame_request_repair_keyframe(); }
-
-void kvm_rt_vf_set_demand_cb(uint64_t fn_addr)
-{
-    video_frame_set_demand_cb((bool (*)(int64_t))(uintptr_t)fn_addr);
-}
 
 void kvm_rt_capture_link_miss(void) { capture_link_miss(); }
 void kvm_rt_capture_status_add_sent(uint32_t send_us, uint32_t total_us)
@@ -5945,7 +5907,6 @@ extern void capture_status_get_flat(uint32_t *out, size_t len);
 typedef bool (*rt_ip4_id_cb_t)(const char *ip, int link);
 extern void kvm_net_set_ip4_identity_cb(rt_ip4_id_cb_t cb);
 extern esp_err_t ethernet_init(void);
-extern void video_frame_store_init(void);
 typedef void (*rt_hid_screen_fn_t)(uint16_t *w, uint16_t *h);
 extern void usb_hid_set_screen_fn(rt_hid_screen_fn_t fn);
 typedef void (*rt_hid_led_cb_t)(uint8_t leds, void *user);
@@ -6354,13 +6315,6 @@ int32_t kvm_rt_boot_ethernet_start(void)
 #endif
 }
 
-void kvm_rt_boot_video_frame_store_init(void)
-{
-#ifdef ESP_PLATFORM
-    video_frame_store_init();
-#endif
-}
-
 int32_t kvm_rt_boot_usb_hid_start(void)
 {
 #ifdef ESP_PLATFORM
@@ -6638,8 +6592,6 @@ __attribute__((weak)) void capture_status_get_flat(uint32_t *out, size_t len)
         out[i] = 0;
     }
 }
-__attribute__((weak)) int32_t video_frame_viewer_count(void) { return 0; }
-__attribute__((weak)) int32_t video_frame_payload(void) { return 0; }
 __attribute__((weak)) uint64_t capture_snapshot_jpeg_alloc(uint32_t max_bytes, uint32_t *out_len)
 {
     (void)max_bytes;
@@ -6741,8 +6693,6 @@ __attribute__((weak)) bool capture_csi_link_last_flat(uint32_t *out, size_t len)
     return false;
 }
 __attribute__((weak)) bool capture_source_power_known(void) { return false; }
-__attribute__((weak)) void video_frame_upload_begin(void) {}
-__attribute__((weak)) void video_frame_upload_end(void) {}
 __attribute__((weak)) size_t kvm_log_tail_capacity(void) { return 0; }
 __attribute__((weak)) size_t kvm_log_capacity(void) { return 0; }
 __attribute__((weak)) size_t kvm_log_tail(uint64_t *pos, char *out, size_t cap, uint64_t *head)
@@ -6795,30 +6745,6 @@ __attribute__((weak)) void usb_hid_consumer(uint16_t usage) { (void)usage; }
 __attribute__((weak)) void usb_hid_release_console(void) {}
 __attribute__((weak)) uint8_t usb_hid_leds(void) { return 0; }
 __attribute__((weak)) bool capture_source_is_usb(void) { return false; }
-__attribute__((weak)) bool video_frame_store_ready(void) { return false; }
-__attribute__((weak)) uint32_t video_frame_seq(void) { return 0; }
-__attribute__((weak)) bool video_frame_wait_new(uint32_t seen, uint32_t timeout_ms)
-{
-    (void)seen;
-    (void)timeout_ms;
-    return false;
-}
-__attribute__((weak)) bool video_frame_acquire(rt_video_frame_ref_t *out)
-{
-    (void)out;
-    return false;
-}
-__attribute__((weak)) void video_frame_release(const rt_video_frame_ref_t *ref) { (void)ref; }
-__attribute__((weak)) void video_frame_viewer_enter(void) {}
-__attribute__((weak)) void video_frame_viewer_leave(void) {}
-__attribute__((weak)) void video_frame_watch(int kind, int delta)
-{
-    (void)kind;
-    (void)delta;
-}
-__attribute__((weak)) void video_frame_request_keyframe(void) {}
-__attribute__((weak)) void video_frame_request_repair_keyframe(void) {}
-__attribute__((weak)) void video_frame_set_demand_cb(bool (*cb)(int64_t)) { (void)cb; }
 __attribute__((weak)) void capture_link_miss(void) {}
 __attribute__((weak)) void capture_status_add_sent(uint32_t send_us, uint32_t total_us)
 {

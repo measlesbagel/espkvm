@@ -2,25 +2,21 @@ idf_component_register(
     SRCS
         "capture.c"
         "capture_arena.c"
-        "capture_pixfmt.c"
         "capture_yuv_swap.c"
         "capture_hw.c"
         "capture_loop.c"
         "capture_mjpeg.c"
         "capture_h264.c"
         "capture_screentext.c"
-        "capture_flat.c"
         "capture_snapshot.c"
-        "h264_probe.c"
         "h264_ref_pool.c"
-        "video_frame.c"
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "."
     REQUIRES
+        kvm_blood
         kvm_bridge
         kvm_config
     PRIV_REQUIRES
-        kvm_blood
         kvm_timing
         tc358743
         kvm_board

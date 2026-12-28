@@ -23,6 +23,8 @@
 
 #include <inttypes.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 
 #include "driver/ppa.h"
 #include "esp_cache.h"
@@ -1201,4 +1203,167 @@ static const capture_codec_t s_h264 = {
 const capture_codec_t *capture_codec_h264(void)
 {
     return &s_h264;
+}
+
+#define H264_PROBE_W 640u
+#define H264_PROBE_H 480u
+#define H264_PROBE_ITERATIONS 4
+
+static void h264_probe_fail(const char *msg)
+{
+    kvm_blood_h264_probe_fail((const uint8_t *)msg, strlen(msg));
+}
+
+void capture_h264_probe(void)
+{
+#if CAPTURE_YUV_SWAP
+    const size_t rgb_bytes = (size_t)H264_PROBE_W * H264_PROBE_H * 2u;
+#else
+    const size_t rgb_bytes = (size_t)H264_PROBE_W * H264_PROBE_H * 3u;
+#endif
+    const size_t yuv_bytes = (size_t)H264_PROBE_W * H264_PROBE_H * 3u / 2u;
+
+    ppa_client_handle_t ppa = NULL;
+    esp_h264_enc_handle_t enc = NULL;
+    uint8_t *rgb = NULL;
+    uint8_t *yuv = NULL;
+    uint8_t *out_buf = NULL;
+    uint32_t yuv_alloc = 0;
+    uint32_t out_alloc = 0;
+    char msg[96];
+
+    esp_err_t err __attribute__((unused)) = ESP_OK;
+#if !CAPTURE_YUV_SWAP
+    const ppa_client_config_t ppa_cfg = {
+        .oper_type = PPA_OPERATION_SRM,
+        .max_pending_trans_num = 1,
+    };
+    err = ppa_register_client(&ppa_cfg, &ppa);
+    if (err != ESP_OK) {
+        snprintf(msg, sizeof(msg), "PPA unavailable for colour conversion (%s)",
+                 esp_err_to_name(err));
+        h264_probe_fail(msg);
+        return;
+    }
+#endif
+
+    size_t align = 64;
+    (void)esp_cache_get_alignment(MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA, &align);
+    const uint32_t caps = MALLOC_CAP_DMA | MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    rgb = heap_caps_aligned_calloc(align, 1, rgb_bytes, caps);
+    yuv = esp_h264_aligned_calloc(align, 1, yuv_bytes, &yuv_alloc, ESP_H264_MEM_SPIRAM);
+    out_buf = esp_h264_aligned_calloc(align, 1, yuv_bytes, &out_alloc, ESP_H264_MEM_SPIRAM);
+    if (!rgb || !yuv || !out_buf) {
+        h264_probe_fail("not enough PSRAM to probe the H.264 path");
+        goto cleanup;
+    }
+#if CAPTURE_YUV_SWAP
+    for (size_t i = 0; i < rgb_bytes; i += 4u) {
+        rgb[i] = (uint8_t)(i * 7u);
+        rgb[i + 1] = (uint8_t)(i * 3u);
+        rgb[i + 2] = (uint8_t)(i * 11u);
+        rgb[i + 3] = (uint8_t)(i * 5u);
+    }
+#else
+    for (uint32_t y = 0; y < H264_PROBE_H; y++) {
+        uint8_t *row = rgb + (size_t)y * H264_PROBE_W * 3u;
+        for (uint32_t x = 0; x < H264_PROBE_W; x++) {
+            row[x * 3 + 0] = (uint8_t)(x + y);
+            row[x * 3 + 1] = (uint8_t)(x ^ y);
+            row[x * 3 + 2] = (uint8_t)(x * 3 + y * 7);
+        }
+    }
+#endif
+    (void)esp_cache_msync(rgb, rgb_bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+
+    int64_t ppa_total_us = 0;
+#if CAPTURE_YUV_SWAP
+    for (int i = 0; i < H264_PROBE_ITERATIONS; i++) {
+        const int64_t t0 = esp_timer_get_time();
+        capture_yuv422_to_h264(rgb, yuv, H264_PROBE_W, H264_PROBE_H, H264_PROBE_W);
+        (void)esp_cache_msync(yuv, yuv_alloc, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+        ppa_total_us += esp_timer_get_time() - t0;
+    }
+#else
+    ppa_srm_oper_config_t srm = {
+        .in = {.buffer = rgb,
+               .pic_w = H264_PROBE_W,
+               .pic_h = H264_PROBE_H,
+               .block_w = H264_PROBE_W,
+               .block_h = H264_PROBE_H,
+               .srm_cm = PPA_SRM_COLOR_MODE_RGB888},
+        .out = {.buffer = yuv,
+                .buffer_size = yuv_alloc,
+                .pic_w = H264_PROBE_W,
+                .pic_h = H264_PROBE_H,
+                .srm_cm = PPA_SRM_COLOR_MODE_YUV420,
+                .yuv_range = PPA_COLOR_RANGE_LIMIT,
+                .yuv_std = PPA_COLOR_CONV_STD_RGB_YUV_BT601},
+        .scale_x = 1.0f,
+        .scale_y = 1.0f,
+        .rotation_angle = PPA_SRM_ROTATION_ANGLE_0,
+        .mode = PPA_TRANS_MODE_BLOCKING,
+    };
+    for (int i = 0; i < H264_PROBE_ITERATIONS; i++) {
+        const int64_t t0 = esp_timer_get_time();
+        err = ppa_do_scale_rotate_mirror(ppa, &srm);
+        ppa_total_us += esp_timer_get_time() - t0;
+        if (err != ESP_OK) {
+            snprintf(msg, sizeof(msg), "PPA cannot convert RGB888 to YUV420 (%s)",
+                     esp_err_to_name(err));
+            h264_probe_fail(msg);
+            goto cleanup;
+        }
+    }
+#endif
+
+    esp_h264_enc_cfg_hw_t cfg = {
+        .pic_type = ESP_H264_RAW_FMT_O_UYY_E_VYY,
+        .gop = 30,
+        .fps = 30,
+        .res = {.width = H264_PROBE_W, .height = H264_PROBE_H},
+        .rc = {.bitrate = 4 * 1000 * 1000, .qp_min = 25, .qp_max = 45},
+    };
+    esp_h264_err_t herr = esp_h264_enc_hw_new(&cfg, &enc);
+    if (herr != ESP_H264_ERR_OK || !enc) {
+        snprintf(msg, sizeof(msg), "hardware encoder unavailable: %s", h264_err_name(herr));
+        h264_probe_fail(msg);
+        goto cleanup;
+    }
+    herr = esp_h264_enc_open(enc);
+    if (herr != ESP_H264_ERR_OK) {
+        snprintf(msg, sizeof(msg), "hardware encoder refused to open: %s", h264_err_name(herr));
+        h264_probe_fail(msg);
+        goto cleanup;
+    }
+
+    int64_t enc_total_us = 0;
+    for (int i = 0; i < H264_PROBE_ITERATIONS; i++) {
+        esp_h264_enc_in_frame_t in = {.raw_data = {.buffer = yuv, .len = (uint32_t)yuv_bytes},
+                                      .pts = (uint32_t)(i * 33)};
+        esp_h264_enc_out_frame_t out = {.raw_data = {.buffer = out_buf, .len = out_alloc}};
+        const int64_t t0 = esp_timer_get_time();
+        herr = esp_h264_enc_process(enc, &in, &out);
+        enc_total_us += esp_timer_get_time() - t0;
+        if (herr != ESP_H264_ERR_OK) {
+            snprintf(msg, sizeof(msg), "encode failed: %s", h264_err_name(herr));
+            h264_probe_fail(msg);
+            goto cleanup;
+        }
+    }
+
+    kvm_blood_h264_probe_record(ppa_total_us / H264_PROBE_ITERATIONS,
+                                enc_total_us / H264_PROBE_ITERATIONS, H264_PROBE_W, H264_PROBE_H);
+
+cleanup:
+    if (enc) {
+        esp_h264_enc_close(enc);
+        esp_h264_enc_del(enc);
+    }
+    if (ppa) {
+        (void)ppa_unregister_client(ppa);
+    }
+    heap_caps_free(rgb);
+    esp_h264_free(yuv);
+    esp_h264_free(out_buf);
 }

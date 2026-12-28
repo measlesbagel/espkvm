@@ -45,6 +45,8 @@ pub const RT_SLOT_AUTH: u32 = 34u32
 pub const RT_SLOT_BOARD: u32 = 35u32
 pub const RT_SLOT_BOOT_TIMER: u32 = 36u32
 pub const RT_SLOT_HTTP_SERVER: u32 = 37u32
+pub const RT_SLOT_VIDEO_FRAME: u32 = 38u32
+pub const RT_SLOT_VF_SEQ: u32 = 39u32
 
 // Spinlock IDs in `kvm_rt_crit_enter/exit` (0..15).
 pub const RT_CRIT_TIMING: u32 = 0u32
@@ -60,6 +62,8 @@ pub const RT_CRIT_MCP: u32 = 9u32
 pub const RT_CRIT_OIDC: u32 = 10u32
 pub const RT_CRIT_VIDEO_WS: u32 = 11u32
 pub const RT_CRIT_BOARD: u32 = 12u32
+pub const RT_CRIT_VF_WAITERS: u32 = 13u32
+pub const RT_CRIT_VF_VIEWERS: u32 = 14u32
 
 // Log levels matching `kvm_rt_log`.
 pub const RT_LOG_ERR: i32 = 1i32
@@ -67,6 +71,7 @@ pub const RT_LOG_WARN: i32 = 2i32
 pub const RT_LOG_INFO: i32 = 3i32
 
 // Capability IDs matching `components/kvm_config/include/kvm_caps.h`.
+pub const CAP_H264: u32 = 2u32
 pub const CAP_MSC: u32 = 4u32
 pub const CAP_WOL: u32 = 6u32
 pub const CAP_HTTPS: u32 = 8u32
@@ -128,6 +133,7 @@ shareable extern service Rt {
     fn internal_largest_bytes() -> u64 = "kvm_rt_internal_largest_bytes";
     fn memcpy_raw(dst: u64, src: u64, len: u64) = "kvm_rt_memcpy";
     fn memset_raw(dst: u64, val: u8, len: u64) = "kvm_rt_memset";
+    fn memcmp_raw(a: u64, b: u64, len: u64) -> bool = "kvm_rt_memcmp_raw";
     fn read_bytes(src: u64, mut dst: [u8]) = "kvm_rt_read_bytes";
     fn write_bytes(dst: u64, src: [u8]) = "kvm_rt_write_bytes";
     fn cstr_len(cstr_addr: u64) -> u64 = "kvm_rt_cstr_len";
@@ -212,6 +218,7 @@ shareable extern service Rt {
     fn call_media_ctx_void(fn_addr: u64, ctx: u64) = "kvm_rt_call_media_ctx_void";
     fn call_void(fn_addr: u64) = "kvm_rt_call_void";
     fn call_media_done(fn_addr: u64, result: i32, arg: u64) = "kvm_rt_call_media_done";
+    fn call_demand_cb(fn_addr: u64, lead_us: i64) -> bool = "kvm_rt_call_demand_cb";
 
     fn mqtt_start(
         uri: [u8],
@@ -486,7 +493,6 @@ shareable extern service Rt {
     fn boot_capture_reserve_early() = "kvm_rt_boot_capture_reserve_early";
     fn boot_capture_start() = "kvm_rt_boot_capture_start";
     fn boot_ethernet_start() -> i32 = "kvm_rt_boot_ethernet_start";
-    fn boot_video_frame_store_init() = "kvm_rt_boot_video_frame_store_init";
     fn boot_usb_hid_start() -> i32 = "kvm_rt_boot_usb_hid_start";
 
     // HTTP/HTTPS server lifecycle & static asset primitives (backing `http_server_mod.blood`).
@@ -515,8 +521,6 @@ shareable extern service Rt {
     ) -> i32 = "kvm_rt_httpd_register_route";
     fn capture_csi_link(mut out6: [u32]) -> bool = "kvm_rt_capture_csi_link";
     fn capture_source_power_known() -> bool = "kvm_rt_capture_source_power_known";
-    fn video_upload_begin() = "kvm_rt_video_upload_begin";
-    fn video_upload_end() = "kvm_rt_video_upload_end";
     fn log_tail_cap() -> u32 = "kvm_rt_log_tail_cap";
     fn log_cap() -> u32 = "kvm_rt_log_cap";
     fn log_tail_raw(mut io_pos_head: [u64], dst_addr: u64, cap: u32) -> u32 = "kvm_rt_log_tail_raw";
@@ -595,8 +599,10 @@ shareable extern service Rt {
     fn rmutex_new() -> u64 = "kvm_rt_rmutex_new";
     fn rmutex_lock(h: u64) = "kvm_rt_rmutex_lock";
     fn rmutex_unlock(h: u64) = "kvm_rt_rmutex_unlock";
+    fn bsem_new() -> u64 = "kvm_rt_bsem_new";
     fn bsem_new_given() -> u64 = "kvm_rt_bsem_new_given";
     fn bsem_take(h: u64) = "kvm_rt_bsem_take";
+    fn bsem_take_ms(h: u64, timeout_ms: u32) -> bool = "kvm_rt_bsem_take_ms";
     fn bsem_give(h: u64) = "kvm_rt_bsem_give";
     fn bsem_delete(h: u64) = "kvm_rt_bsem_delete";
 
@@ -633,17 +639,6 @@ shareable extern service Rt {
     fn http_send_custom_err(req: u64, status: [u8], msg: [u8]) -> i32 = "kvm_rt_http_send_custom_err";
     fn psram_realloc(ptr: u64, bytes: u64) -> u64 = "kvm_rt_psram_realloc";
     fn sleep_ticks(ticks: u32) = "kvm_rt_sleep_ticks";
-    fn vf_store_ready() -> bool = "kvm_rt_vf_store_ready";
-    fn vf_seq() -> u32 = "kvm_rt_vf_seq";
-    fn vf_wait_new(seen: u32, timeout_ms: u32) -> bool = "kvm_rt_vf_wait_new";
-    fn vf_acquire(mut out_u64: [u64], mut out_i64: [i64]) -> bool = "kvm_rt_vf_acquire";
-    fn vf_release(slot: i32) = "kvm_rt_vf_release";
-    fn vf_viewer_enter() = "kvm_rt_vf_viewer_enter";
-    fn vf_viewer_leave() = "kvm_rt_vf_viewer_leave";
-    fn vf_watch(watcher: i32, delta: i32) = "kvm_rt_vf_watch";
-    fn vf_req_keyframe() = "kvm_rt_vf_req_keyframe";
-    fn vf_req_repair_keyframe() = "kvm_rt_vf_req_repair_keyframe";
-    fn vf_set_demand_cb(fn_addr: u64) = "kvm_rt_vf_set_demand_cb";
     fn capture_link_miss() = "kvm_rt_capture_link_miss";
     fn capture_status_add_sent(send_us: u32, total_us: u32) = "kvm_rt_capture_status_add_sent";
 
@@ -746,8 +741,6 @@ shareable extern service SysDeps {
     fn capture_is_flat_over(ms: u32) -> bool = "capture_is_flat_over";
     fn capture_status_flat(mut out: [u32]) = "capture_status_get_flat";
     fn capture_snapshot_jpeg_alloc(max_bytes: u32, mut out_len: u32) -> u64 = "capture_snapshot_jpeg_alloc";
-    fn video_viewer_count() -> i32 = "video_frame_viewer_count";
-    fn video_payload() -> i32 = "video_frame_payload";
 }
 
 shareable extern service TaskSyms {

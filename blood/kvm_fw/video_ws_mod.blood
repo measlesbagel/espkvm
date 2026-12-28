@@ -244,13 +244,13 @@ pub fn vws_stream_worker_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
     let by_token = !by_session && auth_token_ok_internal(req)
 
     Rt.ws_set_stream_sender(true)
-    Rt.vf_viewer_enter()
-    Rt.vf_watch(VWS_WATCH_BROWSER, 1i32)
+    vf_viewer_enter_internal()
+    vf_watch_internal(VWS_WATCH_BROWSER, 1i32)
     if hdr != 0u64 {
         vws_stream_workers_add(hdr, 1i32)
     }
 
-    let last_seq = vws_wrap_sub_u32(Rt.vf_seq(), 1u32)
+    let last_seq = vws_wrap_sub_u32(vf_seq_internal(), 1u32)
     let opened = false
 
     let part_hdr: [u8; 96] = [0u8; 96]
@@ -258,15 +258,15 @@ pub fn vws_stream_worker_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
     let f_i64: [i64; 2] = [0i64; 2]
 
     while by_token || (by_session && auth_session_alive_internal(sess[..])) {
-        if !Rt.vf_wait_new(last_seq, 500u32) {
+        if !vf_wait_new_internal(last_seq, 500u32) {
             if Rt.sock_peek_disconnected(Rt.http_sockfd(req)) {
                 break
             }
             continue
         }
 
-        if !Rt.vf_acquire(mut f_u64[..], mut f_i64[..]) {
-            last_seq = Rt.vf_seq()
+        if !vf_acquire_internal(mut f_u64[..], mut f_i64[..]) {
+            last_seq = vf_seq_internal()
             if Rt.sock_peek_disconnected(Rt.http_sockfd(req)) {
                 break
             }
@@ -284,13 +284,13 @@ pub fn vws_stream_worker_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
         last_seq = seq
 
         if payload != VWS_PAYLOAD_JPEG {
-            Rt.vf_release(slot)
+            vf_release_internal(slot)
             Rt.log(RT_LOG_INFO, b"web", b"stream ended: codec is no longer MJPEG")
             break
         }
 
         if xmit_mu == 0u64 || !Rt.mutex_lock_ms(xmit_mu, 2000u32) {
-            Rt.vf_release(slot)
+            vf_release_internal(slot)
             if Rt.sock_peek_disconnected(Rt.http_sockfd(req)) {
                 break
             }
@@ -330,7 +330,7 @@ pub fn vws_stream_worker_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
                 Rt.capture_status_add_sent(send_us, total_us)
             }
         }
-        Rt.vf_release(slot)
+        vf_release_internal(slot)
         Rt.mutex_unlock(xmit_mu)
 
         if se != ESP_OK {
@@ -341,8 +341,8 @@ pub fn vws_stream_worker_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
     if hdr != 0u64 {
         vws_stream_workers_add(hdr, -1i32)
     }
-    Rt.vf_watch(VWS_WATCH_BROWSER, -1i32)
-    Rt.vf_viewer_leave()
+    vf_watch_internal(VWS_WATCH_BROWSER, -1i32)
+    vf_viewer_leave_internal()
 
     let fd = Rt.http_sockfd(req)
     let srv = Rt.http_req_handle(req)
@@ -400,11 +400,11 @@ priv fn vws_drop_client_locked(hdr: u64, idx: u64) needs { Rt } {
     }
     let vc = vws_rd_u8(hdr + VWS_OFF_VIDEO_COUNT)
     if vc > 0u8 {
-        Rt.vf_watch(VWS_WATCH_BROWSER, -1i32)
+        vf_watch_internal(VWS_WATCH_BROWSER, -1i32)
         let next_vc = vc - 1u8
         vws_wr_u8(hdr + VWS_OFF_VIDEO_COUNT, next_vc)
         if next_vc == 0u8 {
-            Rt.vf_viewer_leave()
+            vf_viewer_leave_internal()
         }
     }
 }
@@ -559,11 +559,11 @@ priv fn vws_add_client(hdr: u64, fd: i32, text: bool) needs { Rt } {
                 vws_wr_u8(hdr + VWS_OFF_TEXT_COUNT, tc + 1u8)
                 st_stream_enter()
             } else {
-                Rt.vf_watch(VWS_WATCH_BROWSER, 1i32)
+                vf_watch_internal(VWS_WATCH_BROWSER, 1i32)
                 let vc = vws_rd_u8(hdr + VWS_OFF_VIDEO_COUNT)
                 vws_wr_u8(hdr + VWS_OFF_VIDEO_COUNT, vc + 1u8)
                 if vc == 0u8 {
-                    Rt.vf_viewer_enter()
+                    vf_viewer_enter_internal()
                 }
                 sender = i.to_i32()
                 gen = vws_wrap_add_u32(vws_rd_u32(sb + VWS_S_GEN), 1u32)
@@ -579,7 +579,7 @@ priv fn vws_add_client(hdr: u64, fd: i32, text: bool) needs { Rt } {
         vws_sender_start(hdr, sender, fd, gen)
     }
     if !text {
-        Rt.vf_req_keyframe()
+        vf_req_keyframe_internal()
     }
 }
 
@@ -1286,9 +1286,9 @@ priv fn vws_sender_wait_room(hdr: u64, idx: u64, fd: i32, gen: u32) -> bool need
         return true
     }
 
-    let seq0 = Rt.vf_seq()
+    let seq0 = vf_seq_internal()
     let r = Rt.sock_wait_writable(fd, VWS_STALL_DROP_MS)
-    let n = vws_wrap_sub_u32(Rt.vf_seq(), seq0)
+    let n = vws_wrap_sub_u32(vf_seq_internal(), seq0)
     while n > 0u32 {
         Rt.capture_link_miss()
         n -= 1u32
@@ -1346,15 +1346,15 @@ pub fn vws_sender_task_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps }
         if !vws_sender_wait_room(hdr, idx, fd, gen) {
             break
         }
-        if !Rt.vf_wait_new(last_seq, 500u32) {
+        if !vf_wait_new_internal(last_seq, 500u32) {
             if !vws_sender_owns(hdr, idx, fd, gen) {
                 break
             }
             continue
         }
-        if !Rt.vf_acquire(mut f_u64[..], mut f_i64[..]) {
+        if !vf_acquire_internal(mut f_u64[..], mut f_i64[..]) {
             Rt.sleep_ticks(1u32)
-            last_seq = Rt.vf_seq()
+            last_seq = vf_seq_internal()
             continue
         }
 
@@ -1374,7 +1374,7 @@ pub fn vws_sender_task_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps }
         if packet_cap < packet_len {
             let grown = Rt.psram_realloc(packet, packet_len)
             if grown == 0u64 {
-                Rt.vf_release(slot)
+                vf_release_internal(slot)
                 Rt.sleep_ms(50u32)
                 continue
             }
@@ -1406,7 +1406,7 @@ pub fn vws_sender_task_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps }
         if data_len > 0u64 {
             Rt.memcpy_raw(packet + kvm_shared.VIDEO_HDR_LEN, data_addr, data_len)
         }
-        Rt.vf_release(slot)
+        vf_release_internal(slot)
 
         Rt.mutex_lock(mu)
         if !vws_sender_owns_locked(hdr, idx, fd, gen) {
@@ -1451,7 +1451,7 @@ pub fn vws_sender_task_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps }
         Rt.mutex_unlock(mu)
 
         if do_repair {
-            Rt.vf_req_repair_keyframe()
+            vf_req_repair_keyframe_internal()
         }
         if !do_send {
             continue
@@ -1631,7 +1631,7 @@ pub fn video_ws_handler_ffi(req: u64) -> i32 needs { Rt } {
         return ESP_OK
     }
     if action == kvm_core.VWS_HELLO_REPAIR {
-        Rt.vf_req_keyframe()
+        vf_req_keyframe_internal()
         return ESP_OK
     }
     if action == kvm_core.VWS_HELLO_SUB_TEXT {
@@ -1657,10 +1657,10 @@ pub fn video_stream_get_ffi(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
     if !wh_viewing_allowed(req, mut gate[..]) {
         return gate[0]
     }
-    if !Rt.vf_store_ready() {
+    if !vf_store_ready_internal() {
         return Rt.http_send_custom_err(req, b"500 Internal Server Error", b"camera starting")
     }
-    if SysDeps.video_payload() != VWS_PAYLOAD_JPEG {
+    if vf_payload_internal() != VWS_PAYLOAD_JPEG {
         if Rt.capture_source_is_usb() {
             return Rt.http_send_custom_err(
                 req,
@@ -1741,6 +1741,6 @@ pub fn video_ws_init_ffi(hd: u64) needs { Rt, TaskSyms } {
             VWS_TASK_PRIO,
             true,
         )
-        Rt.vf_set_demand_cb(TaskSyms.vws_demand_cb().raw())
+        vf_set_demand_cb_internal(TaskSyms.vws_demand_cb().raw())
     }
 }

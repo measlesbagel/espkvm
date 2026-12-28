@@ -303,9 +303,9 @@ priv fn wu_update_post_body(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
 }
 
 priv fn wu_update_post(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
-    Rt.video_upload_begin()
+    vf_upload_begin_internal()
     let ret = wu_update_post_body(req)
-    Rt.video_upload_end()
+    vf_upload_end_internal()
     ret
 }
 

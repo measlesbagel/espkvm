@@ -153,9 +153,18 @@ void capture_screentext_forget(void);
  * Watching for a screen that has become one flat colour - a Windows stop
  * screen, a blanked output, a desktop that died into its background. Cheap
  * enough to run on every frame in every mode, which is the point: the text
- * reader cannot see any of those. See capture_flat.c.
+ * reader cannot see any of those. State lives in Blood (`video_frame_mod.blood`).
  */
-void capture_flat_tick(capture_ctx_t *c, const void *frame);
+static inline void capture_flat_tick(capture_ctx_t *c, const void *frame)
+{
+    if (!c || !frame) {
+        return;
+    }
+    const uint64_t pixels = (uint64_t)c->hres * (uint64_t)c->vres;
+    const uint8_t bpp = (uint8_t)capture_pixfmt_bytes();
+    const uint8_t luma_off = capture_pixfmt()->luma_first ? 0u : 1u;
+    kvm_blood_flat_tick((const uint8_t *)frame, (size_t)(pixels * bpp), pixels, bpp, luma_off);
+}
 
 /*
  * Read the newest frame while nothing is being encoded: hold it so the CSI DMA
@@ -175,10 +184,16 @@ void capture_snapshot_usb_started(void);
 bool capture_snapshot_wanted(void);
 
 /** Forget it, the way capture_screentext_forget() does when the signal goes. */
-void capture_flat_forget(void);
+static inline void capture_flat_forget(void)
+{
+    kvm_blood_flat_forget();
+}
 
 /** How long the screen has been one colour, in ms; 0 when it is not. */
-uint32_t capture_flat_ms(void);
+static inline uint32_t capture_flat_ms(void)
+{
+    return kvm_blood_flat_ms();
+}
 
 /** Ask whoever holds spare PSRAM to give it back. False when nobody listens. */
 bool capture_release_memory(bool failed);
@@ -188,7 +203,10 @@ bool capture_release_memory(bool failed);
 bool h264_ref_pool_ready(void);
 
 /** Whether the flat colour is black or nearly. Meaningful while flat. */
-bool capture_flat_dark(void);
+static inline bool capture_flat_dark(void)
+{
+    return kvm_blood_flat_dark();
+}
 
 /*
  * Read the screen with no viewer connected, for the watch. Cheap and silent
@@ -338,7 +356,10 @@ void capture_loop_run(capture_ctx_t *c);
 void capture_h264_probe(void);
 
 /** Predicted H.264 frame rate ceiling at a given size, 0 before probing. */
-uint32_t capture_h264_estimated_fps(uint32_t w, uint32_t h);
+static inline uint32_t capture_h264_estimated_fps(uint32_t w, uint32_t h)
+{
+    return kvm_blood_h264_est_fps(w, h);
+}
 
 /* ---- telemetry, owned by capture.c ------------------------------------- */
 

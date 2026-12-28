@@ -535,8 +535,8 @@ priv fn wsys_video_status_get(req: u64) -> i32 needs { Rt, SysDeps } {
     SysDeps.capture_status_flat(mut v[..])
     let cc: [i32; 3] = [0i32; 3]
     video_client_counts_internal(mut cc[..])
-    let viewers = SysDeps.video_viewer_count()
-    let codec = wsys_codec_name(SysDeps.video_payload())
+    let viewers = vf_viewer_count_internal()
+    let codec = wsys_codec_name(vf_payload_internal())
     let signal = v[0] != 0u32
     let text_mode = signal && kvm_core.screentext_mode_ok(v[1], v[2], WSYS_ST_MAX_COLS)
 

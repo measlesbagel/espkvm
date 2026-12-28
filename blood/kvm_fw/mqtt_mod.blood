@@ -373,8 +373,8 @@ priv fn mq_build_state_json() -> std.bytes.Bytes needs { Rt, SysDeps } {
     let t10 = thermal_celsius_dc_internal()
     let t_abs: u64 = if t10 < 0i32 { (0i64 - t10.to_i64()).to_u64() } else { t10.to_u64() }
     let th_name = mq_thermal_name(thermal_state_internal())
-    let viewers = SysDeps.video_viewer_count()
-    let codec = mq_codec_name(SysDeps.video_payload())
+    let viewers = vf_viewer_count_internal()
+    let codec = mq_codec_name(vf_payload_internal())
     let uptime_s: u64 = {
         let us = Rt.time_us()
         if us > 0i64 { (us / 1_000_000i64).to_u64() } else { 0u64 }

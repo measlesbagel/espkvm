@@ -302,7 +302,7 @@ priv fn mws_slow_video(hdr: u64) needs { Rt } {
     mws_wr_i64(hdr + MWS_OFF_LAST_READ_US, Rt.time_us())
     if mws_rd_u8(hdr + MWS_OFF_SLOW) == 0u8 {
         mws_wr_u8(hdr + MWS_OFF_SLOW, 1u8)
-        Rt.video_upload_begin()
+        vf_upload_begin_internal()
     }
     Rt.crit_exit(RT_CRIT_MEDIA_SLOW)
 }
@@ -320,7 +320,7 @@ priv fn mws_slow_check(hdr: u64, force_now: bool) needs { Rt } {
         }
         if force_now || expired {
             mws_wr_u8(hdr + MWS_OFF_SLOW, 0u8)
-            Rt.video_upload_end()
+            vf_upload_end_internal()
         }
     }
     Rt.crit_exit(RT_CRIT_MEDIA_SLOW)

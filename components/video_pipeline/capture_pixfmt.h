@@ -19,7 +19,15 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "kvm_blood.h"
 #include "sdkconfig.h"
+
+#ifdef ESP_PLATFORM
+#include "driver/isp_core.h"
+#include "driver/jpeg_encode.h"
+#include "esp_cam_ctlr.h"
+#include "esp_h264_enc_single_hw.h"
+#endif
 
 typedef struct {
     const char *name;    /* "rgb888" / "bgr888" / "yuv422", for logs           */
@@ -73,16 +81,102 @@ typedef struct {
  */
 #define CAPTURE_YUV_CODE (!CAPTURE_DIRECT_ENCODE)
 
+/** Pick the profile for the bridge that answered; before this, the build's own.
+ *  Only a rev < 3.0 image without CAPTURE_YUV_SWAP has a choice to make. */
+static inline void capture_pixfmt_select(bool bridge_yuv422_only)
+{
+#if CAPTURE_YUV_CODE && !CAPTURE_YUV_SWAP
+#if defined(CONFIG_KVM_CAPTURE_TEST_YUV422) && CONFIG_KVM_CAPTURE_TEST_YUV422
+    kvm_blood_pixfmt_select(true);
+    (void)bridge_yuv422_only;
+#else
+    kvm_blood_pixfmt_select(bridge_yuv422_only);
+#endif
+#else
+    (void)bridge_yuv422_only;
+#endif
+}
+
 /** The active capture pixel format: by chip revision at build time, and on rev
  *  < 3.0 by the bridge as well (capture_pixfmt_select). */
-const capture_pixfmt_t *capture_pixfmt(void);
+static inline const capture_pixfmt_t *capture_pixfmt(void)
+{
+#ifdef ESP_PLATFORM
+#if CAPTURE_DIRECT_ENCODE
+    static const capture_pixfmt_t k_direct = {
+        .name = "yuv422",
+        .csi_dt = 0x1eu,
+        .bpp = 16u,
+        .v_align_mb = true,
+        .direct = true,
+        .cam_color = CAM_CTLR_COLOR_YUV422_UYVY,
+        .isp_color = ISP_COLOR_YUV422,
+        .h264_pic = ESP_H264_RAW_FMT_UYVY,
+        .jpeg_src = JPEG_ENCODE_IN_FORMAT_YUV422,
+        .jpeg_subsample = JPEG_DOWN_SAMPLING_YUV422,
+        .full_range = true,
+    };
+    return &k_direct;
+#elif CAPTURE_YUV_SWAP
+    static const capture_pixfmt_t k_yuv422_swap = {
+        .name = "yuv422+swap",
+        .csi_dt = 0x1eu,
+        .bpp = 16u,
+        .v_align_mb = false,
+        .direct = false,
+        .swap_bytes = true,
+        .luma_first = true,
+        .cam_color = CAM_CTLR_COLOR_YUV422_UYVY,
+        .isp_color = ISP_COLOR_YUV422,
+        .h264_pic = ESP_H264_RAW_FMT_O_UYY_E_VYY,
+        .jpeg_src = JPEG_ENCODE_IN_FORMAT_YUV422,
+        .jpeg_subsample = JPEG_DOWN_SAMPLING_YUV422,
+        .full_range = false,
+    };
+    return &k_yuv422_swap;
+#else
+    static const capture_pixfmt_t k_rgb888 = {
+        .name = "rgb888",
+        .csi_dt = 0x24u,
+        .bpp = 24u,
+        .v_align_mb = false,
+        .direct = false,
+        .cam_color = CAM_CTLR_COLOR_RGB888,
+        .isp_color = ISP_COLOR_RGB888,
+        .h264_pic = ESP_H264_RAW_FMT_O_UYY_E_VYY,
+        .jpeg_src = JPEG_ENCODE_IN_FORMAT_RGB888,
+        .jpeg_subsample = JPEG_DOWN_SAMPLING_YUV420,
+        .full_range = true,
+    };
+    static const capture_pixfmt_t k_uyvy_swap = {
+        .name = "uyvy+swap",
+        .csi_dt = 0x1eu,
+        .bpp = 16u,
+        .v_align_mb = false,
+        .direct = false,
+        .swap_bytes = true,
+        .luma_first = true,
+        .cam_color = CAM_CTLR_COLOR_YUV422_UYVY,
+        .isp_color = ISP_COLOR_YUV422,
+        .h264_pic = ESP_H264_RAW_FMT_O_UYY_E_VYY,
+        .jpeg_src = JPEG_ENCODE_IN_FORMAT_YUV422,
+        .jpeg_subsample = JPEG_DOWN_SAMPLING_YUV422,
+        .full_range = true,
+    };
+    return kvm_blood_pixfmt_is_uyvy() ? &k_uyvy_swap : &k_rgb888;
+#endif
+#else
+    static const capture_pixfmt_t k_host = {
+        .name = "yuv422",
+        .csi_dt = 0x1eu,
+        .bpp = 16u,
+    };
+    return &k_host;
+#endif
+}
 
 /** Bytes per captured pixel (bpp / 8): 3 for RGB/BGR888, 2 for YUV422. */
 static inline unsigned capture_pixfmt_bytes(void)
 {
     return capture_pixfmt()->bpp / 8u;
 }
-
-/** Pick the profile for the bridge that answered; before this, the build's own.
- *  Only a rev < 3.0 image without CAPTURE_YUV_SWAP has a choice to make. */
-void capture_pixfmt_select(bool bridge_yuv422_only);
