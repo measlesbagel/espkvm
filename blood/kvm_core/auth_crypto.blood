@@ -344,17 +344,6 @@ pub fn auth_path_is(uri: [u8], path: str) -> bool {
     uri.len == plen || uri[plen] == 63u8 // '?'
 }
 
-/// Exact URI path match against a byte slice.
-@budget(max_heap_allocs: 0)
-pub fn auth_path_eq(uri: [u8], path: [u8]) -> bool {
-    let plen = path.len
-    if uri.len < plen { return false }
-    for i in 0u64..plen {
-        if uri[i] != path[i] { return false }
-    }
-    uri.len == plen || uri[plen] == 63u8
-}
-
 /// View-only session allowlist (slim P4 Ethernet build). `method`: 0=GET, 1=POST, 2=DELETE.
 @budget(max_heap_allocs: 0)
 pub fn auth_view_allowed(method: u8, uri: [u8]) -> bool {

@@ -355,12 +355,6 @@ void capture_loop_run(capture_ctx_t *c);
  *  working one, and record the answer in the capability registry. */
 void capture_h264_probe(void);
 
-/** Predicted H.264 frame rate ceiling at a given size, 0 before probing. */
-static inline uint32_t capture_h264_estimated_fps(uint32_t w, uint32_t h)
-{
-    return kvm_blood_h264_est_fps(w, h);
-}
-
 /* ---- telemetry, owned by capture.c ------------------------------------- */
 
 void capture_status_set_mode(uint32_t hres, uint32_t vres, bool interlaced);

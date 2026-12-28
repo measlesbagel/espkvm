@@ -2490,11 +2490,6 @@ pub fn prof_svc_active_ffi() -> u8 needs { Rt } {
     profiles_active_internal()
 }
 
-@export("kvm_blood_prof_svc_active_name")
-pub fn prof_svc_active_name_ffi(mut out: [u8]) -> u32 needs { Rt } {
-    profiles_active_name_internal(mut out)
-}
-
 @export("kvm_blood_prof_svc_manual")
 pub fn prof_svc_manual_ffi() -> bool needs { Rt } {
     profiles_manual_internal()
@@ -2547,11 +2542,6 @@ pub fn prof_svc_welcome_ffi() needs { Rt } {
 @export("kvm_blood_prof_svc_dismiss")
 pub fn prof_svc_dismiss_ffi(json: [u8], mut out_err: [u8]) -> i32 needs { Rt } {
     profiles_dismiss_internal(json, mut out_err)
-}
-
-@export("kvm_blood_prof_svc_any")
-pub fn prof_svc_any_ffi() -> bool needs { Rt } {
-    profiles_any_internal()
 }
 
 @export("kvm_blood_prof_svc_usb_net_blocker")

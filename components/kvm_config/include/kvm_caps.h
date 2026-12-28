@@ -78,38 +78,6 @@ _Static_assert(KVM_CAP_WOL == 6 && KVM_CAP_RUNBOOK == 15 && KVM_CAP_SCHED == 16 
                "KVM_CAP_* ordinals must match blood/kvm_fw/caps_mod.blood");
 #endif
 
-/** Reset every capability to "compiled per Kconfig, not yet probed". */
-static inline void kvm_caps_init(void)
-{
-    uint32_t mask = 0u;
-    mask |= 1u << KVM_CAP_VIDEO;
-    mask |= 1u << KVM_CAP_MJPEG;
-#if CONFIG_KVM_ENABLE_H264
-    mask |= 1u << KVM_CAP_H264;
-#endif
-    mask |= 1u << KVM_CAP_HID;
-#if CONFIG_KVM_ENABLE_MSC
-    mask |= 1u << KVM_CAP_MSC;
-#endif
-    mask |= 1u << KVM_CAP_WOL;
-    mask |= 1u << KVM_CAP_SERIAL;
-    mask |= 1u << KVM_CAP_EDID;
-#if CONFIG_KVM_ENABLE_HTTPS
-    mask |= 1u << KVM_CAP_HTTPS;
-#endif
-    mask |= 1u << KVM_CAP_OTA;
-    mask |= 1u << KVM_CAP_NET_STATIC;
-    mask |= 1u << KVM_CAP_RUNBOOK;
-    mask |= 1u << KVM_CAP_GPIO;
-    mask |= 1u << KVM_CAP_SCHED;
-    mask |= 1u << KVM_CAP_NOTIFY;
-    mask |= 1u << KVM_CAP_LOCAL_FRAMES;
-#if CONFIG_KVM_ENABLE_OIDC
-    mask |= 1u << KVM_CAP_OIDC;
-#endif
-    kvm_blood_caps_init(mask);
-}
-
 /**
  * Record the outcome of a hardware probe.
  * @param reason_fmt printf format explaining why it is unavailable; pass NULL
@@ -133,26 +101,9 @@ static inline void kvm_cap_report(kvm_cap_t cap, bool available, const char *rea
     kvm_blood_caps_report((uint32_t)cap, false, (const uint8_t *)buf, len);
 }
 
-static inline bool kvm_cap_compiled(kvm_cap_t cap)
-{
-    return kvm_blood_caps_compiled((uint32_t)cap);
-}
-
 static inline bool kvm_cap_available(kvm_cap_t cap)
 {
     return kvm_blood_caps_available((uint32_t)cap);
-}
-
-/** This setting belongs to the password store, outside generic settings imports. */
-static inline void kvm_caps_oidc_enabled(bool enabled)
-{
-    kvm_blood_caps_oidc_enabled(enabled);
-}
-
-/** compiled && available && enabled - the only check feature code should make. */
-static inline bool kvm_cap_active(kvm_cap_t cap)
-{
-    return kvm_blood_caps_active((uint32_t)cap);
 }
 
 /** Stable identifier used in the REST API and in log lines ("video", "h264", ...). */
@@ -191,27 +142,6 @@ static inline const char *kvm_cap_key(kvm_cap_t cap)
     }
 }
 
-/** Why the capability is unavailable, or "" when it is. */
-static inline const char *kvm_cap_reason(kvm_cap_t cap)
-{
-    const uint64_t p = kvm_blood_caps_reason_ptr((uint32_t)cap);
-    return p ? (const char *)(uintptr_t)p : "";
-}
-
-/** Log one line per capability. Called once after probing, for the boot log. */
-static inline void kvm_caps_log(void)
-{
-    kvm_blood_caps_log();
-}
-
-/**
- * Serialise the whole registry.
- * @return malloc'd JSON string the caller must free(), or NULL on allocation failure.
- */
-static inline char *kvm_caps_to_json(void)
-{
-    return (char *)(uintptr_t)kvm_blood_caps_to_json();
-}
 #else
 /** Reset every capability to "compiled per Kconfig, not yet probed". */
 void kvm_caps_init(void);

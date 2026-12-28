@@ -100,19 +100,6 @@ priv fn br_log_bus_scan(bus: u64, waited_s: u32) needs { Rt } {
 
 // ---- C FFI entry points (exposed through kvm_bridge.h static inlines) -----
 
-/// Return the number of bridge drivers registered before app_main.
-@export("kvm_blood_bridge_svc_driver_count")
-pub fn bridge_driver_count_ffi() -> u32 needs { Rt } {
-    Rt.bridge_count()
-}
-
-/// Probe I2C addresses 0x08..=0x77, formatting hits as " 0xXX" into `out`.
-/// Returns the total number of addresses that answered.
-@export("kvm_blood_bridge_svc_scan")
-pub fn bridge_scan_ffi(bus: u64, mut out: [u8]) -> i32 needs { Rt } {
-    br_scan_impl(bus, mut out)
-}
-
 /// Probe I2C addresses 0x08..=0x77, separating known board chips into `known`
 /// ("0xXX <name>, ...") and everything else into `unknown` (" 0xXX...").
 /// Returns the number of unknown addresses that answered.

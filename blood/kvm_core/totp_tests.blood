@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ESP-KVM contributors
 // SPDX-License-Identifier: Apache-2.0
 
-/// Unit tests for pure-Blood SHA-1/HMAC-SHA1/TOTP (RFC 6238), Base32, fw_version, and audio resampler.
+/// Unit tests for pure-Blood SHA-1/HMAC-SHA1/TOTP (RFC 6238), Base32, and fw_version.
 namespace kvm_core;
 
 test "totp RFC 6238 test vectors, replay guard, and RFC 4648 base32" {
@@ -23,16 +23,9 @@ test "totp RFC 6238 test vectors, replay guard, and RFC 4648 base32" {
     assert b32[0] == 77u8 && b32[9] == 73u8
 }
 
-test "fw_version comparison and stereo audio resampler" {
+test "fw_version comparison" {
     assert fw_version_cmp(std.bytes.of_str("v.0.99.4").view_of(), std.bytes.of_str("v0.99.5").view_of()) == Option.Some(-1i32)
     assert fw_version_cmp(std.bytes.of_str("v1.2").view_of(), std.bytes.of_str("v1.2.0").view_of()) == Option.Some(0i32)
     assert fw_version_cmp(std.bytes.of_str("v2.0.0").view_of(), std.bytes.of_str("v1.99.9").view_of()) == Option.Some(1i32)
     assert fw_version_cmp(std.bytes.of_str("bad").view_of(), std.bytes.of_str("v1.0").view_of()) == Option.None
-
-    // 1:1 48kHz -> 48kHz stereo (1-frame delayed linear interpolation, saving last frame in prev)
-    let inp: [i16; 8] = [100i16, -100i16, 200i16, -200i16, 300i16, -300i16, 400i16, -400i16]
-    let out: [i16; 8] = [0i16; 8]
-    let st: [u32; 4] = [0u32; 4]
-    let nf = audio_resample_block(48000u32, 48000u32, inp[..], 4u32, mut out[..], 4u32, mut st[..])
-    assert nf == 4u32 && out[0] == 100i16 && out[7] == -300i16 && st[3].to_i16() == -400i16
 }

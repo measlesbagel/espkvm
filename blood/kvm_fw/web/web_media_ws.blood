@@ -833,7 +833,6 @@ pub fn browser_media_status_internal(
 
 // ---- C FFI exports --------------------------------------------------------
 
-@export("kvm_blood_media_ws_init")
 pub fn media_ws_init_ffi() -> i32 needs { Rt, TaskSyms } {
     if mws_hdr() != 0u64 {
         return ESP_OK
@@ -946,7 +945,6 @@ pub fn media_ws_handler_ffi(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
     ESP_OK
 }
 
-@export("kvm_blood_media_ws_drop")
 pub fn media_ws_drop_ffi(fd: i32) needs { Rt } {
     let hdr = mws_hdr()
     if hdr == 0u64 {

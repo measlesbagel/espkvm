@@ -47,11 +47,6 @@ extern "C" {
  */
 typedef bool (*kvm_ipv6_identity_cb_t)(const char *global, const char *ula);
 
-static inline void kvm_ipv6_set_identity_cb(kvm_ipv6_identity_cb_t cb)
-{
-    kvm_blood_ipv6_set_identity_cb((uint64_t)(uintptr_t)cb);
-}
-
 /**
  * Start IPv6 on @p netif: form its link-local address and watch for the ones
  * autoconfiguration brings. Call it once the interface is up (the link-local
@@ -61,36 +56,6 @@ static inline void kvm_ipv6_set_identity_cb(kvm_ipv6_identity_cb_t cb)
 static inline void kvm_ipv6_start(esp_netif_t *netif)
 {
     kvm_blood_ipv6_start((uint64_t)(uintptr_t)netif);
-}
-
-/**
- * The interface's current IPv6 addresses as text, most routable first (global,
- * then unique-local, then link-local). Writes at most @p max of them and returns
- * how many were written - 0 when IPv6 is off or nothing has been configured yet.
- */
-static inline int kvm_ipv6_addrs(char out[][KVM_IP6_STRLEN], int max)
-{
-    if (!out || max <= 0) {
-        return 0;
-    }
-    if (max > KVM_IP6_MAX_ADDRS) {
-        max = KVM_IP6_MAX_ADDRS;
-    }
-    return (int)kvm_blood_ipv6_addrs((uint8_t *)out, (size_t)max * KVM_IP6_STRLEN, (uint32_t)max);
-}
-
-/**
- * The device's best routable IPv6 address, or false when it has none. A
- * link-local address is not one: it cannot be reached from another subnet and
- * needs a zone index to be used at all.
- */
-static inline bool kvm_ipv6_routable(char *out, size_t len)
-{
-    if (!out || len == 0) {
-        uint8_t dummy[1] = {0};
-        return kvm_blood_ipv6_routable(dummy, 0);
-    }
-    return kvm_blood_ipv6_routable((uint8_t *)out, len);
 }
 
 #ifdef __cplusplus

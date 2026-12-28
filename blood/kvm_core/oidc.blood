@@ -282,35 +282,6 @@ pub fn oidc_bound_ct(
     diff == 0u8
 }
 
-/// Strict form-URL unescape in-place (`+` -> space, `%XX` hex, rejects control chars `< 32` or `127`).
-/// Returns new length >= 0, or `-1` on invalid escape/control char.
-@budget(max_heap_allocs: 0)
-pub fn oidc_url_unescape(mut buf: [u8]) -> i32 {
-    let slen: u64 = 0u64
-    while slen < buf.len && buf[slen] != 0u8 { slen += 1u64 }
-    let r: u64 = 0u64
-    let w: u64 = 0u64
-    while r < slen {
-        let c = buf[r]
-        r += 1u64
-        if c == 37u8 { // '%'
-            if r + 1u64 >= slen { return -1i32 }
-            let hi = hex_nibble_i32(buf[r])
-            let lo = hex_nibble_i32(buf[r + 1u64])
-            if hi < 0i32 || lo < 0i32 { return -1i32 }
-            c = ((hi * 16i32) + lo).to_u8()
-            r += 2u64
-        } else if c == 43u8 { // '+'
-            c = 32u8
-        }
-        if c < 32u8 || c == 127u8 { return -1i32 }
-        buf[w] = c
-        w += 1u64
-    }
-    if w < buf.len { buf[w] = 0u8 }
-    w.to_i32()
-}
-
 @budget(max_heap_allocs: 0)
 priv fn span_eq_s(buf: [u8], s: u64, e: u64, lit: str) -> bool {
     if (e - s) != lit.len { return false }

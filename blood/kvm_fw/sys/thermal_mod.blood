@@ -162,7 +162,6 @@ pub fn thermal_state_internal() -> i32 needs { Rt } {
 
 // ---- Public C FFI exports (`kvm_blood_thermal_svc_*`) ---------------------
 
-@export("kvm_blood_thermal_svc_init")
 pub fn thermal_svc_init() needs { Rt, TaskSyms } {
     let hdr = therm_hdr()
     if hdr != 0u64 && mem_rd_u64(hdr + THERM_OFF_SENSOR_H) != 0u64 {
@@ -209,7 +208,6 @@ pub fn thermal_svc_init() needs { Rt, TaskSyms } {
     }
 }
 
-@export("kvm_blood_thermal_svc_mc")
 pub fn thermal_svc_mc() -> i32 needs { Rt } {
     let hdr = therm_hdr()
     if hdr == 0u64 {

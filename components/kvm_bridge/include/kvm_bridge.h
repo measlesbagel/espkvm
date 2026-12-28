@@ -261,19 +261,6 @@ static inline esp_err_t kvm_bridge_detect(i2c_master_bus_handle_t bus, kvm_bridg
 }
 
 /*
- * Every address that answers on the bus: the count, and into out a printable
- * list like " 0x2b". Bring-up tool - "nothing answered" and "something answered
- * that this firmware does not know" send you to different places.
- */
-static inline int kvm_bridge_scan(i2c_master_bus_handle_t bus, char *out, size_t out_len)
-{
-    if (!out || out_len == 0) {
-        return (int)kvm_blood_bridge_svc_scan((uint64_t)(uintptr_t)bus, NULL, 0);
-    }
-    return (int)kvm_blood_bridge_svc_scan((uint64_t)(uintptr_t)bus, (uint8_t *)out, out_len);
-}
-
-/*
  * The same scan, with the board's own chips set apart: an audio codec, a touch
  * controller or an OLED can share the capture bus, and one of them answering
  * says nothing about the capture board. @p unknown gets the rest, @p known
@@ -289,12 +276,6 @@ static inline int kvm_bridge_scan_split(i2c_master_bus_handle_t bus, char *unkno
     size_t k_len = k_ptr ? known_len : 0;
     return (int)kvm_blood_bridge_svc_scan_split((uint64_t)(uintptr_t)bus, u_ptr, u_len, k_ptr,
                                                 k_len);
-}
-
-/** How many drivers registered. For the log line at start-up. */
-static inline size_t kvm_bridge_driver_count(void)
-{
-    return (size_t)kvm_blood_bridge_svc_driver_count();
 }
 
 /* ---- calling a bridge ----------------------------------------------------
@@ -339,10 +320,6 @@ static inline esp_err_t kvm_bridge_reapply_csi_path(const kvm_bridge_t *b)
 {
     return b->ops->reapply_csi_path ? b->ops->reapply_csi_path(b->dev) : ESP_OK;
 }
-static inline esp_err_t kvm_bridge_sys_status(const kvm_bridge_t *b, uint8_t *out_st)
-{
-    return b->ops->sys_status ? b->ops->sys_status(b->dev, out_st) : ESP_ERR_NOT_SUPPORTED;
-}
 static inline esp_err_t kvm_bridge_get_timings(const kvm_bridge_t *b, kvm_bridge_timings_t *out)
 {
     return b->ops->get_timings ? b->ops->get_timings(b->dev, out) : ESP_ERR_NOT_SUPPORTED;
@@ -373,20 +350,6 @@ static inline void kvm_bridge_csi_tx_state(const kvm_bridge_t *b, char *buf, siz
         b->ops->csi_tx_state(b->dev, buf, len);
     }
 }
-static inline bool kvm_bridge_has_cec(const kvm_bridge_t *b)
-{
-    return b && b->ops && b->ops->cec_enable && b->ops->cec_transmit && b->ops->cec_poll;
-}
-
-static inline void kvm_bridge_remove(kvm_bridge_t *b)
-{
-    if (b->ops && b->ops->remove) {
-        b->ops->remove(b->dev);
-    }
-    b->dev = NULL;
-    b->ops = NULL;
-}
-
 /**
  * Whether a reading describes a picture.
  *

@@ -413,27 +413,6 @@ pub fn vf_store_init_ffi() needs { Rt } {
     vf_store_init_internal()
 }
 
-@export("kvm_blood_vf_store_ready")
-pub fn vf_store_ready_ffi() -> bool needs { Rt } {
-    vf_store_ready_internal()
-}
-
-@export("kvm_blood_vf_invalidate")
-pub fn vf_invalidate_ffi() needs { Rt } {
-    let st = Rt.slot_get(RT_SLOT_VIDEO_FRAME)
-    if st == 0u64 {
-        return
-    }
-    let mu = mem_rd_u64(st + VF_OFF_MUTEX)
-    if mu == 0u64 {
-        return
-    }
-    Rt.mutex_lock(mu)
-    mem_wr_i32(st + VF_OFF_FRONT, -1i32)
-    let _ = vf_bump_seq()
-    Rt.mutex_unlock(mu)
-}
-
 @export("kvm_blood_vf_install")
 pub fn vf_install_ffi(payload: i32, bufs: [u64], count: i32, cap: u64) needs { Rt } {
     if count <= 0i32 || count.to_u64() > VF_SLOT_COUNT {
@@ -690,21 +669,6 @@ pub fn vf_viewer_count_ffi() -> i32 needs { Rt } {
     vf_viewer_count_internal()
 }
 
-@export("kvm_blood_vf_watch")
-pub fn vf_watch_ffi(kind: i32, delta: i32) needs { Rt } {
-    vf_watch_internal(kind, delta)
-}
-
-@export("kvm_blood_vf_watching")
-pub fn vf_watching_ffi(kind: i32) -> i32 needs { Rt } {
-    vf_watching_internal(kind)
-}
-
-@export("kvm_blood_vf_set_demand_cb")
-pub fn vf_set_demand_cb_ffi(fn_addr: u64) needs { Rt } {
-    vf_set_demand_cb_internal(fn_addr)
-}
-
 @export("kvm_blood_vf_wanted")
 pub fn vf_wanted_ffi(lead_us: i64) -> bool needs { Rt } {
     vf_wanted_internal(lead_us)
@@ -715,11 +679,6 @@ pub fn vf_upload_begin_ffi() needs { Rt } {
     vf_upload_begin_internal()
 }
 
-@export("kvm_blood_vf_upload_end")
-pub fn vf_upload_end_ffi() needs { Rt } {
-    vf_upload_end_internal()
-}
-
 @export("kvm_blood_vf_upload_active")
 pub fn vf_upload_active_ffi() -> bool needs { Rt } {
     vf_upload_active_internal()
@@ -728,11 +687,6 @@ pub fn vf_upload_active_ffi() -> bool needs { Rt } {
 @export("kvm_blood_vf_req_keyframe")
 pub fn vf_req_keyframe_ffi() needs { Rt } {
     vf_req_keyframe_internal()
-}
-
-@export("kvm_blood_vf_req_repair_keyframe")
-pub fn vf_req_repair_keyframe_ffi() needs { Rt } {
-    vf_req_repair_keyframe_internal()
 }
 
 @export("kvm_blood_vf_take_keyframe_req")
@@ -852,11 +806,6 @@ pub fn vf_h264_est_fps_internal(w: u32, h: u32) -> u32 needs { Rt } {
     let enc_us = (enc_mpx.to_u64() * mpx_x1000) / 1000u64
     let total = ppa_us + enc_us
     if total == 0u64 { 0u32 } else { (1000000u64 / total).to_u32() }
-}
-
-@export("kvm_blood_h264_est_fps")
-pub fn vf_h264_est_fps_ffi(w: u32, h: u32) -> u32 needs { Rt } {
-    vf_h264_est_fps_internal(w, h)
 }
 
 @export("kvm_blood_h264_probe_record")

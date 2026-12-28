@@ -82,7 +82,6 @@ priv fn sa_ensure_started() needs { Rt, TaskSyms } {
     mem_wr_u64(hdr + SA_OFF_PUMP, handle)
 }
 
-@export("kvm_blood_web_serial_drop")
 pub fn web_serial_drop_ffi(fd: i32) needs { Rt } {
     let hdr = sa_hdr()
     if hdr == 0u64 {

@@ -48,31 +48,6 @@ layer EspDelayMs: kvm_drivers.DelayMs needs { HalDelay } {
 
 // --- USB endpoint / FIFO budget --------------------------------------------
 
-@export("kvm_blood_usb_fn_in_eps")
-@budget(max_heap_allocs: 0)
-pub fn usb_fn_in_eps(fn_id: u32) -> i32 {
-    kvm_core.usb_fn_in_eps(fn_id)
-}
-
-@export("kvm_blood_usb_fn_out_eps")
-@budget(max_heap_allocs: 0)
-pub fn usb_fn_out_eps(fn_id: u32) -> i32 {
-    kvm_core.usb_fn_out_eps(fn_id)
-}
-
-@export("kvm_blood_usb_budget")
-@budget(max_heap_allocs: 0)
-pub fn usb_budget(fns: u32, high_speed: bool, mut out_fields: [i32]) -> bool {
-    let b = kvm_core.compute_usb_budget(fns, high_speed)
-    if out_fields.len >= 4u64 {
-        out_fields[0] = b.in_used
-        out_fields[1] = b.in_max
-        out_fields[2] = b.fifo_used
-        out_fields[3] = b.fifo_max
-    }
-    b.fits
-}
-
 @export("kvm_blood_usb_fns_from_settings")
 @budget(max_heap_allocs: 0)
 pub fn usb_fns_from_settings(
@@ -107,19 +82,6 @@ pub fn usb_budget_trim(fns: u32, high_speed: bool, mut dropped: [u32]) -> u32 {
 // --- GPIO pin conflict detection -------------------------------------------
 
 // --- Device profile matching -----------------------------------------------
-
-@export("kvm_blood_prof_rule_score")
-@budget(max_heap_allocs: 0)
-pub fn prof_rule_score(
-    r_cec_name: [u8],
-    r_cec_vendor: [u8],
-    r_usb_os: [u8],
-    s_cec_name: [u8],
-    s_cec_vendor: [u8],
-    s_usb_os: [u8],
-) -> i32 {
-    kvm_core.prof_rule_score(r_cec_name, r_cec_vendor, r_usb_os, s_cec_name, s_cec_vendor, s_usb_os)
-}
 
 // --- I2C RTC chip drivers (DS3231, PCF8563, PCF85063, PCF8523) -------------
 
@@ -451,12 +413,6 @@ pub fn screentext_row_contains(cells: [u16], cols: u16, row: u16, needle: [u8]) 
     kvm_core.screentext_row_contains(cells, cols, row, needle)
 }
 
-@export("kvm_blood_screentext_has")
-@budget(max_heap_allocs: 0)
-pub fn screentext_has(cells: [u16], cols: u16, rows: u16, phrase: [u8]) -> bool {
-    kvm_core.screentext_has(cells, cols, rows, phrase)
-}
-
 // --- TOTP (RFC 6238 / HMAC-SHA1 / Base32), fw_version & audio resampler ----
 
 // --- OIDC / MCP security primitives & FIPS 180-4 SHA-256 -------------------
@@ -535,12 +491,6 @@ pub fn video_fps_gate_take(
 @budget(max_heap_allocs: 0)
 pub fn video_fps_plan_div(div_in: i32, input_hz: i32, made: i32) -> i32 {
     kvm_core.video_fps_plan_div(div_in, input_hz, made)
-}
-
-@export("kvm_blood_video_flat_is_flat")
-@budget(max_heap_allocs: 0)
-pub fn video_flat_is_flat(px: [u8], pixels_in: u64, bpp: u8, luma_off: u8) -> u8 {
-    kvm_core.video_flat_is_flat(px, pixels_in, bpp, luma_off)
 }
 
 @export("kvm_blood_video_h264_sps_patch")

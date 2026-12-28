@@ -117,7 +117,6 @@ priv fn tm_flush_chunk(out: u64, out_pos: u64, max_out: u64, chunk: [u8], len: u
     out_pos + take
 }
 
-@export("kvm_blood_timing_start")
 pub fn timing_start() -> i32 needs { Rt } {
     let l = Rt.slot_get(RT_SLOT_TIMING)
     if l == 0u64 {
@@ -135,7 +134,6 @@ pub fn timing_start() -> i32 needs { Rt } {
     ESP_OK
 }
 
-@export("kvm_blood_timing_stop")
 pub fn timing_stop() needs { Rt } {
     Rt.crit_enter(RT_CRIT_TIMING)
     let l = Rt.slot_get(RT_SLOT_TIMING)
@@ -168,7 +166,6 @@ pub fn timing_input(fn_id: u8, id: u8, b0: u8, us: i64) needs { Rt } {
     Rt.crit_exit(RT_CRIT_TIMING)
 }
 
-@export("kvm_blood_timing_frame")
 pub fn timing_frame(seq: u32, src_us: i64, at_us: i64) needs { Rt } {
     if Rt.slot_get(RT_SLOT_TIMING) == 0u64 {
         return
@@ -189,7 +186,6 @@ pub fn timing_frame(seq: u32, src_us: i64, at_us: i64) needs { Rt } {
     Rt.crit_exit(RT_CRIT_TIMING)
 }
 
-@export("kvm_blood_timing_sent")
 pub fn timing_sent(seq: u32, us: i64) needs { Rt } {
     if Rt.slot_get(RT_SLOT_TIMING) == 0u64 {
         return
@@ -215,7 +211,6 @@ pub fn timing_sent(seq: u32, us: i64) needs { Rt } {
     Rt.crit_exit(RT_CRIT_TIMING)
 }
 
-@export("kvm_blood_timing_json")
 pub fn timing_json() -> u64 needs { Rt } {
     let c = Rt.psram_calloc(TM_LOG_BYTES)
     if c == 0u64 {

@@ -154,7 +154,6 @@ pub fn st_publish(grid_addr: u64) needs { Rt } {
 }
 
 /// Copy the latest published grid to `out_addr` and optionally write its age in ms.
-@export("kvm_blood_st_latest")
 pub fn st_latest(out_addr: u64, mut out_age_ms: [u32]) -> bool needs { Rt } {
     let hdr = st_store_ptr()
     if out_addr == 0u64 || !st_store_ready(hdr) {
@@ -210,7 +209,6 @@ pub fn st_requested() -> bool needs { Rt } {
 }
 
 /// Return the published reading sequence counter.
-@export("kvm_blood_st_seq")
 pub fn st_seq() -> u32 needs { Rt } {
     let hdr = st_store_ptr()
     if !st_store_ready(hdr) {
@@ -224,7 +222,6 @@ pub fn st_seq() -> u32 needs { Rt } {
 }
 
 /// Register a streaming subscriber and refresh the request timestamp.
-@export("kvm_blood_st_stream_enter")
 pub fn st_stream_enter() needs { Rt } {
     let hdr = st_store_ptr()
     if !st_store_ready(hdr) {
@@ -239,7 +236,6 @@ pub fn st_stream_enter() needs { Rt } {
 }
 
 /// Unregister a streaming subscriber (clamped at 0).
-@export("kvm_blood_st_stream_leave")
 pub fn st_stream_leave() needs { Rt } {
     let hdr = st_store_ptr()
     if !st_store_ready(hdr) {
@@ -396,8 +392,3 @@ pub fn st_alert_get_buf(mut out: [u8], mut out_seq: [u32]) -> bool needs { Rt } 
     raised
 }
 
-/// C FFI wrapper for `st_alert_get_buf`.
-@export("kvm_blood_st_alert_get")
-pub fn st_alert_get_ffi(mut out: [u8], mut out_seq: [u32]) -> bool needs { Rt } {
-    st_alert_get_buf(mut out, mut out_seq)
-}

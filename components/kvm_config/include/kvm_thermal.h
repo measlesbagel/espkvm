@@ -40,34 +40,6 @@ _Static_assert(KVM_THERMAL_NORMAL == 0 && KVM_THERMAL_HOT == 1 && KVM_THERMAL_CR
                "kvm_thermal_state_t must match blood/kvm_core/thermal_policy.blood");
 #endif
 
-/** Install the on-chip sensor and start sampling. Call once at start-up. */
-static inline void kvm_thermal_init(void)
-{
-    kvm_blood_thermal_svc_init();
-}
-
-/** Latest reading in Celsius, or 0 when there is no sensor. */
-static inline float kvm_thermal_celsius(void)
-{
-    return (float)kvm_blood_thermal_svc_mc() / 1000.0f;
-}
-
-static inline kvm_thermal_state_t kvm_thermal_state(void)
-{
-    return (kvm_thermal_state_t)kvm_blood_thermal_svc_state();
-}
-
-/** "normal", "hot", "critical", "unknown" - as reported over the API. */
-static inline const char *kvm_thermal_state_name(kvm_thermal_state_t state)
-{
-    switch (state) {
-    case KVM_THERMAL_NORMAL: return "normal";
-    case KVM_THERMAL_HOT: return "hot";
-    case KVM_THERMAL_CRITICAL: return "critical";
-    default: return "unknown";
-    }
-}
-
 /**
  * Upper bound on encoded frames per second right now, folding in the thermal
  * state: the configured limit when all is well, half of it when hot, and zero

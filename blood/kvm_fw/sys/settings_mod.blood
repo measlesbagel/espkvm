@@ -2286,43 +2286,9 @@ pub fn cfg_str_ptr_ffi(key: [u8]) -> u64 needs { Rt } {
     cfg_str_ptr_internal(key)
 }
 
-@export("kvm_blood_cfg_pin_user_ptr")
-pub fn cfg_pin_user_ptr_ffi(gpio: i32) -> u64 needs { Rt } {
-    let hdr = cs_hdr()
-    if hdr == 0u64 {
-        return 0u64
-    }
-    let kcfg: [i32; 11] = [0i32; 11]
-    cs_load_kcfg(hdr, mut kcfg[..])
-    let count = mem_rd_u32(hdr + CS_OFF_ROW_COUNT)
-    let found: u64 = 0u64
-
-    cs_lock(hdr)
-    let i: u32 = 0u32
-    while i < count && found == 0u64 {
-        if kvm_core.cfg_row_enabled(i, kcfg[..]) {
-            let rf = kvm_core.cfg_row_flags(i, kcfg[..])
-            if (rf & kvm_core.CFG_SF_PIN) != 0u16
-                && cs_pin_setting_applies(hdr, 0u64, kcfg[..], i)
-                && cs_eff_i(hdr, i) == gpio
-            {
-                found = cs_key_cstr_addr(hdr, i)
-            }
-        }
-        i += 1u32
-    }
-    cs_unlock(hdr)
-    found
-}
-
 @export("kvm_blood_cfg_set_int")
 pub fn cfg_set_int_ffi(key: [u8], val: i32) -> i32 needs { Rt } {
     cfg_set_int_internal(key, val)
-}
-
-@export("kvm_blood_cfg_set_str")
-pub fn cfg_set_str_ffi(key: [u8], val: [u8]) -> i32 needs { Rt } {
-    cfg_set_str_internal(key, val)
 }
 
 @export("kvm_blood_cfg_install_id")
@@ -2360,11 +2326,6 @@ pub fn cfg_usb_net_trial_ffi(cb_addr: u64) needs { Rt } {
     if hdr != 0u64 {
         mem_wr_u64(hdr + CS_OFF_TRIAL_CB, cb_addr)
     }
-}
-
-@export("kvm_blood_cfg_schema_json_alloc")
-pub fn cfg_schema_json_alloc_ffi() -> u64 needs { Rt } {
-    cfg_schema_json_alloc_internal()
 }
 
 @export("kvm_blood_cfg_values_json_alloc")

@@ -60,12 +60,6 @@ static inline void video_frame_store_init(void)
     kvm_blood_vf_store_init();
 }
 
-/** False until the store has been initialised and a codec has installed buffers. */
-static inline bool video_frame_store_ready(void)
-{
-    return kvm_blood_vf_store_ready();
-}
-
 /**
  * Hand the store a codec's output buffers.
  * @param bufs  @p count pointers, kept by the store until the next install
@@ -93,12 +87,6 @@ static inline void video_frame_install(video_payload_t payload, uint8_t *const *
 static inline bool video_frame_quiesce(uint32_t timeout_ms)
 {
     return kvm_blood_vf_quiesce(timeout_ms);
-}
-
-/** Withdraw the published picture without disturbing readers holding a slot. */
-static inline void video_frame_invalidate(void)
-{
-    kvm_blood_vf_invalidate();
 }
 
 /**
@@ -227,16 +215,6 @@ typedef enum {
     VIDEO_WATCH_KINDS,
 } video_watch_t;
 
-static inline void video_frame_watch(video_watch_t kind, int delta)
-{
-    kvm_blood_vf_watch((int32_t)kind, (int32_t)delta);
-}
-
-static inline int video_frame_watching(video_watch_t kind)
-{
-    return (int)kvm_blood_vf_watching((int32_t)kind);
-}
-
 /*
  * Whether a viewer can take a new frame soon. The web server's video senders
  * answer it: @p lead_us is how long an encode started now would take. The
@@ -244,11 +222,6 @@ static inline int video_frame_watching(video_watch_t kind)
  * else watching (a recording, an MJPEG stream) every frame is wanted.
  */
 typedef bool (*video_frame_demand_cb_t)(int64_t lead_us);
-
-static inline void video_frame_set_demand_cb(video_frame_demand_cb_t cb)
-{
-    kvm_blood_vf_set_demand_cb((uint64_t)(uintptr_t)cb);
-}
 
 static inline bool video_frame_wanted(int64_t lead_us)
 {
@@ -268,11 +241,6 @@ static inline void video_frame_upload_begin(void)
     kvm_blood_vf_upload_begin();
 }
 
-static inline void video_frame_upload_end(void)
-{
-    kvm_blood_vf_upload_end();
-}
-
 static inline bool video_frame_upload_active(void)
 {
     return kvm_blood_vf_upload_active();
@@ -285,16 +253,6 @@ static inline bool video_frame_upload_active(void)
 static inline void video_frame_request_keyframe(void)
 {
     kvm_blood_vf_req_keyframe();
-}
-
-/**
- * The same, to repair a broken reference chain, at most every 300 ms whoever
- * asks: IDRs are the biggest frames and would feed the overload they repair.
- * The WebSocket and WebRTC senders share this one limit.
- */
-static inline void video_frame_request_repair_keyframe(void)
-{
-    kvm_blood_vf_req_repair_keyframe();
 }
 
 /** For the codec: consume a pending request. */

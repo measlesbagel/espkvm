@@ -99,12 +99,6 @@ _Static_assert(KVM_MEDIA_ERR_NO_MEDIUM == -2,
 /** Called on the media task with the bytes done, or a KVM_MEDIA_ERR_*, and the caller's @p arg. */
 typedef void (*kvm_media_done_t)(int32_t result, void *arg);
 
-/** Start the media task. Safe to call more than once. */
-static inline esp_err_t kvm_media_init(void)
-{
-    return (esp_err_t)kvm_blood_media_init();
-}
-
 /**
  * Insert @p src, closing what was there. The media layer owns the source from
  * here and calls its close() when it leaves. A source smaller than one block
@@ -164,12 +158,6 @@ static inline void kvm_media_eject_ops(const kvm_media_ops_t *ops)
 void kvm_media_eject_ops(const kvm_media_ops_t *ops);
 #endif
 
-/** True while a source with these @p ops is inserted. Never waits for a read. */
-static inline bool kvm_media_is(const kvm_media_ops_t *ops)
-{
-    return kvm_blood_media_is((uint64_t)(uintptr_t)ops);
-}
-
 /** The medium as the target sees it. Never waits for a read, so the USB task
  *  can ask it at any time. */
 static inline void kvm_media_info(kvm_media_t *out)
@@ -187,13 +175,6 @@ static inline void kvm_media_info(kvm_media_t *out)
     out->cdrom = u32_fields[2] != 0u;
     out->block_size = u32_fields[3] ? u32_fields[3] : 512u;
     out->block_count = u64_fields[0];
-}
-
-/** Whether the target read or wrote the medium in the last @p ms: the status
-    screen turns its disc while it does. */
-static inline bool kvm_media_busy(uint32_t ms)
-{
-    return kvm_blood_media_busy(ms);
 }
 
 /**

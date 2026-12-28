@@ -67,12 +67,6 @@ typedef struct {
 /** @return what holds @p gpio, or NULL when nothing fixed does. */
 const char *kvm_board_reserved_by(int gpio);
 
-/** What to call this board in the interface. */
-static inline const char *kvm_board_name(void)
-{
-    return "Waveshare ESP32-P4-ETH";
-}
-
 /**
  * The id this board's published firmware image carries, e.g. "funcev" or
  * "p4-eth-rev3". Matches the release workflow's board matrix, so it names the
@@ -81,25 +75,6 @@ static inline const char *kvm_board_name(void)
 static inline const char *kvm_board_id(void)
 {
     return "p4-eth-rev3";
-}
-
-/**
- * The image id of the same board with the other Wi-Fi chip, e.g. "p4-poe-db"
- * on the PoE board's C6 image, or NULL when the board has no such twin.
- */
-static inline const char *kvm_board_twin_id(void)
-{
-    return NULL;
-}
-
-/**
- * Whether the header layout below was checked against the board in front of us
- * rather than only read off the vendor's diagram. The console says so, because
- * a pinout nobody has confirmed is a wire in the wrong place.
- */
-static inline bool kvm_board_header_verified(void)
-{
-    return false;
 }
 
 #ifdef __cplusplus

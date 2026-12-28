@@ -18,19 +18,6 @@
 #include "kvm_blood.h"
 #include "kvm_settings.h"
 
-/** @p d's current value, as the snapshot stores it. */
-static inline void net_snap_value_str(const kvm_setting_t *d, char *out, size_t cap)
-{
-    if (!out || cap == 0) {
-        return;
-    }
-    if (!d || !d->key) {
-        out[0] = '\0';
-        return;
-    }
-    kvm_blood_net_snap_value_str((const uint8_t *)d->key, strlen(d->key), (uint8_t *)out, cap);
-}
-
 /** Hold the USB network on while @p snap is the way back, if it has it on. */
 static inline void net_snap_hold(const char *snap)
 {

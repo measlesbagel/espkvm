@@ -1,8 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
 // SPDX-License-Identifier: Apache-2.0
 
-/// Pure-Blood firmware version parser/comparator (`v1.2.3`, `v.1.2.3`, `v1.2`)
-/// and Q16.16 stereo linear audio resampler (`kvm_audio/resample.c`).
+/// Pure-Blood firmware version parser/comparator (`v1.2.3`, `v.1.2.3`, `v1.2`).
 namespace kvm_core;
 
 @budget(max_heap_allocs: 0)
@@ -45,55 +44,4 @@ pub fn fw_version_cmp(a: [u8], b: [u8]) -> Option<i32> {
         }
         _ => .None,
     }
-}
-
-/// Q16.16 stereo linear audio block resampler (`rate -> out_rate`).
-/// `state_u32`: `[pos_q16, have_prev, prev_l_i16, prev_r_i16]`.
-/// Returns number of output stereo frames written into `out_pcm` (2 x i16 per frame).
-@budget(max_heap_allocs: 0)
-pub fn audio_resample_block(
-    rate: u32,
-    out_rate: u32,
-    in_pcm: [i16],
-    in_frames: u32,
-    mut out_pcm: [i16],
-    max_out_frames: u32,
-    mut state_u32: [u32],
-) -> u32 {
-    if rate == 0u32 || out_rate == 0u32 || in_frames == 0u32 || state_u32.len < 4u64 { return 0u32 }
-    if in_pcm.len < (in_frames.to_u64() * 2u64) { return 0u32 }
-    let step: u32 = ((rate.to_u64() << 16u64) / out_rate.to_u64()).to_u32()
-    let end: u32 = in_frames << 16u32
-    let pos: u32 = state_u32[0]
-    let have_prev: bool = state_u32[1] != 0u32
-    let prev_l: i32 = state_u32[2].to_i16().to_i32()
-    let prev_r: i32 = state_u32[3].to_i16().to_i32()
-
-    let max_n: u64 = max_out_frames.to_u64()
-    let cap_n: u64 = out_pcm.len / 2u64
-    let lim_n: u64 = if max_n < cap_n { max_n } else { cap_n }
-    let n: u64 = 0u64
-
-    while pos < end && n < lim_n {
-        let idx: u64 = (pos >> 16u32).to_u64()
-        let frac: i64 = (pos & 0xffffu32).to_i64()
-
-        let b1_l: i32 = in_pcm[idx * 2u64].to_i32()
-        let a_l: i32 = if idx > 0u64 { in_pcm[(idx - 1u64) * 2u64].to_i32() } else if have_prev { prev_l } else { b1_l }
-        out_pcm[n * 2u64] = (a_l + (((b1_l - a_l).to_i64() * frac) >> 16i64).to_i32()).to_i16()
-
-        let b1_r: i32 = in_pcm[idx * 2u64 + 1u64].to_i32()
-        let a_r: i32 = if idx > 0u64 { in_pcm[(idx - 1u64) * 2u64 + 1u64].to_i32() } else if have_prev { prev_r } else { b1_r }
-        out_pcm[n * 2u64 + 1u64] = (a_r + (((b1_r - a_r).to_i64() * frac) >> 16i64).to_i32()).to_i16()
-
-        pos += step
-        n += 1u64
-    }
-
-    state_u32[0] = if pos >= end { pos - end } else { 0u32 }
-    state_u32[1] = 1u32
-    let last = (in_frames - 1u32).to_u64()
-    state_u32[2] = in_pcm[last * 2u64].to_u16().to_u32()
-    state_u32[3] = in_pcm[last * 2u64 + 1u64].to_u16().to_u32()
-    n.to_u32()
 }

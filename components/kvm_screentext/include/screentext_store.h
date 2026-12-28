@@ -52,18 +52,6 @@ static inline void screentext_publish(const screentext_grid_t *grid)
 }
 
 /**
- * Copy out the last reading. False when nothing has been read - no text screen
- * has been seen, or the last one has been replaced by a picture.
- */
-static inline bool screentext_latest(screentext_grid_t *out, uint32_t *age_ms)
-{
-    if (!out) {
-        return false;
-    }
-    return kvm_blood_st_latest((uint64_t)(uintptr_t)out, age_ms, age_ms ? 1u : 0u);
-}
-
-/**
  * Say that somebody is asking for a reading right now.
  *
  * The device reads narrow modes by itself, but a wide one - a 1080p UEFI
@@ -85,37 +73,6 @@ static inline void screentext_request(void)
 static inline bool screentext_requested(void)
 {
     return kvm_blood_st_requested();
-}
-
-/**
- * How many readings have been published. Changes whenever what a reader would
- * see changes - a new reading, or the screen ceasing to hold text - so somebody
- * pushing readings out can tell "nothing new" from "read it again" without
- * copying a grid to compare.
- */
-static inline uint32_t screentext_seq(void)
-{
-    return kvm_blood_st_seq();
-}
-
-/**
- * Say that somebody is being sent every reading as it happens, rather than
- * asking for one now and then.
- *
- * It is the console with its text layer open, and it changes two things: the
- * ask above never lapses while it lasts, and the capture side reads on a
- * streaming budget instead of a polling one - a keypress on a boot menu should
- * move the highlight in about the time the target takes to repaint, not in the
- * second an ask-and-poll round trip costs. Balanced calls; safe to nest.
- */
-static inline void screentext_stream_enter(void)
-{
-    kvm_blood_st_stream_enter();
-}
-
-static inline void screentext_stream_leave(void)
-{
-    kvm_blood_st_stream_leave();
 }
 
 /** Whether anyone is being streamed readings right now. */
@@ -147,12 +104,6 @@ static inline void screentext_alert_set(const char *phrase)
         static const uint8_t empty = 0;
         kvm_blood_st_alert_set(&empty, 0, false);
     }
-}
-
-/** The phrase currently on screen, if any. False when nothing is raised. */
-static inline bool screentext_alert_get(char *buf, size_t cap, uint32_t *seq)
-{
-    return kvm_blood_st_alert_get((uint8_t *)buf, buf ? cap : 0u, seq, seq ? 1u : 0u);
 }
 
 #ifdef __cplusplus

@@ -150,11 +150,6 @@ pub fn web_restart_soon_internal(delay_ms: u32) needs { Rt, SysDeps, TaskSyms } 
     let _ = Rt.timer_start_once(timer, delay_ms.to_u64() * 1000u64)
 }
 
-@export("kvm_blood_web_restart_soon")
-pub fn web_restart_soon_ffi(delay_ms: u32) needs { Rt, SysDeps, TaskSyms } {
-    web_restart_soon_internal(delay_ms)
-}
-
 // ---- Route handlers -------------------------------------------------------
 
 priv fn wu_update_post_body(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {

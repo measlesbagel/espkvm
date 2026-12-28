@@ -89,31 +89,6 @@ static inline const char *kvm_usb_fn_name(kvm_usb_fn_t fn)
     }
 }
 
-/** IN and OUT endpoints @p fn takes. */
-static inline void kvm_usb_fn_eps(kvm_usb_fn_t fn, int *in, int *out)
-{
-    if (in) {
-        *in = (int)kvm_blood_usb_fn_in_eps((uint32_t)fn);
-    }
-    if (out) {
-        *out = (int)kvm_blood_usb_fn_out_eps((uint32_t)fn);
-    }
-}
-
-/** Weigh a set of functions (KVM_USB_FN_BIT mask). */
-static inline void kvm_usb_budget(uint32_t fns, bool high_speed, kvm_usb_budget_t *out)
-{
-    int32_t fields[4] = {0, 0, 0, 0};
-    bool fits = kvm_blood_usb_budget(fns, high_speed, fields, 4);
-    if (out) {
-        out->in_used = (int)fields[0];
-        out->in_max = (int)fields[1];
-        out->fifo_used = (int)fields[2];
-        out->fifo_max = (int)fields[3];
-        out->fits = fits;
-    }
-}
-
 /**
  * The functions the settings ask for.
  * @param legacy   usb_legacy: the old-BIOS keyboard, alone

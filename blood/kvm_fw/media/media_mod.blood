@@ -491,7 +491,6 @@ pub fn media_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
 
 // ---- C FFI exports --------------------------------------------------------
 
-@export("kvm_blood_media_init")
 pub fn media_init() -> i32 needs { Rt, TaskSyms } {
     if Rt.slot_get(RT_SLOT_MEDIA) != 0u64 {
         return ESP_OK
@@ -633,7 +632,6 @@ pub fn media_eject_ops(ops_ptr: u64) needs { Rt } {
     }
 }
 
-@export("kvm_blood_media_is")
 pub fn media_is(ops_ptr: u64) -> bool needs { Rt } {
     let hdr = Rt.slot_get(RT_SLOT_MEDIA)
     if hdr == 0u64 {
@@ -694,21 +692,6 @@ pub fn media_info(mut out_u32: [u32], mut out_u64: [u64], mut out_name: [u8]) ne
         }
         out_name[copy_n] = 0u8
     }
-}
-
-@export("kvm_blood_media_busy")
-pub fn media_busy(ms: u32) -> bool needs { Rt } {
-    let hdr = Rt.slot_get(RT_SLOT_MEDIA)
-    if hdr == 0u64 || ms == 0u32 {
-        return false
-    }
-    Rt.crit_enter(RT_CRIT_MEDIA)
-    let last = mem_rd_i64(hdr + MEDIA_OFF_LAST_IO_US)
-    Rt.crit_exit(RT_CRIT_MEDIA)
-    if last == 0i64 {
-        return false
-    }
-    (Rt.time_us() - last) < (ms.to_i64() * 1000i64)
 }
 
 @export("kvm_blood_media_queue")

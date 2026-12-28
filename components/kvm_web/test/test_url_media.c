@@ -19,10 +19,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "esp_transport.h"
 #include "host.h"
 #include "kvm_media.h"
 #include "kvm_url_media.h"
-#include "web_priv.h"
 
 static int fails;
 #define CHECK(c)                                                    \

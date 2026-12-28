@@ -479,11 +479,6 @@ pub fn ws_tx_unlock_ffi(slot: i32) needs { Rt } {
     wss_tx_unlock(slot)
 }
 
-@export("kvm_blood_ws_send_binary")
-pub fn ws_send_binary_ffi(fd: i32, data: [u8]) -> i32 needs { Rt } {
-    ws_send_binary_internal(fd, data)
-}
-
 @export("kvm_blood_ws_on_hid_leds")
 pub fn ws_on_hid_leds_ffi(_leds: u8) needs { Rt, SysDeps } {
     wss_send_status()
@@ -741,7 +736,3 @@ pub fn ws_viewers_get_ffi(req: u64) -> i32 needs { Rt } {
     rc
 }
 
-@export("kvm_blood_ws_peer_ip")
-pub fn ws_peer_ip_ffi(fd: i32, mut out: [u8]) -> u32 needs { Rt } {
-    ws_peer_ip_internal(fd, mut out)
-}

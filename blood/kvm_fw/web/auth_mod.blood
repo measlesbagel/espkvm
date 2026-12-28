@@ -2882,7 +2882,3 @@ pub fn auth_route_ffi(action: u32, req: u64) -> i32 needs { Rt, SysDeps } {
     ESP_ERR_INVALID_ARG
 }
 
-@export("kvm_blood_auth_sweep")
-pub fn auth_sweep_ffi(hd: u64) needs { Rt } {
-    auth_sweep_internal(hd)
-}

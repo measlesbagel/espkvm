@@ -396,7 +396,6 @@ pub fn mem_io_note_ffi(fd: i32) needs { Rt } {
     Rt.crit_exit(RT_CRIT_MEM)
 }
 
-@export("kvm_blood_mem_svc_io_forget")
 pub fn mem_io_forget_ffi(fd: i32) needs { Rt } {
     let hdr = Rt.slot_get(RT_SLOT_MEM_GUARD)
     if hdr == 0u64 {
@@ -437,7 +436,6 @@ pub fn mem_async_mark_ffi(fd: i32, on: bool) needs { Rt } {
     Rt.crit_exit(RT_CRIT_MEM)
 }
 
-@export("kvm_blood_mem_svc_start")
 pub fn mem_guard_start_ffi() needs { Rt, TaskSyms } {
     if Rt.slot_get(RT_SLOT_MEM_GUARD) != 0u64 {
         return
@@ -487,7 +485,6 @@ pub fn mem_guard_start_ffi() needs { Rt, TaskSyms } {
     }
 }
 
-@export("kvm_blood_mem_svc_json")
 pub fn mem_guard_json_ffi(mut out: [u8]) -> i32 needs { Rt } {
     if out.len == 0u64 {
         return 0i32

@@ -106,12 +106,6 @@ pub fn jiggler_nudges_internal() -> u32 needs { Rt } {
     mem_rd_u32(hdr + JG_OFF_NUDGES)
 }
 
-@export("kvm_blood_jiggler_nudges")
-pub fn jiggler_nudges_ffi() -> u32 needs { Rt } {
-    jiggler_nudges_internal()
-}
-
-@export("kvm_blood_jiggler_start")
 pub fn jiggler_start_ffi() needs { Rt, SysDeps, TaskSyms } {
     if Rt.slot_get(RT_SLOT_JIGGLER) != 0u64 {
         return

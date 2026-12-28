@@ -267,7 +267,6 @@ pub fn ip6_on_got_cb(ev_netif: u64, text_ptr: u64, text_len: u32, rank: i32) nee
 
 // ---- C FFI exports --------------------------------------------------------
 
-@export("kvm_blood_ipv6_set_identity_cb")
 pub fn ipv6_set_identity_cb_ffi(cb_addr: u64) needs { Rt } {
     let hdr = ip6_ensure_hdr()
     if hdr == 0u64 {
@@ -311,12 +310,3 @@ pub fn ipv6_start_ffi(netif: u64) needs { Rt, SysDeps, TaskSyms } {
     }
 }
 
-@export("kvm_blood_ipv6_addrs")
-pub fn ipv6_addrs_ffi(mut out_flat: [u8], max_addrs: u32) -> i32 needs { Rt, SysDeps } {
-    ipv6_addrs_internal(mut out_flat, max_addrs).to_i32()
-}
-
-@export("kvm_blood_ipv6_routable")
-pub fn ipv6_routable_ffi(mut out: [u8]) -> bool needs { Rt, SysDeps } {
-    ipv6_routable_internal(mut out)
-}

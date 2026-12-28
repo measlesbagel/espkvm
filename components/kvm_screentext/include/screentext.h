@@ -243,15 +243,6 @@ static inline bool screentext_row_contains(const screentext_grid_t *grid, uint16
  * than SCREENTEXT_PHRASE_MAX - 1 is never found rather than matched in part.
  */
 #define SCREENTEXT_PHRASE_MAX 128
-static inline bool screentext_has(const screentext_grid_t *grid, const char *phrase)
-{
-    if (!grid || !phrase) {
-        return false;
-    }
-    return kvm_blood_screentext_has(grid->cells, (size_t)grid->cols * grid->rows, grid->cols,
-                                    grid->rows, (const uint8_t *)phrase, strlen(phrase));
-}
-
 #ifdef __cplusplus
 }
 #endif

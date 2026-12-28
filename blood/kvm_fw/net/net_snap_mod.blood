@@ -377,7 +377,3 @@ pub fn net_snap_put_back_ffi(snap: [u8]) -> i32 needs { Rt } {
     net_snap_put_back_internal(snap)
 }
 
-@export("kvm_blood_net_snap_value_str")
-pub fn net_snap_value_str_ffi(key: [u8], mut out: [u8]) -> u32 needs { Rt } {
-    net_snap_value_str_internal(key, mut out)
-}

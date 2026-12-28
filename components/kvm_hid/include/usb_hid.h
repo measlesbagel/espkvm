@@ -138,25 +138,6 @@ void usb_hid_mouse_nudge(int16_t dx, int16_t dy);
  */
 int64_t usb_hid_last_input_us(void);
 
-/**
- * Start the mouse jiggler, if `jiggle_s` asks for one.
- *
- * A nudge of one pixel and straight back, so the target counts it as activity
- * and nothing on screen moves. Runs on the device rather than in the console
- * because the point of it is a machine left alone - a browser tab that is closed
- * would take a console-side jiggler with it.
- */
-static inline void usb_hid_jiggler_start(void)
-{
-    kvm_blood_jiggler_start();
-}
-
-/** How many nudges it has sent since boot - what makes it testable. */
-static inline uint32_t usb_hid_jiggler_nudges(void)
-{
-    return kvm_blood_jiggler_nudges();
-}
-
 /** Boot keyboard report: modifier bitmap plus up to six key usages. */
 void usb_hid_keyboard(uint8_t modifier, const uint8_t keycode[6]);
 

@@ -1679,7 +1679,6 @@ priv fn mcp_handle_agent_token_delete(req: u64) -> i32 needs { Rt } {
     wh_send_ok(req)
 }
 
-@export("kvm_blood_web_mcp_route")
 pub fn web_mcp_route(action: u32, req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
     if action == 0u32 { return mcp_handle_post(req) }
     if action == 1u32 { return mcp_handle_other(req) }

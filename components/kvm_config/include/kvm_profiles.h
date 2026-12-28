@@ -53,15 +53,6 @@ static inline uint8_t kvm_profiles_active(void)
     return kvm_blood_prof_svc_active();
 }
 
-/** The active profile's name into @p out ("Default" for Default). */
-static inline void kvm_profiles_active_name(char *out, size_t cap)
-{
-    if (!out || cap == 0u) {
-        return;
-    }
-    (void)kvm_blood_prof_svc_active_name((uint8_t *)out, cap);
-}
-
 /** Whether the active profile was chosen by hand rather than by the device. */
 static inline bool kvm_profiles_manual(void)
 {
@@ -178,12 +169,6 @@ static inline esp_err_t kvm_profiles_dismiss(const char *json, char *err, size_t
     uint8_t *err_p = (err && err_len > 0u) ? (uint8_t *)err : &err_dummy;
     size_t err_n = (err && err_len > 0u) ? err_len : 0u;
     return kvm_prof_map_err_(kvm_blood_prof_svc_dismiss(jp, jlen, err_p, err_n));
-}
-
-/** Whether any profile of one's own exists. */
-static inline bool kvm_profiles_any(void)
-{
-    return kvm_blood_prof_svc_any();
 }
 
 /**

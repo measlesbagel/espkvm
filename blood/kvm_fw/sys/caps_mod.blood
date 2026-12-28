@@ -271,7 +271,6 @@ pub fn cap_is_available_internal(cap: u32) -> bool needs { Rt } {
 
 // ---- Public C FFI exports (`kvm_blood_caps_*`) ----------------------------
 
-@export("kvm_blood_caps_init")
 pub fn caps_init_ffi(compiled_mask: u32) needs { Rt } {
     let hdr = caps_ensure_hdr()
     if hdr == 0u64 {
@@ -291,7 +290,6 @@ pub fn caps_init_ffi(compiled_mask: u32) needs { Rt } {
     }
 }
 
-@export("kvm_blood_caps_oidc_enabled")
 pub fn caps_oidc_enabled_ffi(enabled: bool) needs { Rt } {
     let hdr = caps_hdr()
     if hdr == 0u64 {
@@ -305,32 +303,11 @@ pub fn caps_report_ffi(cap: u32, available: bool, msg: [u8]) needs { Rt } {
     caps_report_impl(cap, available, msg)
 }
 
-@export("kvm_blood_caps_compiled")
-pub fn caps_compiled_ffi(cap: u32) -> bool needs { Rt } {
-    caps_compiled_with_hdr(caps_hdr(), cap)
-}
-
 @export("kvm_blood_caps_available")
 pub fn caps_available_ffi(cap: u32) -> bool needs { Rt } {
     caps_available_with_hdr(caps_hdr(), cap)
 }
 
-@export("kvm_blood_caps_active")
-pub fn caps_active_ffi(cap: u32) -> bool needs { Rt, SysDeps } {
-    let hdr = caps_hdr()
-    caps_available_with_hdr(hdr, cap) && caps_enabled_with_hdr(hdr, cap)
-}
-
-@export("kvm_blood_caps_reason_ptr")
-pub fn caps_reason_ptr_ffi(cap: u32) -> u64 needs { Rt } {
-    let hdr = caps_hdr()
-    if hdr == 0u64 || cap >= CAP_COUNT {
-        return 0u64
-    }
-    caps_reason_addr(hdr, cap)
-}
-
-@export("kvm_blood_caps_log")
 pub fn caps_log_ffi() needs { Rt, SysDeps } {
     let hdr = caps_hdr()
     if hdr == 0u64 {
@@ -357,7 +334,6 @@ pub fn caps_log_ffi() needs { Rt, SysDeps } {
     }
 }
 
-@export("kvm_blood_caps_to_json")
 pub fn caps_to_json_ffi() -> u64 needs { Rt, SysDeps } {
     let hdr = caps_hdr()
     if hdr == 0u64 {

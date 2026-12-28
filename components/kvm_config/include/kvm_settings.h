@@ -198,24 +198,6 @@ static inline esp_err_t kvm_settings_init(void)
 }
 
 /**
- * The key of the pin setting in use that holds @p gpio, or NULL when none does.
- */
-static inline const char *kvm_settings_pin_user(int gpio)
-{
-    const uint64_t p = kvm_blood_cfg_pin_user_ptr((int32_t)gpio);
-    return p ? (const char *)(uintptr_t)p : NULL;
-}
-
-static inline esp_err_t kvm_setting_set_str(const char *key, const char *value)
-{
-    if (!key || !value) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    return (esp_err_t)kvm_blood_cfg_set_str((const uint8_t *)key, strlen(key),
-                                            (const uint8_t *)value, strlen(value));
-}
-
-/**
  * This install's id: 128 random bits as hex, made on first use and kept in NVS.
  */
 static inline void kvm_install_id(char out[KVM_INSTALL_ID_LEN + 1])
@@ -245,17 +227,6 @@ static inline esp_err_t kvm_settings_subscribe(kvm_settings_cb_t cb, void *user)
 static inline void kvm_settings_usb_net_trial(bool (*restores_usb_net)(void))
 {
     kvm_blood_cfg_usb_net_trial((uint64_t)(uintptr_t)restores_usb_net);
-}
-
-/** malloc'd JSON; caller frees. Schema is static, values reflect current state. */
-static inline char *kvm_settings_schema_json(void)
-{
-    return (char *)(uintptr_t)kvm_blood_cfg_schema_json_alloc();
-}
-
-static inline char *kvm_settings_values_json(void)
-{
-    return (char *)(uintptr_t)kvm_blood_cfg_values_json_alloc(true);
 }
 
 /** The values Default holds, under whatever profile is active. */

@@ -249,7 +249,3 @@ pub fn wh_agent_allowed(req: u64, mut out_err: [i32]) -> bool needs { Rt, SysDep
     true
 }
 
-@export("kvm_blood_web_agent_allowed")
-pub fn web_agent_allowed_ffi(req: u64, mut out_err: [i32]) -> bool needs { Rt, SysDeps } {
-    wh_agent_allowed(req, mut out_err)
-}
