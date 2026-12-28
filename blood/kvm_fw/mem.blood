@@ -78,3 +78,121 @@ pub fn mem_bytes_eq(a: [u8], b: [u8]) -> bool {
     }
     true
 }
+
+/// Write two lowercase hex digits for `val` at `dst[pos..pos+2]` when space allows.
+pub fn mem_push_hex2(mut dst: [u8], pos: u64, val: u8) -> u64 {
+    if pos + 2u64 <= dst.len {
+        dst[pos] = std.enc.hex_digit_lower((val >> 4u8).to_u64())
+        dst[pos + 1u64] = std.enc.hex_digit_lower(val.to_u64())
+        return pos + 2u64
+    }
+    pos
+}
+
+/// Write two lowercase hex digits for `val` + trailing NUL at `dst[pos..pos+3]`.
+pub fn mem_push_hex2_z(mut dst: [u8], pos: u64, val: u8) -> u64 {
+    if pos + 2u64 < dst.len {
+        dst[pos] = std.enc.hex_digit_lower((val >> 4u8).to_u64())
+        dst[pos + 1u64] = std.enc.hex_digit_lower(val.to_u64())
+        dst[pos + 2u64] = 0u8
+        return pos + 2u64
+    }
+    pos
+}
+
+/// Append JSON-escaped `src` bytes (without quotes) to `out`.
+pub fn mem_bytes_push_json_escaped(mut out: std.bytes.Bytes, src: [u8]) {
+    if src.len == 0u64 {
+        return
+    }
+    let cap = src.len * 2u64 + 4u64
+    let esc = std.bytes.Bytes.zeroed(cap)
+    let n: u32 = 0u32
+    {
+        let dst: [u8] = esc.slice_mut(0u64, cap)
+        n = kvm_core.mqtt_json_escape(src, mut dst)
+    }
+    out.push_bytes(esc.view_range(0u64, n.to_u64()))
+}
+
+/// Append RFC 8259 JSON-escaped bytes (without quotes) into a PSRAM buffer at `base + pos`.
+pub fn mem_psram_push_json_escaped(
+    base: u64,
+    cap: u64,
+    pos: u64,
+    src: [u8],
+) -> u64 needs { Rt } {
+    let chunk: [u8; 128] = [0u8; 128]
+    let cw: u64 = 0u64
+    let w = pos
+    let i: u64 = 0u64
+    while i < src.len {
+        if cw + 8u64 > 128u64 {
+            w = wh_psram_push_bytes(base, cap, w, chunk[0u64..cw])
+            cw = 0u64
+        }
+        let c = src[i]
+        if c == 34u8 || c == 92u8 {
+            chunk[cw] = 92u8
+            chunk[cw + 1u64] = c
+            cw += 2u64
+        } else if c == 8u8 {
+            chunk[cw] = 92u8
+            chunk[cw + 1u64] = 98u8
+            cw += 2u64
+        } else if c == 12u8 {
+            chunk[cw] = 92u8
+            chunk[cw + 1u64] = 102u8
+            cw += 2u64
+        } else if c == 10u8 {
+            chunk[cw] = 92u8
+            chunk[cw + 1u64] = 110u8
+            cw += 2u64
+        } else if c == 13u8 {
+            chunk[cw] = 92u8
+            chunk[cw + 1u64] = 114u8
+            cw += 2u64
+        } else if c == 9u8 {
+            chunk[cw] = 92u8
+            chunk[cw + 1u64] = 116u8
+            cw += 2u64
+        } else if c < 0x20u8 {
+            chunk[cw] = 92u8
+            chunk[cw + 1u64] = 117u8
+            chunk[cw + 2u64] = 48u8
+            chunk[cw + 3u64] = 48u8
+            chunk[cw + 4u64] = std.enc.hex_digit_lower((c >> 4u8).to_u64())
+            chunk[cw + 5u64] = std.enc.hex_digit_lower(c.to_u64())
+            cw += 6u64
+        } else {
+            chunk[cw] = c
+            cw += 1u64
+        }
+        i += 1u64
+    }
+    if cw > 0u64 {
+        w = wh_psram_push_bytes(base, cap, w, chunk[0u64..cw])
+    }
+    w
+}
+
+/// Stream JSON-escaped bytes from PSRAM `[src_addr .. src_addr + src_len]` into PSRAM `dst_base`.
+pub fn mem_psram_push_psram_json_escaped(
+    dst_base: u64,
+    dst_cap: u64,
+    dst_pos: u64,
+    src_addr: u64,
+    src_len: u64,
+) -> u64 needs { Rt } {
+    let src_buf: [u8; 64] = [0u8; 64]
+    let w = dst_pos
+    let off: u64 = 0u64
+    while off < src_len {
+        let rem = src_len - off
+        let take = if rem < 64u64 { rem } else { 64u64 }
+        Rt.read_bytes(src_addr + off, mut src_buf[0u64..take])
+        w = mem_psram_push_json_escaped(dst_base, dst_cap, w, src_buf[0u64..take])
+        off += take
+    }
+    w
+}

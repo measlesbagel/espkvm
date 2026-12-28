@@ -118,11 +118,6 @@ priv fn vws_u16_le(buf: [u8], off: u64) -> u16 {
     (buf[off].to_u32() | (buf[off + 1u64].to_u32() << 8u32)).to_u16()
 }
 
-priv fn vws_hex_lo(nibble: u8) -> u8 {
-    let v = nibble & 0x0fu8
-    if v < 10u8 { 48u8 + v } else { 97u8 + (v - 10u8) }
-}
-
 priv fn vws_hdr() -> u64 needs { Rt } {
     Rt.slot_get(RT_SLOT_VIDEO_WS)
 }
@@ -488,77 +483,6 @@ priv fn vws_add_client(hdr: u64, fd: i32, text: bool) needs { Rt } {
 
 // ---- Zero-cJSON screen text push ------------------------------------------
 
-/// Append JSON-escaped bytes read from PSRAM `[src_addr .. src_addr + src_len]`
-/// into PSRAM destination `dst_base` at `dst_pos` (without surrounding quotes).
-priv fn vws_psram_push_psram_json_escaped(
-    dst_base: u64,
-    dst_cap: u64,
-    dst_pos: u64,
-    src_addr: u64,
-    src_len: u64,
-) -> u64 needs { Rt } {
-    let src_buf: [u8; 64] = [0u8; 64]
-    let out_buf: [u8; 128] = [0u8; 128]
-    let ow: u64 = 0u64
-    let w = dst_pos
-    let off: u64 = 0u64
-    while off < src_len {
-        let rem = src_len - off
-        let take = if rem < 64u64 { rem } else { 64u64 }
-        Rt.read_bytes(src_addr + off, mut src_buf[0u64..take])
-        let k: u64 = 0u64
-        while k < take {
-            if ow + 8u64 > 128u64 {
-                w = wh_psram_push_bytes(dst_base, dst_cap, w, out_buf[0u64..ow])
-                ow = 0u64
-            }
-            let c = src_buf[k]
-            if c == 34u8 || c == 92u8 {
-                out_buf[ow] = 92u8
-                out_buf[ow + 1u64] = c
-                ow += 2u64
-            } else if c == 8u8 {
-                out_buf[ow] = 92u8
-                out_buf[ow + 1u64] = 98u8
-                ow += 2u64
-            } else if c == 12u8 {
-                out_buf[ow] = 92u8
-                out_buf[ow + 1u64] = 102u8
-                ow += 2u64
-            } else if c == 10u8 {
-                out_buf[ow] = 92u8
-                out_buf[ow + 1u64] = 110u8
-                ow += 2u64
-            } else if c == 13u8 {
-                out_buf[ow] = 92u8
-                out_buf[ow + 1u64] = 114u8
-                ow += 2u64
-            } else if c == 9u8 {
-                out_buf[ow] = 92u8
-                out_buf[ow + 1u64] = 116u8
-                ow += 2u64
-            } else if c < 0x20u8 {
-                out_buf[ow] = 92u8
-                out_buf[ow + 1u64] = 117u8
-                out_buf[ow + 2u64] = 48u8
-                out_buf[ow + 3u64] = 48u8
-                out_buf[ow + 4u64] = vws_hex_lo(c >> 4u8)
-                out_buf[ow + 5u64] = vws_hex_lo(c)
-                ow += 6u64
-            } else {
-                out_buf[ow] = c
-                ow += 1u64
-            }
-            k += 1u64
-        }
-        off += take
-    }
-    if ow > 0u64 {
-        w = wh_psram_push_bytes(dst_base, dst_cap, w, out_buf[0u64..ow])
-    }
-    w
-}
-
 /// Chunked byte-exact comparison of two PSRAM byte ranges (256 B stack).
 priv fn vws_psram_bytes_equal(
     a_addr: u64,
@@ -917,7 +841,7 @@ priv fn vws_text_send_delta(
             rp = wh_push_u64(mut row_pfx[..], rp, r)
             rp = wh_push_bytes(mut row_pfx[..], rp, b",\"")
             pos = wh_psram_push_bytes(json_ptr, json_cap, pos, row_pfx[0u64..rp])
-            pos = vws_psram_push_psram_json_escaped(
+            pos = mem_psram_push_psram_json_escaped(
                 json_ptr,
                 json_cap,
                 pos,
@@ -958,7 +882,7 @@ priv fn vws_text_send_full(
     }
     let pos = vws_append_full_geometry(json_ptr, json_cap, grid_hdr, age_ms)
     pos = wh_psram_push_bytes(json_ptr, json_cap, pos, b",\"text\":\"")
-    pos = vws_psram_push_psram_json_escaped(json_ptr, json_cap, pos, cur_ptr, cur_len)
+    pos = mem_psram_push_psram_json_escaped(json_ptr, json_cap, pos, cur_ptr, cur_len)
     pos = wh_psram_push_bytes(json_ptr, json_cap, pos, b"\"")
     pos = vws_append_highlights(hdr, runs_n, json_ptr, json_cap, pos)
     pos = vws_append_alert(json_ptr, json_cap, pos)

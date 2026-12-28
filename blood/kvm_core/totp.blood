@@ -183,27 +183,13 @@ pub fn totp_check(secret: [u8], unix_time: u64, code: u32, last_used: u64) -> (b
 /// RFC 4648 unpadded Base32 encoding into `out` (NUL-terminated when `out.len > 0`).
 @budget(max_heap_allocs: 0)
 pub fn totp_base32(inp: [u8], mut out: [u8]) -> u32 {
-    let abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
-    let o: u64 = 0u64
-    let acc: u32 = 0u32
-    let bits: i32 = 0i32
-    for i in 0u64..inp.len {
-        acc = (acc << 8u32) | inp[i].to_u32()
-        bits += 8i32
-        while bits >= 5i32 && o + 1u64 < out.len {
-            let idx = ((acc >> (bits - 5i32).to_u32()) & 31u32).to_u64()
-            out[o] = abc.byte(idx)
-            o += 1u64
-            bits -= 5i32
-        }
+    if out.len == 0u64 { return 0u32 }
+    let need = std.enc.base32_encoded_len(inp.len, .StandardNoPad)
+    if out.len < need + 1u64 {
+        out[0] = 0u8
+        return 0u32
     }
-    if bits > 0i32 && o + 1u64 < out.len {
-        let idx = ((acc << (5i32 - bits).to_u32()) & 31u32).to_u64()
-        out[o] = abc.byte(idx)
-        o += 1u64
-    }
-    if out.len > 0u64 {
-        out[o] = 0u8
-    }
-    o.to_u32()
+    let n = std.enc.base32_encode_into(inp, .StandardNoPad, mut out[0u64..need])
+    out[n] = 0u8
+    n.to_u32()
 }

@@ -149,12 +149,6 @@ pub fn mqtt_jiggler_toggle(on: bool, now_s: i32, mut last_s: [i32]) -> i32 {
 
 // RFC 3986 unreserved percent-encoding of one path segment into NUL-terminated `out`.
 @budget(max_heap_allocs: 0)
-priv fn dav_hex_up(nibble: u8) -> u8 {
-    let v = nibble & 0x0Fu8
-    if v < 10u8 { 48u8 + v } else { 65u8 + (v - 10u8) }
-}
-
-@budget(max_heap_allocs: 0)
 pub fn dav_enc_segment(seg: [u8], mut out: [u8]) -> u32 {
     if out.len == 0u64 { return 0u32 }
     let o: u64 = 0u64
@@ -170,8 +164,8 @@ pub fn dav_enc_segment(seg: [u8], mut out: [u8]) -> u32 {
             o = o + 1u64
         } else {
             out[o] = 37u8 // '%'
-            out[o + 1u64] = dav_hex_up(b >> 4u8)
-            out[o + 2u64] = dav_hex_up(b)
+            out[o + 1u64] = std.enc.hex_digit_upper((b >> 4u8).to_u64())
+            out[o + 2u64] = std.enc.hex_digit_upper(b.to_u64())
             o = o + 3u64
         }
         i = i + 1u64

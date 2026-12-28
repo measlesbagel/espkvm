@@ -180,14 +180,6 @@ priv fn oj_skip_ws(buf: [u8], pos: u64, end: u64) -> u64 {
     i
 }
 
-@budget(max_heap_allocs: 0)
-priv fn oj_hex(c: u8) -> i32 {
-    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i32() }
-    if c >= 97u8 && c <= 102u8 { return (c - 97u8).to_i32() + 10i32 }
-    if c >= 65u8 && c <= 70u8 { return (c - 65u8).to_i32() + 10i32 }
-    -1i32
-}
-
 /// Validate a JSON string starting at opening quote `pos`.
 /// Returns index immediately after closing quote, or `0` on syntax error.
 @budget(max_heap_allocs: 0)
@@ -207,10 +199,10 @@ priv fn oj_validate_str(buf: [u8], pos: u64, end: u64) -> u64 {
                 i += 2u64
             } else if esc == 117u8 {
                 if i + 6u64 > end { return 0u64 }
-                let h0 = oj_hex(buf[i + 2u64])
-                let h1 = oj_hex(buf[i + 3u64])
-                let h2 = oj_hex(buf[i + 4u64])
-                let h3 = oj_hex(buf[i + 5u64])
+                let h0 = hex_nibble_i32(buf[i + 2u64])
+                let h1 = hex_nibble_i32(buf[i + 3u64])
+                let h2 = hex_nibble_i32(buf[i + 4u64])
+                let h3 = hex_nibble_i32(buf[i + 5u64])
                 if h0 < 0i32 || h1 < 0i32 || h2 < 0i32 || h3 < 0i32 { return 0u64 }
                 if h0 == 0i32 && h1 == 0i32 && h2 == 0i32 && h3 == 0i32 { return 0u64 }
                 i += 6u64
@@ -274,10 +266,10 @@ priv fn oj_next_utf8(
     let esc = buf[pos + 1u64]
     if esc == 117u8 {
         if pos + 6u64 > end { return 0u64 }
-        let h0 = oj_hex(buf[pos + 2u64])
-        let h1 = oj_hex(buf[pos + 3u64])
-        let h2 = oj_hex(buf[pos + 4u64])
-        let h3 = oj_hex(buf[pos + 5u64])
+        let h0 = hex_nibble_i32(buf[pos + 2u64])
+        let h1 = hex_nibble_i32(buf[pos + 3u64])
+        let h2 = hex_nibble_i32(buf[pos + 4u64])
+        let h3 = hex_nibble_i32(buf[pos + 5u64])
         if h0 < 0i32 || h1 < 0i32 || h2 < 0i32 || h3 < 0i32 { return 0u64 }
         let cp: u32 = ((h0 << 12i32) | (h1 << 8i32) | (h2 << 4i32) | h3).to_u32()
         let step: u64 = 6u64
@@ -286,10 +278,10 @@ priv fn oj_next_utf8(
             && buf[pos + 6u64] == 92u8
             && buf[pos + 7u64] == 117u8
         {
-            let l0 = oj_hex(buf[pos + 8u64])
-            let l1 = oj_hex(buf[pos + 9u64])
-            let l2 = oj_hex(buf[pos + 10u64])
-            let l3 = oj_hex(buf[pos + 11u64])
+            let l0 = hex_nibble_i32(buf[pos + 8u64])
+            let l1 = hex_nibble_i32(buf[pos + 9u64])
+            let l2 = hex_nibble_i32(buf[pos + 10u64])
+            let l3 = hex_nibble_i32(buf[pos + 11u64])
             if l0 >= 0i32 && l1 >= 0i32 && l2 >= 0i32 && l3 >= 0i32 {
                 let lo: u32 = ((l0 << 12i32) | (l1 << 8i32) | (l2 << 4i32) | l3).to_u32()
                 if lo >= 0xdc00u32 && lo <= 0xdfffu32 {
@@ -1282,8 +1274,8 @@ priv fn oj_query_unesc(src: [u8], mut out: [u8], write_out: bool) -> i32 {
         r += 1u64
         if c == 37u8 {
             if r + 1u64 >= slen { return -1i32 }
-            let hi = oj_hex(src[r])
-            let lo = oj_hex(src[r + 1u64])
+            let hi = hex_nibble_i32(src[r])
+            let lo = hex_nibble_i32(src[r + 1u64])
             if hi < 0i32 || lo < 0i32 { return -1i32 }
             c = ((hi * 16i32) + lo).to_u8()
             r += 2u64

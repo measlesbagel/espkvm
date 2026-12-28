@@ -42,18 +42,6 @@ priv fn boot_ota_state_name(state: i32) -> [u8] {
     }
 }
 
-priv fn boot_push_hex2(mut dst: [u8], pos: u64, val: u8) -> u64 {
-    let hex = b"0123456789abcdef"
-    let p = pos
-    if p + 2u64 < dst.len {
-        dst[p] = hex[((val >> 4u8) & 0x0fu8).to_u64()]
-        dst[p + 1u64] = hex[(val & 0x0fu8).to_u64()]
-        dst[p + 2u64] = 0u8
-        p += 2u64
-    }
-    p
-}
-
 priv fn boot_init_logging() -> i32 needs { Rt } {
     let info: [i32; 5] = [0i32; 5]
     let part: [u8; 24] = [0u8; 24]
@@ -70,7 +58,7 @@ priv fn boot_init_logging() -> i32 needs { Rt } {
     let p = wh_push_bytes(mut msg[..], 0u64, b"boot: after ")
     p = wh_push_bytes(mut msg[..], p, boot_reset_why(rst))
     p = wh_push_bytes(mut msg[..], p, b" (rst 0x")
-    p = boot_push_hex2(mut msg[..], p, rom_rst)
+    p = mem_push_hex2_z(mut msg[..], p, rom_rst)
     p = wh_push_bytes(mut msg[..], p, b"); running ")
     if part[0] != 0u8 {
         p = wh_push_cstr(mut msg[..], p, part[..])

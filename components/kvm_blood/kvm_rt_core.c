@@ -17,18 +17,21 @@ const char *kvm_blood_last_trap_msg(void)
 }
 
 /* ---- Process-wide atomic handle slots for Blood-owned subsystems --------- */
+/* Use native pointer width (`uintptr_t`) so 32-bit ESP32-P4 emits lock-free
+ * single-instruction RV32A atomics instead of libatomic `__atomic_*_8`
+ * interrupt-disabling helpers, while staying 64-bit on x86_64 host tests. */
 #define KVM_RT_SLOT_COUNT 64u
-static _Atomic uint64_t s_rt_slots[KVM_RT_SLOT_COUNT];
+static _Atomic uintptr_t s_rt_slots[KVM_RT_SLOT_COUNT];
 
 uint64_t kvm_rt_slot_get(uint32_t id)
 {
-    return id < KVM_RT_SLOT_COUNT ? atomic_load(&s_rt_slots[id]) : 0;
+    return id < KVM_RT_SLOT_COUNT ? (uint64_t)atomic_load(&s_rt_slots[id]) : 0u;
 }
 
 void kvm_rt_slot_set(uint32_t id, uint64_t val)
 {
     if (id < KVM_RT_SLOT_COUNT) {
-        atomic_store(&s_rt_slots[id], val);
+        atomic_store(&s_rt_slots[id], (uintptr_t)val);
     }
 }
 
@@ -37,8 +40,8 @@ bool kvm_rt_slot_cas(uint32_t id, uint64_t expected, uint64_t desired)
     if (id >= KVM_RT_SLOT_COUNT) {
         return false;
     }
-    uint64_t exp = expected;
-    return atomic_compare_exchange_strong(&s_rt_slots[id], &exp, desired);
+    uintptr_t exp = (uintptr_t)expected;
+    return atomic_compare_exchange_strong(&s_rt_slots[id], &exp, (uintptr_t)desired);
 }
 
 /* ---- Mutexes ------------------------------------------------------------- */

@@ -397,13 +397,6 @@ priv fn pm_js_is_ws(b: u8) -> bool {
     b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
 }
 
-priv fn pm_js_hex(b: u8) -> i32 {
-    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i32() }
-    if b >= 97u8 && b <= 102u8 { return (b - 97u8).to_i32() + 10i32 }
-    if b >= 65u8 && b <= 70u8 { return (b - 65u8).to_i32() + 10i32 }
-    -1i32
-}
-
 priv fn pm_js_skip_ws(s: [u8], pos: u64, end: u64) -> u64 {
     let i = pos
     while i < end && pm_js_is_ws(s[i]) {
@@ -430,10 +423,10 @@ priv fn pm_js_skip_str(s: [u8], pos: u64, end: u64) -> i64 {
                 if i + 5u64 >= end {
                     return -1i64
                 }
-                if pm_js_hex(s[i + 2u64]) < 0i32
-                    || pm_js_hex(s[i + 3u64]) < 0i32
-                    || pm_js_hex(s[i + 4u64]) < 0i32
-                    || pm_js_hex(s[i + 5u64]) < 0i32
+                if kvm_core.hex_nibble_i32(s[i + 2u64]) < 0i32
+                    || kvm_core.hex_nibble_i32(s[i + 3u64]) < 0i32
+                    || kvm_core.hex_nibble_i32(s[i + 4u64]) < 0i32
+                    || kvm_core.hex_nibble_i32(s[i + 5u64]) < 0i32
                 {
                     return -1i64
                 }
@@ -699,10 +692,10 @@ priv fn pm_js_unescape_str(
                     out[0] = 0u8
                     return -1i32
                 }
-                let h0 = pm_js_hex(src[i + 2u64])
-                let h1 = pm_js_hex(src[i + 3u64])
-                let h2 = pm_js_hex(src[i + 4u64])
-                let h3 = pm_js_hex(src[i + 5u64])
+                let h0 = kvm_core.hex_nibble_i32(src[i + 2u64])
+                let h1 = kvm_core.hex_nibble_i32(src[i + 3u64])
+                let h2 = kvm_core.hex_nibble_i32(src[i + 4u64])
+                let h3 = kvm_core.hex_nibble_i32(src[i + 5u64])
                 if h0 < 0i32 || h1 < 0i32 || h2 < 0i32 || h3 < 0i32 {
                     out[0] = 0u8
                     return -1i32
@@ -714,10 +707,10 @@ priv fn pm_js_unescape_str(
                     && src[i + 6u64] == 92u8
                     && src[i + 7u64] == 117u8
                 {
-                    let l0 = pm_js_hex(src[i + 8u64])
-                    let l1 = pm_js_hex(src[i + 9u64])
-                    let l2 = pm_js_hex(src[i + 10u64])
-                    let l3 = pm_js_hex(src[i + 11u64])
+                    let l0 = kvm_core.hex_nibble_i32(src[i + 8u64])
+                    let l1 = kvm_core.hex_nibble_i32(src[i + 9u64])
+                    let l2 = kvm_core.hex_nibble_i32(src[i + 10u64])
+                    let l3 = kvm_core.hex_nibble_i32(src[i + 11u64])
                     if l0 >= 0i32 && l1 >= 0i32 && l2 >= 0i32 && l3 >= 0i32 {
                         let lo = ((l0 << 12i32) | (l1 << 8i32) | (l2 << 4i32) | l3).to_u32()
                         if lo >= 0xdc00u32 && lo <= 0xdfffu32 {

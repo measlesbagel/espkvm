@@ -11,12 +11,13 @@ priv fn js_is_ws(b: u8) -> bool {
     b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
 }
 
+/// Decode a single ASCII hex digit into `0..=15`, or `-1` if invalid.
 @budget(max_heap_allocs: 0)
-priv fn js_hex(b: u8) -> i32 {
-    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i32() }
-    if b >= 97u8 && b <= 102u8 { return (b - 97u8).to_i32() + 10i32 }
-    if b >= 65u8 && b <= 70u8 { return (b - 65u8).to_i32() + 10i32 }
-    -1i32
+pub fn hex_nibble_i32(b: u8) -> i32 {
+    match std.enc.hex_nibble(b) {
+        .Some(v) => v.to_i32(),
+        .None => -1i32,
+    }
 }
 
 /// Skip a JSON string starting at opening `"` (`pos`). Returns index after closing `"`,
@@ -182,10 +183,10 @@ pub fn json_obj_str(obj: [u8], key: [u8], mut out: [u8]) -> i32 {
             let esc = obj[i + 1u64]
             if esc == 117u8 { // \uXXXX (including UTF-16 surrogate pairs)
                 if i + 5u64 >= end { out[0] = 0u8; return -1i32 }
-                let h0 = js_hex(obj[i + 2u64])
-                let h1 = js_hex(obj[i + 3u64])
-                let h2 = js_hex(obj[i + 4u64])
-                let h3 = js_hex(obj[i + 5u64])
+                let h0 = hex_nibble_i32(obj[i + 2u64])
+                let h1 = hex_nibble_i32(obj[i + 3u64])
+                let h2 = hex_nibble_i32(obj[i + 4u64])
+                let h3 = hex_nibble_i32(obj[i + 5u64])
                 if h0 < 0i32 || h1 < 0i32 || h2 < 0i32 || h3 < 0i32 { out[0] = 0u8; return -1i32 }
                 let cp = ((h0 << 12i32) | (h1 << 8i32) | (h2 << 4i32) | h3).to_u32()
                 let step: u64 = 6u64
@@ -194,10 +195,10 @@ pub fn json_obj_str(obj: [u8], key: [u8], mut out: [u8]) -> i32 {
                     && obj[i + 6u64] == 92u8
                     && obj[i + 7u64] == 117u8
                 {
-                    let l0 = js_hex(obj[i + 8u64])
-                    let l1 = js_hex(obj[i + 9u64])
-                    let l2 = js_hex(obj[i + 10u64])
-                    let l3 = js_hex(obj[i + 11u64])
+                    let l0 = hex_nibble_i32(obj[i + 8u64])
+                    let l1 = hex_nibble_i32(obj[i + 9u64])
+                    let l2 = hex_nibble_i32(obj[i + 10u64])
+                    let l3 = hex_nibble_i32(obj[i + 11u64])
                     if l0 >= 0i32 && l1 >= 0i32 && l2 >= 0i32 && l3 >= 0i32 {
                         let lo = ((l0 << 12i32) | (l1 << 8i32) | (l2 << 4i32) | l3).to_u32()
                         if lo >= 0xdc00u32 && lo <= 0xdfffu32 {
@@ -616,25 +617,9 @@ pub fn json_obj_str_array_item(obj: [u8], key: [u8], index: u32, mut out: [u8]) 
 /// Returns written length (excluding NUL), or `0` if `out` is too small.
 @budget(max_heap_allocs: 0)
 pub fn b64_std_encode(src: [u8], mut out: [u8]) -> u32 {
-    let need = ((src.len + 2u64) / 3u64) * 4u64
+    let need = std.enc.base64_encoded_len(src.len, .Standard)
     if out.len < need + 1u64 { return 0u32 }
-    let abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-    let i: u64 = 0u64
-    let o: u64 = 0u64
-    while i < src.len {
-        let a = src[i].to_u32()
-        let has_b = (i + 1u64) < src.len
-        let has_c = (i + 2u64) < src.len
-        let b = if has_b { src[i + 1u64].to_u32() } else { 0u32 }
-        let c = if has_c { src[i + 2u64].to_u32() } else { 0u32 }
-        let triple = (a << 16u32) | (b << 8u32) | c
-        out[o] = abc.byte(((triple >> 18u32) & 63u32).to_u64())
-        out[o + 1u64] = abc.byte(((triple >> 12u32) & 63u32).to_u64())
-        out[o + 2u64] = if has_b { abc.byte(((triple >> 6u32) & 63u32).to_u64()) } else { 61u8 }
-        out[o + 3u64] = if has_c { abc.byte((triple & 63u32).to_u64()) } else { 61u8 }
-        o += 4u64
-        i += 3u64
-    }
-    out[o] = 0u8
-    o.to_u32()
+    let n = std.enc.base64_encode_into(src, .Standard, mut out[0u64..need])
+    out[n] = 0u8
+    n.to_u32()
 }

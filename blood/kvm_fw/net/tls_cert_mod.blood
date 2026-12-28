@@ -182,15 +182,6 @@ priv fn tc_put_byte_z(mut dst: [u8], pos: u64, b: u8) -> u64 {
     limit
 }
 
-priv fn tc_put_hex2_lower_z(mut dst: [u8], pos: u64, v: u8) -> u64 {
-    let hi = (v >> 4u8) & 0x0fu8
-    let lo = v & 0x0fu8
-    let ch_hi = if hi < 10u8 { 48u8 + hi } else { 87u8 + hi }
-    let ch_lo = if lo < 10u8 { 48u8 + lo } else { 87u8 + lo }
-    let p = tc_put_byte_z(mut dst, pos, ch_hi)
-    tc_put_byte_z(mut dst, p, ch_lo)
-}
-
 // ---- Hostname & IP address helpers ----------------------------------------
 
 priv fn tc_parse_ip4(s: [u8], mut out: [u8]) -> bool {
@@ -265,8 +256,8 @@ priv fn tc_ca_hostname(mut out: [u8]) -> u64 needs { Rt } {
     let take = if hlen < room { hlen } else { room }
     let p = tc_put_z(mut out, 0u64, host[0u64..take])
     p = tc_put_byte_z(mut out, p, 45u8)
-    p = tc_put_hex2_lower_z(mut out, p, mac[4])
-    tc_put_hex2_lower_z(mut out, p, mac[5])
+    p = mem_push_hex2_z(mut out, p, mac[4])
+    mem_push_hex2_z(mut out, p, mac[5])
 }
 
 priv fn tc_format_ca_subject(mut dst: [u8], ca_host: [u8]) -> u64 {

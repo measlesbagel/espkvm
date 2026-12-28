@@ -44,16 +44,6 @@ priv fn br_put_str(mut dst: [u8], pos: u64, lit: str) -> u64 {
     w
 }
 
-priv fn br_hex_digit(nib: u8) -> u8 {
-    let d = nib & 0x0fu8
-    if d < 10u8 { 48u8 + d } else { 87u8 + d }
-}
-
-priv fn br_put_hex2(mut dst: [u8], pos: u64, val: u8) -> u64 {
-    let w = br_put_byte(mut dst, pos, br_hex_digit(val >> 4u8))
-    br_put_byte(mut dst, w, br_hex_digit(val & 0x0fu8))
-}
-
 // Known on-board I2C chips that share the capture bus and are never bridges.
 priv fn br_board_chip(addr: u8) -> str {
     if addr == 0x18u8 { return "ES8311 audio codec" }
@@ -79,7 +69,7 @@ priv fn br_scan_impl(bus: u64, mut out: [u8]) -> i32 needs { Rt } {
             count += 1i32
             if out.len > 0u64 && len + 6u64 < out.len {
                 let w = br_put_str(mut out, len, " 0x")
-                w = br_put_hex2(mut out, w, addr)
+                w = mem_push_hex2(mut out, w, addr)
                 out[w] = 0u8
                 len = w
             }
@@ -150,7 +140,7 @@ pub fn bridge_scan_split_ffi(bus: u64, mut unknown: [u8], mut known: [u8]) -> i3
                         w = br_put_str(mut known[0u64..cap], w, ", ")
                     }
                     w = br_put_str(mut known[0u64..cap], w, "0x")
-                    w = br_put_hex2(mut known[0u64..cap], w, addr)
+                    w = mem_push_hex2(mut known[0u64..cap], w, addr)
                     w = br_put_byte(mut known[0u64..cap], w, 32u8)
                     w = br_put_str(mut known[0u64..cap], w, what)
                     known[w] = 0u8
@@ -160,7 +150,7 @@ pub fn bridge_scan_split_ffi(bus: u64, mut unknown: [u8], mut known: [u8]) -> i3
                 count += 1i32
                 if unknown.len > 0u64 && ul + 6u64 < unknown.len {
                     let w = br_put_str(mut unknown, ul, " 0x")
-                    w = br_put_hex2(mut unknown, w, addr)
+                    w = mem_push_hex2(mut unknown, w, addr)
                     unknown[w] = 0u8
                     ul = w
                 }

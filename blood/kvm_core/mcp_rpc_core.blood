@@ -159,19 +159,6 @@ priv fn mcpr_is_ws(b: u8) -> bool {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn mcpr_is_hex(b: u8) -> bool {
-    (b >= 48u8 && b <= 57u8)
-        || (b >= 65u8 && b <= 70u8)
-        || (b >= 97u8 && b <= 102u8)
-}
-
-@budget(max_heap_allocs: 0)
-priv fn mcpr_hex_lo(nibble: u8) -> u8 {
-    let v = nibble & 0x0fu8
-    if v < 10u8 { 48u8 + v } else { 97u8 + (v - 10u8) }
-}
-
-@budget(max_heap_allocs: 0)
 priv fn mcpr_eff_len(src: [u8]) -> u64 {
     let n: u64 = 0u64
     while n < src.len && src[n] != 0u8 {
@@ -203,8 +190,8 @@ priv fn mcpr_skip_valid_str(buf: [u8], pos: u64, end: u64) -> i64 {
             }
             if e == 117u8 {
                 if i + 5u64 >= end { return -1i64 }
-                if !mcpr_is_hex(buf[i + 2u64]) || !mcpr_is_hex(buf[i + 3u64])
-                    || !mcpr_is_hex(buf[i + 4u64]) || !mcpr_is_hex(buf[i + 5u64])
+                if hex_nibble_i32(buf[i + 2u64]) < 0i32 || hex_nibble_i32(buf[i + 3u64]) < 0i32
+                    || hex_nibble_i32(buf[i + 4u64]) < 0i32 || hex_nibble_i32(buf[i + 5u64]) < 0i32
                 {
                     return -1i64
                 }
@@ -872,8 +859,8 @@ priv fn mcpr_put_json_escaped_byte(mut out: [u8], pos: u64, c: u8) -> u64 {
     }
     if c < 0x20u8 {
         let w = mcpr_put_bytes(mut out, pos, b"\\u00")
-        w = mcpr_put_byte(mut out, w, mcpr_hex_lo(c >> 4u8))
-        return mcpr_put_byte(mut out, w, mcpr_hex_lo(c))
+        w = mcpr_put_byte(mut out, w, std.enc.hex_digit_lower((c >> 4u8).to_u64()))
+        return mcpr_put_byte(mut out, w, std.enc.hex_digit_lower(c.to_u64()))
     }
     mcpr_put_byte(mut out, pos, c)
 }

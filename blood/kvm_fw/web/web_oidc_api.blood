@@ -188,19 +188,6 @@ priv fn wo_js_is_ws(b: u8) -> bool {
     b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
 }
 
-priv fn wo_js_hex(b: u8) -> i32 {
-    if b >= 48u8 && b <= 57u8 {
-        return (b - 48u8).to_i32()
-    }
-    if b >= 97u8 && b <= 102u8 {
-        return (b - 97u8).to_i32() + 10i32
-    }
-    if b >= 65u8 && b <= 70u8 {
-        return (b - 65u8).to_i32() + 10i32
-    }
-    -1i32
-}
-
 priv fn wo_js_skip_str(buf: [u8], pos: u64, end: u64) -> u64 {
     let i = pos + 1u64
     while i < end {
@@ -267,10 +254,10 @@ priv fn wo_js_key_matches(buf: [u8], qs: u64, qe: u64, key: [u8]) -> bool {
                 if i + 5u64 >= qe {
                     return false
                 }
-                let h0 = wo_js_hex(buf[i + 2u64])
-                let h1 = wo_js_hex(buf[i + 3u64])
-                let h2 = wo_js_hex(buf[i + 4u64])
-                let h3 = wo_js_hex(buf[i + 5u64])
+                let h0 = kvm_core.hex_nibble_i32(buf[i + 2u64])
+                let h1 = kvm_core.hex_nibble_i32(buf[i + 3u64])
+                let h2 = kvm_core.hex_nibble_i32(buf[i + 4u64])
+                let h3 = kvm_core.hex_nibble_i32(buf[i + 5u64])
                 if h0 != 0i32 || h1 != 0i32 || h2 < 0i32 || h3 < 0i32 {
                     return false
                 }

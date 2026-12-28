@@ -92,16 +92,6 @@ priv fn rtc_put_2d(mut dst: [u8], pos: u64, val: i32) -> u64 {
     rtc_put_byte(mut dst, w, (48i32 + (v % 10i32)).to_u8())
 }
 
-priv fn rtc_hex_digit(nib: u8) -> u8 {
-    let d = nib & 0x0fu8
-    if d < 10u8 { 48u8 + d } else { 87u8 + d }
-}
-
-priv fn rtc_put_hex2(mut dst: [u8], pos: u64, val: u8) -> u64 {
-    let w = rtc_put_byte(mut dst, pos, rtc_hex_digit(val >> 4u8))
-    rtc_put_byte(mut dst, w, rtc_hex_digit(val & 0x0fu8))
-}
-
 // ---- Supported chip metadata ----------------------------------------------
 
 priv fn rtc_chip_valid(chip_id: u8) -> bool {
@@ -265,7 +255,7 @@ pub fn rtc_svc_init(capture_bus: u64) needs { Rt, SysDeps, TaskSyms } {
             let msg: [u8; 96] = [0u8; 96]
             let n = rtc_put_chip_name(mut msg[..], 0u64, chip_id)
             n = rtc_put_bytes(mut msg[..], n, b" chosen in Settings, but nothing answers at 0x")
-            n = rtc_put_hex2(mut msg[..], n, rtc_chip_addr(chip_id))
+            n = mem_push_hex2(mut msg[..], n, rtc_chip_addr(chip_id))
             Rt.log(RT_LOG_WARN, b"rtc", msg[0..n])
             return
         }

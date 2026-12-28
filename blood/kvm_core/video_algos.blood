@@ -84,8 +84,11 @@ pub fn video_flat_is_flat(px: [u8], pixels_in: u64, bpp: u8, luma_off: u8) -> u8
     let sum1: u32 = 0u32
     let sum2: u32 = 0u32
     let c: [u8; 3] = [0u8; 3]
-    for n in 0u64..FLAT_SAMPLES {
-        flat_sample_at(px, (n * step) % pixels, bpp, luma_off, mut c[..])
+    let pos: u64 = 0u64
+    for _n in 0u64..FLAT_SAMPLES {
+        flat_sample_at(px, pos, bpp, luma_off, mut c[..])
+        pos += step
+        if pos >= pixels { pos -= pixels }
         sum0 += c[0].to_u32()
         sum1 += c[1].to_u32()
         sum2 += c[2].to_u32()
@@ -95,8 +98,11 @@ pub fn video_flat_is_flat(px: [u8], pixels_in: u64, bpp: u8, luma_off: u8) -> u8
     let m2 = (sum2 / FLAT_SAMPLES.to_u32()).to_u8()
 
     let near: u32 = 0u32
-    for n in 0u64..FLAT_SAMPLES {
-        flat_sample_at(px, (n * step) % pixels, bpp, luma_off, mut c[..])
+    pos = 0u64
+    for _n in 0u64..FLAT_SAMPLES {
+        flat_sample_at(px, pos, bpp, luma_off, mut c[..])
+        pos += step
+        if pos >= pixels { pos -= pixels }
         if i32_abs_diff(c[0], m0) <= FLAT_TOLERANCE
             && i32_abs_diff(c[1], m1) <= FLAT_TOLERANCE
             && i32_abs_diff(c[2], m2) <= FLAT_TOLERANCE

@@ -145,7 +145,6 @@ priv fn mg_put_i64(mut dst: [u8], pos: u64, val: i64) -> u64 {
 }
 
 priv fn mg_put_hex32(mut dst: [u8], pos: u64, val: u32) -> u64 {
-    let hex = "0123456789abcdef"
     let tmp: [u8; 8] = [0u8; 8]
     let d: u64 = 0u64
     if val == 0u32 {
@@ -154,7 +153,7 @@ priv fn mg_put_hex32(mut dst: [u8], pos: u64, val: u32) -> u64 {
     } else {
         let cur = val
         while cur > 0u32 && d < 8u64 {
-            tmp[d] = hex.byte((cur & 0xfu32).to_u64())
+            tmp[d] = std.enc.hex_digit_lower(cur.to_u64())
             cur = cur >> 4u32
             d += 1u64
         }

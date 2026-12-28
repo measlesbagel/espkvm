@@ -99,11 +99,6 @@ priv fn mq_hdr() -> u64 needs { Rt } {
     Rt.slot_get(RT_SLOT_MQTT)
 }
 
-priv fn mq_hex_lo(nibble: u8) -> u8 {
-    let v = nibble & 0x0fu8
-    if v < 10u8 { 48u8 + v } else { 97u8 + (v - 10u8) }
-}
-
 priv fn mq_buf_byte(mut dst: [u8], pos: u64, b: u8) -> u64 {
     if pos + 1u64 < dst.len {
         dst[pos] = b
@@ -208,30 +203,16 @@ priv fn mq_setting_nonempty(key: std.ffi.CStr) -> bool needs { Rt, SysDeps } {
     Rt.cstr_read(ptr.raw(), mut probe[..]) > 0u32
 }
 
-priv fn mq_push_json_escaped(mut out: std.bytes.Bytes, src: [u8]) {
-    if src.len == 0u64 {
-        return
-    }
-    let cap = src.len * 2u64 + 4u64
-    let esc = std.bytes.Bytes.zeroed(cap)
-    let n: u32 = 0u32
-    {
-        let dst: [u8] = esc.slice_mut(0u64, cap)
-        n = kvm_core.mqtt_json_escape(src, mut dst)
-    }
-    out.push_bytes(esc.view_range(0u64, n.to_u64()))
-}
-
 priv fn mq_compute_node(hdr: u64) needs { Rt } {
     let mac: [u8; 6] = [0u8; 6]
     let _ = Rt.eth_mac(mut mac[..])
     let node: [u8; 6] = [
-        mq_hex_lo(mac[3] >> 4u8),
-        mq_hex_lo(mac[3]),
-        mq_hex_lo(mac[4] >> 4u8),
-        mq_hex_lo(mac[4]),
-        mq_hex_lo(mac[5] >> 4u8),
-        mq_hex_lo(mac[5]),
+        std.enc.hex_digit_lower((mac[3] >> 4u8).to_u64()),
+        std.enc.hex_digit_lower(mac[3].to_u64()),
+        std.enc.hex_digit_lower((mac[4] >> 4u8).to_u64()),
+        std.enc.hex_digit_lower(mac[4].to_u64()),
+        std.enc.hex_digit_lower((mac[5] >> 4u8).to_u64()),
+        std.enc.hex_digit_lower(mac[5].to_u64()),
     ]
     let smtx = mem_rd_u64(hdr + MQ_OFF_STATE_MTX)
     Rt.mutex_lock(smtx)
@@ -386,7 +367,7 @@ priv fn mq_build_state_json() -> std.bytes.Bytes needs { Rt, SysDeps } {
     j.push_str(",\"screenAlert\":\"")
     j.push_str(if alerting { "ON" } else { "OFF" })
     j.push_str("\",\"screenText\":\"")
-    mq_push_json_escaped(mut j, alert_buf[0u64..alert_len])
+    mem_bytes_push_json_escaped(mut j, alert_buf[0u64..alert_len])
     j.push_str("\",\"screenFlat\":\"")
     j.push_str(if flat_ms >= 30000u32 { "ON" } else { "OFF" })
     j.push_str("\",\"screenFlatSec\":")
@@ -414,7 +395,7 @@ priv fn mq_build_state_json() -> std.bytes.Bytes needs { Rt, SysDeps } {
     j.push_str(",\"runbook\":\"")
     j.push_str(mq_rb_state_name(rb_state))
     j.push_str("\",\"runbookText\":\"")
-    mq_push_json_escaped(mut j, rb_text[0u64..rb_tlen])
+    mem_bytes_push_json_escaped(mut j, rb_text[0u64..rb_tlen])
     j.push_str("\",\"boardTempC\":")
     if has_bt {
         let q = bt_q[0]
@@ -676,9 +657,9 @@ priv fn mq_disco_runbooks(hdr: u64) needs { Rt, SysDeps } {
                 j.push_str("{\"~\":\"")
                 j.push_bytes(base[0u64..blen])
                 j.push_str("\",\"name\":\"Runbook: ")
-                mq_push_json_escaped(mut j, raw_name[0u64..nlen.to_u64()])
+                mem_bytes_push_json_escaped(mut j, raw_name[0u64..nlen.to_u64()])
                 j.push_str("\",\"cmd_t\":\"~/cmd/runbook\",\"pl_prs\":\"")
-                mq_push_json_escaped(mut j, raw_name[0u64..nlen.to_u64()])
+                mem_bytes_push_json_escaped(mut j, raw_name[0u64..nlen.to_u64()])
                 j.push_str("\",\"avty_t\":\"~/availability\",\"ic\":\"mdi:script-text-play\",\"uniq_id\":\"")
                 j.push_bytes(devid[0u64..idlen])
                 j.push_str("_rb")

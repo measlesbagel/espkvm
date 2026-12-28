@@ -82,11 +82,6 @@ priv fn mcp_starts_with(s: [u8], pfx: [u8]) -> bool {
     true
 }
 
-priv fn mcp_hex_lo(nibble: u8) -> u8 {
-    let v = nibble & 0x0fu8
-    if v < 10u8 { 48u8 + v } else { 97u8 + (v - 10u8) }
-}
-
 priv fn mcp_copy_str_to_buf(s: str, mut dst: [u8]) -> u32 {
     if dst.len == 0u64 { return 0u32 }
     let lim = dst.len - 1u64
@@ -144,66 +139,6 @@ priv fn mcp_slow_release() needs { Rt } {
 }
 
 // ---- JSON-RPC response and PSRAM streaming helpers ------------------------
-
-priv fn mcp_psram_push_json_escaped(
-    base: u64,
-    cap: u64,
-    pos: u64,
-    src: [u8],
-) -> u64 needs { Rt } {
-    let chunk: [u8; 128] = [0u8; 128]
-    let cw: u64 = 0u64
-    let w = pos
-    let i: u64 = 0u64
-    while i < src.len {
-        if cw + 8u64 > 128u64 {
-            w = wh_psram_push_bytes(base, cap, w, chunk[0u64..cw])
-            cw = 0u64
-        }
-        let c = src[i]
-        if c == 34u8 || c == 92u8 {
-            chunk[cw] = 92u8
-            chunk[cw + 1u64] = c
-            cw += 2u64
-        } else if c == 8u8 {
-            chunk[cw] = 92u8
-            chunk[cw + 1u64] = 98u8
-            cw += 2u64
-        } else if c == 12u8 {
-            chunk[cw] = 92u8
-            chunk[cw + 1u64] = 102u8
-            cw += 2u64
-        } else if c == 10u8 {
-            chunk[cw] = 92u8
-            chunk[cw + 1u64] = 110u8
-            cw += 2u64
-        } else if c == 13u8 {
-            chunk[cw] = 92u8
-            chunk[cw + 1u64] = 114u8
-            cw += 2u64
-        } else if c == 9u8 {
-            chunk[cw] = 92u8
-            chunk[cw + 1u64] = 116u8
-            cw += 2u64
-        } else if c < 0x20u8 {
-            chunk[cw] = 92u8
-            chunk[cw + 1u64] = 117u8
-            chunk[cw + 2u64] = 48u8
-            chunk[cw + 3u64] = 48u8
-            chunk[cw + 4u64] = mcp_hex_lo(c >> 4u8)
-            chunk[cw + 5u64] = mcp_hex_lo(c)
-            cw += 6u64
-        } else {
-            chunk[cw] = c
-            cw += 1u64
-        }
-        i += 1u64
-    }
-    if cw > 0u64 {
-        w = wh_psram_push_bytes(base, cap, w, chunk[0u64..cw])
-    }
-    w
-}
 
 /// Send a JSON error response with an optional extra header (e.g. `WWW-Authenticate`)
 /// and `Cache-Control: no-store`.
@@ -269,7 +204,7 @@ priv fn mcp_send_text(req: u64, id_raw: [u8], text: [u8], is_error: bool) -> i32
         p = wh_psram_push_bytes(buf, cap, p, b"null")
     }
     p = wh_psram_push_bytes(buf, cap, p, b",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"")
-    p = mcp_psram_push_json_escaped(buf, cap, p, text)
+    p = mem_psram_push_json_escaped(buf, cap, p, text)
     if is_error {
         p = wh_psram_push_bytes(buf, cap, p, b"\"}],\"isError\":true}}")
     } else {
@@ -303,7 +238,7 @@ priv fn mcp_send_text_prefix_psram(
         p = wh_psram_push_bytes(buf, cap, p, b"null")
     }
     p = wh_psram_push_bytes(buf, cap, p, b",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"")
-    p = mcp_psram_push_json_escaped(buf, cap, p, prefix)
+    p = mem_psram_push_json_escaped(buf, cap, p, prefix)
     if body_ptr != 0u64 {
         let blk: [u8; 128] = [0u8; 128]
         let off: u64 = 0u64
@@ -311,11 +246,11 @@ priv fn mcp_send_text_prefix_psram(
             let rem = body_len - off
             let take = if rem < 128u64 { rem } else { 128u64 }
             Rt.read_bytes(body_ptr + off, mut blk[0u64..take])
-            p = mcp_psram_push_json_escaped(buf, cap, p, blk[0u64..take])
+            p = mem_psram_push_json_escaped(buf, cap, p, blk[0u64..take])
             off += take
         }
     } else {
-        p = mcp_psram_push_json_escaped(buf, cap, p, fallback)
+        p = mem_psram_push_json_escaped(buf, cap, p, fallback)
     }
     p = wh_psram_push_bytes(buf, cap, p, b"\"}]}}")
     let rc = Rt.http_send_resp_raw(req, b"200 OK", b"application/json", HTTP_HDR_NO_STORE, buf, p)
