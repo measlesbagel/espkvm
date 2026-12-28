@@ -53,7 +53,7 @@ else()
     find_program(blood_exe blood REQUIRED)
 endif()
 
-file(GLOB blood_sources CONFIGURE_DEPENDS
+file(GLOB_RECURSE blood_sources CONFIGURE_DEPENDS
     "${blood_dir}/workspace.blood"
     "${blood_dir}/kvm_shared/*.blood"
     "${blood_dir}/kvm_core/*.blood"
