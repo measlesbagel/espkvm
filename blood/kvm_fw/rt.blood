@@ -36,6 +36,9 @@ pub const RT_SLOT_URL_MEDIA: u32 = 25u32
 pub const RT_SLOT_MCP_API: u32 = 26u32
 pub const RT_SLOT_OIDC_CLIENT: u32 = 27u32
 pub const RT_SLOT_OIDC_API: u32 = 28u32
+pub const RT_SLOT_SETTINGS: u32 = 29u32
+pub const RT_SLOT_PROFILES: u32 = 30u32
+pub const RT_SLOT_NET_SNAP: u32 = 31u32
 
 // Spinlock IDs in `kvm_rt_crit_enter/exit` (0..15).
 pub const RT_CRIT_TIMING: u32 = 0u32
@@ -235,6 +238,11 @@ shareable extern service Rt {
         tx_buf_sz: i32,
     ) -> i32 = "kvm_rt_http_request_raw_body";
 
+    fn nvs_ns_exists(ns: [u8]) -> bool = "kvm_rt_nvs_ns_exists";
+    fn nvs_get_i32(ns: [u8], key: [u8], mut out: [i32]) -> i32 = "kvm_rt_nvs_get_i32";
+    fn nvs_set_i32(ns: [u8], key: [u8], val: i32) -> i32 = "kvm_rt_nvs_set_i32";
+    fn nvs_get_u8(ns: [u8], key: [u8], mut out: [u8]) -> i32 = "kvm_rt_nvs_get_u8";
+    fn nvs_set_u8(ns: [u8], key: [u8], val: u8) -> i32 = "kvm_rt_nvs_set_u8";
     fn nvs_get_u32(ns: [u8], key: [u8], mut out: [u32]) -> i32 = "kvm_rt_nvs_get_u32";
     fn nvs_set_u32(ns: [u8], key: [u8], val: u32) -> i32 = "kvm_rt_nvs_set_u32";
     fn nvs_get_str(ns: [u8], key: [u8], mut out: [u8], mut out_len: [u32]) -> i32 = "kvm_rt_nvs_get_str";
@@ -243,6 +251,10 @@ shareable extern service Rt {
     fn nvs_set_blob(ns: [u8], key: [u8], val: [u8]) -> i32 = "kvm_rt_nvs_set_blob";
     fn nvs_erase_key(ns: [u8], key: [u8]) -> i32 = "kvm_rt_nvs_erase_key";
     fn nvs_erase_all(ns: [u8]) -> i32 = "kvm_rt_nvs_erase_all";
+
+    fn call_settings_cb(cb_addr: u64, key_cstr_addr: u64, user_addr: u64) = "kvm_rt_call_settings_cb";
+    fn call_bool_fn(fn_addr: u64) -> bool = "kvm_rt_call_bool_fn";
+    fn board_reserved_by(gpio: i32, mut out: [u8]) -> u32 = "kvm_rt_board_reserved_by";
 
     fn timer_new(cb_addr: u64, arg: u64, name: [u8]) -> u64 = "kvm_rt_timer_new";
     fn timer_start_once(h: u64, us: u64) -> i32 = "kvm_rt_timer_start_once";
@@ -291,16 +303,6 @@ shareable extern service Rt {
 
     fn eth_link_up() -> bool = "kvm_rt_eth_link_up";
     fn usb_target_os(mut out: [u8]) -> u32 = "kvm_rt_usb_target_os";
-    fn net_snap_hold(snap: [u8]) = "kvm_rt_net_snap_hold";
-    fn net_snap_release() = "kvm_rt_net_snap_release";
-    fn net_snap_put_back(snap: [u8]) -> i32 = "kvm_rt_net_snap_put_back";
-    fn profiles_any() -> bool = "kvm_rt_profiles_any";
-    fn profiles_active() -> u8 = "kvm_rt_profiles_active";
-    fn profiles_manual() -> bool = "kvm_rt_profiles_manual";
-    fn profiles_restart_allowed() -> bool = "kvm_rt_profiles_restart_allowed";
-    fn profiles_uptime_ok() = "kvm_rt_profiles_uptime_ok";
-    fn profiles_note_seen_os(os: [u8], fp: [u8]) = "kvm_rt_profiles_note_seen_os";
-    fn profiles_device_settled_os(os: [u8], fp: [u8]) -> bool = "kvm_rt_profiles_device_settled_os";
 
     fn http_content_len(req: u64) -> u32 = "kvm_rt_http_content_len";
     fn http_sockfd(req: u64) -> i32 = "kvm_rt_http_sockfd";
@@ -345,14 +347,6 @@ shareable extern service Rt {
 
     fn capture_reconnect() -> i32 = "kvm_rt_capture_reconnect";
     fn capture_snapshot_jpeg_timeout(timeout_ms: u32, mut out_ptr_len: [u64]) -> i32 = "kvm_rt_capture_snapshot_jpeg_timeout";
-
-    fn profiles_json_alloc() -> u64 = "kvm_rt_profiles_json_alloc";
-    fn profiles_create(body: [u8], mut out_flags: [u32], mut out_err: [u8]) -> i32 = "kvm_rt_profiles_create";
-    fn profiles_update(body: [u8], mut out_flags: [u32], mut out_err: [u8]) -> i32 = "kvm_rt_profiles_update";
-    fn profiles_delete(id: u8, mut out_flags: [u32]) -> i32 = "kvm_rt_profiles_delete";
-    fn profiles_select(id: u8, manual: bool, mut out_flags: [u32]) -> i32 = "kvm_rt_profiles_select";
-    fn profiles_dismiss(body: [u8], mut out_err: [u8]) -> i32 = "kvm_rt_profiles_dismiss";
-    fn profiles_usb_net_blocker(mut out: [u8]) -> bool = "kvm_rt_profiles_usb_net_blocker";
 
     fn tls_byo_present() -> bool = "kvm_rt_tls_byo_present";
     fn tls_byo_set_raw(cert_addr: u64, key_addr: u64, mut out_err: [u8]) -> i32 = "kvm_rt_tls_byo_set_raw";
@@ -487,12 +481,6 @@ shareable extern service Rt {
     fn log_read_raw(dst_addr: u64, cap: u32) -> u32 = "kvm_rt_log_read_raw";
     fn auth_token_create(mut out: [u8]) -> i32 = "kvm_rt_auth_token_create";
     fn auth_token_revoke() -> i32 = "kvm_rt_auth_token_revoke";
-    fn setting_set_str(key: [u8], val: [u8]) -> i32 = "kvm_rt_setting_set_str";
-    fn settings_schema_json_alloc() -> u64 = "kvm_rt_settings_schema_json_alloc";
-    fn settings_values_json_alloc(def: bool) -> u64 = "kvm_rt_settings_values_json_alloc";
-    fn settings_apply_json_raw(body_addr: u64, mut out_err: [u8]) -> i32 = "kvm_rt_settings_apply_json_raw";
-    fn settings_reset() -> i32 = "kvm_rt_settings_reset";
-    fn install_id(mut out: [u8]) -> u32 = "kvm_rt_install_id";
     fn usb_probe_trace(mut out: [u8]) -> u32 = "kvm_rt_usb_probe_trace";
     fn usb_pad_kind(mut out: [u8]) -> u32 = "kvm_rt_usb_pad_kind";
     fn usb_msc_set_type(cdrom: bool) = "kvm_rt_usb_msc_set_type";
@@ -562,7 +550,6 @@ shareable extern service Rt {
         timeout_ms: u32,
         mut out_ptr_len: [u64],
     ) -> i32 = "kvm_rt_capture_snapshot_jpeg_region";
-    fn profiles_active_name(mut out: [u8]) -> u32 = "kvm_rt_profiles_active_name";
     fn auth_origin_ok(req: u64) -> bool = "kvm_rt_auth_origin_ok";
     fn auth_required() -> bool = "kvm_rt_auth_required";
     fn auth_password_set() -> bool = "kvm_rt_auth_password_set";

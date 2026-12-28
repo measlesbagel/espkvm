@@ -1,0 +1,2477 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood, zero-cJSON schema-driven settings engine backed by NVS ("kvm")
+/// and a PSRAM state block anchored at `RT_SLOT_SETTINGS`.
+/// Replaces `components/kvm_config/kvm_settings.c` and `kvm_settings_table.c`.
+namespace kvm_fw;
+
+// ---- Constants & PSRAM state block layout ---------------------------------
+
+priv const CS_MAX_ROWS: u64 = 128u64
+priv const CS_MAX_SUBS: u64 = 8u64
+priv const CS_KCFG_LEN: u64 = 11u64
+priv const CS_INSTALL_ID_LEN: u64 = 32u64
+priv const CS_KEY_STRIDE: u64 = 24u64
+priv const CS_STR_SCRATCH_CAP: u64 = 3200u64
+priv const CS_SCHEMA_JSON_CAP: u64 = 65536u64
+priv const CS_VALUES_JSON_CAP: u64 = 49152u64
+priv const CS_MAX_PIN_CLAIMS: u64 = 32u64
+
+// State block offsets (6952 bytes total, 8-byte aligned for all u64 arrays):
+priv const CS_OFF_MU: u64 = 0u64
+priv const CS_OFF_APPLY_MU: u64 = 8u64
+priv const CS_OFF_TRIAL_CB: u64 = 16u64
+priv const CS_OFF_ROW_COUNT: u64 = 24u64
+priv const CS_OFF_SUB_COUNT: u64 = 28u64
+priv const CS_OFF_KCFG_INTS: u64 = 32u64      // 11 * 4 = 44 B (32..76)
+priv const CS_OFF_INITED: u64 = 76u64         // 4 B
+priv const CS_OFF_HOSTNAME: u64 = 80u64       // 64 B (80..144)
+priv const CS_OFF_UPD_URL: u64 = 144u64       // 224 B (144..368)
+priv const CS_OFF_BTN1_NAME: u64 = 368u64     // 64 B (368..432)
+priv const CS_OFF_BTN2_NAME: u64 = 432u64     // 64 B (432..496)
+priv const CS_OFF_INSTALL_ID: u64 = 496u64    // 40 B (496..536)
+priv const CS_OFF_STAR_CSTR: u64 = 536u64     // 8 B ("*\0")
+priv const CS_OFF_EMPTY_CSTR: u64 = 544u64    // 8 B ("\0")
+priv const CS_OFF_SUBS_CB: u64 = 552u64       // 8 * 8 = 64 B (552..616)
+priv const CS_OFF_SUBS_USER: u64 = 616u64     // 8 * 8 = 64 B (616..680)
+priv const CS_OFF_VAL_I: u64 = 680u64         // 128 * 4 = 512 B (680..1192)
+priv const CS_OFF_OVER_I: u64 = 1192u64       // 128 * 4 = 512 B (1192..1704)
+priv const CS_OFF_OVER_SET: u64 = 1704u64     // 128 * 1 = 128 B (1704..1832)
+priv const CS_OFF_VAL_S_PTRS: u64 = 1832u64   // 128 * 8 = 1024 B (1832..2856)
+priv const CS_OFF_OVER_S_PTRS: u64 = 2856u64  // 128 * 8 = 1024 B (2856..3880)
+priv const CS_OFF_KEY_CSTRS: u64 = 3880u64    // 128 * 24 = 3072 B (3880..6952)
+priv const CS_STATE_BYTES: u64 = 6952u64
+
+// Temporary PSRAM scratch block for `cfg_apply_json_internal` (1920 bytes):
+priv const CS_REQ_OFF_HAS: u64 = 0u64         // 128 B
+priv const CS_REQ_OFF_ORDER: u64 = 128u64     // 128 B
+priv const CS_REQ_OFF_CHANGED: u64 = 256u64   // 128 B
+priv const CS_REQ_OFF_INT: u64 = 384u64       // 128 * 4 = 512 B (384..896)
+priv const CS_REQ_OFF_VS: u64 = 896u64        // 128 * 4 = 512 B (896..1408)
+priv const CS_REQ_OFF_VE: u64 = 1408u64       // 128 * 4 = 512 B (1408..1920)
+priv const CS_REQ_BYTES: u64 = 1920u64
+
+// ---- Low-level PSRAM & byte helpers ---------------------------------------
+
+priv fn cs_rd_u8(addr: u64) -> u8 needs { Rt } {
+    let b: [u8; 1] = [0u8; 1]
+    Rt.read_bytes(addr, mut b[..])
+    b[0]
+}
+
+priv fn cs_wr_u8(addr: u64, val: u8) needs { Rt } {
+    let b: [u8; 1] = [val]
+    Rt.write_bytes(addr, b[..])
+}
+
+priv fn cs_rd_u32(addr: u64) -> u32 needs { Rt } {
+    let b: [u8; 4] = [0u8; 4]
+    Rt.read_bytes(addr, mut b[..])
+    b[0].to_u32()
+        | (b[1].to_u32() << 8u32)
+        | (b[2].to_u32() << 16u32)
+        | (b[3].to_u32() << 24u32)
+}
+
+priv fn cs_wr_u32(addr: u64, val: u32) needs { Rt } {
+    let b: [u8; 4] = [
+        (val & 0xffu32).to_u8(),
+        ((val >> 8u32) & 0xffu32).to_u8(),
+        ((val >> 16u32) & 0xffu32).to_u8(),
+        ((val >> 24u32) & 0xffu32).to_u8(),
+    ]
+    Rt.write_bytes(addr, b[..])
+}
+
+priv fn cs_rd_i32(addr: u64) -> i32 needs { Rt } {
+    cs_rd_u32(addr).to_i32()
+}
+
+priv fn cs_wr_i32(addr: u64, val: i32) needs { Rt } {
+    cs_wr_u32(addr, val.to_u32())
+}
+
+priv fn cs_rd_u64(addr: u64) -> u64 needs { Rt } {
+    let b: [u8; 8] = [0u8; 8]
+    Rt.read_bytes(addr, mut b[..])
+    b[0].to_u64()
+        | (b[1].to_u64() << 8u64)
+        | (b[2].to_u64() << 16u64)
+        | (b[3].to_u64() << 24u64)
+        | (b[4].to_u64() << 32u64)
+        | (b[5].to_u64() << 40u64)
+        | (b[6].to_u64() << 48u64)
+        | (b[7].to_u64() << 56u64)
+}
+
+priv fn cs_wr_u64(addr: u64, val: u64) needs { Rt } {
+    let b: [u8; 8] = [
+        (val & 0xffu64).to_u8(),
+        ((val >> 8u64) & 0xffu64).to_u8(),
+        ((val >> 16u64) & 0xffu64).to_u8(),
+        ((val >> 24u64) & 0xffu64).to_u8(),
+        ((val >> 32u64) & 0xffu64).to_u8(),
+        ((val >> 40u64) & 0xffu64).to_u8(),
+        ((val >> 48u64) & 0xffu64).to_u8(),
+        ((val >> 56u64) & 0xffu64).to_u8(),
+    ]
+    Rt.write_bytes(addr, b[..])
+}
+
+priv fn cs_cstr_len(s: [u8]) -> u64 {
+    let n: u64 = 0u64
+    while n < s.len && s[n] != 0u8 {
+        n += 1u64
+    }
+    n
+}
+
+priv fn cs_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cs_hdr() -> u64 needs { Rt } {
+    Rt.slot_get(RT_SLOT_SETTINGS)
+}
+
+priv fn cs_lock(hdr: u64) needs { Rt } {
+    let m = cs_rd_u64(hdr + CS_OFF_MU)
+    if m != 0u64 {
+        Rt.mutex_lock(m)
+    }
+}
+
+priv fn cs_unlock(hdr: u64) needs { Rt } {
+    let m = cs_rd_u64(hdr + CS_OFF_MU)
+    if m != 0u64 {
+        Rt.mutex_unlock(m)
+    }
+}
+
+priv fn cs_apply_lock(hdr: u64) needs { Rt } {
+    let m = cs_rd_u64(hdr + CS_OFF_APPLY_MU)
+    if m != 0u64 {
+        Rt.mutex_lock(m)
+    }
+}
+
+priv fn cs_apply_unlock(hdr: u64) needs { Rt } {
+    let m = cs_rd_u64(hdr + CS_OFF_APPLY_MU)
+    if m != 0u64 {
+        Rt.mutex_unlock(m)
+    }
+}
+
+priv fn cs_load_kcfg(hdr: u64, mut out: [i32]) needs { Rt } {
+    let raw: [u8; 44] = [0u8; 44]
+    Rt.read_bytes(hdr + CS_OFF_KCFG_INTS, mut raw[..])
+    let i: u64 = 0u64
+    while i < CS_KCFG_LEN && i < out.len {
+        let off = i * 4u64
+        let v = raw[off].to_u32()
+            | (raw[off + 1u64].to_u32() << 8u32)
+            | (raw[off + 2u64].to_u32() << 16u32)
+            | (raw[off + 3u64].to_u32() << 24u32)
+        out[i] = v.to_i32()
+        i += 1u64
+    }
+}
+
+priv fn cs_find_row_kcfg(key: [u8], kcfg: [i32]) -> i32 {
+    let klen = cs_cstr_len(key)
+    kvm_core.cfg_find_row(key[0u64..klen], kcfg)
+}
+
+priv fn cs_find_row(hdr: u64, key: [u8]) -> i32 needs { Rt } {
+    let kcfg: [i32; 11] = [0i32; 11]
+    cs_load_kcfg(hdr, mut kcfg[..])
+    cs_find_row_kcfg(key, kcfg[..])
+}
+
+priv fn cs_is_numeric(idx: u32) -> bool {
+    kvm_core.cfg_row_type(idx) != kvm_core.CFG_VT_STR
+}
+
+priv fn cs_numeric_min(idx: u32) -> i32 {
+    if kvm_core.cfg_row_type(idx) == kvm_core.CFG_VT_BOOL {
+        0i32
+    } else {
+        kvm_core.cfg_row_min(idx)
+    }
+}
+
+priv fn cs_numeric_max(idx: u32) -> i32 {
+    if kvm_core.cfg_row_type(idx) == kvm_core.CFG_VT_BOOL {
+        1i32
+    } else {
+        kvm_core.cfg_row_max(idx)
+    }
+}
+
+priv fn cs_rd_val_i(hdr: u64, idx: u32) -> i32 needs { Rt } {
+    cs_rd_i32(hdr + CS_OFF_VAL_I + idx.to_u64() * 4u64)
+}
+
+priv fn cs_wr_val_i(hdr: u64, idx: u32, v: i32) needs { Rt } {
+    cs_wr_i32(hdr + CS_OFF_VAL_I + idx.to_u64() * 4u64, v)
+}
+
+priv fn cs_rd_over_i(hdr: u64, idx: u32) -> i32 needs { Rt } {
+    cs_rd_i32(hdr + CS_OFF_OVER_I + idx.to_u64() * 4u64)
+}
+
+priv fn cs_wr_over_i(hdr: u64, idx: u32, v: i32) needs { Rt } {
+    cs_wr_i32(hdr + CS_OFF_OVER_I + idx.to_u64() * 4u64, v)
+}
+
+priv fn cs_rd_over_set(hdr: u64, idx: u32) -> bool needs { Rt } {
+    cs_rd_u8(hdr + CS_OFF_OVER_SET + idx.to_u64()) != 0u8
+}
+
+priv fn cs_wr_over_set(hdr: u64, idx: u32, on: bool) needs { Rt } {
+    cs_wr_u8(hdr + CS_OFF_OVER_SET + idx.to_u64(), if on { 1u8 } else { 0u8 })
+}
+
+priv fn cs_rd_val_s_ptr(hdr: u64, idx: u32) -> u64 needs { Rt } {
+    cs_rd_u64(hdr + CS_OFF_VAL_S_PTRS + idx.to_u64() * 8u64)
+}
+
+priv fn cs_wr_val_s_ptr(hdr: u64, idx: u32, ptr: u64) needs { Rt } {
+    cs_wr_u64(hdr + CS_OFF_VAL_S_PTRS + idx.to_u64() * 8u64, ptr)
+}
+
+priv fn cs_rd_over_s_ptr(hdr: u64, idx: u32) -> u64 needs { Rt } {
+    cs_rd_u64(hdr + CS_OFF_OVER_S_PTRS + idx.to_u64() * 8u64)
+}
+
+priv fn cs_wr_over_s_ptr(hdr: u64, idx: u32, ptr: u64) needs { Rt } {
+    cs_wr_u64(hdr + CS_OFF_OVER_S_PTRS + idx.to_u64() * 8u64, ptr)
+}
+
+priv fn cs_key_cstr_addr(hdr: u64, idx: u32) -> u64 {
+    hdr + CS_OFF_KEY_CSTRS + idx.to_u64() * CS_KEY_STRIDE
+}
+
+/// Effective numeric value (call under `cs_lock`).
+priv fn cs_eff_i(hdr: u64, idx: u32) -> i32 needs { Rt } {
+    if cs_rd_over_set(hdr, idx) {
+        cs_rd_over_i(hdr, idx)
+    } else {
+        cs_rd_val_i(hdr, idx)
+    }
+}
+
+/// Effective string pointer (call under `cs_lock`).
+priv fn cs_eff_s_ptr(hdr: u64, idx: u32) -> u64 needs { Rt } {
+    if cs_rd_over_set(hdr, idx) {
+        let op = cs_rd_over_s_ptr(hdr, idx)
+        if op != 0u64 {
+            return op
+        }
+    }
+    let vp = cs_rd_val_s_ptr(hdr, idx)
+    if vp != 0u64 { vp } else { hdr + CS_OFF_EMPTY_CSTR }
+}
+
+/// Copy row `idx`'s default string into PSRAM destination `dst_ptr` (capacity `cap`).
+priv fn cs_write_default_str(hdr: u64, idx: u32, dst_ptr: u64, cap: u64) needs { Rt } {
+    let kind = kvm_core.cfg_row_def_str_kind(idx)
+    if kind == kvm_core.CFG_DEFSTR_HOSTNAME {
+        let tmp: [u8; 64] = [0u8; 64]
+        let n = Rt.cstr_read(hdr + CS_OFF_HOSTNAME, mut tmp[..]).to_u64()
+        Rt.cstr_write(dst_ptr, cap, tmp[0u64..n])
+        return
+    }
+    if kind == kvm_core.CFG_DEFSTR_UPD_URL {
+        let tmp: [u8; 224] = [0u8; 224]
+        let n = Rt.cstr_read(hdr + CS_OFF_UPD_URL, mut tmp[..]).to_u64()
+        Rt.cstr_write(dst_ptr, cap, tmp[0u64..n])
+        return
+    }
+    let lit = kvm_core.cfg_row_def_str(idx)
+    Rt.cstr_write(dst_ptr, cap, lit)
+}
+
+/// Notify all subscribers with a stable NUL-terminated C string pointer.
+/// Never call while holding `mu` or `apply_mu`.
+priv fn cs_notify_ptr(hdr: u64, key_cstr_addr: u64) needs { Rt } {
+    let count = cs_rd_u32(hdr + CS_OFF_SUB_COUNT)
+    let i: u32 = 0u32
+    while i < count && i.to_u64() < CS_MAX_SUBS {
+        let cb = cs_rd_u64(hdr + CS_OFF_SUBS_CB + i.to_u64() * 8u64)
+        let user = cs_rd_u64(hdr + CS_OFF_SUBS_USER + i.to_u64() * 8u64)
+        if cb != 0u64 {
+            Rt.call_settings_cb(cb, key_cstr_addr, user)
+        }
+        i += 1u32
+    }
+}
+
+priv fn cs_notify_row(hdr: u64, idx: u32) needs { Rt } {
+    cs_notify_ptr(hdr, cs_key_cstr_addr(hdr, idx))
+}
+
+priv fn cs_usb_net_on_trial(hdr: u64) -> bool needs { Rt } {
+    let cb = cs_rd_u64(hdr + CS_OFF_TRIAL_CB)
+    if cb != 0u64 {
+        return Rt.call_bool_fn(cb)
+    }
+    net_snap_holds_usb_net_internal()
+}
+
+priv fn cs_set_err(mut out_err: [u8], msg: [u8]) {
+    if out_err.len == 0u64 {
+        return
+    }
+    let _ = wh_push_bytes(mut out_err, 0u64, msg)
+}
+
+priv fn cs_refuse(msg: [u8], mut out_err: [u8]) -> i32 needs { Rt } {
+    let log_buf: [u8; 224] = [0u8; 224]
+    let p = wh_push_bytes(mut log_buf[..], 0u64, b"refused: ")
+    p = wh_push_cstr(mut log_buf[..], p, msg)
+    Rt.log(RT_LOG_WARN, b"kvm_cfg", log_buf[0u64..p])
+    cs_set_err(mut out_err, msg)
+    ESP_ERR_INVALID_ARG
+}
+
+priv fn cs_log_persist_err(key: [u8], err: i32) needs { Rt } {
+    let ename: [u8; 40] = [0u8; 40]
+    let elen = Rt.err_name(err, mut ename[..]).to_u64()
+    let log_buf: [u8; 112] = [0u8; 112]
+    let p = wh_push_bytes(mut log_buf[..], 0u64, b"persist '")
+    p = wh_push_bytes(mut log_buf[..], p, key)
+    p = wh_push_bytes(mut log_buf[..], p, b"': ")
+    p = wh_push_bytes(mut log_buf[..], p, ename[0u64..elen])
+    Rt.log(RT_LOG_WARN, b"kvm_cfg", log_buf[0u64..p])
+}
+
+// ---- Strict RFC 8259 JSON scanner, unescaper & number parser --------------
+
+priv fn cs_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn cs_skip_ws(buf: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos
+    while i < end && cs_is_ws(buf[i]) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn cs_hex(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i32() }
+    if b >= 97u8 && b <= 102u8 { return (b - 97u8).to_i32() + 10i32 }
+    if b >= 65u8 && b <= 70u8 { return (b - 65u8).to_i32() + 10i32 }
+    -1i32
+}
+
+/// Validate a JSON string starting at opening `"`.
+/// Returns index after closing `"`, or `end + 1` on syntax error.
+priv fn cs_json_scan_str(buf: [u8], pos: u64, end: u64) -> u64 {
+    let bad = end + 1u64
+    if pos >= end || buf[pos] != 34u8 {
+        return bad
+    }
+    let i = pos + 1u64
+    while i < end {
+        let c = buf[i]
+        if c == 34u8 {
+            return i + 1u64
+        }
+        if c < 0x20u8 {
+            return bad
+        }
+        if c == 92u8 {
+            if i + 1u64 >= end {
+                return bad
+            }
+            let esc = buf[i + 1u64]
+            if esc == 34u8 || esc == 92u8 || esc == 47u8 || esc == 98u8
+                || esc == 102u8 || esc == 110u8 || esc == 114u8 || esc == 116u8
+            {
+                i += 2u64
+            } else if esc == 117u8 {
+                if i + 5u64 >= end {
+                    return bad
+                }
+                if cs_hex(buf[i + 2u64]) < 0i32 || cs_hex(buf[i + 3u64]) < 0i32
+                    || cs_hex(buf[i + 4u64]) < 0i32 || cs_hex(buf[i + 5u64]) < 0i32
+                {
+                    return bad
+                }
+                i += 6u64
+            } else {
+                return bad
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    bad
+}
+
+/// Validate a JSON number token starting at `pos`.
+/// Returns index after number, or `end + 1` on syntax error.
+priv fn cs_json_scan_num(buf: [u8], pos: u64, end: u64) -> u64 {
+    let bad = end + 1u64
+    let i = pos
+    if i >= end {
+        return bad
+    }
+    if buf[i] == 45u8 {
+        i += 1u64
+        if i >= end {
+            return bad
+        }
+    }
+    if buf[i] == 48u8 {
+        i += 1u64
+    } else if buf[i] >= 49u8 && buf[i] <= 57u8 {
+        i += 1u64
+        while i < end && buf[i] >= 48u8 && buf[i] <= 57u8 {
+            i += 1u64
+        }
+    } else {
+        return bad
+    }
+    if i < end && buf[i] == 46u8 {
+        i += 1u64
+        if i >= end || buf[i] < 48u8 || buf[i] > 57u8 {
+            return bad
+        }
+        while i < end && buf[i] >= 48u8 && buf[i] <= 57u8 {
+            i += 1u64
+        }
+    }
+    if i < end && (buf[i] == 101u8 || buf[i] == 69u8) {
+        i += 1u64
+        if i < end && (buf[i] == 43u8 || buf[i] == 45u8) {
+            i += 1u64
+        }
+        if i >= end || buf[i] < 48u8 || buf[i] > 57u8 {
+            return bad
+        }
+        while i < end && buf[i] >= 48u8 && buf[i] <= 57u8 {
+            i += 1u64
+        }
+    }
+    i
+}
+
+/// Strictly validate any JSON value starting at `pos` (depth-bounded).
+/// Returns index after value, or `end + 1` on syntax error.
+priv fn cs_json_scan_val(buf: [u8], pos: u64, end: u64, depth: u32) -> u64 {
+    let bad = end + 1u64
+    if pos >= end || depth > 16u32 {
+        return bad
+    }
+    let c = buf[pos]
+    if c == 34u8 {
+        return cs_json_scan_str(buf, pos, end)
+    }
+    if c == 116u8 { // true
+        if pos + 4u64 <= end && buf[pos + 1u64] == 114u8 && buf[pos + 2u64] == 117u8 && buf[pos + 3u64] == 101u8 {
+            return pos + 4u64
+        }
+        return bad
+    }
+    if c == 102u8 { // false
+        if pos + 5u64 <= end && buf[pos + 1u64] == 97u8 && buf[pos + 2u64] == 108u8 && buf[pos + 3u64] == 115u8 && buf[pos + 4u64] == 101u8 {
+            return pos + 5u64
+        }
+        return bad
+    }
+    if c == 110u8 { // null
+        if pos + 4u64 <= end && buf[pos + 1u64] == 117u8 && buf[pos + 2u64] == 108u8 && buf[pos + 3u64] == 108u8 {
+            return pos + 4u64
+        }
+        return bad
+    }
+    if c == 45u8 || (c >= 48u8 && c <= 57u8) {
+        return cs_json_scan_num(buf, pos, end)
+    }
+    if c == 123u8 { // { ... }
+        let i = cs_skip_ws(buf, pos + 1u64, end)
+        if i < end && buf[i] == 125u8 {
+            return i + 1u64
+        }
+        while i < end {
+            if buf[i] != 34u8 {
+                return bad
+            }
+            let ke = cs_json_scan_str(buf, i, end)
+            if ke > end {
+                return bad
+            }
+            i = cs_skip_ws(buf, ke, end)
+            if i >= end || buf[i] != 58u8 {
+                return bad
+            }
+            i = cs_skip_ws(buf, i + 1u64, end)
+            let ve = cs_json_scan_val(buf, i, end, depth + 1u32)
+            if ve > end {
+                return bad
+            }
+            i = cs_skip_ws(buf, ve, end)
+            if i >= end {
+                return bad
+            }
+            if buf[i] == 125u8 {
+                return i + 1u64
+            }
+            if buf[i] == 44u8 {
+                i = cs_skip_ws(buf, i + 1u64, end)
+            } else {
+                return bad
+            }
+        }
+        return bad
+    }
+    if c == 91u8 { // [ ... ]
+        let i = cs_skip_ws(buf, pos + 1u64, end)
+        if i < end && buf[i] == 93u8 {
+            return i + 1u64
+        }
+        while i < end {
+            let ve = cs_json_scan_val(buf, i, end, depth + 1u32)
+            if ve > end {
+                return bad
+            }
+            i = cs_skip_ws(buf, ve, end)
+            if i >= end {
+                return bad
+            }
+            if buf[i] == 93u8 {
+                return i + 1u64
+            }
+            if buf[i] == 44u8 {
+                i = cs_skip_ws(buf, i + 1u64, end)
+            } else {
+                return bad
+            }
+        }
+        return bad
+    }
+    bad
+}
+
+/// Unescape JSON string body `src[qs..qe)` (between quotes) into NUL-terminated `out`.
+/// Returns unescaped byte length (`>= 0`), or `-1` on malformed escape or overflow.
+priv fn cs_unescape_str(src: [u8], qs: u64, qe: u64, mut out: [u8]) -> i32 {
+    if out.len == 0u64 {
+        return -1i32
+    }
+    out[0] = 0u8
+    let max_w = out.len - 1u64
+    let i = qs
+    let w: u64 = 0u64
+    while i < qe {
+        let c = src[i]
+        if c == 92u8 {
+            if i + 1u64 >= qe {
+                out[0] = 0u8
+                return -1i32
+            }
+            let esc = src[i + 1u64]
+            if esc == 117u8 {
+                if i + 5u64 >= qe {
+                    out[0] = 0u8
+                    return -1i32
+                }
+                let h0 = cs_hex(src[i + 2u64])
+                let h1 = cs_hex(src[i + 3u64])
+                let h2 = cs_hex(src[i + 4u64])
+                let h3 = cs_hex(src[i + 5u64])
+                if h0 < 0i32 || h1 < 0i32 || h2 < 0i32 || h3 < 0i32 {
+                    out[0] = 0u8
+                    return -1i32
+                }
+                let cp = ((h0 << 12i32) | (h1 << 8i32) | (h2 << 4i32) | h3).to_u32()
+                let step: u64 = 6u64
+                if cp >= 0xd800u32 && cp <= 0xdbffu32
+                    && i + 11u64 < qe
+                    && src[i + 6u64] == 92u8
+                    && src[i + 7u64] == 117u8
+                {
+                    let l0 = cs_hex(src[i + 8u64])
+                    let l1 = cs_hex(src[i + 9u64])
+                    let l2 = cs_hex(src[i + 10u64])
+                    let l3 = cs_hex(src[i + 11u64])
+                    if l0 >= 0i32 && l1 >= 0i32 && l2 >= 0i32 && l3 >= 0i32 {
+                        let lo = ((l0 << 12i32) | (l1 << 8i32) | (l2 << 4i32) | l3).to_u32()
+                        if lo >= 0xdc00u32 && lo <= 0xdfffu32 {
+                            cp = 0x10000u32 + ((cp - 0xd800u32) << 10u32) + (lo - 0xdc00u32)
+                            step = 12u64
+                        }
+                    }
+                }
+                if cp < 0x80u32 {
+                    if w + 1u64 > max_w { out[0] = 0u8; return -1i32 }
+                    out[w] = cp.to_u8()
+                    w += 1u64
+                } else if cp < 0x800u32 {
+                    if w + 2u64 > max_w { out[0] = 0u8; return -1i32 }
+                    out[w] = (0xc0u32 | (cp >> 6u32)).to_u8()
+                    out[w + 1u64] = (0x80u32 | (cp & 0x3fu32)).to_u8()
+                    w += 2u64
+                } else if cp < 0x10000u32 {
+                    if w + 3u64 > max_w { out[0] = 0u8; return -1i32 }
+                    out[w] = (0xe0u32 | (cp >> 12u32)).to_u8()
+                    out[w + 1u64] = (0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8()
+                    out[w + 2u64] = (0x80u32 | (cp & 0x3fu32)).to_u8()
+                    w += 3u64
+                } else {
+                    if w + 4u64 > max_w { out[0] = 0u8; return -1i32 }
+                    out[w] = (0xf0u32 | (cp >> 18u32)).to_u8()
+                    out[w + 1u64] = (0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8()
+                    out[w + 2u64] = (0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8()
+                    out[w + 3u64] = (0x80u32 | (cp & 0x3fu32)).to_u8()
+                    w += 4u64
+                }
+                i += step
+                continue
+            }
+            let ob: u8 = if esc == 34u8 { 34u8 }
+                else if esc == 92u8 { 92u8 }
+                else if esc == 47u8 { 47u8 }
+                else if esc == 98u8 { 8u8 }
+                else if esc == 102u8 { 12u8 }
+                else if esc == 110u8 { 10u8 }
+                else if esc == 114u8 { 13u8 }
+                else if esc == 116u8 { 9u8 }
+                else { out[0] = 0u8; return -1i32 }
+            if w + 1u64 > max_w { out[0] = 0u8; return -1i32 }
+            out[w] = ob
+            w += 1u64
+            i += 2u64
+        } else {
+            if w + 1u64 > max_w { out[0] = 0u8; return -1i32 }
+            out[w] = c
+            w += 1u64
+            i += 1u64
+        }
+    }
+    out[w] = 0u8
+    w.to_i32()
+}
+
+/// Parse a raw JSON number token `src[vs..ve)` into `out_val[0]` using `i64`/`u64`.
+/// Returns:
+///   0 = not a valid JSON number
+///   1 = valid JSON number fitting in `i32` (stored in `out_val[0]`)
+///   2 = valid JSON number outside `i32` range
+priv fn cs_parse_json_num(src: [u8], vs: u64, ve: u64, mut out_val: [i32]) -> i32 {
+    if vs >= ve || out_val.len == 0u64 {
+        return 0i32
+    }
+    let scan_end = cs_json_scan_num(src, vs, ve)
+    if scan_end != ve {
+        return 0i32
+    }
+    let i = vs
+    let neg = false
+    if src[i] == 45u8 {
+        neg = true
+        i += 1u64
+    }
+    let int_part: u64 = 0u64
+    let int_ovf = false
+    let int_digits: u64 = 0u64
+    while i < ve && src[i] >= 48u8 && src[i] <= 57u8 {
+        let d = (src[i] - 48u8).to_u64()
+        if int_part > 100000000000000000u64 {
+            int_ovf = true
+        } else {
+            int_part = int_part * 10u64 + d
+        }
+        int_digits += 1u64
+        i += 1u64
+    }
+    let frac_buf: [u8; 12] = [0u8; 12]
+    let frac_n: u64 = 0u64
+    let frac_nonzero = false
+    if i < ve && src[i] == 46u8 {
+        i += 1u64
+        while i < ve && src[i] >= 48u8 && src[i] <= 57u8 {
+            let d = src[i] - 48u8
+            if d != 0u8 {
+                frac_nonzero = true
+            }
+            if frac_n < 12u64 {
+                frac_buf[frac_n] = d
+                frac_n += 1u64
+            }
+            i += 1u64
+        }
+    }
+    let exp: i64 = 0i64
+    if i < ve && (src[i] == 101u8 || src[i] == 69u8) {
+        i += 1u64
+        let exp_neg = false
+        if i < ve && (src[i] == 43u8 || src[i] == 45u8) {
+            exp_neg = src[i] == 45u8
+            i += 1u64
+        }
+        let eacc: i64 = 0i64
+        while i < ve && src[i] >= 48u8 && src[i] <= 57u8 {
+            let d = (src[i] - 48u8).to_i64()
+            if eacc < 1000i64 {
+                eacc = eacc * 10i64 + d
+            }
+            i += 1u64
+        }
+        exp = if exp_neg { 0i64 - eacc } else { eacc }
+    }
+    if exp > 0i64 {
+        let s: i64 = 0i64
+        while s < exp && s < 20i64 {
+            let fd: u64 = if s.to_u64() < frac_n { frac_buf[s.to_u64()].to_u64() } else { 0u64 }
+            if int_part > 2147483648u64 {
+                int_ovf = true
+            } else {
+                int_part = int_part * 10u64 + fd
+                if int_part > 2147483648u64 {
+                    int_ovf = true
+                }
+            }
+            s += 1i64
+        }
+        if exp >= 20i64 && (int_part > 0u64 || frac_nonzero) {
+            int_ovf = true
+        }
+    } else if exp < 0i64 {
+        let shift = (0i64 - exp).to_u64()
+        if int_ovf {
+            if int_digits <= shift {
+                int_ovf = false
+                int_part = 0u64
+            }
+        } else {
+            let s: u64 = 0u64
+            while s < shift && int_part > 0u64 {
+                int_part /= 10u64
+                s += 1u64
+            }
+        }
+    }
+    if int_ovf {
+        return 2i32
+    }
+    if neg {
+        if int_part > 2147483648u64 {
+            return 2i32
+        }
+        if int_part == 2147483648u64 {
+            out_val[0] = -2147483648i32
+            return 1i32
+        }
+        out_val[0] = (0i64 - int_part.to_i64()).to_i32()
+        return 1i32
+    }
+    if int_part > 2147483647u64 {
+        return 2i32
+    }
+    out_val[0] = int_part.to_i32()
+    1i32
+}
+
+/// Parse a raw JSON boolean or number token `src[vs..ve)` into `out_val[0]`.
+/// Returns: 0 = not bool/number, 1 = parsed into `i32`, 2 = valid number outside `i32`.
+priv fn cs_parse_json_bool_or_num(src: [u8], vs: u64, ve: u64, mut out_val: [i32]) -> i32 {
+    if vs >= ve || out_val.len == 0u64 {
+        return 0i32
+    }
+    let tok = src[vs..ve]
+    if cs_bytes_eq(tok, b"true") {
+        out_val[0] = 1i32
+        return 1i32
+    }
+    if cs_bytes_eq(tok, b"false") {
+        out_val[0] = 0i32
+        return 1i32
+    }
+    cs_parse_json_num(src, vs, ve, mut out_val)
+}
+
+// ---- NVS load & startup migrations ----------------------------------------
+
+priv fn cs_load_one(hdr: u64, idx: u32, kcfg: [i32], mut sbuf: std.bytes.Bytes) needs { Rt } {
+    let key = kvm_core.cfg_row_key(idx)
+    if cs_is_numeric(idx) {
+        let stored: [i32; 1] = [0i32; 1]
+        let rc = Rt.nvs_get_i32(b"kvm", key, mut stored[..])
+        if rc == ESP_OK && stored[0] >= cs_numeric_min(idx) && stored[0] <= cs_numeric_max(idx) {
+            cs_wr_val_i(hdr, idx, stored[0])
+        } else {
+            cs_wr_val_i(hdr, idx, kvm_core.cfg_row_def_int(idx, kcfg))
+        }
+        return
+    }
+    let ptr = cs_rd_val_s_ptr(hdr, idx)
+    if ptr == 0u64 {
+        return
+    }
+    let cap = kvm_core.cfg_row_max_len(idx).to_u64() + 1u64
+    let rcap = if cap <= CS_STR_SCRATCH_CAP { cap } else { CS_STR_SCRATCH_CAP }
+    let got_len: [u32; 1] = [0u32; 1]
+    let rc: i32 = 0i32
+    {
+        let dst: [u8] = sbuf.slice_mut(0u64, rcap)
+        rc = Rt.nvs_get_str(b"kvm", key, mut dst, mut got_len[..])
+    }
+    if rc == ESP_OK {
+        let n = got_len[0].to_u64()
+        let take = if n < rcap { n } else { rcap - 1u64 }
+        Rt.cstr_write(ptr, cap, sbuf.view_range(0u64, take))
+    } else {
+        cs_write_default_str(hdr, idx, ptr, cap)
+    }
+}
+
+priv fn cs_migrate_update_url(hdr: u64, kcfg: [i32]) needs { Rt } {
+    let idx = cs_find_row_kcfg(b"upd_url", kcfg)
+    if idx < 0i32 || cs_is_numeric(idx.to_u32()) {
+        return
+    }
+    let uidx = idx.to_u32()
+    let ptr = cs_rd_val_s_ptr(hdr, uidx)
+    if ptr == 0u64 {
+        return
+    }
+    let cur: [u8; 224] = [0u8; 224]
+    let len = Rt.cstr_read(ptr, mut cur[..]).to_u64()
+    if kvm_core.cfg_is_legacy_update_url(cur[0u64..len]) {
+        let _ = Rt.nvs_erase_key(b"kvm", b"upd_url")
+        let cap = kvm_core.cfg_row_max_len(uidx).to_u64() + 1u64
+        cs_write_default_str(hdr, uidx, ptr, cap)
+        let def_url: [u8; 224] = [0u8; 224]
+        let dlen = Rt.cstr_read(hdr + CS_OFF_UPD_URL, mut def_url[..]).to_u64()
+        let log_buf: [u8; 256] = [0u8; 256]
+        let p = wh_push_bytes(mut log_buf[..], 0u64, b"update address moved to ")
+        p = wh_push_bytes(mut log_buf[..], p, def_url[0u64..dlen])
+        Rt.log(RT_LOG_INFO, b"kvm_cfg", log_buf[0u64..p])
+    }
+}
+
+priv fn cs_migrate_notify_routes(hdr: u64, kcfg: [i32]) needs { Rt } {
+    let on: i32 = 0i32
+    let off: i32 = 0i32
+    let any = false
+    let stored: [i32; 1] = [0i32; 1]
+
+    if Rt.nvs_get_i32(b"kvm", b"notify_watch", mut stored[..]) == ESP_OK {
+        any = true
+        if stored[0] != 0i32 { on = on | 1i32 } else { off = off | 1i32 }
+        let _ = Rt.nvs_erase_key(b"kvm", b"notify_watch")
+    }
+    if Rt.nvs_get_i32(b"kvm", b"notify_flat", mut stored[..]) == ESP_OK {
+        any = true
+        if stored[0] != 0i32 { on = on | 2i32 } else { off = off | 2i32 }
+        let _ = Rt.nvs_erase_key(b"kvm", b"notify_flat")
+    }
+    if Rt.nvs_get_i32(b"kvm", b"notify_clip", mut stored[..]) == ESP_OK {
+        any = true
+        if stored[0] != 0i32 { on = on | 8i32 } else { off = off | 8i32 }
+        let _ = Rt.nvs_erase_key(b"kvm", b"notify_clip")
+    }
+    if !any {
+        return
+    }
+    let m: u32 = 0u32
+    while m < 2u32 {
+        let mkey = if m == 0u32 { b"notify_hook_ev"[..] } else { b"notify_ntfy_ev"[..] }
+        let idx = cs_find_row_kcfg(mkey, kcfg)
+        if idx >= 0i32 {
+            let uidx = idx.to_u32()
+            let cur = cs_rd_val_i(hdr, uidx)
+            let v = (cur | on) & ~off
+            if v != cur && Rt.nvs_set_i32(b"kvm", mkey, v) == ESP_OK {
+                cs_wr_val_i(hdr, uidx, v)
+            }
+        }
+        m += 1u32
+    }
+    Rt.log(RT_LOG_INFO, b"kvm_cfg", b"notifications: the old switches moved into the per-channel table")
+}
+
+priv fn cs_migrate_notify_release(hdr: u64, kcfg: [i32]) needs { Rt } {
+    let done: [u8; 1] = [0u8; 1]
+    if Rt.nvs_get_u8(b"kvm", b"nev_release", mut done[..]) == ESP_OK {
+        return
+    }
+    let stored: [i32; 1] = [0i32; 1]
+    let m: u32 = 0u32
+    while m < 2u32 {
+        let mkey = if m == 0u32 { b"notify_hook_ev"[..] } else { b"notify_ntfy_ev"[..] }
+        let idx = cs_find_row_kcfg(mkey, kcfg)
+        if idx >= 0i32 && Rt.nvs_get_i32(b"kvm", mkey, mut stored[..]) == ESP_OK && stored[0] != 0i32 {
+            let v = stored[0] | (1i32 << 6i32)
+            if v != stored[0] && Rt.nvs_set_i32(b"kvm", mkey, v) == ESP_OK {
+                cs_wr_val_i(hdr, idx.to_u32(), v)
+                let log_buf: [u8; 96] = [0u8; 96]
+                let p = wh_push_bytes(mut log_buf[..], 0u64, b"notifications: New firmware ticked for ")
+                p = wh_push_bytes(mut log_buf[..], p, mkey)
+                Rt.log(RT_LOG_INFO, b"kvm_cfg", log_buf[0u64..p])
+            }
+        }
+        m += 1u32
+    }
+    let _ = Rt.nvs_set_u8(b"kvm", b"nev_release", 1u8)
+}
+
+// ---- Value persistence helpers (caller holds apply_mu) --------------------
+
+/// Store a checked numeric value into Default or active profile.
+/// Caller MUST hold `apply_mu`; never holds `mu` on entry.
+priv fn cs_store_int(hdr: u64, idx: u32, val: i32, kcfg: [i32], mut out_changed: [u8]) -> i32 needs { Rt } {
+    let flags = kvm_core.cfg_row_flags(idx, kcfg)
+    cs_lock(hdr)
+    let to_profile = ((flags & kvm_core.CFG_SF_PROFILE) != 0u16) && profiles_custom_active_internal()
+    let changed = cs_eff_i(hdr, idx) != val
+    if !to_profile {
+        cs_wr_val_i(hdr, idx, val)
+    } else if changed {
+        cs_wr_over_i(hdr, idx, val)
+        cs_wr_over_set(hdr, idx, true)
+    }
+    cs_unlock(hdr)
+
+    if out_changed.len > 0u64 {
+        out_changed[0] = if changed { 1u8 } else { 0u8 }
+    }
+    if !changed {
+        return ESP_OK
+    }
+    let err: i32 = if to_profile {
+        profiles_store_int_internal(idx, val)
+    } else {
+        Rt.nvs_set_i32(b"kvm", kvm_core.cfg_row_key(idx), val)
+    }
+    if err != ESP_OK {
+        cs_log_persist_err(kvm_core.cfg_row_key(idx), err)
+    }
+    err
+}
+
+/// Store a checked string value into Default or active profile.
+/// Caller MUST hold `apply_mu`; never holds `mu` on entry.
+priv fn cs_store_str(hdr: u64, idx: u32, val: [u8], kcfg: [i32], mut out_changed: [u8]) -> i32 needs { Rt } {
+    let flags = kvm_core.cfg_row_flags(idx, kcfg)
+    let cap = kvm_core.cfg_row_max_len(idx).to_u64() + 1u64
+    let cur_buf = std.bytes.Bytes.zeroed(cap)
+
+    cs_lock(hdr)
+    let to_profile = ((flags & kvm_core.CFG_SF_PROFILE) != 0u16) && profiles_custom_active_internal()
+    let eff_ptr = cs_eff_s_ptr(hdr, idx)
+    let cur_len: u32 = 0u32
+    {
+        let dst: [u8] = cur_buf.slice_mut(0u64, cap)
+        cur_len = Rt.cstr_read(eff_ptr, mut dst)
+    }
+    let changed = !cs_bytes_eq(cur_buf.view_range(0u64, cur_len.to_u64()), val)
+    if changed {
+        let dst_ptr = if to_profile { cs_rd_over_s_ptr(hdr, idx) } else { cs_rd_val_s_ptr(hdr, idx) }
+        if dst_ptr != 0u64 {
+            Rt.cstr_write(dst_ptr, cap, val)
+        }
+        if to_profile {
+            cs_wr_over_set(hdr, idx, true)
+        }
+    }
+    cs_unlock(hdr)
+
+    if out_changed.len > 0u64 {
+        out_changed[0] = if changed { 1u8 } else { 0u8 }
+    }
+    if !changed {
+        return ESP_OK
+    }
+    let err: i32 = if to_profile {
+        profiles_store_str_internal(idx, val)
+    } else {
+        Rt.nvs_set_str(b"kvm", kvm_core.cfg_row_key(idx), val)
+    }
+    if err != ESP_OK {
+        cs_log_persist_err(kvm_core.cfg_row_key(idx), err)
+    }
+    err
+}
+
+// ---- Pin, USB budget, USB net & auth checks for apply_json ----------------
+
+priv fn cs_req_has(scratch: u64, idx: u32) -> bool needs { Rt } {
+    if scratch == 0u64 {
+        return false
+    }
+    cs_rd_u8(scratch + CS_REQ_OFF_HAS + idx.to_u64()) != 0u8
+}
+
+priv fn cs_resulting_int(hdr: u64, scratch: u64, idx: u32) -> i32 needs { Rt } {
+    if scratch != 0u64 && cs_req_has(scratch, idx) {
+        return cs_rd_i32(scratch + CS_REQ_OFF_INT + idx.to_u64() * 4u64)
+    }
+    cs_eff_i(hdr, idx)
+}
+
+priv fn cs_resulting_by_key(hdr: u64, scratch: u64, kcfg: [i32], key: [u8]) -> i32 needs { Rt } {
+    let idx = cs_find_row_kcfg(key, kcfg)
+    if idx < 0i32 {
+        return 0i32
+    }
+    cs_resulting_int(hdr, scratch, idx.to_u32())
+}
+
+priv fn cs_default_int_locked(hdr: u64, kcfg: [i32], key: [u8]) -> i32 needs { Rt } {
+    let idx = cs_find_row_kcfg(key, kcfg)
+    if idx < 0i32 || !cs_is_numeric(idx.to_u32()) {
+        return 0i32
+    }
+    cs_rd_val_i(hdr, idx.to_u32())
+}
+
+/// Evaluate visibility chain for pin setting `idx` (call under `cs_lock`).
+/// Pass `scratch = 0` to evaluate against current state without pending request.
+priv fn cs_pin_setting_applies(hdr: u64, scratch: u64, kcfg: [i32], idx: u32) -> bool needs { Rt } {
+    let cur = idx
+    let depth: u32 = 0u32
+    while depth < 8u32 {
+        let vkey = kvm_core.cfg_row_visible_key(cur, kcfg)
+        if vkey.len == 0u64 {
+            return true
+        }
+        let j = cs_find_row_kcfg(vkey, kcfg)
+        if j < 0i32 {
+            return true
+        }
+        let v = cs_resulting_int(hdr, scratch, j.to_u32())
+        let rf = kvm_core.cfg_row_flags(cur, kcfg)
+        let sf: u32 = (if (rf & kvm_core.CFG_SF_SHOW_IN) != 0u16 { kvm_core.CFG_SHOW_IN } else { 0u32 })
+            | (if (rf & kvm_core.CFG_SF_SHOW_NE) != 0u16 { kvm_core.CFG_SHOW_NE } else { 0u32 })
+        if !kvm_core.cfg_show_if_matches(v, kvm_core.cfg_row_visible_val(cur, kcfg), sf) {
+            return false
+        }
+        cur = j.to_u32()
+        depth += 1u32
+    }
+    true
+}
+
+priv fn cs_check_pins(hdr: u64, scratch: u64, kcfg: [i32], mut out_err: [u8]) -> i32 needs { Rt } {
+    let count = cs_rd_u32(hdr + CS_OFF_ROW_COUNT)
+    let claim_row: [u32; 32] = [0u32; 32]
+    let claim_gpio: [i32; 32] = [0i32; 32]
+    let claim_flags: [u8; 32] = [0u8; 32]
+    let n: u64 = 0u64
+
+    cs_lock(hdr)
+    let i: u32 = 0u32
+    while i < count && n < CS_MAX_PIN_CLAIMS {
+        if kvm_core.cfg_row_enabled(i, kcfg) {
+            let rf = kvm_core.cfg_row_flags(i, kcfg)
+            if (rf & kvm_core.CFG_SF_PIN) != 0u16 && cs_pin_setting_applies(hdr, scratch, kcfg, i) {
+                let gpio = cs_resulting_int(hdr, scratch, i)
+                let changing = cs_req_has(scratch, i) || !cs_pin_setting_applies(hdr, 0u64, kcfg, i)
+                let role = kvm_core.pin_bus_role(kvm_core.cfg_row_key(i))
+                let f: u8 = (if changing { kvm_shared.PIN_FLAG_CHANGING } else { 0u8 })
+                    | ((role & kvm_shared.PIN_FLAG_BUS_MASK) << kvm_shared.PIN_FLAG_BUS_SHIFT)
+                claim_row[n] = i
+                claim_gpio[n] = gpio
+                claim_flags[n] = f
+                n += 1u64
+            }
+        }
+        i += 1u32
+    }
+    cs_unlock(hdr)
+
+    let who: [u8; 64] = [0u8; 64]
+    let k: u64 = 0u64
+    while k < n {
+        if claim_gpio[k] >= 0i32 && Rt.board_reserved_by(claim_gpio[k], mut who[..]) > 0u32 {
+            claim_flags[k] = claim_flags[k] | kvm_shared.PIN_FLAG_FIXED_HELD
+        }
+        k += 1u64
+    }
+
+    let c = kvm_core.find_pin_conflict(claim_gpio[0u64..n], claim_flags[0u64..n])
+    if c.kind == kvm_shared.PIN_CONFLICT_NONE {
+        return ESP_OK
+    }
+
+    let msg: [u8; 160] = [0u8; 160]
+    let mine_row = claim_row[c.mine_idx.to_u64()]
+    let gpio = claim_gpio[c.mine_idx.to_u64()]
+    let p: u64 = 0u64
+    if c.kind == kvm_shared.PIN_CONFLICT_FIXED {
+        let wlen = Rt.board_reserved_by(gpio, mut who[..]).to_u64()
+        p = wh_push_bytes(mut msg[..], p, b"'")
+        p = wh_push_bytes(mut msg[..], p, kvm_core.cfg_row_key(mine_row))
+        p = wh_push_bytes(mut msg[..], p, b"' cannot use GPIO ")
+        p = wh_push_i64(mut msg[..], p, gpio.to_i64())
+        p = wh_push_bytes(mut msg[..], p, b": it is the ")
+        p = wh_push_bytes(mut msg[..], p, who[0u64..wlen])
+    } else {
+        let their_row = claim_row[c.theirs_idx.to_u64()]
+        p = wh_push_bytes(mut msg[..], p, b"'")
+        p = wh_push_bytes(mut msg[..], p, kvm_core.cfg_row_key(mine_row))
+        p = wh_push_bytes(mut msg[..], p, b"' and '")
+        p = wh_push_bytes(mut msg[..], p, kvm_core.cfg_row_key(their_row))
+        p = wh_push_bytes(mut msg[..], p, b"' cannot both use GPIO ")
+        p = wh_push_i64(mut msg[..], p, gpio.to_i64())
+    }
+    cs_refuse(msg[0u64..p], mut out_err)
+}
+
+priv fn cs_check_usb_net(hdr: u64, scratch: u64, kcfg: [i32], mut out_err: [u8]) -> i32 needs { Rt } {
+    let custom = profiles_custom_active_internal()
+    // Trial hook BEFORE taking mu: matches kvm_settings.c and test_profiles race tests.
+    let on_trial = cs_usb_net_on_trial(hdr)
+    cs_lock(hdr)
+    let net = cs_resulting_by_key(hdr, scratch, kcfg, b"usb_net")
+    let was = cs_default_int_locked(hdr, kcfg, b"usb_net")
+    let legacy = if custom {
+        cs_default_int_locked(hdr, kcfg, b"usb_legacy")
+    } else {
+        cs_resulting_by_key(hdr, scratch, kcfg, b"usb_legacy")
+    }
+    let pad = if custom {
+        cs_default_int_locked(hdr, kcfg, b"usb_pad")
+    } else {
+        cs_resulting_by_key(hdr, scratch, kcfg, b"usb_pad")
+    }
+    cs_unlock(hdr)
+
+    let flags: u32 = (if net != 0i32 { kvm_core.CFG_NET_RESULT } else { 0u32 })
+        | (if was != 0i32 { kvm_core.CFG_NET_WAS } else { 0u32 })
+        | (if on_trial { kvm_core.CFG_NET_TRIAL } else { 0u32 })
+    let verdict = kvm_core.cfg_usb_net_verdict(flags, legacy, pad)
+    if verdict == kvm_core.CFG_NET_OK {
+        return ESP_OK
+    }
+    if verdict == kvm_core.CFG_NET_ERR_HELD {
+        return cs_refuse(
+            b"The old BIOS keyboard and a pad-only gamepad need the USB network off for good. Turn it off on its own, and choose this once the device is back after the restart.",
+            mut out_err,
+        )
+    }
+    if verdict == kvm_core.CFG_NET_ERR_DEFAULT_BLOCKS {
+        return cs_refuse(
+            b"Default uses the old BIOS keyboard or a pad-only gamepad, which take the whole USB port. Change that in Default first, then turn the USB network on.",
+            mut out_err,
+        )
+    }
+    cs_refuse(
+        b"The USB network does not fit with the old BIOS keyboard or a pad-only gamepad in Default. Turn the USB network off first, or pick that mode in another profile.",
+        mut out_err,
+    )
+}
+
+priv fn cs_req_has_key(scratch: u64, kcfg: [i32], key: [u8]) -> bool needs { Rt } {
+    let idx = cs_find_row_kcfg(key, kcfg)
+    idx >= 0i32 && cs_req_has(scratch, idx.to_u32())
+}
+
+priv fn cs_check_usb(hdr: u64, scratch: u64, kcfg: [i32], mut out_err: [u8]) -> i32 needs { Rt } {
+    let changing = cs_req_has_key(scratch, kcfg, b"usb_legacy")
+        || cs_req_has_key(scratch, kcfg, b"usb_pad")
+        || cs_req_has_key(scratch, kcfg, b"msc_enable")
+        || cs_req_has_key(scratch, kcfg, b"usb_serial")
+        || cs_req_has_key(scratch, kcfg, b"usb_net")
+    if !changing {
+        return ESP_OK
+    }
+    cs_lock(hdr)
+    let fns = kvm_core.usb_fns_from_settings(
+        cs_resulting_by_key(hdr, scratch, kcfg, b"usb_legacy"),
+        cs_resulting_by_key(hdr, scratch, kcfg, b"usb_pad"),
+        cs_resulting_by_key(hdr, scratch, kcfg, b"msc_enable"),
+        cs_resulting_by_key(hdr, scratch, kcfg, b"usb_serial"),
+        0i32,
+        false,
+        cs_resulting_by_key(hdr, scratch, kcfg, b"usb_net"),
+        0i32,
+    )
+    cs_unlock(hdr)
+
+    let b = kvm_core.compute_usb_budget(fns, true)
+    if !b.fits {
+        let msg: [u8; 224] = [0u8; 224]
+        let p = wh_push_bytes(mut msg[..], 0u64, b"Too many USB functions: they need ")
+        p = wh_push_i64(mut msg[..], p, b.in_used.to_i64())
+        p = wh_push_bytes(mut msg[..], p, b" of the port's ")
+        p = wh_push_i64(mut msg[..], p, b.in_max.to_i64())
+        p = wh_push_bytes(mut msg[..], p, b" endpoints and ")
+        p = wh_push_i64(mut msg[..], p, (b.fifo_used.to_i64() * 4i64))
+        p = wh_push_bytes(mut msg[..], p, b" of its ")
+        p = wh_push_i64(mut msg[..], p, (b.fifo_max.to_i64() * 4i64))
+        p = wh_push_bytes(
+            mut msg[..],
+            p,
+            b" bytes of USB memory. Turn off the gamepad, serial port, speaker, virtual media or USB network.",
+        )
+        return cs_refuse(msg[0u64..p], mut out_err)
+    }
+    cs_check_usb_net(hdr, scratch, kcfg, mut out_err)
+}
+
+priv fn cs_check_usb_net_auth(hdr: u64, scratch: u64, kcfg: [i32], mut out_err: [u8]) -> i32 needs { Rt } {
+    if !cs_req_has_key(scratch, kcfg, b"usb_net") && !cs_req_has_key(scratch, kcfg, b"sec_auth") {
+        return ESP_OK
+    }
+    let idx_net = cs_find_row_kcfg(b"usb_net", kcfg)
+    let idx_auth = cs_find_row_kcfg(b"sec_auth", kcfg)
+    if idx_net < 0i32 || idx_auth < 0i32 {
+        return ESP_OK
+    }
+    // Second trial hook call (matches `saves_at_once` s_other_at = 2).
+    let on_trial = cs_usb_net_on_trial(hdr)
+    cs_lock(hdr)
+    let net = cs_resulting_int(hdr, scratch, idx_net.to_u32())
+    let auth = cs_resulting_int(hdr, scratch, idx_auth.to_u32())
+    cs_unlock(hdr)
+
+    let flags: u32 = (if net != 0i32 { kvm_core.CFG_AUTH_NET } else { 0u32 })
+        | (if on_trial { kvm_core.CFG_AUTH_TRIAL } else { 0u32 })
+        | (if auth != 0i32 { kvm_core.CFG_AUTH_LOGIN } else { 0u32 })
+    if !kvm_core.cfg_usb_net_auth_ok(flags) {
+        return cs_refuse(
+            b"The USB network needs the console's login on: without it the target would reach the console with no password.",
+            mut out_err,
+        )
+    }
+    ESP_OK
+}
+
+// ---- apply_json implementation --------------------------------------------
+
+priv fn cs_apply_json_body(
+    hdr: u64,
+    json: [u8],
+    scratch: u64,
+    mut out_n_items: [u64],
+    mut out_err: [u8],
+) -> i32 needs { Rt } {
+    out_n_items[0] = 0u64
+    let n = cs_cstr_len(json)
+    let start = cs_skip_ws(json, 0u64, n)
+    if start >= n || json[start] != 123u8 {
+        cs_set_err(mut out_err, b"body must be a JSON object")
+        return ESP_ERR_INVALID_ARG
+    }
+    let obj_end = cs_json_scan_val(json, start, n, 0u32)
+    if obj_end > n || cs_skip_ws(json, obj_end, n) != n {
+        cs_set_err(mut out_err, b"body must be a JSON object")
+        return ESP_ERR_INVALID_ARG
+    }
+
+    let kcfg: [i32; 11] = [0i32; 11]
+    cs_load_kcfg(hdr, mut kcfg[..])
+    let sbuf = std.bytes.Bytes.zeroed(CS_STR_SCRATCH_CAP)
+    let kbuf: [u8; 64] = [0u8; 64]
+    let emsg: [u8; 128] = [0u8; 128]
+    let n_items: u64 = 0u64
+
+    // Pass 1 (already syntax-checked): validate every key/value before locking.
+    let i = cs_skip_ws(json, start + 1u64, obj_end - 1u64)
+    let end = obj_end - 1u64
+    while i < end {
+        let ke = cs_json_scan_str(json, i, end)
+        let klen = cs_unescape_str(json, i + 1u64, ke - 1u64, mut kbuf[..])
+        i = cs_skip_ws(json, ke, end)
+        i = cs_skip_ws(json, i + 1u64, end) // skip ':'
+        let vs = i
+        let ve = cs_json_scan_val(json, vs, end, 0u32)
+        i = cs_skip_ws(json, ve, end)
+        if i < end && json[i] == 44u8 {
+            i = cs_skip_ws(json, i + 1u64, end)
+        }
+
+        let kslice: [u8] = if klen >= 0i32 { kbuf[0u64..klen.to_u64()] } else { b"" }
+        let idx = if klen >= 0i32 { cs_find_row_kcfg(kslice, kcfg[..]) } else { -1i32 }
+        if idx < 0i32 {
+            let ep = wh_push_bytes(mut emsg[..], 0u64, b"unknown setting '")
+            ep = wh_push_bytes(mut emsg[..], ep, kslice)
+            ep = wh_push_bytes(mut emsg[..], ep, b"'")
+            cs_set_err(mut out_err, emsg[0u64..ep])
+            return ESP_ERR_NOT_FOUND
+        }
+        let uidx = idx.to_u32()
+        if cs_req_has(scratch, uidx) {
+            let ep = wh_push_bytes(mut emsg[..], 0u64, b"'")
+            ep = wh_push_bytes(mut emsg[..], ep, kslice)
+            ep = wh_push_bytes(mut emsg[..], ep, b"' appears twice")
+            cs_set_err(mut out_err, emsg[0u64..ep])
+            return ESP_ERR_INVALID_ARG
+        }
+
+        let row_key = kvm_core.cfg_row_key(uidx)
+        let vt = kvm_core.cfg_row_type(uidx)
+        let rf = kvm_core.cfg_row_flags(uidx, kcfg[..])
+
+        if vt == kvm_core.CFG_VT_STR {
+            let is_str = ve >= vs + 2u64 && json[vs] == 34u8 && json[ve - 1u64] == 34u8
+            let slen: i32 = -1i32
+            if is_str {
+                let dst: [u8] = sbuf.slice_mut(0u64, CS_STR_SCRATCH_CAP)
+                slen = cs_unescape_str(json, vs + 1u64, ve - 1u64, mut dst)
+            }
+            if is_str && cs_bytes_eq(row_key, b"net_hostname") {
+                let hok = slen >= 0i32 && kvm_core.cfg_hostname_ok(sbuf.view_range(0u64, slen.to_u64()))
+                if !hok {
+                    cs_set_err(
+                        mut out_err,
+                        b"the hostname takes letters, digits and '-', and cannot start or end with '-'",
+                    )
+                    return ESP_ERR_INVALID_ARG
+                }
+            }
+            let max_len = kvm_core.cfg_row_max_len(uidx).to_u64()
+            if !is_str || slen < 0i32 || slen.to_u64() > max_len {
+                let ep = wh_push_bytes(mut emsg[..], 0u64, b"'")
+                ep = wh_push_bytes(mut emsg[..], ep, row_key)
+                ep = wh_push_bytes(mut emsg[..], ep, b"' must be a string of at most ")
+                ep = wh_push_u64(mut emsg[..], ep, max_len)
+                ep = wh_push_bytes(mut emsg[..], ep, b" characters")
+                cs_set_err(mut out_err, emsg[0u64..ep])
+                return ESP_ERR_INVALID_ARG
+            }
+            if (rf & kvm_core.CFG_SF_ASCII) != 0u16
+                && !kvm_core.cfg_ascii_ok(sbuf.view_range(0u64, slen.to_u64()))
+            {
+                let ep = wh_push_bytes(mut emsg[..], 0u64, b"'")
+                ep = wh_push_bytes(mut emsg[..], ep, row_key)
+                ep = wh_push_bytes(mut emsg[..], ep, b"' takes only printable ASCII characters")
+                cs_set_err(mut out_err, emsg[0u64..ep])
+                return ESP_ERR_INVALID_ARG
+            }
+            cs_wr_u8(scratch + CS_REQ_OFF_HAS + uidx.to_u64(), 1u8)
+            cs_wr_u32(scratch + CS_REQ_OFF_VS + uidx.to_u64() * 4u64, vs.to_u32())
+            cs_wr_u32(scratch + CS_REQ_OFF_VE + uidx.to_u64() * 4u64, ve.to_u32())
+            cs_wr_u8(scratch + CS_REQ_OFF_ORDER + n_items, uidx.to_u8())
+            n_items += 1u64
+        } else {
+            let parsed: [i32; 1] = [0i32; 1]
+            let kind = cs_parse_json_bool_or_num(json, vs, ve, mut parsed[..])
+            if kind == 0i32 {
+                let ep = wh_push_bytes(mut emsg[..], 0u64, b"'")
+                ep = wh_push_bytes(mut emsg[..], ep, row_key)
+                ep = wh_push_bytes(mut emsg[..], ep, b"' must be a number or boolean")
+                cs_set_err(mut out_err, emsg[0u64..ep])
+                return ESP_ERR_INVALID_ARG
+            }
+            let min_v = cs_numeric_min(uidx)
+            let max_v = cs_numeric_max(uidx)
+            if kind == 2i32 || parsed[0] < min_v || parsed[0] > max_v {
+                let ep = wh_push_bytes(mut emsg[..], 0u64, b"'")
+                ep = wh_push_bytes(mut emsg[..], ep, row_key)
+                ep = wh_push_bytes(mut emsg[..], ep, b"' must be between ")
+                ep = wh_push_i64(mut emsg[..], ep, min_v.to_i64())
+                ep = wh_push_bytes(mut emsg[..], ep, b" and ")
+                ep = wh_push_i64(mut emsg[..], ep, max_v.to_i64())
+                cs_set_err(mut out_err, emsg[0u64..ep])
+                return ESP_ERR_INVALID_ARG
+            }
+            cs_wr_u8(scratch + CS_REQ_OFF_HAS + uidx.to_u64(), 1u8)
+            cs_wr_i32(scratch + CS_REQ_OFF_INT + uidx.to_u64() * 4u64, parsed[0])
+            cs_wr_u8(scratch + CS_REQ_OFF_ORDER + n_items, uidx.to_u8())
+            n_items += 1u64
+        }
+    }
+
+    // Checks + writes atomically under `apply_mu`, in exact kvm_settings.c order.
+    cs_apply_lock(hdr)
+    let err = cs_check_pins(hdr, scratch, kcfg[..], mut out_err)
+    if err == ESP_OK {
+        err = cs_check_usb(hdr, scratch, kcfg[..], mut out_err)
+    }
+    if err == ESP_OK {
+        err = cs_check_usb_net_auth(hdr, scratch, kcfg[..], mut out_err)
+    }
+    if err == ESP_OK {
+        let ch: [u8; 1] = [0u8; 1]
+        let k: u64 = 0u64
+        while k < n_items {
+            let uidx = cs_rd_u8(scratch + CS_REQ_OFF_ORDER + k).to_u32()
+            ch[0] = 0u8
+            if kvm_core.cfg_row_type(uidx) == kvm_core.CFG_VT_STR {
+                let vs = cs_rd_u32(scratch + CS_REQ_OFF_VS + uidx.to_u64() * 4u64).to_u64()
+                let ve = cs_rd_u32(scratch + CS_REQ_OFF_VE + uidx.to_u64() * 4u64).to_u64()
+                let slen: i32 = 0i32
+                {
+                    let dst: [u8] = sbuf.slice_mut(0u64, CS_STR_SCRATCH_CAP)
+                    slen = cs_unescape_str(json, vs + 1u64, ve - 1u64, mut dst)
+                }
+                if slen >= 0i32 {
+                    let _ = cs_store_str(hdr, uidx, sbuf.view_range(0u64, slen.to_u64()), kcfg[..], mut ch[..])
+                }
+            } else {
+                let v = cs_rd_i32(scratch + CS_REQ_OFF_INT + uidx.to_u64() * 4u64)
+                let _ = cs_store_int(hdr, uidx, v, kcfg[..], mut ch[..])
+            }
+            if ch[0] != 0u8 {
+                cs_wr_u8(scratch + CS_REQ_OFF_CHANGED + uidx.to_u64(), 1u8)
+            }
+            k += 1u64
+        }
+    }
+    cs_apply_unlock(hdr)
+    out_n_items[0] = n_items
+    err
+}
+
+// ---- JSON schema & values serializers -------------------------------------
+
+priv fn cs_type_name(vt: u8) -> [u8] {
+    if vt == kvm_core.CFG_VT_BOOL { return b"bool" }
+    if vt == kvm_core.CFG_VT_INT { return b"int" }
+    if vt == kvm_core.CFG_VT_ENUM { return b"enum" }
+    b"string"
+}
+
+priv fn cs_psram_push_cap_json_str(out: u64, cap: u64, pos: u64, cap_id: u32) -> u64 needs { Rt } {
+    let s = cap_key_str_internal(cap_id)
+    let buf: [u8; 32] = [0u8; 32]
+    let n = wh_push_str(mut buf[..], 0u64, s)
+    wh_psram_push_json_str(out, cap, pos, buf[0u64..n])
+}
+
+// ---- Internal pure-Blood API (`pub fn`, `namespace kvm_fw`) ---------------
+
+pub fn cfg_apply_lock_internal() needs { Rt } {
+    let hdr = cs_hdr()
+    if hdr != 0u64 {
+        cs_apply_lock(hdr)
+    }
+}
+
+pub fn cfg_apply_unlock_internal() needs { Rt } {
+    let hdr = cs_hdr()
+    if hdr != 0u64 {
+        cs_apply_unlock(hdr)
+    }
+}
+
+pub fn cfg_count_internal() -> u32 needs { Rt } {
+    let hdr = cs_hdr()
+    if hdr == 0u64 {
+        return 0u32
+    }
+    cs_rd_u32(hdr + CS_OFF_ROW_COUNT)
+}
+
+pub fn cfg_key_type_internal(key: [u8]) -> i32 needs { Rt } {
+    let hdr = cs_hdr()
+    if hdr == 0u64 {
+        return -1i32
+    }
+    let idx = cs_find_row(hdr, key)
+    if idx < 0i32 {
+        return -1i32
+    }
+    kvm_core.cfg_row_type(idx.to_u32()).to_i32()
+}
+
+pub fn cfg_int_internal(key: [u8]) -> i32 needs { Rt } {
+    let hdr = cs_hdr()
+    if hdr == 0u64 {
+        return 0i32
+    }
+    let idx = cs_find_row(hdr, key)
+    if idx < 0i32 || !cs_is_numeric(idx.to_u32()) {
+        return 0i32
+    }
+    cs_lock(hdr)
+    let v = cs_eff_i(hdr, idx.to_u32())
+    cs_unlock(hdr)
+    v
+}
+
+pub fn cfg_bool_internal(key: [u8]) -> bool needs { Rt } {
+    cfg_int_internal(key) != 0i32
+}
+
+pub fn cfg_str_ptr_internal(key: [u8]) -> u64 needs { Rt } {
+    let hdr = cs_hdr()
+    if hdr == 0u64 {
+        return 0u64
+    }
+    let idx = cs_find_row(hdr, key)
+    if idx < 0i32 || cs_is_numeric(idx.to_u32()) {
+        return hdr + CS_OFF_EMPTY_CSTR
+    }
+    cs_lock(hdr)
+    let p = cs_eff_s_ptr(hdr, idx.to_u32())
+    cs_unlock(hdr)
+    p
+}
+
+pub fn cfg_str_read_internal(key: [u8], mut out: [u8]) -> u32 needs { Rt } {
+    if out.len == 0u64 {
+        return 0u32
+    }
+    out[0] = 0u8
+    let hdr = cs_hdr()
+    if hdr == 0u64 {
+        return 0u32
+    }
+    let idx = cs_find_row(hdr, key)
+    if idx < 0i32 || cs_is_numeric(idx.to_u32()) {
+        return 0u32
+    }
+    cs_lock(hdr)
+    let p = cs_eff_s_ptr(hdr, idx.to_u32())
+    let n = Rt.cstr_read(p, mut out)
+    cs_unlock(hdr)
+    n
+}
+
+pub fn cfg_default_int_internal(key: [u8]) -> i32 needs { Rt } {
+    let hdr = cs_hdr()
+    if hdr == 0u64 {
+        return 0i32
+    }
+    let kcfg: [i32; 11] = [0i32; 11]
+    cs_load_kcfg(hdr, mut kcfg[..])
+    cs_lock(hdr)
+    let v = cs_default_int_locked(hdr, kcfg[..], key)
+    cs_unlock(hdr)
+    v
+}
+
+pub fn cfg_set_int_internal(key: [u8], val: i32) -> i32 needs { Rt } {
+    let hdr = cs_hdr()
+    if hdr == 0u64 {
+        return ESP_ERR_INVALID_STATE
+    }
+    let kcfg: [i32; 11] = [0i32; 11]
+    cs_load_kcfg(hdr, mut kcfg[..])
+    let idx = cs_find_row_kcfg(key, kcfg[..])
+    if idx < 0i32 {
+        return ESP_ERR_NOT_FOUND
+    }
+    let uidx = idx.to_u32()
+    if !cs_is_numeric(uidx) {
+        return ESP_ERR_INVALID_ARG
+    }
+    if val < cs_numeric_min(uidx) || val > cs_numeric_max(uidx) {
+        return ESP_ERR_INVALID_ARG
+    }
+
+    let ch: [u8; 1] = [0u8; 1]
+    cs_apply_lock(hdr)
+    let err = cs_store_int(hdr, uidx, val, kcfg[..], mut ch[..])
+    cs_apply_unlock(hdr)
+    if ch[0] != 0u8 {
+        cs_notify_row(hdr, uidx)
+    }
+    err
+}
+
+pub fn cfg_set_str_internal(key: [u8], val: [u8]) -> i32 needs { Rt } {
+    let hdr = cs_hdr()
+    if hdr == 0u64 {
+        return ESP_ERR_INVALID_STATE
+    }
+    let kcfg: [i32; 11] = [0i32; 11]
+    cs_load_kcfg(hdr, mut kcfg[..])
+    let idx = cs_find_row_kcfg(key, kcfg[..])
+    if idx < 0i32 {
+        return ESP_ERR_NOT_FOUND
+    }
+    let uidx = idx.to_u32()
+    if cs_is_numeric(uidx) {
+        return ESP_ERR_INVALID_ARG
+    }
+    let vlen = cs_cstr_len(val)
+    let max_len = kvm_core.cfg_row_max_len(uidx).to_u64()
+    if vlen > max_len {
+        return ESP_ERR_INVALID_SIZE
+    }
+    let rf = kvm_core.cfg_row_flags(uidx, kcfg[..])
+    if (rf & kvm_core.CFG_SF_ASCII) != 0u16 && !kvm_core.cfg_ascii_ok(val[0u64..vlen]) {
+        return ESP_ERR_INVALID_ARG
+    }
+
+    let ch: [u8; 1] = [0u8; 1]
+    cs_apply_lock(hdr)
+    let err = cs_store_str(hdr, uidx, val[0u64..vlen], kcfg[..], mut ch[..])
+    cs_apply_unlock(hdr)
+    if ch[0] != 0u8 {
+        cs_notify_row(hdr, uidx)
+    }
+    err
+}
+
+pub fn cfg_install_id_internal(mut out: [u8]) -> u32 needs { Rt } {
+    if out.len == 0u64 {
+        return 0u32
+    }
+    out[0] = 0u8
+    let hdr = cs_hdr()
+    if hdr == 0u64 {
+        return 0u32
+    }
+    let id_buf: [u8; 40] = [0u8; 40]
+    cs_lock(hdr)
+    let cached_len = Rt.cstr_read(hdr + CS_OFF_INSTALL_ID, mut id_buf[..]).to_u64()
+    if cached_len != CS_INSTALL_ID_LEN {
+        let got_len: [u32; 1] = [0u32; 1]
+        let rc = Rt.nvs_get_str(b"kvm", b"install_id", mut id_buf[0u64..33u64], mut got_len[..])
+        if rc != ESP_OK || got_len[0].to_u64() != CS_INSTALL_ID_LEN {
+            let raw: [u8; 16] = [0u8; 16]
+            let _ = Rt.random_bytes(mut raw[..])
+            let _ = kvm_core.auth_hex_encode(raw[..], mut id_buf[0u64..33u64])
+            let _ = Rt.nvs_set_str(b"kvm", b"install_id", id_buf[0u64..CS_INSTALL_ID_LEN])
+        }
+        Rt.cstr_write(hdr + CS_OFF_INSTALL_ID, 40u64, id_buf[0u64..CS_INSTALL_ID_LEN])
+        cached_len = CS_INSTALL_ID_LEN
+    }
+    let written = wh_push_bytes(mut out, 0u64, id_buf[0u64..cached_len])
+    cs_unlock(hdr)
+    written.to_u32()
+}
+
+pub fn cfg_reset_internal() -> i32 needs { Rt } {
+    let hdr = cs_hdr()
+    if hdr == 0u64 {
+        return ESP_ERR_INVALID_STATE
+    }
+    let id: [u8; 33] = [0u8; 33]
+    let id_len = cfg_install_id_internal(mut id[..]).to_u64()
+    let kcfg: [i32; 11] = [0i32; 11]
+    cs_load_kcfg(hdr, mut kcfg[..])
+    let count = cs_rd_u32(hdr + CS_OFF_ROW_COUNT)
+
+    cs_apply_lock(hdr)
+    let err = Rt.nvs_erase_all(b"kvm")
+    if err == ESP_OK && id_len > 0u64 {
+        let _ = Rt.nvs_set_str(b"kvm", b"install_id", id[0u64..id_len])
+    }
+    profiles_reset_internal()
+    cs_lock(hdr)
+    let i: u32 = 0u32
+    while i < count {
+        cs_wr_over_set(hdr, i, false)
+        if kvm_core.cfg_row_enabled(i, kcfg[..]) {
+            if cs_is_numeric(i) {
+                cs_wr_val_i(hdr, i, kvm_core.cfg_row_def_int(i, kcfg[..]))
+            } else {
+                let vp = cs_rd_val_s_ptr(hdr, i)
+                if vp != 0u64 {
+                    cs_write_default_str(hdr, i, vp, kvm_core.cfg_row_max_len(i).to_u64() + 1u64)
+                }
+            }
+        }
+        i += 1u32
+    }
+    cs_unlock(hdr)
+    cs_apply_unlock(hdr)
+
+    Rt.log(RT_LOG_WARN, b"kvm_cfg", b"settings reset to defaults")
+    cs_notify_ptr(hdr, hdr + CS_OFF_STAR_CSTR)
+    err
+}
+
+pub fn cfg_schema_json_alloc_internal() -> u64 needs { Rt } {
+    let hdr = cs_hdr()
+    if hdr == 0u64 {
+        return 0u64
+    }
+    let out = Rt.psram_calloc(CS_SCHEMA_JSON_CAP)
+    if out == 0u64 {
+        return 0u64
+    }
+    let cap = CS_SCHEMA_JSON_CAP
+    let kcfg: [i32; 11] = [0i32; 11]
+    cs_load_kcfg(hdr, mut kcfg[..])
+    let count = cs_rd_u32(hdr + CS_OFF_ROW_COUNT)
+
+    let p = wh_psram_push_bytes(out, cap, 0u64, b"{\"settings\":[")
+    let first_row = true
+    let tmp64: [u8; 64] = [0u8; 64]
+    let tmp224: [u8; 224] = [0u8; 224]
+
+    let i: u32 = 0u32
+    while i < count {
+        if !kvm_core.cfg_row_enabled(i, kcfg[..]) {
+            i += 1u32
+            continue
+        }
+        if !first_row {
+            p = wh_psram_push_bytes(out, cap, p, b",")
+        }
+        first_row = false
+
+        let key = kvm_core.cfg_row_key(i)
+        let vt = kvm_core.cfg_row_type(i)
+        let rf = kvm_core.cfg_row_flags(i, kcfg[..])
+
+        p = wh_psram_push_bytes(out, cap, p, b"{\"key\":")
+        p = wh_psram_push_json_str(out, cap, p, key)
+        p = wh_psram_push_bytes(out, cap, p, b",\"section\":")
+        p = wh_psram_push_json_str(out, cap, p, kvm_core.cfg_row_section(i))
+
+        let gk = kvm_core.cfg_row_group_kind(i)
+        if gk == kvm_core.CFG_GROUP_BTN1 {
+            let gn = Rt.cstr_read(hdr + CS_OFF_BTN1_NAME, mut tmp64[..]).to_u64()
+            if gn > 0u64 {
+                p = wh_psram_push_bytes(out, cap, p, b",\"group\":")
+                p = wh_psram_push_json_str(out, cap, p, tmp64[0u64..gn])
+            }
+        } else if gk == kvm_core.CFG_GROUP_BTN2 {
+            let gn = Rt.cstr_read(hdr + CS_OFF_BTN2_NAME, mut tmp64[..]).to_u64()
+            if gn > 0u64 {
+                p = wh_psram_push_bytes(out, cap, p, b",\"group\":")
+                p = wh_psram_push_json_str(out, cap, p, tmp64[0u64..gn])
+            }
+        } else {
+            let grp = kvm_core.cfg_row_group(i)
+            if grp.len > 0u64 {
+                p = wh_psram_push_bytes(out, cap, p, b",\"group\":")
+                p = wh_psram_push_json_str(out, cap, p, grp)
+            }
+        }
+
+        let title = kvm_core.cfg_row_title(i)
+        p = wh_psram_push_bytes(out, cap, p, b",\"title\":")
+        p = wh_psram_push_json_str(out, cap, p, if title.len > 0u64 { title } else { key })
+
+        let help = kvm_core.cfg_row_help(i)
+        if help.len > 0u64 {
+            p = wh_psram_push_bytes(out, cap, p, b",\"help\":")
+            p = wh_psram_push_json_str(out, cap, p, help)
+        }
+
+        p = wh_psram_push_bytes(out, cap, p, b",\"type\":\"")
+        p = wh_psram_push_bytes(out, cap, p, cs_type_name(vt))
+        p = wh_psram_push_bytes(out, cap, p, b"\"")
+
+        if vt == kvm_core.CFG_VT_INT {
+            p = wh_psram_push_bytes(out, cap, p, b",\"min\":")
+            p = wh_psram_push_i64(out, cap, p, kvm_core.cfg_row_min(i).to_i64())
+            p = wh_psram_push_bytes(out, cap, p, b",\"max\":")
+            p = wh_psram_push_i64(out, cap, p, kvm_core.cfg_row_max(i).to_i64())
+        }
+
+        let is_mask = (vt == kvm_core.CFG_VT_INT) && ((rf & kvm_core.CFG_SF_MASK) != 0u16)
+        let cc = kvm_core.cfg_row_choice_count(i)
+        if cc > 0u32 {
+            p = wh_psram_push_bytes(out, cap, p, b",\"choices\":[")
+            let c: u32 = 0u32
+            while c < cc {
+                if c > 0u32 {
+                    p = wh_psram_push_bytes(out, cap, p, b",")
+                }
+                p = wh_psram_push_json_str(out, cap, p, kvm_core.cfg_row_choice(i, c))
+                c += 1u32
+            }
+            p = wh_psram_push_bytes(out, cap, p, b"]")
+        }
+
+        let lc = kvm_core.cfg_row_label_count(i)
+        if lc > 0u32 {
+            p = wh_psram_push_bytes(out, cap, p, b",\"labels\":[")
+            let c: u32 = 0u32
+            while c < lc {
+                if c > 0u32 {
+                    p = wh_psram_push_bytes(out, cap, p, b",")
+                }
+                p = wh_psram_push_json_str(out, cap, p, kvm_core.cfg_row_label(i, c))
+                c += 1u32
+            }
+            p = wh_psram_push_bytes(out, cap, p, b"]")
+        }
+
+        if is_mask {
+            p = wh_psram_push_bytes(out, cap, p, b",\"mask\":true")
+        }
+
+        let unit = kvm_core.cfg_row_unit(i)
+        if unit.len > 0u64 {
+            p = wh_psram_push_bytes(out, cap, p, b",\"unit\":")
+            p = wh_psram_push_json_str(out, cap, p, unit)
+        }
+
+        if vt == kvm_core.CFG_VT_STR {
+            p = wh_psram_push_bytes(out, cap, p, b",\"maxLength\":")
+            p = wh_psram_push_u64(out, cap, p, kvm_core.cfg_row_max_len(i).to_u64())
+            p = wh_psram_push_bytes(out, cap, p, b",\"default\":")
+            let dk = kvm_core.cfg_row_def_str_kind(i)
+            if dk == kvm_core.CFG_DEFSTR_HOSTNAME {
+                let hn = Rt.cstr_read(hdr + CS_OFF_HOSTNAME, mut tmp64[..]).to_u64()
+                p = wh_psram_push_json_str(out, cap, p, tmp64[0u64..hn])
+            } else if dk == kvm_core.CFG_DEFSTR_UPD_URL {
+                let un = Rt.cstr_read(hdr + CS_OFF_UPD_URL, mut tmp224[..]).to_u64()
+                p = wh_psram_push_json_str(out, cap, p, tmp224[0u64..un])
+            } else {
+                p = wh_psram_push_json_str(out, cap, p, kvm_core.cfg_row_def_str(i))
+            }
+        } else {
+            p = wh_psram_push_bytes(out, cap, p, b",\"default\":")
+            p = wh_psram_push_i64(out, cap, p, kvm_core.cfg_row_def_int(i, kcfg[..]).to_i64())
+        }
+
+        let rcap = kvm_core.cfg_row_requires_cap(i)
+        if rcap >= 0i8 {
+            p = wh_psram_push_bytes(out, cap, p, b",\"requires\":")
+            p = cs_psram_push_cap_json_str(out, cap, p, rcap.to_u32())
+        }
+
+        if (rf & kvm_core.CFG_SF_REBOOT) != 0u16 {
+            p = wh_psram_push_bytes(out, cap, p, b",\"reboot\":true")
+        }
+        if (rf & kvm_core.CFG_SF_SECRET) != 0u16 {
+            p = wh_psram_push_bytes(out, cap, p, b",\"secret\":true")
+        }
+        if (rf & kvm_core.CFG_SF_ASCII) != 0u16 {
+            p = wh_psram_push_bytes(out, cap, p, b",\"ascii\":true")
+        }
+        if (rf & kvm_core.CFG_SF_PIN) != 0u16 {
+            p = wh_psram_push_bytes(out, cap, p, b",\"pin\":true")
+        }
+        if (rf & kvm_core.CFG_SF_LINES) != 0u16 {
+            p = wh_psram_push_bytes(out, cap, p, b",\"lines\":true")
+        }
+        if (rf & kvm_core.CFG_SF_PROFILE) != 0u16 {
+            p = wh_psram_push_bytes(out, cap, p, b",\"profile\":true")
+        }
+
+        let vkey = kvm_core.cfg_row_visible_key(i, kcfg[..])
+        if vkey.len > 0u64 {
+            let vval = kvm_core.cfg_row_visible_val(i, kcfg[..])
+            p = wh_psram_push_bytes(out, cap, p, b",\"showIf\":{\"key\":")
+            p = wh_psram_push_json_str(out, cap, p, vkey)
+            if (rf & kvm_core.CFG_SF_SHOW_IN) != 0u16 {
+                if (rf & kvm_core.CFG_SF_SHOW_NE) != 0u16 {
+                    p = wh_psram_push_bytes(out, cap, p, b",\"notIn\":[")
+                } else {
+                    p = wh_psram_push_bytes(out, cap, p, b",\"in\":[")
+                }
+                let first_b = true
+                let b: u32 = 0u32
+                while b < 31u32 {
+                    if (vval.to_u32() & (1u32 << b)) != 0u32 {
+                        if !first_b {
+                            p = wh_psram_push_bytes(out, cap, p, b",")
+                        }
+                        first_b = false
+                        p = wh_psram_push_u64(out, cap, p, b.to_u64())
+                    }
+                    b += 1u32
+                }
+                p = wh_psram_push_bytes(out, cap, p, b"]")
+            } else {
+                if (rf & kvm_core.CFG_SF_SHOW_NE) != 0u16 {
+                    p = wh_psram_push_bytes(out, cap, p, b",\"ne\":")
+                } else {
+                    p = wh_psram_push_bytes(out, cap, p, b",\"eq\":")
+                }
+                p = wh_psram_push_i64(out, cap, p, vval.to_i64())
+            }
+            p = wh_psram_push_bytes(out, cap, p, b"}")
+        }
+
+        p = wh_psram_push_bytes(out, cap, p, b"}")
+        i += 1u32
+    }
+
+    p = wh_psram_push_bytes(out, cap, p, b"],\"sections\":[")
+    let scount = kvm_core.cfg_section_count()
+    let s: u32 = 0u32
+    while s < scount {
+        if s > 0u32 {
+            p = wh_psram_push_bytes(out, cap, p, b",")
+        }
+        p = wh_psram_push_bytes(out, cap, p, b"{\"id\":")
+        p = wh_psram_push_json_str(out, cap, p, kvm_core.cfg_section_id(s))
+        p = wh_psram_push_bytes(out, cap, p, b",\"title\":")
+        p = wh_psram_push_json_str(out, cap, p, kvm_core.cfg_section_title(s))
+        let blurb = kvm_core.cfg_section_blurb(s)
+        if blurb.len > 0u64 {
+            p = wh_psram_push_bytes(out, cap, p, b",\"blurb\":")
+            p = wh_psram_push_json_str(out, cap, p, blurb)
+        }
+        p = wh_psram_push_bytes(out, cap, p, b"}")
+        s += 1u32
+    }
+    let _ = wh_psram_push_bytes(out, cap, p, b"]}")
+    out
+}
+
+pub fn cfg_values_json_alloc_internal(with_profile: bool) -> u64 needs { Rt } {
+    let hdr = cs_hdr()
+    if hdr == 0u64 {
+        return 0u64
+    }
+    let out = Rt.psram_calloc(CS_VALUES_JSON_CAP)
+    if out == 0u64 {
+        return 0u64
+    }
+    let cap = CS_VALUES_JSON_CAP
+    let kcfg: [i32; 11] = [0i32; 11]
+    cs_load_kcfg(hdr, mut kcfg[..])
+    let count = cs_rd_u32(hdr + CS_OFF_ROW_COUNT)
+    let sbuf = std.bytes.Bytes.zeroed(CS_STR_SCRATCH_CAP)
+
+    let p = wh_psram_push_bytes(out, cap, 0u64, b"{")
+    let first = true
+
+    cs_lock(hdr)
+    let i: u32 = 0u32
+    while i < count {
+        if !kvm_core.cfg_row_enabled(i, kcfg[..]) {
+            i += 1u32
+            continue
+        }
+        let rf = kvm_core.cfg_row_flags(i, kcfg[..])
+        if (rf & kvm_core.CFG_SF_SECRET) != 0u16 {
+            i += 1u32
+            continue
+        }
+        if !first {
+            p = wh_psram_push_bytes(out, cap, p, b",")
+        }
+        first = false
+        p = wh_psram_push_json_str(out, cap, p, kvm_core.cfg_row_key(i))
+        p = wh_psram_push_bytes(out, cap, p, b":")
+
+        let vt = kvm_core.cfg_row_type(i)
+        if vt == kvm_core.CFG_VT_BOOL {
+            let v = if with_profile { cs_eff_i(hdr, i) } else { cs_rd_val_i(hdr, i) }
+            p = wh_psram_push_bool(out, cap, p, v != 0i32)
+        } else if vt != kvm_core.CFG_VT_STR {
+            let v = if with_profile { cs_eff_i(hdr, i) } else { cs_rd_val_i(hdr, i) }
+            p = wh_psram_push_i64(out, cap, p, v.to_i64())
+        } else {
+            let sp = if with_profile { cs_eff_s_ptr(hdr, i) } else { cs_rd_val_s_ptr(hdr, i) }
+            let slen: u32 = 0u32
+            {
+                let dst: [u8] = sbuf.slice_mut(0u64, CS_STR_SCRATCH_CAP)
+                slen = Rt.cstr_read(sp, mut dst)
+            }
+            p = wh_psram_push_json_str(out, cap, p, sbuf.view_range(0u64, slen.to_u64()))
+        }
+        i += 1u32
+    }
+    cs_unlock(hdr)
+
+    let _ = wh_psram_push_bytes(out, cap, p, b"}")
+    out
+}
+
+pub fn cfg_apply_json_internal(json: [u8], mut out_err: [u8]) -> i32 needs { Rt } {
+    if out_err.len > 0u64 {
+        out_err[0] = 0u8
+    }
+    let hdr = cs_hdr()
+    if hdr == 0u64 {
+        return ESP_ERR_INVALID_STATE
+    }
+    let scratch = Rt.psram_calloc(CS_REQ_BYTES)
+    if scratch == 0u64 {
+        cs_set_err(mut out_err, b"out of memory")
+        return ESP_ERR_NO_MEM
+    }
+    let n_items: [u64; 1] = [0u64; 1]
+    let rc = cs_apply_json_body(hdr, json, scratch, mut n_items[..], mut out_err)
+    // Notify subscribers AFTER cs_apply_json_body's stack frame has popped, with NO locks held.
+    if rc == ESP_OK {
+        let k: u64 = 0u64
+        while k < n_items[0] {
+            let uidx = cs_rd_u8(scratch + CS_REQ_OFF_ORDER + k).to_u32()
+            if cs_rd_u8(scratch + CS_REQ_OFF_CHANGED + uidx.to_u64()) != 0u8 {
+                cs_notify_row(hdr, uidx)
+            }
+            k += 1u64
+        }
+    }
+    Rt.free_mem(scratch)
+    rc
+}
+
+pub fn cfg_validate_profile_val_internal(
+    key: [u8],
+    val_raw_json: [u8],
+    mut out_meta: [i32],
+    mut out_str: [u8],
+    mut out_err: [u8],
+) -> bool needs { Rt } {
+    if out_err.len > 0u64 {
+        out_err[0] = 0u8
+    }
+    if out_str.len > 0u64 {
+        out_str[0] = 0u8
+    }
+    let hdr = cs_hdr()
+    if hdr == 0u64 {
+        return false
+    }
+    let kcfg: [i32; 11] = [0i32; 11]
+    cs_load_kcfg(hdr, mut kcfg[..])
+    let emsg: [u8; 128] = [0u8; 128]
+    let klen = cs_cstr_len(key)
+    let kslice = key[0u64..klen]
+    let idx = kvm_core.cfg_find_row(kslice, kcfg[..])
+    if idx < 0i32 {
+        let ep = wh_push_bytes(mut emsg[..], 0u64, b"unknown setting '")
+        ep = wh_push_bytes(mut emsg[..], ep, kslice)
+        ep = wh_push_bytes(mut emsg[..], ep, b"'")
+        cs_set_err(mut out_err, emsg[0u64..ep])
+        return false
+    }
+    let uidx = idx.to_u32()
+    let rf = kvm_core.cfg_row_flags(uidx, kcfg[..])
+    if (rf & kvm_core.CFG_SF_PROFILE) == 0u16 {
+        let ep = wh_push_bytes(mut emsg[..], 0u64, b"'")
+        ep = wh_push_bytes(mut emsg[..], ep, kslice)
+        ep = wh_push_bytes(mut emsg[..], ep, b"' is the same for every profile")
+        cs_set_err(mut out_err, emsg[0u64..ep])
+        return false
+    }
+
+    // Trim surrounding whitespace / trailing NUL on `val_raw_json`.
+    let raw_len = cs_cstr_len(val_raw_json)
+    let vs = cs_skip_ws(val_raw_json, 0u64, raw_len)
+    let ve = raw_len
+    while ve > vs && cs_is_ws(val_raw_json[ve - 1u64]) {
+        ve -= 1u64
+    }
+
+    let vt = kvm_core.cfg_row_type(uidx)
+    if vt == kvm_core.CFG_VT_STR {
+        let is_str = ve >= vs + 2u64
+            && val_raw_json[vs] == 34u8
+            && val_raw_json[ve - 1u64] == 34u8
+            && cs_json_scan_str(val_raw_json, vs, ve) == ve
+        if is_str {
+            let slen = cs_unescape_str(val_raw_json, vs + 1u64, ve - 1u64, mut out_str)
+            let max_len = kvm_core.cfg_row_max_len(uidx).to_u64()
+            if slen >= 0i32 && slen.to_u64() <= max_len {
+                if out_meta.len >= 3u64 {
+                    out_meta[0] = idx
+                    out_meta[1] = 1i32
+                    out_meta[2] = slen
+                }
+                return true
+            }
+        }
+        let ep = wh_push_bytes(mut emsg[..], 0u64, b"'")
+        ep = wh_push_bytes(mut emsg[..], ep, kslice)
+        ep = wh_push_bytes(mut emsg[..], ep, b"' does not take that value")
+        cs_set_err(mut out_err, emsg[0u64..ep])
+        return false
+    }
+
+    // Numeric (BOOL / INT / ENUM): bool, number, or ENUM choice string.
+    let parsed: [i32; 1] = [0i32; 1]
+    let ok = false
+    let kind = cs_parse_json_bool_or_num(val_raw_json, vs, ve, mut parsed[..])
+    if kind == 1i32 {
+        ok = true
+    } else if vt == kvm_core.CFG_VT_ENUM
+        && ve >= vs + 2u64
+        && val_raw_json[vs] == 34u8
+        && val_raw_json[ve - 1u64] == 34u8
+        && cs_json_scan_str(val_raw_json, vs, ve) == ve
+    {
+        let cbuf: [u8; 64] = [0u8; 64]
+        let clen = cs_unescape_str(val_raw_json, vs + 1u64, ve - 1u64, mut cbuf[..])
+        if clen >= 0i32 {
+            let cc = kvm_core.cfg_row_choice_count(uidx)
+            let c: u32 = 0u32
+            while c < cc {
+                if cs_bytes_eq(kvm_core.cfg_row_choice(uidx, c), cbuf[0u64..clen.to_u64()]) {
+                    parsed[0] = c.to_i32()
+                    ok = true
+                    break
+                }
+                c += 1u32
+            }
+        }
+    }
+
+    if ok && parsed[0] >= cs_numeric_min(uidx) && parsed[0] <= cs_numeric_max(uidx) {
+        if out_meta.len >= 3u64 {
+            out_meta[0] = idx
+            out_meta[1] = 0i32
+            out_meta[2] = parsed[0]
+        }
+        return true
+    }
+
+    let ep = wh_push_bytes(mut emsg[..], 0u64, b"'")
+    ep = wh_push_bytes(mut emsg[..], ep, kslice)
+    ep = wh_push_bytes(mut emsg[..], ep, b"' does not take that value")
+    cs_set_err(mut out_err, emsg[0u64..ep])
+    false
+}
+
+pub fn cfg_overlay_load_internal(prof_id: u8, mut changed: [u8]) -> bool needs { Rt } {
+    let hdr = cs_hdr()
+    if hdr == 0u64 {
+        return false
+    }
+    let kcfg: [i32; 11] = [0i32; 11]
+    cs_load_kcfg(hdr, mut kcfg[..])
+    let count = cs_rd_u32(hdr + CS_OFF_ROW_COUNT)
+
+    // Preallocate reusable buffers outside `mu`.
+    let ov_buf = std.bytes.Bytes.zeroed(CS_STR_SCRATCH_CAP)
+    let cur_buf = std.bytes.Bytes.zeroed(CS_STR_SCRATCH_CAP)
+    let meta: [i32; 2] = [0i32; 2]
+    let reboot = false
+
+    cs_lock(hdr)
+    let i: u32 = 0u32
+    while i < count {
+        if i.to_u64() < changed.len {
+            changed[i.to_u64()] = 0u8
+        }
+        if !kvm_core.cfg_row_enabled(i, kcfg[..]) {
+            i += 1u32
+            continue
+        }
+        let rf = kvm_core.cfg_row_flags(i, kcfg[..])
+        if (rf & kvm_core.CFG_SF_PROFILE) == 0u16 {
+            i += 1u32
+            continue
+        }
+        let numeric = cs_is_numeric(i)
+        let own = false
+        let has_raw = false
+        if prof_id != 0u8 {
+            meta[0] = 0i32
+            meta[1] = 0i32
+            {
+                let dst: [u8] = ov_buf.slice_mut(0u64, CS_STR_SCRATCH_CAP)
+                has_raw = profiles_get_override_internal(prof_id, i, mut meta[..], mut dst)
+            }
+            if has_raw {
+                if numeric {
+                    own = meta[0] == 0i32
+                        && meta[1] >= cs_numeric_min(i)
+                        && meta[1] <= cs_numeric_max(i)
+                } else {
+                    let max_len = kvm_core.cfg_row_max_len(i).to_u64()
+                    own = meta[0] == 1i32
+                        && meta[1] >= 0i32
+                        && meta[1].to_u64() <= max_len
+                        && meta[1].to_u64() < CS_STR_SCRATCH_CAP
+                }
+                if !own {
+                    let lbuf: [u8; 96] = [0u8; 96]
+                    let lp = wh_push_bytes(mut lbuf[..], 0u64, b"profile value for '")
+                    lp = wh_push_bytes(mut lbuf[..], lp, kvm_core.cfg_row_key(i))
+                    lp = wh_push_bytes(mut lbuf[..], lp, b"' does not fit; using Default")
+                    Rt.log(RT_LOG_WARN, b"kvm_cfg", lbuf[0u64..lp])
+                }
+            }
+        }
+
+        let moved = false
+        if numeric {
+            let nv = if own { meta[1] } else { cs_rd_val_i(hdr, i) }
+            moved = cs_eff_i(hdr, i) != nv
+            if own {
+                cs_wr_over_i(hdr, i, nv)
+            }
+        } else {
+            let cap = kvm_core.cfg_row_max_len(i).to_u64() + 1u64
+            let eff_ptr = cs_eff_s_ptr(hdr, i)
+            let cur_len: u32 = 0u32
+            {
+                let dst: [u8] = cur_buf.slice_mut(0u64, CS_STR_SCRATCH_CAP)
+                cur_len = Rt.cstr_read(eff_ptr, mut dst)
+            }
+            if own {
+                let nv_len = meta[1].to_u64()
+                moved = !cs_bytes_eq(
+                    cur_buf.view_range(0u64, cur_len.to_u64()),
+                    ov_buf.view_range(0u64, nv_len),
+                )
+                let op = cs_rd_over_s_ptr(hdr, i)
+                if op != 0u64 {
+                    Rt.cstr_write(op, cap, ov_buf.view_range(0u64, nv_len))
+                }
+            } else {
+                let vp = cs_rd_val_s_ptr(hdr, i)
+                let def_len: u32 = 0u32
+                {
+                    let dst: [u8] = ov_buf.slice_mut(0u64, CS_STR_SCRATCH_CAP)
+                    def_len = Rt.cstr_read(vp, mut dst)
+                }
+                moved = !cs_bytes_eq(
+                    cur_buf.view_range(0u64, cur_len.to_u64()),
+                    ov_buf.view_range(0u64, def_len.to_u64()),
+                )
+            }
+        }
+        cs_wr_over_set(hdr, i, own)
+        if moved {
+            if i.to_u64() < changed.len {
+                changed[i.to_u64()] = 1u8
+            }
+            if (rf & kvm_core.CFG_SF_REBOOT) != 0u16 {
+                reboot = true
+            }
+        }
+        i += 1u32
+    }
+    cs_unlock(hdr)
+    reboot
+}
+
+pub fn cfg_overlay_notify_internal(changed: [u8]) needs { Rt } {
+    let hdr = cs_hdr()
+    if hdr == 0u64 {
+        return
+    }
+    let count = cs_rd_u32(hdr + CS_OFF_ROW_COUNT)
+    let i: u32 = 0u32
+    while i < count && i.to_u64() < changed.len {
+        if changed[i.to_u64()] != 0u8 {
+            cs_notify_row(hdr, i)
+        }
+        i += 1u32
+    }
+}
+
+// ---- Public C FFI exports (`kvm_blood_cfg_*`) -----------------------------
+
+@export("kvm_blood_cfg_svc_init")
+pub fn cfg_svc_init_ffi(
+    kcfg_ints: [i32],
+    hostname: [u8],
+    upd_url: [u8],
+    btn1_name: [u8],
+    btn2_name: [u8],
+) -> i32 needs { Rt } {
+    let existing = cs_hdr()
+    if existing != 0u64 && cs_rd_u32(existing + CS_OFF_INITED) != 0u32 {
+        return ESP_OK
+    }
+
+    let count = kvm_core.cfg_row_count()
+    if count == 0u32 || count.to_u64() > CS_MAX_ROWS {
+        return ESP_ERR_INVALID_STATE
+    }
+
+    let hdr = Rt.psram_calloc(CS_STATE_BYTES)
+    if hdr == 0u64 {
+        return ESP_ERR_NO_MEM
+    }
+
+    let mu = Rt.mutex_new()
+    let apply_mu = Rt.mutex_new()
+    if mu == 0u64 || apply_mu == 0u64 {
+        if mu != 0u64 { Rt.mutex_delete(mu) }
+        if apply_mu != 0u64 { Rt.mutex_delete(apply_mu) }
+        Rt.free_mem(hdr)
+        return ESP_ERR_NO_MEM
+    }
+
+    cs_wr_u64(hdr + CS_OFF_MU, mu)
+    cs_wr_u64(hdr + CS_OFF_APPLY_MU, apply_mu)
+    cs_wr_u32(hdr + CS_OFF_ROW_COUNT, count)
+    cs_wr_u32(hdr + CS_OFF_SUB_COUNT, 0u32)
+
+    // Store Kconfig parameters.
+    let kcfg: [i32; 11] = [0i32; 11]
+    let ki: u64 = 0u64
+    while ki < CS_KCFG_LEN {
+        let v = if ki < kcfg_ints.len { kcfg_ints[ki] } else { 0i32 }
+        kcfg[ki] = v
+        cs_wr_i32(hdr + CS_OFF_KCFG_INTS + ki * 4u64, v)
+        ki += 1u64
+    }
+
+    Rt.cstr_write(hdr + CS_OFF_HOSTNAME, 64u64, hostname[0u64..cs_cstr_len(hostname)])
+    Rt.cstr_write(hdr + CS_OFF_UPD_URL, 224u64, upd_url[0u64..cs_cstr_len(upd_url)])
+    Rt.cstr_write(hdr + CS_OFF_BTN1_NAME, 64u64, btn1_name[0u64..cs_cstr_len(btn1_name)])
+    Rt.cstr_write(hdr + CS_OFF_BTN2_NAME, 64u64, btn2_name[0u64..cs_cstr_len(btn2_name)])
+    Rt.cstr_write(hdr + CS_OFF_STAR_CSTR, 8u64, b"*")
+    Rt.cstr_write(hdr + CS_OFF_EMPTY_CSTR, 8u64, b"")
+
+    // Allocate stable process-lifetime string buffers and populate stable key C strings.
+    let i: u32 = 0u32
+    while i < count {
+        if kvm_core.cfg_row_enabled(i, kcfg[..]) {
+            let key = kvm_core.cfg_row_key(i)
+            Rt.cstr_write(cs_key_cstr_addr(hdr, i), CS_KEY_STRIDE, key)
+            if !cs_is_numeric(i) {
+                let cap = kvm_core.cfg_row_max_len(i).to_u64() + 1u64
+                let vp = Rt.psram_calloc(cap)
+                if vp == 0u64 {
+                    return ESP_ERR_NO_MEM
+                }
+                cs_wr_val_s_ptr(hdr, i, vp)
+                let rf = kvm_core.cfg_row_flags(i, kcfg[..])
+                if (rf & kvm_core.CFG_SF_PROFILE) != 0u16 {
+                    let op = Rt.psram_calloc(cap)
+                    if op == 0u64 {
+                        return ESP_ERR_NO_MEM
+                    }
+                    cs_wr_over_s_ptr(hdr, i, op)
+                }
+            }
+        }
+        i += 1u32
+    }
+
+    // Load values from NVS and run one-time schema migrations.
+    let sbuf = std.bytes.Bytes.zeroed(CS_STR_SCRATCH_CAP)
+    i = 0u32
+    while i < count {
+        if kvm_core.cfg_row_enabled(i, kcfg[..]) {
+            cs_load_one(hdr, i, kcfg[..], mut sbuf)
+        }
+        i += 1u32
+    }
+    cs_migrate_update_url(hdr, kcfg[..])
+    cs_migrate_notify_routes(hdr, kcfg[..])
+    cs_migrate_notify_release(hdr, kcfg[..])
+
+    // Publish state block BEFORE profiles_init_internal() reads settings/overlays.
+    cs_wr_u32(hdr + CS_OFF_INITED, 1u32)
+    Rt.slot_set(RT_SLOT_SETTINGS, hdr)
+
+    let enabled_n: u64 = 0u64
+    let ei: u32 = 0u32
+    while ei < count {
+        if kvm_core.cfg_row_enabled(ei, kcfg[..]) {
+            enabled_n += 1u64
+        }
+        ei += 1u32
+    }
+    let lbuf: [u8; 48] = [0u8; 48]
+    let lp = wh_push_u64(mut lbuf[..], 0u64, enabled_n)
+    lp = wh_push_bytes(mut lbuf[..], lp, b" settings loaded")
+    Rt.log(RT_LOG_INFO, b"kvm_cfg", lbuf[0u64..lp])
+
+    profiles_init_internal()
+    ESP_OK
+}
+
+@export("kvm_blood_cfg_int")
+pub fn cfg_int_ffi(key: [u8]) -> i32 needs { Rt } {
+    cfg_int_internal(key)
+}
+
+@export("kvm_blood_cfg_bool")
+pub fn cfg_bool_ffi(key: [u8]) -> bool needs { Rt } {
+    cfg_bool_internal(key)
+}
+
+@export("kvm_blood_cfg_str_ptr")
+pub fn cfg_str_ptr_ffi(key: [u8]) -> u64 needs { Rt } {
+    cfg_str_ptr_internal(key)
+}
+
+@export("kvm_blood_cfg_pin_user_ptr")
+pub fn cfg_pin_user_ptr_ffi(gpio: i32) -> u64 needs { Rt } {
+    let hdr = cs_hdr()
+    if hdr == 0u64 {
+        return 0u64
+    }
+    let kcfg: [i32; 11] = [0i32; 11]
+    cs_load_kcfg(hdr, mut kcfg[..])
+    let count = cs_rd_u32(hdr + CS_OFF_ROW_COUNT)
+    let found: u64 = 0u64
+
+    cs_lock(hdr)
+    let i: u32 = 0u32
+    while i < count && found == 0u64 {
+        if kvm_core.cfg_row_enabled(i, kcfg[..]) {
+            let rf = kvm_core.cfg_row_flags(i, kcfg[..])
+            if (rf & kvm_core.CFG_SF_PIN) != 0u16
+                && cs_pin_setting_applies(hdr, 0u64, kcfg[..], i)
+                && cs_eff_i(hdr, i) == gpio
+            {
+                found = cs_key_cstr_addr(hdr, i)
+            }
+        }
+        i += 1u32
+    }
+    cs_unlock(hdr)
+    found
+}
+
+@export("kvm_blood_cfg_set_int")
+pub fn cfg_set_int_ffi(key: [u8], val: i32) -> i32 needs { Rt } {
+    cfg_set_int_internal(key, val)
+}
+
+@export("kvm_blood_cfg_set_str")
+pub fn cfg_set_str_ffi(key: [u8], val: [u8]) -> i32 needs { Rt } {
+    cfg_set_str_internal(key, val)
+}
+
+@export("kvm_blood_cfg_install_id")
+pub fn cfg_install_id_ffi(mut out: [u8]) -> u32 needs { Rt } {
+    cfg_install_id_internal(mut out)
+}
+
+@export("kvm_blood_cfg_reset")
+pub fn cfg_reset_ffi() -> i32 needs { Rt } {
+    cfg_reset_internal()
+}
+
+@export("kvm_blood_cfg_subscribe")
+pub fn cfg_subscribe_ffi(cb_addr: u64, user_addr: u64) -> i32 needs { Rt } {
+    let hdr = cs_hdr()
+    if hdr == 0u64 {
+        return ESP_ERR_INVALID_STATE
+    }
+    if cb_addr == 0u64 {
+        return ESP_ERR_INVALID_ARG
+    }
+    let count = cs_rd_u32(hdr + CS_OFF_SUB_COUNT)
+    if count.to_u64() >= CS_MAX_SUBS {
+        return ESP_ERR_NO_MEM
+    }
+    cs_wr_u64(hdr + CS_OFF_SUBS_CB + count.to_u64() * 8u64, cb_addr)
+    cs_wr_u64(hdr + CS_OFF_SUBS_USER + count.to_u64() * 8u64, user_addr)
+    cs_wr_u32(hdr + CS_OFF_SUB_COUNT, count + 1u32)
+    ESP_OK
+}
+
+@export("kvm_blood_cfg_usb_net_trial")
+pub fn cfg_usb_net_trial_ffi(cb_addr: u64) needs { Rt } {
+    let hdr = cs_hdr()
+    if hdr != 0u64 {
+        cs_wr_u64(hdr + CS_OFF_TRIAL_CB, cb_addr)
+    }
+}
+
+@export("kvm_blood_cfg_schema_json_alloc")
+pub fn cfg_schema_json_alloc_ffi() -> u64 needs { Rt } {
+    cfg_schema_json_alloc_internal()
+}
+
+@export("kvm_blood_cfg_values_json_alloc")
+pub fn cfg_values_json_alloc_ffi(with_profile: bool) -> u64 needs { Rt } {
+    cfg_values_json_alloc_internal(with_profile)
+}
+
+@export("kvm_blood_cfg_apply_json")
+pub fn cfg_apply_json_ffi(json: [u8], mut out_err: [u8]) -> i32 needs { Rt } {
+    cfg_apply_json_internal(json, mut out_err)
+}
+
+@export("kvm_blood_cfg_default_int")
+pub fn cfg_default_int_ffi(key: [u8]) -> i32 needs { Rt } {
+    cfg_default_int_internal(key)
+}

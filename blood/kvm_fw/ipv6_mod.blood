@@ -110,7 +110,7 @@ priv fn ip6_collect(mut out_flat: [u8], mut out_ranks: [u8], max_addrs: u32) -> 
     if netif == 0u64 {
         return 0u32
     }
-    if !SysDeps.setting_bool(c"net_ipv6") {
+    if !cfg_bool_internal(b"net_ipv6") {
         return 0u32
     }
 
@@ -282,7 +282,7 @@ pub fn ip6_on_got_cb(ev_netif: u64, text_ptr: u64, text_len: u32, rank: i32) nee
     let mp = ip6_buf_bytes(mut msg[..], 0u64, b"Got IPv6: ")
     mp = ip6_buf_bytes(mut msg[..], mp, text[0u64..txt_n])
     mp = ip6_buf_bytes(mut msg[..], mp, b" - open ")
-    if SysDeps.setting_bool(c"sec_https") {
+    if cfg_bool_internal(b"sec_https") {
         mp = ip6_buf_bytes(mut msg[..], mp, b"https")
     } else {
         mp = ip6_buf_bytes(mut msg[..], mp, b"http")
@@ -329,7 +329,7 @@ pub fn ipv6_start_ffi(netif: u64) needs { Rt, SysDeps, TaskSyms } {
     if netif == 0u64 {
         return
     }
-    if !SysDeps.setting_bool(c"net_ipv6") {
+    if !cfg_bool_internal(b"net_ipv6") {
         Rt.log(RT_LOG_INFO, b"net6", b"IPv6 is off (net_ipv6)")
         return
     }

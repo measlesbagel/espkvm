@@ -1520,12 +1520,12 @@ pub fn mqtt_svc_apply() -> i32 needs { Rt, SysDeps } {
     mq_wr_u32(hdr + MQ_OFF_WORK_BITS, 0u32)
     Rt.mutex_unlock(smtx)
 
-    if !SysDeps.setting_bool(c"mqtt_enable") {
+    if !cfg_bool_internal(b"mqtt_enable") {
         Rt.log(RT_LOG_INFO, b"mqtt", b"disabled")
         return ESP_OK
     }
     let host: [u8; 96] = [0u8; 96]
-    let hlen = Rt.cstr_read(SysDeps.setting_str(c"mqtt_host").raw(), mut host[..]).to_u64()
+    let hlen = cfg_str_read_internal(b"mqtt_host", mut host[..]).to_u64()
     if hlen == 0u64 {
         Rt.log(RT_LOG_WARN, b"mqtt", b"enabled but no broker host set")
         return ESP_OK
@@ -1534,9 +1534,9 @@ pub fn mqtt_svc_apply() -> i32 needs { Rt, SysDeps } {
     let avail_topic: [u8; 96] = [0u8; 96]
     let alen = mq_apply_write_topics(hdr, mut avail_topic[..])
 
-    let tls = SysDeps.setting_bool(c"mqtt_tls")
-    let verify = tls && SysDeps.setting_bool(c"mqtt_verify")
-    let port = SysDeps.setting_int(c"mqtt_port")
+    let tls = cfg_bool_internal(b"mqtt_tls")
+    let verify = tls && cfg_bool_internal(b"mqtt_verify")
+    let port = cfg_int_internal(b"mqtt_port")
     let uri: [u8; 128] = [0u8; 128]
     let ulen = mq_buf_str(mut uri[..], 0u64, if tls { "mqtts://" } else { "mqtt://" })
     ulen = mq_buf_bytes(mut uri[..], ulen, host[0u64..hlen])
@@ -1544,9 +1544,9 @@ pub fn mqtt_svc_apply() -> i32 needs { Rt, SysDeps } {
     ulen = mq_buf_i32(mut uri[..], ulen, port)
 
     let user: [u8; 65] = [0u8; 65]
-    let usr_len = Rt.cstr_read(SysDeps.setting_str(c"mqtt_user").raw(), mut user[..]).to_u64()
+    let usr_len = cfg_str_read_internal(b"mqtt_user", mut user[..]).to_u64()
     let pass: [u8; 129] = [0u8; 129]
-    let pwd_len = Rt.cstr_read(SysDeps.setting_str(c"mqtt_pass").raw(), mut pass[..]).to_u64()
+    let pwd_len = cfg_str_read_internal(b"mqtt_pass", mut pass[..]).to_u64()
     let flags: u32 = if verify { 1u32 } else { 0u32 }
 
     let client = Rt.mqtt_start(
@@ -1562,7 +1562,7 @@ pub fn mqtt_svc_apply() -> i32 needs { Rt, SysDeps } {
         return ESP_FAIL
     }
 
-    let interval = SysDeps.setting_int(c"mqtt_interval")
+    let interval = cfg_int_internal(b"mqtt_interval")
     if interval < 5i32 {
         interval = 30i32
     }

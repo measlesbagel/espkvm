@@ -110,6 +110,10 @@ priv fn caps_key_str(cap: u32) -> str {
     "?"
 }
 
+pub fn cap_key_str_internal(cap: u32) -> str {
+    caps_key_str(cap)
+}
+
 priv fn caps_enable_key_str(cap: u32) -> str {
     if cap == CAP_MSC_ID { return "msc_enable" }
     if cap == CAP_HTTPS_ID { return "sec_https" }

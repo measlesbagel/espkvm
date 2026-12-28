@@ -303,7 +303,7 @@ priv fn ng_trial_keep(hdr: u64, why: str) needs { Rt } {
         return
     }
 
-    Rt.net_snap_release()
+    net_snap_release_internal()
     ng_nvs_erase_trial()
     if ng_rd_u8(hdr + NG_OFF_REV) != 0u8 {
         let _ = Rt.nvs_erase_key(b"net_trial", b"rev")
@@ -321,7 +321,7 @@ priv fn ng_trial_revert(hdr: u64, snap: [u8]) needs { Rt, SysDeps, TaskSyms } {
     ng_nvs_erase_trial()
     ng_trial_clear(hdr)
 
-    let put_back = Rt.net_snap_put_back(snap)
+    let put_back = net_snap_put_back_internal(snap)
 
     let rev: [u8; 160] = [0u8; 160]
     let rlen = ng_put_bytes(
@@ -377,23 +377,23 @@ priv fn ng_trial_tick(hdr: u64) needs { Rt, SysDeps, TaskSyms } {
 
 // ---- Link-key snapshot & diff helper (zero cJSON) -------------------------
 
-priv fn ng_read_link_cur(idx: u32, mut cur: [u8]) -> u64 needs { Rt, SysDeps } {
+priv fn ng_read_link_cur(idx: u32, mut cur: [u8]) -> u64 needs { Rt } {
     if idx == 0u32 {
-        let on = SysDeps.setting_int(c"net_dhcp") != 0i32
+        let on = cfg_int_internal(b"net_dhcp") != 0i32
         cur[0] = if on { 49u8 } else { 48u8 }
         cur[1] = 0u8
         return 1u64
     }
-    let ptr = if idx == 1u32 {
-        SysDeps.setting_str(c"net_ip")
-    } else if idx == 2u32 {
-        SysDeps.setting_str(c"net_mask")
-    } else if idx == 3u32 {
-        SysDeps.setting_str(c"net_gw")
-    } else {
-        SysDeps.setting_str(c"net_dns")
+    if idx == 1u32 {
+        return cfg_str_read_internal(b"net_ip", mut cur).to_u64()
     }
-    Rt.cstr_read(ptr.raw(), mut cur).to_u64()
+    if idx == 2u32 {
+        return cfg_str_read_internal(b"net_mask", mut cur).to_u64()
+    }
+    if idx == 3u32 {
+        return cfg_str_read_internal(b"net_gw", mut cur).to_u64()
+    }
+    cfg_str_read_internal(b"net_dns", mut cur).to_u64()
 }
 
 priv fn ng_before_put_key(
@@ -430,8 +430,8 @@ priv fn ng_before_put_key(
 
 // ---- Watchdog helpers & background task -----------------------------------
 
-priv fn ng_wd_applies() -> bool needs { Rt, SysDeps } {
-    SysDeps.setting_bool(c"net_watchdog") && Rt.eth_link_up()
+priv fn ng_wd_applies() -> bool needs { Rt } {
+    cfg_bool_internal(b"net_watchdog") && Rt.eth_link_up()
 }
 
 priv fn ng_wd_healthy(hdr: u64) -> bool needs { Rt, SysDeps } {
@@ -549,8 +549,8 @@ pub fn net_guard_start_ffi() needs { Rt, SysDeps, TaskSyms } {
     if Rt.nvs_get_str(b"net_trial", b"snap", mut snap_buf[..], mut snap_len[..]) == ESP_OK
         && snap_len[0] > 0u32
     {
-        Rt.net_snap_hold(snap_buf[0u64..snap_len[0].to_u64()])
-        if SysDeps.setting_bool(c"net_trial") {
+        net_snap_hold_internal(snap_buf[0u64..snap_len[0].to_u64()])
+        if cfg_bool_internal(b"net_trial") {
             ng_trial_arm(hdr)
             Rt.log(RT_LOG_WARN, b"net_guard", b"network change on trial for 600 s")
         } else {
@@ -579,7 +579,7 @@ pub fn net_guard_before_put_ffi(json: [u8]) needs { Rt, SysDeps } {
     ng_wr_u32(hdr + NG_OFF_PUT_SNAP_LEN, 0u32)
     ng_wr_u8(hdr + NG_OFF_PUT_SNAP, 0u8)
 
-    if json.len == 0u64 || !SysDeps.setting_bool(c"net_trial") {
+    if json.len == 0u64 || !cfg_bool_internal(b"net_trial") {
         return
     }
 
@@ -648,7 +648,7 @@ pub fn net_guard_after_put_ffi(applied: bool) needs { Rt } {
         Rt.read_bytes(hdr + NG_OFF_PUT_SNAP, mut buf[0u64..snap_len])
         err = Rt.nvs_set_str(b"net_trial", b"snap", buf[0u64..snap_len])
         if err == ESP_OK {
-            Rt.net_snap_hold(buf[0u64..snap_len])
+            net_snap_hold_internal(buf[0u64..snap_len])
         }
     }
 
@@ -706,7 +706,7 @@ pub fn net_guard_forget_ffi() needs { Rt } {
         ng_wr_i64(hdr + NG_OFF_DEADLINE_US, 0i64)
         Rt.crit_exit(RT_CRIT_NET)
     }
-    Rt.net_snap_release()
+    net_snap_release_internal()
     ng_nvs_erase_trial()
 }
 

@@ -210,7 +210,7 @@ priv fn wsys_settings_schema_get(req: u64) -> i32 needs { Rt } {
     if !Rt.http_auth_check(req) {
         return Rt.http_auth_challenge(req)
     }
-    wh_send_owned_json(req, Rt.settings_schema_json_alloc())
+    wh_send_owned_json(req, cfg_schema_json_alloc_internal())
 }
 
 // ---- Action 2: GET /api/v1/pins -------------------------------------------
@@ -456,7 +456,7 @@ priv fn wsys_settings_get(req: u64) -> i32 needs { Rt } {
     let prof: [u8; 16] = [0u8; 16]
     let plen = Rt.http_query_param(req, b"profile", mut prof[..])
     let is_def = plen >= 0i32 && wsys_bytes_eq(prof[0u64..plen.to_u64()], b"default")
-    wh_send_owned_json(req, Rt.settings_values_json_alloc(is_def))
+    wh_send_owned_json(req, cfg_values_json_alloc_internal(!is_def))
 }
 
 // ---- Action 6: PUT /api/v1/settings ---------------------------------------
@@ -483,17 +483,10 @@ priv fn wsys_settings_put(req: u64) -> i32 needs { Rt, SysDeps } {
         return wh_send_json_err(req, b"400 Bad Request", b"truncated body")
     }
 
-    let raw = Rt.psram_calloc(clen_u64 + 1u64)
-    if raw == 0u64 {
-        return wh_send_json_err(req, b"500 Internal Server Error", b"out of memory")
-    }
     let body_view = body_buf.view_range(0u64, got.to_u64())
-    Rt.write_bytes(raw, body_view)
-
     let err: [u8; 192] = [0u8; 192]
     net_guard_before_put_ffi(body_view)
-    let res = Rt.settings_apply_json_raw(raw, mut err[..])
-    Rt.free_mem(raw)
+    let res = cfg_apply_json_internal(body_view, mut err[..])
     net_guard_after_put_ffi(res == ESP_OK)
 
     if res != ESP_OK {
@@ -509,7 +502,7 @@ priv fn wsys_settings_put(req: u64) -> i32 needs { Rt, SysDeps } {
         }
         return wh_send_json_err(req, b"400 Bad Request", b"invalid settings")
     }
-    wh_send_owned_json(req, Rt.settings_values_json_alloc(false))
+    wh_send_owned_json(req, cfg_values_json_alloc_internal(true))
 }
 
 // ---- Action 7: GET /api/v1/video/status -----------------------------------
@@ -610,7 +603,7 @@ priv fn wsys_video_status_get(req: u64) -> i32 needs { Rt, SysDeps } {
     p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b"},\"linkPct\":")
     p = wh_psram_push_u64(buf, WSYS_VSTATUS_JSON_CAP, p, v[23].to_u64())
     p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"profile\":")
-    p = wh_psram_push_u64(buf, WSYS_VSTATUS_JSON_CAP, p, Rt.profiles_active().to_u64())
+    p = wh_psram_push_u64(buf, WSYS_VSTATUS_JSON_CAP, p, profiles_active_internal().to_u64())
 
     let mem: [u8; 112] = [0u8; 112]
     let mlen = mem_guard_json_ffi(mut mem[..])
@@ -905,7 +898,7 @@ priv fn wsys_info_push_tail(buf: u64, cap: u64, pos: u64) -> u64 needs { Rt, Sys
     p = wh_psram_push_u64(buf, cap, p, wsys_crash_dump_bytes().to_u64())
 
     let iid: [u8; 40] = [0u8; 40]
-    let _ = Rt.install_id(mut iid[..])
+    let _ = cfg_install_id_internal(mut iid[..])
     p = wh_psram_push_bytes(buf, cap, p, b",\"installId\":")
     p = wh_psram_push_json_str(buf, cap, p, iid[..])
 
@@ -1267,9 +1260,9 @@ priv fn wsys_settings_reset_post(req: u64) -> i32 needs { Rt } {
     if !Rt.http_auth_check(req) {
         return Rt.http_auth_challenge(req)
     }
-    let _ = Rt.settings_reset()
+    let _ = cfg_reset_internal()
     net_guard_forget_ffi()
-    wh_send_owned_json(req, Rt.settings_values_json_alloc(false))
+    wh_send_owned_json(req, cfg_values_json_alloc_internal(true))
 }
 
 // ---- Exported dispatcher --------------------------------------------------

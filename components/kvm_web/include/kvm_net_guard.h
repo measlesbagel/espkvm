@@ -87,7 +87,7 @@ static inline uint32_t kvm_net_guard_trial_left(void)
  */
 static inline bool kvm_net_guard_restores_usb_net(void)
 {
-    return false;
+    return kvm_blood_net_snap_holds_usb_net();
 }
 
 /** What the last revert put back and why, "" when nothing was reverted. */

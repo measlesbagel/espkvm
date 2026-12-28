@@ -45,7 +45,7 @@ priv fn wpa_is_empty_obj_before(view: [u8], close_idx: u64) -> bool {
 
 priv fn wpa_send_list(req: u64, reboot: bool) -> i32 needs { Rt } {
     let buf = std.bytes.Bytes.zeroed(WPA_LIST_CAP)
-    let raw_ptr = Rt.profiles_json_alloc()
+    let raw_ptr = profiles_json_alloc_internal()
     if raw_ptr == 0u64 {
         return wh_send_json_err(req, b"500 Internal Server Error", b"out of memory")
     }
@@ -174,9 +174,10 @@ priv fn wpa_create(req: u64) -> i32 needs { Rt } {
     }
     let body = body_buf.view_range(0u64, blen[0].to_u64())
     let err: [u8; 192] = [0u8; 192]
-    let flags: [u32; 1] = [0u32; 1]
-    let res = Rt.profiles_create(body, mut flags[..], mut err[..])
-    wpa_answer(req, res, err[..], (flags[0] & 1u32) != 0u32)
+    let id_out: [u8; 1] = [0u8; 1]
+    let rb_out: [u8; 1] = [0u8; 1]
+    let res = profiles_create_internal(body, mut id_out[..], mut rb_out[..], mut err[..])
+    wpa_answer(req, res, err[..], rb_out[0] != 0u8)
 }
 
 priv fn wpa_update(req: u64) -> i32 needs { Rt } {
@@ -192,9 +193,9 @@ priv fn wpa_update(req: u64) -> i32 needs { Rt } {
     }
     let body = body_buf.view_range(0u64, blen[0].to_u64())
     let err: [u8; 192] = [0u8; 192]
-    let flags: [u32; 1] = [0u32; 1]
-    let res = Rt.profiles_update(body, mut flags[..], mut err[..])
-    wpa_answer(req, res, err[..], (flags[0] & 1u32) != 0u32)
+    let rb_out: [u8; 1] = [0u8; 1]
+    let res = profiles_update_internal(body, mut rb_out[..], mut err[..])
+    wpa_answer(req, res, err[..], rb_out[0] != 0u8)
 }
 
 priv fn wpa_delete(req: u64) -> i32 needs { Rt } {
@@ -209,13 +210,13 @@ priv fn wpa_delete(req: u64) -> i32 needs { Rt } {
         return blen[0]
     }
     let id = wpa_body_id(body_buf.view_range(0u64, blen[0].to_u64()))
-    let flags: [u32; 1] = [0u32; 1]
+    let rb_out: [u8; 1] = [0u8; 1]
     let res = if id < 0i32 {
         ESP_ERR_NOT_FOUND
     } else {
-        Rt.profiles_delete(id.to_u8(), mut flags[..])
+        profiles_delete_internal(id.to_u8(), mut rb_out[..])
     }
-    wpa_answer(req, res, b"", (flags[0] & 1u32) != 0u32)
+    wpa_answer(req, res, b"", rb_out[0] != 0u8)
 }
 
 priv fn wpa_select(req: u64) -> i32 needs { Rt } {
@@ -230,13 +231,13 @@ priv fn wpa_select(req: u64) -> i32 needs { Rt } {
         return blen[0]
     }
     let id = wpa_body_id(body_buf.view_range(0u64, blen[0].to_u64()))
-    let flags: [u32; 1] = [0u32; 1]
+    let rb_out: [u8; 1] = [0u8; 1]
     let res = if id < 0i32 {
         ESP_ERR_NOT_FOUND
     } else {
-        Rt.profiles_select(id.to_u8(), true, mut flags[..])
+        profiles_select_internal(id.to_u8(), true, mut rb_out[..])
     }
-    wpa_answer(req, res, b"", (flags[0] & 1u32) != 0u32)
+    wpa_answer(req, res, b"", rb_out[0] != 0u8)
 }
 
 priv fn wpa_dismiss(req: u64) -> i32 needs { Rt } {
@@ -252,7 +253,7 @@ priv fn wpa_dismiss(req: u64) -> i32 needs { Rt } {
     }
     let body = body_buf.view_range(0u64, blen[0].to_u64())
     let err: [u8; 192] = [0u8; 192]
-    let res = Rt.profiles_dismiss(body, mut err[..])
+    let res = profiles_dismiss_internal(body, mut err[..])
     wpa_answer(req, res, err[..], false)
 }
 

@@ -5,7 +5,6 @@ idf_component_register(
         "video_ws.c"
         "tls_cert.c"
         "auth.c"
-        "net_snap.c"
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "."
     REQUIRES
@@ -53,7 +52,3 @@ idf_component_register(
         "assets/icon-192.png"
         "assets/icon-512.png"
 )
-
-# `net_guard_mod.blood` (in `kvm_blood`) calls `net_snap_*`; keep `net_snap.c.obj`
-# linked even though no other C file in `kvm_web` references it directly.
-target_link_libraries(${COMPONENT_LIB} INTERFACE "-u net_snap_hold")

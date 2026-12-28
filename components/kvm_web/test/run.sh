@@ -46,8 +46,7 @@ fi
 if [ -f "$cjson/cJSON.c" ] && [ -f "$cjson/cJSON.h" ]; then
     cc -std=gnu11 -pthread -Wall -Wextra -O2 -I "$cfg/test/stub" -I "$here/.." -I "$cfg" \
        -I "$cfg/include" -I "$out/blood" -I "$here/../../kvm_board/include" -I "$cjson" \
-       "$here/test_net_snap.c" "$here/../net_snap.c" "$cfg/test/fake_nvs.c" "$cfg/kvm_settings.c" \
-       "$cfg/kvm_settings_table.c" "$cfg/kvm_profiles.c" \
+       "$here/test_net_snap.c" "$cfg/test/fake_nvs.c" "$cfg/test/cfg_rt_bridge.c" \
        "$rt_c" "$cjson/cJSON.c" "$out/blood/libkvm_blood.a" -lm -o "$out/test_net_snap"
     "$out/test_net_snap"
     cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/.." -I "$cjson" \

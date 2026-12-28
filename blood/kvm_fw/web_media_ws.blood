@@ -780,7 +780,7 @@ priv fn mws_attach(hdr: u64, fd: i32, rx_buf: u64, len: u64) needs { Rt, SysDeps
     let active: [u8; 32] = [0u8; 32]
     let active_len = Rt.cstr_read(SysDeps.setting_str(c"msc_image").raw(), mut active[..]).to_u64()
     if !mws_bytes_eq(active[0u64..active_len], b"@browser") {
-        let _ = Rt.setting_set_str(b"msc_image", b"@browser")
+        let _ = cfg_set_str_internal(b"msc_image", b"@browser")
     }
 
     let meta_u64: [u64; 9] = [
@@ -815,7 +815,7 @@ priv fn mws_detach(hdr: u64, fd: i32) needs { Rt } {
     let mine = mws_rd_u8(hdr + MWS_OFF_HAVE) != 0u8 && mws_rd_i32(hdr + MWS_OFF_FD) == fd
     Rt.mutex_unlock(mu)
     if mine {
-        let _ = Rt.setting_set_str(b"msc_image", b"")
+        let _ = cfg_set_str_internal(b"msc_image", b"")
         media_eject_ops(hdr)
     }
 }

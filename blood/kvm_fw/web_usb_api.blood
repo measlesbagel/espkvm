@@ -82,16 +82,17 @@ pub fn web_usb_get(req: u64, enable_usb_net: bool) -> i32 needs { Rt } {
 
     if enable_usb_net {
         let blocker: [u8; 48] = [0u8; 48]
-        Rt.profiles_usb_net_blocker(mut blocker[..])
-        p = wh_psram_push_bytes(
-            buf,
-            USB_JSON_CAP,
-            p,
-            b",\"netHeld\":false,\"netBlockedBy\":",
-        )
+        let _ = profiles_usb_net_blocker_internal(mut blocker[..])
+        p = wh_psram_push_bytes(buf, USB_JSON_CAP, p, b",\"netHeld\":")
+        if net_snap_holds_usb_net_internal() {
+            p = wh_psram_push_bytes(buf, USB_JSON_CAP, p, b"true")
+        } else {
+            p = wh_psram_push_bytes(buf, USB_JSON_CAP, p, b"false")
+        }
+        p = wh_psram_push_bytes(buf, USB_JSON_CAP, p, b",\"netBlockedBy\":")
         p = wh_psram_push_json_str(buf, USB_JSON_CAP, p, blocker[..])
         p = wh_psram_push_bytes(buf, USB_JSON_CAP, p, b",\"netProfileMayDrop\":")
-        if Rt.profiles_active() != 0u8 {
+        if profiles_active_internal() != 0u8 {
             p = wh_psram_push_bytes(buf, USB_JSON_CAP, p, b"true")
         } else {
             p = wh_psram_push_bytes(buf, USB_JSON_CAP, p, b"false")

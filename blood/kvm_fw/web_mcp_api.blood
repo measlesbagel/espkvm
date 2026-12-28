@@ -700,14 +700,14 @@ priv fn mcp_tool_device_status(req: u64, id_raw: [u8]) -> i32 needs { Rt, SysDep
     p = wh_push_bytes(mut out[..], p, b" C\nDevice profile: ")
 
     let prof: [u8; 48] = [0u8; 48]
-    let plen = Rt.profiles_active_name(mut prof[..]).to_u64()
+    let plen = profiles_active_name_internal(mut prof[..]).to_u64()
     if plen > 0u64 {
         p = wh_push_bytes(mut out[..], p, prof[0u64..plen])
     } else {
         p = wh_push_bytes(mut out[..], p, b"Default")
     }
-    if Rt.profiles_active() != 0u8 {
-        if Rt.profiles_manual() {
+    if profiles_active_internal() != 0u8 {
+        if profiles_manual_internal() {
             p = wh_push_bytes(mut out[..], p, b" (by hand)")
         } else {
             p = wh_push_bytes(mut out[..], p, b" (picked by itself)")
@@ -990,8 +990,8 @@ priv fn mcp_tool_select_media(req: u64, id_raw: [u8], args: [u8]) -> i32 needs {
                 true,
             )
         }
-        if Rt.setting_set_str(b"msc_url", uview) != ESP_OK
-            || Rt.setting_set_str(b"msc_image", b"@url") != ESP_OK
+        if cfg_set_str_internal(b"msc_url", uview) != ESP_OK
+            || cfg_set_str_internal(b"msc_image", b"@url") != ESP_OK
         {
             return mcp_send_text(req, id_raw, b"Could not save the link.", true)
         }
@@ -1006,7 +1006,7 @@ priv fn mcp_tool_select_media(req: u64, id_raw: [u8], args: [u8]) -> i32 needs {
     let ibuf: [u8; 128] = [0u8; 128]
     let ilen = kvm_core.json_obj_str(args, b"image", mut ibuf[..])
     if ilen == 0i32 || (ilen > 0i32 && mcp_bytes_eq_ci(ibuf[0u64..ilen.to_u64()], b"none")) {
-        let _ = Rt.setting_set_str(b"msc_image", b"")
+        let _ = cfg_set_str_internal(b"msc_image", b"")
         Rt.log(RT_LOG_WARN, b"mcp", b"virtual media: ejected over MCP")
         return mcp_send_text(req, id_raw, b"The drive is empty now.", false)
     }
@@ -1029,7 +1029,7 @@ priv fn mcp_tool_select_profile(req: u64, id_raw: [u8], args: [u8]) -> i32 needs
     let names: [u8; 256] = [0u8; 256]
     let npos: u64 = 0u64
 
-    let raw_ptr = Rt.profiles_json_alloc()
+    let raw_ptr = profiles_json_alloc_internal()
     if raw_ptr != 0u64 {
         let raw_len = Rt.cstr_len(raw_ptr)
         let cap = if raw_len < 16384u64 { raw_len + 1u64 } else { 16384u64 }
@@ -1077,8 +1077,8 @@ priv fn mcp_tool_select_profile(req: u64, id_raw: [u8], args: [u8]) -> i32 needs
         p = wh_push_bytes(mut msg[..], p, b".")
         return mcp_send_text(req, id_raw, msg[0u64..p], true)
     }
-    let rflags: [u32; 1] = [0u32; 1]
-    if Rt.profiles_select(found.to_u8(), true, mut rflags[..]) != ESP_OK {
+    let rb_out: [u8; 1] = [0u8; 1]
+    if profiles_select_internal(found.to_u8(), true, mut rb_out[..]) != ESP_OK {
         return mcp_send_text(req, id_raw, b"Could not switch the profile.", true)
     }
     let lmsg: [u8; 64] = [0u8; 64]
@@ -1086,7 +1086,7 @@ priv fn mcp_tool_select_profile(req: u64, id_raw: [u8], args: [u8]) -> i32 needs
     lp = wh_push_i64(mut lmsg[..], lp, found.to_i64())
     lp = wh_push_bytes(mut lmsg[..], lp, b" picked over MCP")
     Rt.log(RT_LOG_WARN, b"mcp", lmsg[0u64..lp])
-    if (rflags[0] & 1u32) != 0u32 {
+    if rb_out[0] != 0u8 {
         return mcp_send_text(
             req,
             id_raw,

@@ -124,8 +124,7 @@ fi
 if [ -f "$cjson/cJSON.c" ] && [ -f "$cjson/cJSON.h" ]; then
     cc -std=gnu11 -pthread -Wall -Wextra -O2 -I "$here/stub" -I "$here/.." -I "$here/../include" \
        -I "$out/blood" -I "$here/../../kvm_board/include" -I "$cjson" \
-       "$here/test_profiles.c" "$here/fake_nvs.c" "$here/../kvm_settings.c" \
-       "$here/../kvm_settings_table.c" "$here/../kvm_profiles.c" \
+       "$here/test_profiles.c" "$here/fake_nvs.c" "$here/cfg_rt_bridge.c" \
        "$rt_c" "$cjson/cJSON.c" \
        "$out/blood/libkvm_blood.a" -lm -o "$out/test_profiles"
     "$out/test_profiles"
@@ -150,9 +149,8 @@ if [ -f "$cjson/cJSON.c" ] && [ -f "$cjson/cJSON.h" ]; then
 
     cc -std=gnu11 -pthread -Wall -Wextra -O2 -I "$here/stub" -I "$here/.." -I "$here/../include" \
        -I "$out/blood" -I "$here/../../kvm_board/include" -I "$here/../../kvm_web" -I "$cjson" \
-       "$here/../../kvm_web/test/test_net_snap.c" "$here/../../kvm_web/net_snap.c" \
-       "$here/fake_nvs.c" "$here/../kvm_settings.c" "$here/../kvm_settings_table.c" \
-       "$here/../kvm_profiles.c" \
+       "$here/../../kvm_web/test/test_net_snap.c" \
+       "$here/fake_nvs.c" "$here/cfg_rt_bridge.c" \
        "$rt_c" "$cjson/cJSON.c" \
        "$out/blood/libkvm_blood.a" -lm -o "$out/test_net_snap"
     "$out/test_net_snap"

@@ -93,21 +93,21 @@ priv fn pa_copy_bytes(mut dst: [u8], src: [u8]) -> u64 {
 
 // ---- Boot snapshot helpers ------------------------------------------------
 
-priv fn pa_take_boot_values(hdr: u64) needs { Rt, SysDeps } {
-    pa_wr_i32(hdr + PA_OFF_BOOT_VAL0, SysDeps.setting_int(c"usb_pad"))
-    pa_wr_i32(hdr + PA_OFF_BOOT_VAL1, SysDeps.setting_int(c"usb_legacy"))
-    pa_wr_i32(hdr + PA_OFF_BOOT_VAL2, SysDeps.setting_int(c"edid_prof"))
-    pa_wr_u8(hdr + PA_OFF_BOOT_PROFILE, Rt.profiles_active())
+priv fn pa_take_boot_values(hdr: u64) needs { Rt } {
+    pa_wr_i32(hdr + PA_OFF_BOOT_VAL0, cfg_int_internal(b"usb_pad"))
+    pa_wr_i32(hdr + PA_OFF_BOOT_VAL1, cfg_int_internal(b"usb_legacy"))
+    pa_wr_i32(hdr + PA_OFF_BOOT_VAL2, cfg_int_internal(b"edid_prof"))
+    pa_wr_u8(hdr + PA_OFF_BOOT_PROFILE, profiles_active_internal())
 }
 
-priv fn pa_boot_values_moved(hdr: u64) -> bool needs { Rt, SysDeps } {
-    if SysDeps.setting_int(c"usb_pad") != pa_rd_i32(hdr + PA_OFF_BOOT_VAL0) {
+priv fn pa_boot_values_moved(hdr: u64) -> bool needs { Rt } {
+    if cfg_int_internal(b"usb_pad") != pa_rd_i32(hdr + PA_OFF_BOOT_VAL0) {
         return true
     }
-    if SysDeps.setting_int(c"usb_legacy") != pa_rd_i32(hdr + PA_OFF_BOOT_VAL1) {
+    if cfg_int_internal(b"usb_legacy") != pa_rd_i32(hdr + PA_OFF_BOOT_VAL1) {
         return true
     }
-    if SysDeps.setting_int(c"edid_prof") != pa_rd_i32(hdr + PA_OFF_BOOT_VAL2) {
+    if cfg_int_internal(b"edid_prof") != pa_rd_i32(hdr + PA_OFF_BOOT_VAL2) {
         return true
     }
     false
@@ -132,10 +132,10 @@ pub fn prof_auto_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps }
         Rt.sleep_ms(PA_POLL_MS)
         let up_s = Rt.time_us() / 1_000_000i64
         if !calm_done && up_s >= PA_CALM_UPTIME_S {
-            Rt.profiles_uptime_ok()
+            profiles_uptime_ok_internal()
             calm_done = true
         }
-        if !Rt.profiles_any() {
+        if !profiles_any_internal() {
             continue
         }
 
@@ -155,7 +155,7 @@ pub fn prof_auto_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps }
 
         let os_slice = os_buf[0u64..os_len]
         let fp_slice = fp_buf[0u64..fp_len]
-        Rt.profiles_note_seen_os(os_slice, fp_slice)
+        profiles_note_seen_internal(b"", b"", os_slice, fp_slice)
 
         if !pa_bytes_eq(fp_slice, last_buf[0u64..last_len]) {
             last_len = pa_copy_bytes(mut last_buf[..], fp_slice)
@@ -165,17 +165,17 @@ pub fn prof_auto_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps }
         still += 1i32
         if fp_len > 0u64 && still >= PA_SETTLE_S && !pa_bytes_eq(fp_slice, acted_buf[0u64..acted_len]) {
             acted_len = pa_copy_bytes(mut acted_buf[..], fp_slice)
-            let _ = Rt.profiles_device_settled_os(os_slice, fp_slice)
+            let _ = profiles_device_settled_internal(b"", b"", os_slice, fp_slice)
         }
-        if Rt.profiles_active() == pa_rd_u8(hdr + PA_OFF_BOOT_PROFILE) {
+        if profiles_active_internal() == pa_rd_u8(hdr + PA_OFF_BOOT_PROFILE) {
             pa_take_boot_values(hdr)
         }
         if still >= PA_RESTART_STILL_S
             && up_s >= PA_RESTART_UPTIME_S
-            && !Rt.profiles_manual()
+            && !profiles_manual_internal()
             && pa_boot_values_moved(hdr)
         {
-            if Rt.profiles_restart_allowed() {
+            if profiles_restart_allowed_internal() {
                 Rt.log(
                     RT_LOG_WARN,
                     b"prof_auto",

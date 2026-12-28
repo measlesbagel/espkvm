@@ -4,7 +4,7 @@
  *
  * Central Blood runtime & OS primitive bridge (`kvm_rt_*`):
  * - Trap diagnostics (`kvm_blood_last_trap_*`)
- * - 32-slot atomic handle table (`kvm_rt_slot_get/set`) for Blood-owned singletons
+ * - 64-slot atomic handle table (`kvm_rt_slot_get/set/cas`) for Blood-owned singletons
  * - FreeRTOS / POSIX mutexes, PSRAM allocation, tasks, clocks, TZ, SNTP, GPIO,
  *   RTC-noinit persistence, logging, and HTTPS POST/PUT requests
  * - Weak host-only fallback stubs (`#ifndef ESP_PLATFORM`) so standalone Linux
@@ -91,7 +91,7 @@ const char *kvm_blood_last_trap_msg(void)
 }
 
 /* ---- Process-wide atomic handle slots for Blood-owned subsystems --------- */
-#define KVM_RT_SLOT_COUNT 32u
+#define KVM_RT_SLOT_COUNT 64u
 static _Atomic uint64_t s_rt_slots[KVM_RT_SLOT_COUNT];
 
 uint64_t kvm_rt_slot_get(uint32_t id)
@@ -1517,6 +1517,144 @@ static void rt_copy_key(char *dst, size_t cap, const uint8_t *src, size_t len)
     dst[n] = '\0';
 }
 
+KVM_RT_HOST_WEAK bool kvm_rt_nvs_ns_exists(const uint8_t *ns, size_t ns_len)
+{
+#ifdef ESP_PLATFORM
+    char nbuf[16];
+    rt_copy_key(nbuf, sizeof(nbuf), ns, ns_len);
+    nvs_handle_t h;
+    if (nvs_open(nbuf, NVS_READONLY, &h) != ESP_OK) {
+        return false;
+    }
+    nvs_close(h);
+    return true;
+#else
+    (void)ns;
+    (void)ns_len;
+    return false;
+#endif
+}
+
+KVM_RT_HOST_WEAK int32_t kvm_rt_nvs_get_i32(const uint8_t *ns, size_t ns_len, const uint8_t *key,
+                                            size_t key_len, int32_t *out, size_t out_len)
+{
+    if (!out || out_len == 0) {
+        return 0x102;
+    }
+    out[0] = 0;
+#ifdef ESP_PLATFORM
+    char nbuf[16], kbuf[16];
+    rt_copy_key(nbuf, sizeof(nbuf), ns, ns_len);
+    rt_copy_key(kbuf, sizeof(kbuf), key, key_len);
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(nbuf, NVS_READONLY, &h);
+    if (err != ESP_OK) {
+        return (int32_t)err;
+    }
+    int32_t v = 0;
+    err = nvs_get_i32(h, kbuf, &v);
+    nvs_close(h);
+    if (err == ESP_OK) {
+        out[0] = v;
+    }
+    return (int32_t)err;
+#else
+    (void)ns;
+    (void)ns_len;
+    (void)key;
+    (void)key_len;
+    return 0x1102;
+#endif
+}
+
+KVM_RT_HOST_WEAK int32_t kvm_rt_nvs_set_i32(const uint8_t *ns, size_t ns_len, const uint8_t *key,
+                                            size_t key_len, int32_t val)
+{
+#ifdef ESP_PLATFORM
+    char nbuf[16], kbuf[16];
+    rt_copy_key(nbuf, sizeof(nbuf), ns, ns_len);
+    rt_copy_key(kbuf, sizeof(kbuf), key, key_len);
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(nbuf, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return (int32_t)err;
+    }
+    err = nvs_set_i32(h, kbuf, val);
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    return (int32_t)err;
+#else
+    (void)ns;
+    (void)ns_len;
+    (void)key;
+    (void)key_len;
+    (void)val;
+    return 0;
+#endif
+}
+
+KVM_RT_HOST_WEAK int32_t kvm_rt_nvs_get_u8(const uint8_t *ns, size_t ns_len, const uint8_t *key,
+                                           size_t key_len, uint8_t *out, size_t out_len)
+{
+    if (!out || out_len == 0) {
+        return 0x102;
+    }
+    out[0] = 0;
+#ifdef ESP_PLATFORM
+    char nbuf[16], kbuf[16];
+    rt_copy_key(nbuf, sizeof(nbuf), ns, ns_len);
+    rt_copy_key(kbuf, sizeof(kbuf), key, key_len);
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(nbuf, NVS_READONLY, &h);
+    if (err != ESP_OK) {
+        return (int32_t)err;
+    }
+    uint8_t v = 0;
+    err = nvs_get_u8(h, kbuf, &v);
+    nvs_close(h);
+    if (err == ESP_OK) {
+        out[0] = v;
+    }
+    return (int32_t)err;
+#else
+    (void)ns;
+    (void)ns_len;
+    (void)key;
+    (void)key_len;
+    return 0x1102;
+#endif
+}
+
+KVM_RT_HOST_WEAK int32_t kvm_rt_nvs_set_u8(const uint8_t *ns, size_t ns_len, const uint8_t *key,
+                                           size_t key_len, uint8_t val)
+{
+#ifdef ESP_PLATFORM
+    char nbuf[16], kbuf[16];
+    rt_copy_key(nbuf, sizeof(nbuf), ns, ns_len);
+    rt_copy_key(kbuf, sizeof(kbuf), key, key_len);
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(nbuf, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return (int32_t)err;
+    }
+    err = nvs_set_u8(h, kbuf, val);
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    return (int32_t)err;
+#else
+    (void)ns;
+    (void)ns_len;
+    (void)key;
+    (void)key_len;
+    (void)val;
+    return 0;
+#endif
+}
+
 int32_t kvm_rt_nvs_get_u32(const uint8_t *ns, size_t ns_len, const uint8_t *key, size_t key_len,
                            uint32_t *out, size_t out_len)
 {
@@ -1577,8 +1715,9 @@ int32_t kvm_rt_nvs_set_u32(const uint8_t *ns, size_t ns_len, const uint8_t *key,
 #endif
 }
 
-int32_t kvm_rt_nvs_get_str(const uint8_t *ns, size_t ns_len, const uint8_t *key, size_t key_len,
-                           uint8_t *out, size_t out_cap, uint32_t *out_written, size_t ow_len)
+KVM_RT_HOST_WEAK int32_t kvm_rt_nvs_get_str(const uint8_t *ns, size_t ns_len, const uint8_t *key,
+                                            size_t key_len, uint8_t *out, size_t out_cap,
+                                            uint32_t *out_written, size_t ow_len)
 {
     if (out && out_cap > 0) {
         out[0] = 0;
@@ -1619,8 +1758,8 @@ int32_t kvm_rt_nvs_get_str(const uint8_t *ns, size_t ns_len, const uint8_t *key,
 #endif
 }
 
-int32_t kvm_rt_nvs_set_str(const uint8_t *ns, size_t ns_len, const uint8_t *key, size_t key_len,
-                           const uint8_t *val, size_t val_len)
+KVM_RT_HOST_WEAK int32_t kvm_rt_nvs_set_str(const uint8_t *ns, size_t ns_len, const uint8_t *key,
+                                            size_t key_len, const uint8_t *val, size_t val_len)
 {
 #ifdef ESP_PLATFORM
     char nbuf[16], kbuf[16];
@@ -1733,7 +1872,8 @@ int32_t kvm_rt_nvs_set_blob(const uint8_t *ns, size_t ns_len, const uint8_t *key
 #endif
 }
 
-int32_t kvm_rt_nvs_erase_key(const uint8_t *ns, size_t ns_len, const uint8_t *key, size_t key_len)
+KVM_RT_HOST_WEAK int32_t kvm_rt_nvs_erase_key(const uint8_t *ns, size_t ns_len, const uint8_t *key,
+                                              size_t key_len)
 {
 #ifdef ESP_PLATFORM
     char nbuf[16], kbuf[16];
@@ -1759,7 +1899,7 @@ int32_t kvm_rt_nvs_erase_key(const uint8_t *ns, size_t ns_len, const uint8_t *ke
 #endif
 }
 
-int32_t kvm_rt_nvs_erase_all(const uint8_t *ns, size_t ns_len)
+KVM_RT_HOST_WEAK int32_t kvm_rt_nvs_erase_all(const uint8_t *ns, size_t ns_len)
 {
 #ifdef ESP_PLATFORM
     char nbuf[16];
@@ -1778,6 +1918,45 @@ int32_t kvm_rt_nvs_erase_all(const uint8_t *ns, size_t ns_len)
 #else
     (void)ns;
     (void)ns_len;
+    return 0;
+#endif
+}
+
+void kvm_rt_call_settings_cb(uint64_t cb_addr, uint64_t key_cstr_addr, uint64_t user_addr)
+{
+    if (!cb_addr || !key_cstr_addr) {
+        return;
+    }
+    typedef void (*fn_t)(const char *, void *);
+    ((fn_t)(uintptr_t)cb_addr)((const char *)(uintptr_t)key_cstr_addr, (void *)(uintptr_t)user_addr);
+}
+
+bool kvm_rt_call_bool_fn(uint64_t fn_addr)
+{
+    if (!fn_addr) {
+        return false;
+    }
+    typedef bool (*fn_t)(void);
+    return ((fn_t)(uintptr_t)fn_addr)();
+}
+
+#ifdef ESP_PLATFORM
+extern const char *kvm_board_reserved_by(int gpio);
+#endif
+
+KVM_RT_HOST_WEAK uint32_t kvm_rt_board_reserved_by(int32_t gpio, uint8_t *out, size_t cap)
+{
+    if (out && cap > 0) {
+        out[0] = 0;
+    }
+#ifdef ESP_PLATFORM
+    const char *who = kvm_board_reserved_by((int)gpio);
+    if (!who) {
+        return 0;
+    }
+    return rt_copy_str(out, cap, who);
+#else
+    (void)gpio;
     return 0;
 #endif
 }
@@ -2266,24 +2445,8 @@ bool kvm_rt_gw_arp_ok(void)
 }
 
 /* Thin adapters to remaining C subsystems (removed as those move to Blood). */
-typedef struct {
-    const char *cec_name;
-    const char *cec_vendor;
-    const char *usb_os;
-} rt_prof_seen_t;
-
 extern void kvm_eth_link(bool *up, int *mbps);
 extern const char *usb_hid_target_os(void);
-extern void net_snap_hold(const char *snap);
-extern void net_snap_release(void);
-extern int net_snap_put_back(const char *snap);
-extern bool kvm_profiles_any(void);
-extern uint8_t kvm_profiles_active(void);
-extern bool kvm_profiles_manual(void);
-extern bool kvm_profiles_restart_allowed(void);
-extern void kvm_profiles_uptime_ok(void);
-extern void kvm_profiles_note_seen(const rt_prof_seen_t *seen, const char *fp);
-extern bool kvm_profiles_device_settled(const rt_prof_seen_t *seen, const char *fp);
 
 bool kvm_rt_eth_link_up(void)
 {
@@ -2298,67 +2461,30 @@ uint32_t kvm_rt_usb_target_os(uint8_t *out, size_t cap)
     return rt_copy_str(out, cap, usb_hid_target_os());
 }
 
-void kvm_rt_net_snap_hold(const uint8_t *snap, size_t len)
+/* Global C entrypoints for Blood-owned settings (`kvm_settings.h` + Blood `SysDeps`). */
+int32_t kvm_setting_int(const char *key)
 {
-    if (!snap || len == 0) {
-        net_snap_hold(NULL);
-        return;
-    }
-    char *s = (char *)malloc(len + 1);
-    if (!s) {
-        return;
-    }
-    memcpy(s, snap, len);
-    s[len] = '\0';
-    net_snap_hold(s);
-    free(s);
+    const char *k = key ? key : "";
+    return kvm_blood_cfg_int((const uint8_t *)k, strlen(k));
 }
 
-void kvm_rt_net_snap_release(void)
+bool kvm_setting_bool(const char *key)
 {
-    net_snap_release();
+    const char *k = key ? key : "";
+    return kvm_blood_cfg_bool((const uint8_t *)k, strlen(k));
 }
 
-int32_t kvm_rt_net_snap_put_back(const uint8_t *snap, size_t len)
+const char *kvm_setting_str(const char *key)
 {
-    if (!snap || len == 0) {
-        return (int32_t)net_snap_put_back(NULL);
-    }
-    char *s = (char *)malloc(len + 1);
-    if (!s) {
-        return 0;
-    }
-    memcpy(s, snap, len);
-    s[len] = '\0';
-    const int r = net_snap_put_back(s);
-    free(s);
-    return (int32_t)r;
+    const char *k = key ? key : "";
+    const uint64_t p = kvm_blood_cfg_str_ptr((const uint8_t *)k, strlen(k));
+    return p ? (const char *)(uintptr_t)p : "";
 }
 
-bool kvm_rt_profiles_any(void) { return kvm_profiles_any(); }
-uint8_t kvm_rt_profiles_active(void) { return kvm_profiles_active(); }
-bool kvm_rt_profiles_manual(void) { return kvm_profiles_manual(); }
-bool kvm_rt_profiles_restart_allowed(void) { return kvm_profiles_restart_allowed(); }
-void kvm_rt_profiles_uptime_ok(void) { kvm_profiles_uptime_ok(); }
-
-void kvm_rt_profiles_note_seen_os(const uint8_t *os, size_t os_len, const uint8_t *fp,
-                                  size_t fp_len)
+int32_t kvm_setting_set_int(const char *key, int32_t value)
 {
-    char osb[16], fpb[40];
-    rt_copy_key(osb, sizeof(osb), os, os_len);
-    rt_copy_key(fpb, sizeof(fpb), fp, fp_len);
-    const rt_prof_seen_t seen = {"", "", osb};
-    kvm_profiles_note_seen(&seen, fpb);
-}
-
-bool kvm_rt_profiles_device_settled_os(const uint8_t *os, size_t os_len, const uint8_t *fp,
-                                       size_t fp_len)
-{
-    char osb[16], fpb[40];
-    rt_copy_key(osb, sizeof(osb), os, os_len);
-    rt_copy_key(fpb, sizeof(fpb), fp, fp_len);
-    const rt_prof_seen_t seen = {"", "", osb};
-    return kvm_profiles_device_settled(&seen, fpb);
+    const char *k = key ? key : "";
+    return kvm_blood_cfg_set_int((const uint8_t *)k, strlen(k), value);
 }
 
 /* ---- Wave 3A reusable HTTP/WS request primitives & REST adapters --------- */
@@ -2665,14 +2791,6 @@ extern void usb_hid_pad(uint16_t buttons, uint8_t hat, uint8_t lx, uint8_t ly, u
                         uint8_t ry);
 extern int32_t capture_reconnect_source(void);
 extern int32_t capture_snapshot_jpeg(uint8_t **out_buf, size_t *out_len, uint32_t timeout_ms);
-extern char *kvm_profiles_json(void);
-extern int32_t kvm_profiles_create(const char *json, uint8_t *id, bool *reboot, char *err,
-                                   size_t err_len);
-extern int32_t kvm_profiles_update(const char *json, bool *reboot, char *err, size_t err_len);
-extern int32_t kvm_profiles_delete(uint8_t id, bool *reboot);
-extern int32_t kvm_profiles_select(uint8_t id, bool manual, bool *reboot);
-extern int32_t kvm_profiles_dismiss(const char *json, char *err, size_t err_len);
-extern bool kvm_profiles_usb_net_blocker(char *name, size_t cap);
 extern bool kvm_tls_byo_present(void);
 extern int32_t kvm_tls_byo_set(const char *cert_pem, const char *key_pem, char *err, size_t errlen);
 extern int32_t kvm_tls_byo_clear(void);
@@ -2743,11 +2861,7 @@ int32_t kvm_rt_capture_snapshot_jpeg_timeout(uint32_t timeout_ms, uint64_t *out_
     return err;
 }
 
-uint64_t kvm_rt_profiles_json_alloc(void)
-{
-    return (uint64_t)(uintptr_t)kvm_profiles_json();
-}
-
+#ifdef ESP_PLATFORM
 static char *rt_dup_slice(const uint8_t *src, size_t len)
 {
     char *s = (char *)malloc(len + 1);
@@ -2760,94 +2874,7 @@ static char *rt_dup_slice(const uint8_t *src, size_t len)
     s[len] = '\0';
     return s;
 }
-
-int32_t kvm_rt_profiles_create(const uint8_t *body, size_t body_len, uint32_t *out_flags,
-                               size_t fl_len, uint8_t *out_err, size_t err_cap)
-{
-    if (out_err && err_cap > 0) {
-        out_err[0] = 0;
-    }
-    if (out_flags && fl_len > 0) {
-        out_flags[0] = 0;
-    }
-    char *s = rt_dup_slice(body, body_len);
-    if (!s) {
-        return 0x101;
-    }
-    uint8_t id = 0;
-    bool reboot = false;
-    const int32_t rc = kvm_profiles_create(s, &id, &reboot, (char *)out_err, err_cap);
-    free(s);
-    if (out_flags && fl_len > 0) {
-        out_flags[0] = (reboot ? 1u : 0u) | ((uint32_t)id << 8);
-    }
-    return rc;
-}
-
-int32_t kvm_rt_profiles_update(const uint8_t *body, size_t body_len, uint32_t *out_flags,
-                               size_t fl_len, uint8_t *out_err, size_t err_cap)
-{
-    if (out_err && err_cap > 0) {
-        out_err[0] = 0;
-    }
-    if (out_flags && fl_len > 0) {
-        out_flags[0] = 0;
-    }
-    char *s = rt_dup_slice(body, body_len);
-    if (!s) {
-        return 0x101;
-    }
-    bool reboot = false;
-    const int32_t rc = kvm_profiles_update(s, &reboot, (char *)out_err, err_cap);
-    free(s);
-    if (out_flags && fl_len > 0) {
-        out_flags[0] = reboot ? 1u : 0u;
-    }
-    return rc;
-}
-
-int32_t kvm_rt_profiles_delete(uint8_t id, uint32_t *out_flags, size_t fl_len)
-{
-    bool reboot = false;
-    const int32_t rc = kvm_profiles_delete(id, &reboot);
-    if (out_flags && fl_len > 0) {
-        out_flags[0] = reboot ? 1u : 0u;
-    }
-    return rc;
-}
-
-int32_t kvm_rt_profiles_select(uint8_t id, bool manual, uint32_t *out_flags, size_t fl_len)
-{
-    bool reboot = false;
-    const int32_t rc = kvm_profiles_select(id, manual, &reboot);
-    if (out_flags && fl_len > 0) {
-        out_flags[0] = reboot ? 1u : 0u;
-    }
-    return rc;
-}
-
-int32_t kvm_rt_profiles_dismiss(const uint8_t *body, size_t body_len, uint8_t *out_err,
-                                size_t err_cap)
-{
-    if (out_err && err_cap > 0) {
-        out_err[0] = 0;
-    }
-    char *s = rt_dup_slice(body, body_len);
-    if (!s) {
-        return 0x101;
-    }
-    const int32_t rc = kvm_profiles_dismiss(s, (char *)out_err, err_cap);
-    free(s);
-    return rc;
-}
-
-bool kvm_rt_profiles_usb_net_blocker(uint8_t *out, size_t cap)
-{
-    if (out && cap > 0) {
-        out[0] = 0;
-    }
-    return kvm_profiles_usb_net_blocker((char *)out, cap);
-}
+#endif
 
 bool kvm_rt_tls_byo_present(void) { return kvm_tls_byo_present(); }
 
@@ -3767,13 +3794,6 @@ extern size_t kvm_log_tail(uint64_t *pos, char *out, size_t cap, uint64_t *head)
 extern size_t kvm_log_read(char *out, size_t cap);
 extern int32_t kvm_auth_token_create(char *out, size_t out_len);
 extern int32_t kvm_auth_token_revoke(void);
-extern int32_t kvm_setting_set_str(const char *key, const char *value);
-extern char *kvm_settings_schema_json(void);
-extern char *kvm_settings_values_json(void);
-extern char *kvm_settings_default_values_json(void);
-extern int32_t kvm_settings_apply_json(const char *json, char *err, size_t err_len);
-extern int32_t kvm_settings_reset(void);
-extern void kvm_install_id(char out[33]);
 extern size_t usb_hid_probe_trace(char *out, size_t cap);
 extern const char *usb_hid_pad_kind(void);
 extern void usb_hid_msc_set_type(bool cdrom);
@@ -3996,57 +4016,6 @@ int32_t kvm_rt_auth_token_create(uint8_t *out, size_t cap)
 }
 
 int32_t kvm_rt_auth_token_revoke(void) { return kvm_auth_token_revoke(); }
-
-int32_t kvm_rt_setting_set_str(const uint8_t *key, size_t k_len, const uint8_t *val, size_t v_len)
-{
-    char kbuf[32];
-    rt_copy_key(kbuf, sizeof(kbuf), key, k_len);
-    char *vbuf = rt_dup_slice(val, v_len);
-    if (!vbuf) {
-        return 0x101;
-    }
-    const int32_t rc = kvm_setting_set_str(kbuf, vbuf);
-    free(vbuf);
-    return rc;
-}
-
-uint64_t kvm_rt_settings_schema_json_alloc(void)
-{
-    return (uint64_t)(uintptr_t)kvm_settings_schema_json();
-}
-
-uint64_t kvm_rt_settings_values_json_alloc(bool def)
-{
-    return (uint64_t)(uintptr_t)(def ? kvm_settings_default_values_json()
-                                     : kvm_settings_values_json());
-}
-
-int32_t kvm_rt_settings_apply_json_raw(uint64_t body_addr, uint8_t *out_err, size_t err_cap)
-{
-    if (out_err && err_cap > 0) {
-        out_err[0] = 0;
-    }
-    if (!body_addr) {
-        return 0x102;
-    }
-    return kvm_settings_apply_json((const char *)(uintptr_t)body_addr, (char *)out_err, err_cap);
-}
-
-int32_t kvm_rt_settings_reset(void) { return kvm_settings_reset(); }
-
-uint32_t kvm_rt_install_id(uint8_t *out, size_t cap)
-{
-    if (!out || cap < 33) {
-        if (out && cap > 0) {
-            out[0] = 0;
-        }
-        return 0;
-    }
-    char tmp[33];
-    memset(tmp, 0, sizeof(tmp));
-    kvm_install_id(tmp);
-    return rt_copy_str(out, cap, tmp);
-}
 
 uint32_t kvm_rt_usb_probe_trace(uint8_t *out, size_t cap)
 {
@@ -4671,10 +4640,9 @@ int32_t kvm_rt_http_send_chunk_json_first(uint64_t req, uint32_t flags, const ui
 #endif
 }
 
-/* Thin adapters to remaining auth.c / capture.c / kvm_profiles.c. */
+/* Thin adapters to remaining auth.c / capture.c. */
 extern int32_t capture_snapshot_jpeg_region(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                                             uint8_t **out, size_t *out_len, uint32_t timeout_ms);
-extern void kvm_profiles_active_name(char *out, size_t cap);
 #ifdef ESP_PLATFORM
 extern bool kvm_auth_origin_ok(httpd_req_t *req);
 extern bool kvm_auth_required(void);
@@ -4723,17 +4691,6 @@ int32_t kvm_rt_capture_snapshot_jpeg_region(uint32_t x, uint32_t y, uint32_t w, 
         free(jpeg);
     }
     return err;
-}
-
-uint32_t kvm_rt_profiles_active_name(uint8_t *out, size_t cap)
-{
-    if (!out || cap == 0) {
-        return 0;
-    }
-    out[0] = 0;
-    kvm_profiles_active_name((char *)out, cap);
-    out[cap - 1] = 0;
-    return (uint32_t)strnlen((const char *)out, cap - 1);
 }
 
 bool kvm_rt_auth_origin_ok(uint64_t req)
@@ -5033,15 +4990,6 @@ __attribute__((weak)) void kvm_pal_finish_boot(void) {}
 #ifndef ESP_PLATFORM
 /* Host-test-only weak stubs for ESP-IDF / remaining C subsystem symbols called
  * directly by Blood `extern service`s on firmware builds. */
-__attribute__((weak)) int32_t kvm_setting_int(const char *key) { (void)key; return 0; }
-__attribute__((weak)) int32_t kvm_setting_set_int(const char *key, int32_t val)
-{
-    (void)key;
-    (void)val;
-    return 0;
-}
-__attribute__((weak)) bool kvm_setting_bool(const char *key) { (void)key; return false; }
-__attribute__((weak)) const char *kvm_setting_str(const char *key) { (void)key; return ""; }
 __attribute__((weak)) bool usb_hid_ready(void) { return false; }
 __attribute__((weak)) bool usb_hid_bus_alive(void) { return false; }
 __attribute__((weak)) bool usb_hid_serial_present(void) { return false; }
@@ -5098,29 +5046,6 @@ __attribute__((weak)) void kvm_eth_link(bool *up, int *mbps)
     }
 }
 __attribute__((weak)) const char *usb_hid_target_os(void) { return "unknown"; }
-__attribute__((weak)) void net_snap_hold(const char *snap) { (void)snap; }
-__attribute__((weak)) void net_snap_release(void) {}
-__attribute__((weak)) int net_snap_put_back(const char *snap)
-{
-    (void)snap;
-    return 0;
-}
-__attribute__((weak)) bool kvm_profiles_any(void) { return false; }
-__attribute__((weak)) uint8_t kvm_profiles_active(void) { return 0; }
-__attribute__((weak)) bool kvm_profiles_manual(void) { return false; }
-__attribute__((weak)) bool kvm_profiles_restart_allowed(void) { return false; }
-__attribute__((weak)) void kvm_profiles_uptime_ok(void) {}
-__attribute__((weak)) void kvm_profiles_note_seen(const rt_prof_seen_t *seen, const char *fp)
-{
-    (void)seen;
-    (void)fp;
-}
-__attribute__((weak)) bool kvm_profiles_device_settled(const rt_prof_seen_t *seen, const char *fp)
-{
-    (void)seen;
-    (void)fp;
-    return false;
-}
 __attribute__((weak)) void usb_hid_functions(uint32_t *on, uint32_t *left_out)
 {
     if (on) {
@@ -5187,56 +5112,6 @@ __attribute__((weak)) int32_t capture_snapshot_jpeg(uint8_t **out_buf, size_t *o
     }
     return -1;
 }
-__attribute__((weak)) char *kvm_profiles_json(void) { return NULL; }
-__attribute__((weak)) int32_t kvm_profiles_create(const char *json, uint8_t *id, bool *reboot,
-                                                  char *err, size_t err_len)
-{
-    (void)json;
-    (void)id;
-    (void)reboot;
-    if (err && err_len) {
-        err[0] = '\0';
-    }
-    return -1;
-}
-__attribute__((weak)) int32_t kvm_profiles_update(const char *json, bool *reboot, char *err,
-                                                  size_t err_len)
-{
-    (void)json;
-    (void)reboot;
-    if (err && err_len) {
-        err[0] = '\0';
-    }
-    return -1;
-}
-__attribute__((weak)) int32_t kvm_profiles_delete(uint8_t id, bool *reboot)
-{
-    (void)id;
-    (void)reboot;
-    return -1;
-}
-__attribute__((weak)) int32_t kvm_profiles_select(uint8_t id, bool manual, bool *reboot)
-{
-    (void)id;
-    (void)manual;
-    (void)reboot;
-    return -1;
-}
-__attribute__((weak)) int32_t kvm_profiles_dismiss(const char *json, char *err, size_t err_len)
-{
-    (void)json;
-    if (err && err_len) {
-        err[0] = '\0';
-    }
-    return -1;
-}
-__attribute__((weak)) bool kvm_profiles_usb_net_blocker(char *name, size_t cap)
-{
-    if (name && cap) {
-        name[0] = '\0';
-    }
-    return false;
-}
 __attribute__((weak)) bool kvm_tls_byo_present(void) { return false; }
 __attribute__((weak)) int32_t kvm_tls_byo_set(const char *cert_pem, const char *key_pem, char *err,
                                               size_t errlen)
@@ -5294,30 +5169,6 @@ __attribute__((weak)) int32_t kvm_auth_token_create(char *out, size_t out_len)
     return -1;
 }
 __attribute__((weak)) int32_t kvm_auth_token_revoke(void) { return -1; }
-__attribute__((weak)) int32_t kvm_setting_set_str(const char *key, const char *value)
-{
-    (void)key;
-    (void)value;
-    return -1;
-}
-__attribute__((weak)) char *kvm_settings_schema_json(void) { return NULL; }
-__attribute__((weak)) char *kvm_settings_values_json(void) { return NULL; }
-__attribute__((weak)) char *kvm_settings_default_values_json(void) { return NULL; }
-__attribute__((weak)) int32_t kvm_settings_apply_json(const char *json, char *err, size_t err_len)
-{
-    (void)json;
-    if (err && err_len) {
-        err[0] = '\0';
-    }
-    return -1;
-}
-__attribute__((weak)) int32_t kvm_settings_reset(void) { return -1; }
-__attribute__((weak)) void kvm_install_id(char out[33])
-{
-    if (out) {
-        out[0] = '\0';
-    }
-}
 __attribute__((weak)) size_t usb_hid_probe_trace(char *out, size_t cap)
 {
     if (out && cap) {
@@ -5343,11 +5194,5 @@ __attribute__((weak)) int32_t capture_snapshot_jpeg_region(uint32_t x, uint32_t 
         *out_len = 0;
     }
     return -1;
-}
-__attribute__((weak)) void kvm_profiles_active_name(char *out, size_t cap)
-{
-    if (out && cap) {
-        out[0] = '\0';
-    }
 }
 #endif
