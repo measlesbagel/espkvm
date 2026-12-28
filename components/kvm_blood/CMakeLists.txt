@@ -17,9 +17,14 @@ idf_component_register(
         esp_driver_gpio
         esp_driver_uart
         esp_driver_i2c
+        esp_driver_tsens
         esp_app_format
         app_update
         esp_hw_support
+        esp_hal_wdt
+        esp_netif
+        esp_http_server
+        nvs_flash
         esp-tls
         mbedtls
         lwip

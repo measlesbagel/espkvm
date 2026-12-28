@@ -357,7 +357,7 @@ pub fn serial_apply() needs { Rt, SysDeps, TaskSyms } {
             SysDeps.hid_serial_set_rx(TaskSyms.serial_usb_rx())
             Rt.log(RT_LOG_INFO, b"serial", b"serial console on the USB serial port")
         }
-        SysDeps.cap_report_ok(CAP_SERIAL)
+        cap_report_ok_internal(CAP_SERIAL)
         return
     }
 
@@ -375,11 +375,11 @@ pub fn serial_apply() needs { Rt, SysDeps, TaskSyms } {
     ser_wr_u32(hdr + SER_OFF_BAUD, baud)
 
     if !enabled {
-        SysDeps.cap_report_msg(CAP_SERIAL, false, b"switched off in settings")
+        cap_report_msg_internal(CAP_SERIAL, false, b"switched off in settings")
         return
     }
     if tx < 0i32 || rx < 0i32 || tx == rx {
-        SysDeps.cap_report_msg(CAP_SERIAL, false, b"pick the TX and RX pins in Settings")
+        cap_report_msg_internal(CAP_SERIAL, false, b"pick the TX and RX pins in Settings")
         return
     }
 
@@ -401,7 +401,7 @@ pub fn serial_apply() needs { Rt, SysDeps, TaskSyms } {
         lp = ser_buf_push_bytes(mut log_msg[..], lp, b": ")
         lp = ser_buf_push_bytes(mut log_msg[..], lp, eslice)
         Rt.log(RT_LOG_ERR, b"serial", log_msg[0u64..lp])
-        SysDeps.cap_report_msg(CAP_SERIAL, false, cap_msg[0u64..cp])
+        cap_report_msg_internal(CAP_SERIAL, false, cap_msg[0u64..cp])
         return
     }
 
@@ -415,7 +415,7 @@ pub fn serial_apply() needs { Rt, SysDeps, TaskSyms } {
     op = ser_buf_push_u32(mut ok_msg[..], op, baud)
     op = ser_buf_push_bytes(mut ok_msg[..], op, b" 8N1")
     Rt.log(RT_LOG_INFO, b"serial", ok_msg[0u64..op])
-    SysDeps.cap_report_ok(CAP_SERIAL)
+    cap_report_ok_internal(CAP_SERIAL)
 }
 
 @export("kvm_blood_serial_status")

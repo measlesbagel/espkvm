@@ -52,3 +52,34 @@ test "json_obj_str decodes UTF-16 surrogate pairs and clears output on overflow"
     assert(json_obj_str(obj, std.bytes.of_str("long").view_of(), mut small[..]) == -1i32)
     assert(small[0] == 0u8)
 }
+
+test "json_obj_scalar_str handles strings, bools, numbers, and rejects non-scalars" {
+    let raw = std.bytes.of_str(
+        "{\"s\":\"10.0.0.2\",\"b1\":true,\"b0\":false,\"n\":42,\"neg\":-7,\"flt\":12.9,\"nil\":null,\"arr\":[1]}",
+    )
+    let obj = raw.view_of()
+    let buf: [u8; 32] = [0u8; 32]
+    assert(json_obj_scalar_str(obj, std.bytes.of_str("s").view_of(), mut buf[..]) == 8i32)
+    assert(buf[0] == 49u8 && buf[7] == 50u8 && buf[8] == 0u8)
+    assert(json_obj_scalar_str(obj, std.bytes.of_str("b1").view_of(), mut buf[..]) == 1i32)
+    assert(buf[0] == 49u8 && buf[1] == 0u8)
+    assert(json_obj_scalar_str(obj, std.bytes.of_str("b0").view_of(), mut buf[..]) == 1i32)
+    assert(buf[0] == 48u8 && buf[1] == 0u8)
+    assert(json_obj_scalar_str(obj, std.bytes.of_str("n").view_of(), mut buf[..]) == 2i32)
+    assert(buf[0] == 52u8 && buf[1] == 50u8 && buf[2] == 0u8)
+    assert(json_obj_scalar_str(obj, std.bytes.of_str("neg").view_of(), mut buf[..]) == 2i32)
+    assert(buf[0] == 45u8 && buf[1] == 55u8 && buf[2] == 0u8)
+    assert(json_obj_scalar_str(obj, std.bytes.of_str("flt").view_of(), mut buf[..]) == 2i32)
+    assert(buf[0] == 49u8 && buf[1] == 50u8 && buf[2] == 0u8)
+    assert(json_obj_scalar_str(obj, std.bytes.of_str("nil").view_of(), mut buf[..]) == -1i32)
+    assert(json_obj_scalar_str(obj, std.bytes.of_str("arr").view_of(), mut buf[..]) == -1i32)
+    assert(json_obj_scalar_str(obj, std.bytes.of_str("missing").view_of(), mut buf[..]) == -1i32)
+
+    let edge = std.bytes.of_str(
+        "{\"max\":9223372036854775807,\"ov8\":9223372036854775808,\"ov9\":9223372036854775809}",
+    )
+    let eobj = edge.view_of()
+    assert(json_obj_scalar_str(eobj, std.bytes.of_str("max").view_of(), mut buf[..]) == 19i32)
+    assert(json_obj_scalar_str(eobj, std.bytes.of_str("ov8").view_of(), mut buf[..]) == -1i32)
+    assert(json_obj_scalar_str(eobj, std.bytes.of_str("ov9").view_of(), mut buf[..]) == -1i32)
+}

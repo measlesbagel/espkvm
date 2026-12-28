@@ -18,12 +18,12 @@ mkdir -p "$out/blood"
 rt_c="$repo/components/kvm_blood/kvm_blood_rt.c"
 
 cc -std=c11 -Wall -Wextra -O2 -I "$here/.." -I "$out/blood" \
-   "$here/test_pin_conflict.c" "$here/../pin_conflict.c" "$rt_c" \
+   "$here/test_pin_conflict.c" "$rt_c" \
    "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_pin_conflict"
 "$out/test_pin_conflict"
 
 cc -std=c11 -Wall -Wextra -O2 -I "$here/../include" -I "$out/blood" \
-   "$here/test_usb_budget.c" "$here/../usb_budget.c" "$rt_c" \
+   "$here/test_usb_budget.c" "$rt_c" \
    "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_usb_budget"
 "$out/test_usb_budget"
 
@@ -61,12 +61,12 @@ cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_screentext/inc
                        "$here/../../kvm_screentext/test/linux_console_1080p.txt"
 
 cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_web" \
-   "$here/../../kvm_web/test/test_totp.c" "$here/../../kvm_web/totp.c" \
+   "$here/../../kvm_web/test/test_totp.c" \
    "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_totp"
 "$out/test_totp"
 
 cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_web" \
-   "$here/../../kvm_web/test/test_fw_version.c" "$here/../../kvm_web/fw_version.c" \
+   "$here/../../kvm_web/test/test_fw_version.c" \
    "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_fw_version"
 "$out/test_fw_version"
 
@@ -125,8 +125,8 @@ if [ -f "$cjson/cJSON.c" ] && [ -f "$cjson/cJSON.h" ]; then
     cc -std=gnu11 -pthread -Wall -Wextra -O2 -I "$here/stub" -I "$here/.." -I "$here/../include" \
        -I "$out/blood" -I "$here/../../kvm_board/include" -I "$cjson" \
        "$here/test_profiles.c" "$here/fake_nvs.c" "$here/../kvm_settings.c" \
-       "$here/../kvm_settings_table.c" "$here/../kvm_profiles.c" "$here/../profile_match.c" \
-       "$here/../pin_conflict.c" "$here/../usb_budget.c" "$rt_c" "$cjson/cJSON.c" \
+       "$here/../kvm_settings_table.c" "$here/../kvm_profiles.c" \
+       "$rt_c" "$cjson/cJSON.c" \
        "$out/blood/libkvm_blood.a" -lm -o "$out/test_profiles"
     "$out/test_profiles"
 
@@ -152,8 +152,8 @@ if [ -f "$cjson/cJSON.c" ] && [ -f "$cjson/cJSON.h" ]; then
        -I "$out/blood" -I "$here/../../kvm_board/include" -I "$here/../../kvm_web" -I "$cjson" \
        "$here/../../kvm_web/test/test_net_snap.c" "$here/../../kvm_web/net_snap.c" \
        "$here/fake_nvs.c" "$here/../kvm_settings.c" "$here/../kvm_settings_table.c" \
-       "$here/../kvm_profiles.c" "$here/../profile_match.c" "$here/../pin_conflict.c" \
-       "$here/../usb_budget.c" "$rt_c" "$cjson/cJSON.c" \
+       "$here/../kvm_profiles.c" \
+       "$rt_c" "$cjson/cJSON.c" \
        "$out/blood/libkvm_blood.a" -lm -o "$out/test_net_snap"
     "$out/test_net_snap"
 else

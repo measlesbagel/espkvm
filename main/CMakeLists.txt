@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "main.c" "profile_auto.c" "boot_cores.c"
+    SRCS "main.c" "boot_cores.c"
     INCLUDE_DIRS "."
     REQUIRES
         video_pipeline

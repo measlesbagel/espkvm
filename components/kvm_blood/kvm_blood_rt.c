@@ -29,6 +29,7 @@
 #include <sys/time.h>
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
+#include "driver/temperature_sensor.h"
 #include "driver/uart.h"
 #include "esp_app_desc.h"
 #include "esp_attr.h"
@@ -36,8 +37,11 @@
 #include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
+#include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_netif.h"
+#include "esp_netif_net_stack.h"
 #include "esp_ota_ops.h"
 #include "esp_sntp.h"
 #include "esp_system.h"
@@ -47,7 +51,13 @@
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "hal/wdt_hal.h"
+#include "lwip/etharp.h"
+#include "lwip/sockets.h"
+#include "lwip/tcpip.h"
 #include "mqtt_client.h"
+#include "nvs.h"
+#include "soc/rtc.h"
 #else
 #include <pthread.h>
 #include <unistd.h>
@@ -145,9 +155,13 @@ void kvm_rt_mutex_delete(uint64_t h)
 #endif
 }
 
-#define KVM_RT_CRIT_COUNT 4u
+#define KVM_RT_CRIT_COUNT 8u
 #ifdef ESP_PLATFORM
 static portMUX_TYPE s_rt_crits[KVM_RT_CRIT_COUNT] = {
+    portMUX_INITIALIZER_UNLOCKED,
+    portMUX_INITIALIZER_UNLOCKED,
+    portMUX_INITIALIZER_UNLOCKED,
+    portMUX_INITIALIZER_UNLOCKED,
     portMUX_INITIALIZER_UNLOCKED,
     portMUX_INITIALIZER_UNLOCKED,
     portMUX_INITIALIZER_UNLOCKED,
@@ -155,6 +169,10 @@ static portMUX_TYPE s_rt_crits[KVM_RT_CRIT_COUNT] = {
 };
 #else
 static pthread_mutex_t s_rt_crits[KVM_RT_CRIT_COUNT] = {
+    PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER,
     PTHREAD_MUTEX_INITIALIZER,
     PTHREAD_MUTEX_INITIALIZER,
     PTHREAD_MUTEX_INITIALIZER,
@@ -436,7 +454,7 @@ void kvm_rt_sleep_ms(uint32_t ms)
 typedef struct {
     TaskFunction_t fn;
     void *arg;
-    bool psram;
+    uint8_t alloc_kind; /* 0 = internal DRAM, 1 = PSRAM caps, 2 = RTCRAM caps */
 } kvm_rt_task_desc_t;
 
 extern void blood_thread_leave(void);
@@ -447,7 +465,7 @@ static void kvm_rt_task_trampoline(void *p)
     free(p);
     desc.fn(desc.arg);
     blood_thread_leave();
-    if (desc.psram) {
+    if (desc.alloc_kind != 0u) {
         vTaskDeleteWithCaps(NULL);
     } else {
         vTaskDelete(NULL);
@@ -474,7 +492,7 @@ bool kvm_rt_spawn_task(uint64_t fn_addr, uint64_t arg, const uint8_t *name, size
     }
     desc->fn = (TaskFunction_t)(uintptr_t)fn_addr;
     desc->arg = (void *)(uintptr_t)arg;
-    desc->psram = psram;
+    desc->alloc_kind = psram ? 1u : 0u;
     BaseType_t ok;
     if (psram) {
         ok = xTaskCreateWithCaps(kvm_rt_task_trampoline, nm, stack, desc, (UBaseType_t)prio, NULL,
@@ -495,6 +513,52 @@ bool kvm_rt_spawn_task(uint64_t fn_addr, uint64_t arg, const uint8_t *name, size
     (void)stack;
     (void)prio;
     (void)psram;
+    return false;
+#endif
+}
+
+bool kvm_rt_spawn_task_quiet(uint64_t fn_addr, uint64_t arg, const uint8_t *name, size_t name_len,
+                             uint32_t stack, int32_t prio)
+{
+#ifdef ESP_PLATFORM
+    if (!fn_addr) {
+        return false;
+    }
+    char nm[20];
+    const size_t n = name_len < sizeof(nm) - 1 ? name_len : sizeof(nm) - 1;
+    if (name && n) {
+        memcpy(nm, name, n);
+    }
+    nm[n] = '\0';
+    kvm_rt_task_desc_t *desc = (kvm_rt_task_desc_t *)malloc(sizeof(*desc));
+    if (!desc) {
+        return false;
+    }
+    desc->fn = (TaskFunction_t)(uintptr_t)fn_addr;
+    desc->arg = (void *)(uintptr_t)arg;
+    desc->alloc_kind = 0u;
+#ifdef MALLOC_CAP_RTCRAM
+    if (heap_caps_get_largest_free_block(MALLOC_CAP_RTCRAM) >= (size_t)stack + 512u) {
+        desc->alloc_kind = 2u;
+        if (xTaskCreateWithCaps(kvm_rt_task_trampoline, nm, stack, desc, (UBaseType_t)prio, NULL,
+                                MALLOC_CAP_RTCRAM) == pdPASS) {
+            return true;
+        }
+        desc->alloc_kind = 0u;
+    }
+#endif
+    if (xTaskCreate(kvm_rt_task_trampoline, nm, stack, desc, (UBaseType_t)prio, NULL) != pdPASS) {
+        free(desc);
+        return false;
+    }
+    return true;
+#else
+    (void)fn_addr;
+    (void)arg;
+    (void)name;
+    (void)name_len;
+    (void)stack;
+    (void)prio;
     return false;
 #endif
 }
@@ -522,28 +586,29 @@ void kvm_rt_log(int32_t level, const uint8_t *tag, size_t tag_len, const uint8_t
 #endif
 }
 
+#define KVM_RT_RTC_NOINIT_COUNT 8u
 #ifdef ESP_PLATFORM
-static RTC_NOINIT_ATTR uint32_t s_rtc_noinit[4];
+static RTC_NOINIT_ATTR uint32_t s_rtc_noinit[KVM_RT_RTC_NOINIT_COUNT];
 #else
-static uint32_t s_rtc_noinit[4];
+static uint32_t s_rtc_noinit[KVM_RT_RTC_NOINIT_COUNT];
 #endif
 
 void kvm_rt_rtc_noinit_read(uint32_t slot, uint32_t *out, size_t len)
 {
-    if (!out || len == 0 || slot >= 4u) {
+    if (!out || len == 0 || slot >= KVM_RT_RTC_NOINIT_COUNT) {
         return;
     }
-    for (size_t i = 0; i < len && i < (size_t)(4u - slot); i++) {
+    for (size_t i = 0; i < len && i < (size_t)(KVM_RT_RTC_NOINIT_COUNT - slot); i++) {
         out[i] = s_rtc_noinit[slot + i];
     }
 }
 
 void kvm_rt_rtc_noinit_write(uint32_t slot, const uint32_t *in, size_t len)
 {
-    if (!in || len == 0 || slot >= 4u) {
+    if (!in || len == 0 || slot >= KVM_RT_RTC_NOINIT_COUNT) {
         return;
     }
-    for (size_t i = 0; i < len && i < (size_t)(4u - slot); i++) {
+    for (size_t i = 0; i < len && i < (size_t)(KVM_RT_RTC_NOINIT_COUNT - slot); i++) {
         s_rtc_noinit[slot + i] = in[i];
     }
 }
@@ -1276,6 +1341,865 @@ bool kvm_rt_mqtt_subscribe(uint64_t client, const uint8_t *topic, size_t topic_l
 #endif
 }
 
+/* ---- Wave 2B reusable OS primitives: NVS, esp_timer, tsens, bridge, OTA,
+ *      RWDT, log-level, alloc-fail hook, lwIP ARP, httpd shed & adapters --- */
+
+static void rt_copy_key(char *dst, size_t cap, const uint8_t *src, size_t len)
+{
+    size_t n = 0;
+    if (src) {
+        while (n < len && n + 1 < cap && src[n] != 0) {
+            dst[n] = (char)src[n];
+            n++;
+        }
+    }
+    dst[n] = '\0';
+}
+
+int32_t kvm_rt_nvs_get_u32(const uint8_t *ns, size_t ns_len, const uint8_t *key, size_t key_len,
+                           uint32_t *out, size_t out_len)
+{
+    if (!out || out_len == 0) {
+        return 0x102; /* ESP_ERR_INVALID_ARG */
+    }
+    out[0] = 0;
+#ifdef ESP_PLATFORM
+    char nbuf[16], kbuf[16];
+    rt_copy_key(nbuf, sizeof(nbuf), ns, ns_len);
+    rt_copy_key(kbuf, sizeof(kbuf), key, key_len);
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(nbuf, NVS_READONLY, &h);
+    if (err != ESP_OK) {
+        return (int32_t)err;
+    }
+    uint32_t v = 0;
+    err = nvs_get_u32(h, kbuf, &v);
+    nvs_close(h);
+    if (err == ESP_OK) {
+        out[0] = v;
+    }
+    return (int32_t)err;
+#else
+    (void)ns;
+    (void)ns_len;
+    (void)key;
+    (void)key_len;
+    return 0x1102; /* ESP_ERR_NVS_NOT_FOUND */
+#endif
+}
+
+int32_t kvm_rt_nvs_set_u32(const uint8_t *ns, size_t ns_len, const uint8_t *key, size_t key_len,
+                           uint32_t val)
+{
+#ifdef ESP_PLATFORM
+    char nbuf[16], kbuf[16];
+    rt_copy_key(nbuf, sizeof(nbuf), ns, ns_len);
+    rt_copy_key(kbuf, sizeof(kbuf), key, key_len);
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(nbuf, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return (int32_t)err;
+    }
+    err = nvs_set_u32(h, kbuf, val);
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    return (int32_t)err;
+#else
+    (void)ns;
+    (void)ns_len;
+    (void)key;
+    (void)key_len;
+    (void)val;
+    return 0;
+#endif
+}
+
+int32_t kvm_rt_nvs_get_str(const uint8_t *ns, size_t ns_len, const uint8_t *key, size_t key_len,
+                           uint8_t *out, size_t out_cap, uint32_t *out_written, size_t ow_len)
+{
+    if (out && out_cap > 0) {
+        out[0] = 0;
+    }
+    if (out_written && ow_len > 0) {
+        out_written[0] = 0;
+    }
+#ifdef ESP_PLATFORM
+    if (!out || out_cap == 0) {
+        return (int32_t)ESP_ERR_INVALID_ARG;
+    }
+    char nbuf[16], kbuf[16];
+    rt_copy_key(nbuf, sizeof(nbuf), ns, ns_len);
+    rt_copy_key(kbuf, sizeof(kbuf), key, key_len);
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(nbuf, NVS_READONLY, &h);
+    if (err != ESP_OK) {
+        return (int32_t)err;
+    }
+    size_t len = out_cap;
+    err = nvs_get_str(h, kbuf, (char *)out, &len);
+    nvs_close(h);
+    if (err == ESP_OK) {
+        out[out_cap - 1] = 0;
+        if (out_written && ow_len > 0) {
+            out_written[0] = len > 0 ? (uint32_t)(len - 1) : 0u;
+        }
+    } else {
+        out[0] = 0;
+    }
+    return (int32_t)err;
+#else
+    (void)ns;
+    (void)ns_len;
+    (void)key;
+    (void)key_len;
+    return 0x1102;
+#endif
+}
+
+int32_t kvm_rt_nvs_set_str(const uint8_t *ns, size_t ns_len, const uint8_t *key, size_t key_len,
+                           const uint8_t *val, size_t val_len)
+{
+#ifdef ESP_PLATFORM
+    char nbuf[16], kbuf[16];
+    rt_copy_key(nbuf, sizeof(nbuf), ns, ns_len);
+    rt_copy_key(kbuf, sizeof(kbuf), key, key_len);
+    char stack_buf[256];
+    char *vbuf = stack_buf;
+    size_t n = 0;
+    if (val) {
+        while (n < val_len && val[n] != 0) {
+            n++;
+        }
+    }
+    if (n >= sizeof(stack_buf)) {
+        vbuf = (char *)malloc(n + 1);
+        if (!vbuf) {
+            return (int32_t)ESP_ERR_NO_MEM;
+        }
+    }
+    if (val && n > 0) {
+        memcpy(vbuf, val, n);
+    }
+    vbuf[n] = '\0';
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(nbuf, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_set_str(h, kbuf, vbuf);
+        if (err == ESP_OK) {
+            err = nvs_commit(h);
+        }
+        nvs_close(h);
+    }
+    if (vbuf != stack_buf) {
+        free(vbuf);
+    }
+    return (int32_t)err;
+#else
+    (void)ns;
+    (void)ns_len;
+    (void)key;
+    (void)key_len;
+    (void)val;
+    (void)val_len;
+    return 0;
+#endif
+}
+
+int32_t kvm_rt_nvs_get_blob(const uint8_t *ns, size_t ns_len, const uint8_t *key, size_t key_len,
+                            uint8_t *out, size_t out_cap, uint32_t *out_written, size_t ow_len)
+{
+    if (out_written && ow_len > 0) {
+        out_written[0] = 0;
+    }
+#ifdef ESP_PLATFORM
+    if (!out || out_cap == 0) {
+        return (int32_t)ESP_ERR_INVALID_ARG;
+    }
+    char nbuf[16], kbuf[16];
+    rt_copy_key(nbuf, sizeof(nbuf), ns, ns_len);
+    rt_copy_key(kbuf, sizeof(kbuf), key, key_len);
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(nbuf, NVS_READONLY, &h);
+    if (err != ESP_OK) {
+        return (int32_t)err;
+    }
+    size_t len = out_cap;
+    err = nvs_get_blob(h, kbuf, out, &len);
+    nvs_close(h);
+    if (err == ESP_OK && out_written && ow_len > 0) {
+        out_written[0] = (uint32_t)len;
+    }
+    return (int32_t)err;
+#else
+    (void)ns;
+    (void)ns_len;
+    (void)key;
+    (void)key_len;
+    (void)out;
+    (void)out_cap;
+    return 0x1102;
+#endif
+}
+
+int32_t kvm_rt_nvs_set_blob(const uint8_t *ns, size_t ns_len, const uint8_t *key, size_t key_len,
+                            const uint8_t *val, size_t val_len)
+{
+#ifdef ESP_PLATFORM
+    char nbuf[16], kbuf[16];
+    rt_copy_key(nbuf, sizeof(nbuf), ns, ns_len);
+    rt_copy_key(kbuf, sizeof(kbuf), key, key_len);
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(nbuf, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return (int32_t)err;
+    }
+    err = nvs_set_blob(h, kbuf, val, val_len);
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    return (int32_t)err;
+#else
+    (void)ns;
+    (void)ns_len;
+    (void)key;
+    (void)key_len;
+    (void)val;
+    (void)val_len;
+    return 0;
+#endif
+}
+
+int32_t kvm_rt_nvs_erase_key(const uint8_t *ns, size_t ns_len, const uint8_t *key, size_t key_len)
+{
+#ifdef ESP_PLATFORM
+    char nbuf[16], kbuf[16];
+    rt_copy_key(nbuf, sizeof(nbuf), ns, ns_len);
+    rt_copy_key(kbuf, sizeof(kbuf), key, key_len);
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(nbuf, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return (int32_t)err;
+    }
+    err = nvs_erase_key(h, kbuf);
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    return (int32_t)err;
+#else
+    (void)ns;
+    (void)ns_len;
+    (void)key;
+    (void)key_len;
+    return 0;
+#endif
+}
+
+int32_t kvm_rt_nvs_erase_all(const uint8_t *ns, size_t ns_len)
+{
+#ifdef ESP_PLATFORM
+    char nbuf[16];
+    rt_copy_key(nbuf, sizeof(nbuf), ns, ns_len);
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(nbuf, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return (int32_t)err;
+    }
+    err = nvs_erase_all(h);
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    return (int32_t)err;
+#else
+    (void)ns;
+    (void)ns_len;
+    return 0;
+#endif
+}
+
+uint64_t kvm_rt_timer_new(uint64_t cb_addr, uint64_t arg, const uint8_t *name, size_t name_len)
+{
+#ifdef ESP_PLATFORM
+    if (!cb_addr) {
+        return 0;
+    }
+    char *nm = NULL;
+    if (name && name_len > 0) {
+        const size_t n = name_len < 24u ? name_len : 24u;
+        nm = (char *)malloc(n + 1);
+        if (nm) {
+            memcpy(nm, name, n);
+            nm[n] = '\0';
+        }
+    }
+    const esp_timer_create_args_t args = {
+        .callback = (esp_timer_cb_t)(uintptr_t)cb_addr,
+        .arg = (void *)(uintptr_t)arg,
+        .name = nm ? nm : "kvm_rt",
+    };
+    esp_timer_handle_t h = NULL;
+    if (esp_timer_create(&args, &h) != ESP_OK) {
+        free(nm);
+        return 0;
+    }
+    return (uint64_t)(uintptr_t)h;
+#else
+    (void)cb_addr;
+    (void)arg;
+    (void)name;
+    (void)name_len;
+    return 0;
+#endif
+}
+
+int32_t kvm_rt_timer_start_once(uint64_t h, uint64_t us)
+{
+#ifdef ESP_PLATFORM
+    if (!h) {
+        return (int32_t)ESP_ERR_INVALID_ARG;
+    }
+    return (int32_t)esp_timer_start_once((esp_timer_handle_t)(uintptr_t)h, us);
+#else
+    (void)h;
+    (void)us;
+    return -1;
+#endif
+}
+
+int32_t kvm_rt_timer_start_periodic(uint64_t h, uint64_t us)
+{
+#ifdef ESP_PLATFORM
+    if (!h) {
+        return (int32_t)ESP_ERR_INVALID_ARG;
+    }
+    return (int32_t)esp_timer_start_periodic((esp_timer_handle_t)(uintptr_t)h, us);
+#else
+    (void)h;
+    (void)us;
+    return -1;
+#endif
+}
+
+void kvm_rt_timer_stop(uint64_t h)
+{
+#ifdef ESP_PLATFORM
+    if (h) {
+        (void)esp_timer_stop((esp_timer_handle_t)(uintptr_t)h);
+    }
+#else
+    (void)h;
+#endif
+}
+
+int32_t kvm_rt_tsens_open(int32_t min_c, int32_t max_c, uint64_t *out_h, size_t out_len)
+{
+    if (out_h && out_len > 0) {
+        out_h[0] = 0;
+    }
+#ifdef ESP_PLATFORM
+    if (!out_h || out_len == 0) {
+        return (int32_t)ESP_ERR_INVALID_ARG;
+    }
+    const temperature_sensor_config_t cfg = TEMPERATURE_SENSOR_CONFIG_DEFAULT(min_c, max_c);
+    temperature_sensor_handle_t s = NULL;
+    esp_err_t err = temperature_sensor_install(&cfg, &s);
+    if (err != ESP_OK) {
+        return (int32_t)err;
+    }
+    err = temperature_sensor_enable(s);
+    if (err != ESP_OK) {
+        (void)temperature_sensor_uninstall(s);
+        return (int32_t)err;
+    }
+    out_h[0] = (uint64_t)(uintptr_t)s;
+    return 0;
+#else
+    (void)min_c;
+    (void)max_c;
+    return -1;
+#endif
+}
+
+bool kvm_rt_tsens_read_mc(uint64_t h, int32_t *out_mc, size_t out_len)
+{
+    if (!out_mc || out_len == 0) {
+        return false;
+    }
+    out_mc[0] = 0;
+#ifdef ESP_PLATFORM
+    if (!h) {
+        return false;
+    }
+    float c = 0.0f;
+    if (temperature_sensor_get_celsius((temperature_sensor_handle_t)(uintptr_t)h, &c) != ESP_OK) {
+        return false;
+    }
+    out_mc[0] = (int32_t)(c >= 0.0f ? c * 1000.0f + 0.5f : c * 1000.0f - 0.5f);
+    return true;
+#else
+    (void)h;
+    return false;
+#endif
+}
+
+/* Constructor-safe static bridge driver registry (runs before app_main). */
+#define KVM_RT_BRIDGE_MAX 4u
+static struct {
+    const char *name;
+    uint64_t fn_addr;
+} s_rt_bridges[KVM_RT_BRIDGE_MAX];
+static uint32_t s_rt_bridge_count;
+
+int32_t kvm_rt_bridge_reg(const char *name, uint64_t fn_addr)
+{
+    if (!name || !fn_addr) {
+        return 0x102; /* ESP_ERR_INVALID_ARG */
+    }
+    if (s_rt_bridge_count >= KVM_RT_BRIDGE_MAX) {
+        return 0x101; /* ESP_ERR_NO_MEM */
+    }
+    s_rt_bridges[s_rt_bridge_count].name = name;
+    s_rt_bridges[s_rt_bridge_count].fn_addr = fn_addr;
+    s_rt_bridge_count++;
+    return 0;
+}
+
+uint32_t kvm_rt_bridge_count(void)
+{
+    return s_rt_bridge_count;
+}
+
+bool kvm_rt_bridge_get(uint32_t idx, uint64_t *out_pair, size_t pair_len)
+{
+    if (!out_pair || pair_len < 2 || idx >= s_rt_bridge_count) {
+        return false;
+    }
+    out_pair[0] = (uint64_t)(uintptr_t)s_rt_bridges[idx].name;
+    out_pair[1] = s_rt_bridges[idx].fn_addr;
+    return true;
+}
+
+int32_t kvm_rt_bridge_call_detect(uint64_t fn_addr, uint64_t bus, uint64_t out_bridge_ptr,
+                                  uint8_t *out_name, size_t out_name_cap, uint32_t *out_name_len,
+                                  size_t len_cap)
+{
+    if (out_name && out_name_cap > 0) {
+        out_name[0] = 0;
+    }
+    if (out_name_len && len_cap > 0) {
+        out_name_len[0] = 0;
+    }
+    if (!fn_addr || !bus || !out_bridge_ptr) {
+        return 0x102;
+    }
+    typedef int32_t (*bridge_detect_fn)(void *, void *);
+    bridge_detect_fn fn = (bridge_detect_fn)(uintptr_t)fn_addr;
+    const int32_t err = fn((void *)(uintptr_t)bus, (void *)(uintptr_t)out_bridge_ptr);
+    if (err == 0 && out_name && out_name_cap > 0) {
+        /* First field of `kvm_bridge_t` is `const char *name` (verified by _Static_assert). */
+        const char *const *name_slot = (const char *const *)(uintptr_t)out_bridge_ptr;
+        if (*name_slot) {
+            const uint32_t n = rt_copy_str(out_name, out_name_cap, *name_slot);
+            if (out_name_len && len_cap > 0) {
+                out_name_len[0] = n;
+            }
+        }
+    }
+    return err;
+}
+
+int32_t kvm_rt_ota_part_desc(uint64_t part_addr, uint8_t *out_ver, size_t ver_cap,
+                             uint32_t *out_ver_len, size_t vl_cap, uint8_t *out_sha, size_t sha_cap)
+{
+    if (out_ver && ver_cap > 0) {
+        out_ver[0] = 0;
+    }
+    if (out_ver_len && vl_cap > 0) {
+        out_ver_len[0] = 0;
+    }
+#ifdef ESP_PLATFORM
+    if (!part_addr || !out_sha || sha_cap < 32) {
+        return (int32_t)ESP_ERR_INVALID_ARG;
+    }
+    esp_app_desc_t d;
+    esp_err_t err = esp_ota_get_partition_description((const esp_partition_t *)(uintptr_t)part_addr, &d);
+    if (err != ESP_OK) {
+        return (int32_t)err;
+    }
+    const uint32_t vn = rt_copy_str(out_ver, ver_cap, d.version);
+    if (out_ver_len && vl_cap > 0) {
+        out_ver_len[0] = vn;
+    }
+    memcpy(out_sha, d.app_elf_sha256, 32);
+    return 0;
+#else
+    (void)part_addr;
+    (void)out_sha;
+    (void)sha_cap;
+    return -1;
+#endif
+}
+
+bool kvm_rt_app_sha256(uint8_t *out_sha, size_t sha_cap)
+{
+    if (!out_sha || sha_cap < 32) {
+        return false;
+    }
+#ifdef ESP_PLATFORM
+    const esp_app_desc_t *d = esp_app_get_description();
+    if (!d) {
+        return false;
+    }
+    memcpy(out_sha, d->app_elf_sha256, 32);
+    return true;
+#else
+    memset(out_sha, 0, 32);
+    return false;
+#endif
+}
+
+bool kvm_rt_ota_is_pending_verify(void)
+{
+#ifdef ESP_PLATFORM
+    esp_ota_img_states_t st;
+    return esp_ota_get_state_partition(esp_ota_get_running_partition(), &st) == ESP_OK &&
+           st == ESP_OTA_IMG_PENDING_VERIFY;
+#else
+    return false;
+#endif
+}
+
+int32_t kvm_rt_ota_mark_valid(void)
+{
+#ifdef ESP_PLATFORM
+    return (int32_t)esp_ota_mark_app_valid_cancel_rollback();
+#else
+    return 0;
+#endif
+}
+
+int32_t kvm_rt_ota_mark_invalid_rollback(void)
+{
+#ifdef ESP_PLATFORM
+    return (int32_t)esp_ota_mark_app_invalid_rollback();
+#else
+    return 0;
+#endif
+}
+
+void kvm_rt_rwdt_set(uint32_t seconds)
+{
+#ifdef ESP_PLATFORM
+    wdt_hal_context_t ctx;
+    wdt_hal_init(&ctx, WDT_RWDT, 0, false);
+    if (!seconds) {
+        return;
+    }
+    const uint32_t ticks = (uint32_t)((uint64_t)seconds * rtc_clk_slow_freq_get_hz());
+    wdt_hal_write_protect_disable(&ctx);
+    wdt_hal_config_stage(&ctx, WDT_STAGE0, ticks, WDT_STAGE_ACTION_RESET_SYSTEM);
+    wdt_hal_enable(&ctx);
+    wdt_hal_write_protect_enable(&ctx);
+#else
+    (void)seconds;
+#endif
+}
+
+int32_t kvm_rt_log_level_get(const uint8_t *tag, size_t len)
+{
+#ifdef ESP_PLATFORM
+    char tbuf[32];
+    rt_copy_key(tbuf, sizeof(tbuf), tag, len);
+    return (int32_t)esp_log_level_get(tbuf);
+#else
+    (void)tag;
+    (void)len;
+    return 3;
+#endif
+}
+
+void kvm_rt_log_level_set(const uint8_t *tag, size_t len, int32_t level)
+{
+#ifdef ESP_PLATFORM
+    char tbuf[32];
+    rt_copy_key(tbuf, sizeof(tbuf), tag, len);
+    esp_log_level_set(tbuf, (esp_log_level_t)level);
+#else
+    (void)tag;
+    (void)len;
+    (void)level;
+#endif
+}
+
+/* Alloc-fail callback MUST stay minimal C (runs in arbitrary allocator contexts). */
+static _Atomic uint32_t s_rt_alloc_failed_any;
+static _Atomic uint32_t s_rt_alloc_failed_small;
+static volatile uint32_t s_rt_alloc_last_size;
+static volatile uint32_t s_rt_alloc_last_caps;
+static const char *volatile s_rt_alloc_last_fn;
+
+#ifdef ESP_PLATFORM
+static void rt_on_alloc_failed(size_t size, uint32_t caps, const char *function_name)
+{
+    atomic_fetch_add(&s_rt_alloc_failed_any, 1u);
+    if (size <= 4096u) {
+        atomic_fetch_add(&s_rt_alloc_failed_small, 1u);
+    }
+    s_rt_alloc_last_size = (uint32_t)size;
+    s_rt_alloc_last_caps = caps;
+    s_rt_alloc_last_fn = function_name;
+}
+#endif
+
+void kvm_rt_alloc_fail_install(void)
+{
+#ifdef ESP_PLATFORM
+    (void)heap_caps_register_failed_alloc_callback(rt_on_alloc_failed);
+#endif
+}
+
+void kvm_rt_alloc_fail_snapshot(uint32_t *out_u32, size_t u32_len, uint8_t *out_fn, size_t fn_cap,
+                                uint32_t *out_fn_len, size_t fl_len)
+{
+    if (out_u32 && u32_len >= 4) {
+        out_u32[0] = atomic_load(&s_rt_alloc_failed_any);
+        out_u32[1] = atomic_load(&s_rt_alloc_failed_small);
+        out_u32[2] = s_rt_alloc_last_size;
+        out_u32[3] = s_rt_alloc_last_caps;
+    }
+    const char *fn = s_rt_alloc_last_fn;
+    const uint32_t n = rt_copy_str(out_fn, fn_cap, fn ? fn : "?");
+    if (out_fn_len && fl_len > 0) {
+        out_fn_len[0] = n;
+    }
+}
+
+int32_t kvm_rt_lwip_sock_offset(void)
+{
+#ifdef ESP_PLATFORM
+    return (int32_t)LWIP_SOCKET_OFFSET;
+#else
+    return 0;
+#endif
+}
+
+int32_t kvm_rt_lwip_max_sockets(void)
+{
+#ifdef ESP_PLATFORM
+    return (int32_t)CONFIG_LWIP_MAX_SOCKETS;
+#else
+    return 24;
+#endif
+}
+
+#ifdef ESP_PLATFORM
+extern httpd_handle_t s_httpd __attribute__((weak));
+__attribute__((weak)) void web_auth_sweep(httpd_handle_t h) { (void)h; }
+#endif
+
+uint64_t kvm_rt_web_httpd(void)
+{
+#ifdef ESP_PLATFORM
+    return (&s_httpd != NULL) ? (uint64_t)(uintptr_t)s_httpd : 0u;
+#else
+    return 0u;
+#endif
+}
+
+void kvm_rt_web_auth_sweep(uint64_t hd)
+{
+#ifdef ESP_PLATFORM
+    web_auth_sweep((httpd_handle_t)(uintptr_t)hd);
+#else
+    (void)hd;
+#endif
+}
+
+uint32_t kvm_rt_httpd_list_http_fds(uint64_t hd, int32_t *out_fds, size_t cap)
+{
+#ifdef ESP_PLATFORM
+    if (!hd || !out_fds || cap == 0) {
+        return 0;
+    }
+    httpd_handle_t h = (httpd_handle_t)(uintptr_t)hd;
+    size_t n = CONFIG_LWIP_MAX_SOCKETS;
+    int fds[CONFIG_LWIP_MAX_SOCKETS];
+    if (httpd_get_client_list(h, &n, fds) != ESP_OK) {
+        return 0;
+    }
+    uint32_t w = 0;
+    for (size_t i = 0; i < n && (size_t)w < cap; i++) {
+        if (httpd_ws_get_fd_info(h, fds[i]) == HTTPD_WS_CLIENT_HTTP) {
+            out_fds[w++] = (int32_t)fds[i];
+        }
+    }
+    return w;
+#else
+    (void)hd;
+    (void)out_fds;
+    (void)cap;
+    return 0;
+#endif
+}
+
+bool kvm_rt_httpd_close_fd(uint64_t hd, int32_t fd)
+{
+#ifdef ESP_PLATFORM
+    if (!hd || fd < 0) {
+        return false;
+    }
+    return httpd_sess_trigger_close((httpd_handle_t)(uintptr_t)hd, (int)fd) == ESP_OK;
+#else
+    (void)hd;
+    (void)fd;
+    return false;
+#endif
+}
+
+bool kvm_rt_gw_arp_ok(void)
+{
+#ifdef ESP_PLATFORM
+    esp_netif_t *nif = esp_netif_get_default_netif();
+    esp_netif_ip_info_t ii;
+    if (!nif || esp_netif_get_ip_info(nif, &ii) != ESP_OK || ii.ip.addr == 0) {
+        return false;
+    }
+    if (ii.gw.addr == 0) {
+        return true;
+    }
+    struct netif *ln = esp_netif_get_netif_impl(nif);
+    if (!ln) {
+        return false;
+    }
+    ip4_addr_t gw;
+    gw.addr = ii.gw.addr;
+    LOCK_TCPIP_CORE();
+    (void)etharp_request(ln, &gw);
+    UNLOCK_TCPIP_CORE();
+    vTaskDelay(pdMS_TO_TICKS(1500));
+    struct eth_addr *ea = NULL;
+    const ip4_addr_t *ia = NULL;
+    LOCK_TCPIP_CORE();
+    const ssize_t idx = etharp_find_addr(ln, &gw, &ea, &ia);
+    UNLOCK_TCPIP_CORE();
+    return idx >= 0;
+#else
+    return false;
+#endif
+}
+
+/* Thin adapters to remaining C subsystems (removed as those move to Blood). */
+typedef struct {
+    const char *cec_name;
+    const char *cec_vendor;
+    const char *usb_os;
+} rt_prof_seen_t;
+
+extern void kvm_eth_link(bool *up, int *mbps);
+extern bool kvm_ipv6_routable(char *out, size_t len);
+extern void kvm_web_restart_soon(uint32_t delay_ms);
+extern const char *usb_hid_target_os(void);
+extern void net_snap_hold(const char *snap);
+extern void net_snap_release(void);
+extern int net_snap_put_back(const char *snap);
+extern bool kvm_profiles_any(void);
+extern uint8_t kvm_profiles_active(void);
+extern bool kvm_profiles_manual(void);
+extern bool kvm_profiles_restart_allowed(void);
+extern void kvm_profiles_uptime_ok(void);
+extern void kvm_profiles_note_seen(const rt_prof_seen_t *seen, const char *fp);
+extern bool kvm_profiles_device_settled(const rt_prof_seen_t *seen, const char *fp);
+
+bool kvm_rt_eth_link_up(void)
+{
+    bool up = false;
+    int mbps = 0;
+    kvm_eth_link(&up, &mbps);
+    return up;
+}
+
+bool kvm_rt_ipv6_routable(void)
+{
+    return kvm_ipv6_routable(NULL, 0);
+}
+
+void kvm_rt_web_restart_soon(uint32_t delay_ms)
+{
+    kvm_web_restart_soon(delay_ms);
+}
+
+uint32_t kvm_rt_usb_target_os(uint8_t *out, size_t cap)
+{
+    return rt_copy_str(out, cap, usb_hid_target_os());
+}
+
+void kvm_rt_net_snap_hold(const uint8_t *snap, size_t len)
+{
+    if (!snap || len == 0) {
+        net_snap_hold(NULL);
+        return;
+    }
+    char *s = (char *)malloc(len + 1);
+    if (!s) {
+        return;
+    }
+    memcpy(s, snap, len);
+    s[len] = '\0';
+    net_snap_hold(s);
+    free(s);
+}
+
+void kvm_rt_net_snap_release(void)
+{
+    net_snap_release();
+}
+
+int32_t kvm_rt_net_snap_put_back(const uint8_t *snap, size_t len)
+{
+    if (!snap || len == 0) {
+        return (int32_t)net_snap_put_back(NULL);
+    }
+    char *s = (char *)malloc(len + 1);
+    if (!s) {
+        return 0;
+    }
+    memcpy(s, snap, len);
+    s[len] = '\0';
+    const int r = net_snap_put_back(s);
+    free(s);
+    return (int32_t)r;
+}
+
+bool kvm_rt_profiles_any(void) { return kvm_profiles_any(); }
+uint8_t kvm_rt_profiles_active(void) { return kvm_profiles_active(); }
+bool kvm_rt_profiles_manual(void) { return kvm_profiles_manual(); }
+bool kvm_rt_profiles_restart_allowed(void) { return kvm_profiles_restart_allowed(); }
+void kvm_rt_profiles_uptime_ok(void) { kvm_profiles_uptime_ok(); }
+
+void kvm_rt_profiles_note_seen_os(const uint8_t *os, size_t os_len, const uint8_t *fp,
+                                  size_t fp_len)
+{
+    char osb[16], fpb[40];
+    rt_copy_key(osb, sizeof(osb), os, os_len);
+    rt_copy_key(fpb, sizeof(fpb), fp, fp_len);
+    const rt_prof_seen_t seen = {"", "", osb};
+    kvm_profiles_note_seen(&seen, fpb);
+}
+
+bool kvm_rt_profiles_device_settled_os(const uint8_t *os, size_t os_len, const uint8_t *fp,
+                                       size_t fp_len)
+{
+    char osb[16], fpb[40];
+    rt_copy_key(osb, sizeof(osb), os, os_len);
+    rt_copy_key(fpb, sizeof(fpb), fp, fp_len);
+    const rt_prof_seen_t seen = {"", "", osb};
+    return kvm_profiles_device_settled(&seen, fpb);
+}
+
 /* ---- Weak HAL & host-only fallback stubs --------------------------------- */
 
 __attribute__((weak)) bool kvm_blood_hal_i2c_read(uint8_t reg, uint8_t *dst, size_t len)
@@ -1362,18 +2286,6 @@ __attribute__((weak)) int32_t kvm_setting_set_int(const char *key, int32_t val)
 }
 __attribute__((weak)) bool kvm_setting_bool(const char *key) { (void)key; return false; }
 __attribute__((weak)) const char *kvm_setting_str(const char *key) { (void)key; return ""; }
-__attribute__((weak)) void kvm_cap_report_ok(uint32_t cap) { (void)cap; }
-__attribute__((weak)) void kvm_cap_report_msg(uint32_t cap, bool available, const uint8_t *msg,
-                                              size_t msg_len)
-{
-    (void)cap;
-    (void)available;
-    (void)msg;
-    (void)msg_len;
-}
-__attribute__((weak)) bool kvm_cap_is_available(uint32_t cap) { (void)cap; return false; }
-__attribute__((weak)) int32_t kvm_thermal_celsius_dc(void) { return 0; }
-__attribute__((weak)) int32_t kvm_thermal_state_i32(void) { return 3; }
 __attribute__((weak)) bool usb_hid_ready(void) { return false; }
 __attribute__((weak)) bool usb_hid_bus_alive(void) { return false; }
 __attribute__((weak)) uint32_t usb_hid_jiggler_nudges(void) { return 0; }
@@ -1442,5 +2354,46 @@ __attribute__((weak)) uint64_t capture_snapshot_jpeg_alloc(uint32_t max_bytes, u
         *out_len = 0;
     }
     return 0;
+}
+__attribute__((weak)) void kvm_eth_link(bool *up, int *mbps)
+{
+    if (up) {
+        *up = false;
+    }
+    if (mbps) {
+        *mbps = 0;
+    }
+}
+__attribute__((weak)) bool kvm_ipv6_routable(char *out, size_t len)
+{
+    if (out && len) {
+        out[0] = '\0';
+    }
+    return false;
+}
+__attribute__((weak)) void kvm_web_restart_soon(uint32_t delay_ms) { (void)delay_ms; }
+__attribute__((weak)) const char *usb_hid_target_os(void) { return "unknown"; }
+__attribute__((weak)) void net_snap_hold(const char *snap) { (void)snap; }
+__attribute__((weak)) void net_snap_release(void) {}
+__attribute__((weak)) int net_snap_put_back(const char *snap)
+{
+    (void)snap;
+    return 0;
+}
+__attribute__((weak)) bool kvm_profiles_any(void) { return false; }
+__attribute__((weak)) uint8_t kvm_profiles_active(void) { return 0; }
+__attribute__((weak)) bool kvm_profiles_manual(void) { return false; }
+__attribute__((weak)) bool kvm_profiles_restart_allowed(void) { return false; }
+__attribute__((weak)) void kvm_profiles_uptime_ok(void) {}
+__attribute__((weak)) void kvm_profiles_note_seen(const rt_prof_seen_t *seen, const char *fp)
+{
+    (void)seen;
+    (void)fp;
+}
+__attribute__((weak)) bool kvm_profiles_device_settled(const rt_prof_seen_t *seen, const char *fp)
+{
+    (void)seen;
+    (void)fp;
+    return false;
 }
 #endif

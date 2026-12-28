@@ -15,6 +15,7 @@
 
 #include "esp_err.h"
 #include "esp_partition.h"
+#include "kvm_blood.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -28,7 +29,10 @@
  * @p seconds once it boots. 0 clears any earlier request. Call it before
  * esp_ota_set_boot_partition(), so a failure here can still stop the update.
  */
-esp_err_t kvm_ota_trial_arm(const esp_partition_t *target, uint32_t seconds);
+static inline esp_err_t kvm_ota_trial_arm(const esp_partition_t *target, uint32_t seconds)
+{
+    return (esp_err_t)kvm_blood_ota_trial_svc_arm((uint64_t)(uintptr_t)target, seconds);
+}
 
 /**
  * At boot, once the web server is up. Starts the trial when the running image
@@ -36,16 +40,28 @@ esp_err_t kvm_ota_trial_arm(const esp_partition_t *target, uint32_t seconds);
  *
  * @return true when a trial runs: the caller must not confirm the image.
  */
-bool kvm_ota_trial_begin(void);
+static inline bool kvm_ota_trial_begin(void)
+{
+    return kvm_blood_ota_trial_svc_begin();
+}
 
 /** Seconds until the rollback, 0 when no trial runs. */
-uint32_t kvm_ota_trial_left(void);
+static inline uint32_t kvm_ota_trial_left(void)
+{
+    return kvm_blood_ota_trial_svc_left();
+}
 
 /** The operator says the update works: confirm it and stop the clock. */
-esp_err_t kvm_ota_trial_keep(void);
+static inline esp_err_t kvm_ota_trial_keep(void)
+{
+    return (esp_err_t)kvm_blood_ota_trial_svc_keep();
+}
 
 /**
  * The operator says it does not: boot the previous image next. The caller
  * restarts the device.
  */
-void kvm_ota_trial_rollback(void);
+static inline void kvm_ota_trial_rollback(void)
+{
+    kvm_blood_ota_trial_svc_rollback();
+}

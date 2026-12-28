@@ -13,20 +13,73 @@
 #include "esp_http_server.h"
 #include "esp_https_server.h"
 #include "esp_transport.h"
+#include "kvm_blood.h"
 
 /** {"error": message} with @p status, e.g. "409 Conflict". */
 esp_err_t send_json_error(httpd_req_t *req, const char *status, const char *message);
 
+#ifdef ESP_PLATFORM
+static inline esp_err_t web_async_begin(httpd_req_t *req, httpd_req_t **out)
+{
+    const esp_err_t err = httpd_req_async_handler_begin(req, out);
+    if (err == ESP_OK) {
+        kvm_blood_mem_svc_async_mark(httpd_req_to_sockfd(*out), true);
+    }
+    return err;
+}
+
+static inline esp_err_t web_async_complete(httpd_req_t *req)
+{
+    kvm_blood_mem_svc_async_mark(httpd_req_to_sockfd(req), false);
+    return httpd_req_async_handler_complete(req);
+}
+
+static inline int web_tls_hello_cb(mbedtls_ssl_context *ssl)
+{
+    (void)ssl;
+    return kvm_blood_tls_svc_hello() ? 0 : MBEDTLS_ERR_SSL_HANDSHAKE_FAILURE;
+}
+
+static inline void web_tls_session_cb(esp_https_server_user_cb_arg_t *arg)
+{
+    if (!arg || (arg->user_cb_state != HTTPD_SSL_USER_CB_SESS_CREATE &&
+                 arg->user_cb_state != HTTPD_SSL_USER_CB_SESS_ERROR)) {
+        return;
+    }
+    kvm_blood_tls_svc_session();
+}
+#else
 esp_err_t web_async_begin(httpd_req_t *req, httpd_req_t **out);
 esp_err_t web_async_complete(httpd_req_t *req);
-void web_mem_guard_start(void);
-void web_auth_sweep(httpd_handle_t h);
-
 int web_tls_hello_cb(mbedtls_ssl_context *ssl);
 void web_tls_session_cb(esp_https_server_user_cb_arg_t *arg);
-void web_io_note(int fd);
-void web_io_forget(int fd);
-int web_mem_guard_json(char *out, size_t cap);
+#endif
+
+static inline void web_mem_guard_start(void)
+{
+    kvm_blood_mem_svc_start();
+}
+
+void web_auth_sweep(httpd_handle_t h);
+
+static inline void web_io_note(int fd)
+{
+    kvm_blood_mem_svc_io_note((int32_t)fd);
+}
+
+static inline void web_io_forget(int fd)
+{
+    kvm_blood_mem_svc_io_forget((int32_t)fd);
+}
+
+static inline int web_mem_guard_json(char *out, size_t cap)
+{
+    if (!out || cap == 0) {
+        return 0;
+    }
+    return (int)kvm_blood_mem_svc_json((uint8_t *)out, cap);
+}
+
 void kvm_web_peer_ip(int fd, char *out, size_t cap);
 
 const httpd_uri_t *profiles_api_routes(size_t *count);

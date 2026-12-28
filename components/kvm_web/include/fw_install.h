@@ -17,6 +17,7 @@
 #pragma once
 
 #include "esp_err.h"
+#include "kvm_blood.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -77,7 +78,10 @@ bool fw_may_check(void);
  * channel wants "New firmware", and send one notification per release. Once,
  * after the notifications are up.
  */
-void fw_watch_start(void);
+static inline void fw_watch_start(void)
+{
+    kvm_blood_fw_watch_start();
+}
 
 esp_err_t fw_install_start(const char *version, uint32_t trial_s);
 

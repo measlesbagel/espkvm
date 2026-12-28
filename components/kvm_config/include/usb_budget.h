@@ -16,7 +16,10 @@
  */
 #pragma once
 
+#include "kvm_blood.h"
+
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -60,13 +63,56 @@ typedef struct {
 } kvm_usb_budget_t;
 
 /** Name of a function for messages and the console. */
-const char *kvm_usb_fn_name(kvm_usb_fn_t fn);
+static inline const char *kvm_usb_fn_name(kvm_usb_fn_t fn)
+{
+    switch (fn) {
+    case KVM_USB_FN_KEYBOARD:
+        return "keyboard";
+    case KVM_USB_FN_POINTER:
+        return "mouse";
+    case KVM_USB_FN_REL_MOUSE:
+        return "relative mouse";
+    case KVM_USB_FN_PAD:
+        return "gamepad";
+    case KVM_USB_FN_MSC:
+        return "virtual media";
+    case KVM_USB_FN_SERIAL:
+        return "serial port";
+    case KVM_USB_FN_SPEAKER:
+        return "speaker";
+    case KVM_USB_FN_VIDEO:
+        return "USB screen sharing";
+    case KVM_USB_FN_NET:
+        return "USB network";
+    default:
+        return "?";
+    }
+}
 
 /** IN and OUT endpoints @p fn takes. */
-void kvm_usb_fn_eps(kvm_usb_fn_t fn, int *in, int *out);
+static inline void kvm_usb_fn_eps(kvm_usb_fn_t fn, int *in, int *out)
+{
+    if (in) {
+        *in = (int)kvm_blood_usb_fn_in_eps((uint32_t)fn);
+    }
+    if (out) {
+        *out = (int)kvm_blood_usb_fn_out_eps((uint32_t)fn);
+    }
+}
 
 /** Weigh a set of functions (KVM_USB_FN_BIT mask). */
-void kvm_usb_budget(uint32_t fns, bool high_speed, kvm_usb_budget_t *out);
+static inline void kvm_usb_budget(uint32_t fns, bool high_speed, kvm_usb_budget_t *out)
+{
+    int32_t fields[4] = {0, 0, 0, 0};
+    bool fits = kvm_blood_usb_budget(fns, high_speed, fields, 4);
+    if (out) {
+        out->in_used = (int)fields[0];
+        out->in_max = (int)fields[1];
+        out->fifo_used = (int)fields[2];
+        out->fifo_max = (int)fields[3];
+        out->fits = fits;
+    }
+}
 
 /**
  * The functions the settings ask for.
@@ -80,14 +126,22 @@ void kvm_usb_budget(uint32_t fns, bool high_speed, kvm_usb_budget_t *out);
  * @param rel      mouse_mode is relative: the relative mouse instead of the
  *                 absolute one. The port has one mouse at a time.
  */
-uint32_t kvm_usb_fns_from_settings(int legacy, int pad, int msc, int serial, int speaker,
-                                   bool video, int net, int rel);
+static inline uint32_t kvm_usb_fns_from_settings(int legacy, int pad, int msc, int serial,
+                                                 int speaker, bool video, int net, int rel)
+{
+    return kvm_blood_usb_fns_from_settings((int32_t)legacy, (int32_t)pad, (int32_t)msc,
+                                           (int32_t)serial, (int32_t)speaker, video,
+                                           (int32_t)net, (int32_t)rel);
+}
 
 /**
  * Whether the old BIOS keyboard (@p legacy) and the gamepad choice (@p pad)
  * leave the USB network room on the port: not with either of them alone.
  */
-bool kvm_usb_net_fits(int legacy, int pad);
+static inline bool kvm_usb_net_fits(int legacy, int pad)
+{
+    return kvm_blood_usb_net_fits((int32_t)legacy, (int32_t)pad);
+}
 
 /**
  * Drop functions until the set fits, in this order: USB screen sharing, then
@@ -98,7 +152,15 @@ bool kvm_usb_net_fits(int legacy, int pad);
  * device.
  * @param dropped  set to the functions taken out; may be NULL
  */
-uint32_t kvm_usb_budget_trim(uint32_t fns, bool high_speed, uint32_t *dropped);
+static inline uint32_t kvm_usb_budget_trim(uint32_t fns, bool high_speed, uint32_t *dropped)
+{
+    uint32_t gone = 0;
+    uint32_t left = kvm_blood_usb_budget_trim(fns, high_speed, &gone, 1);
+    if (dropped) {
+        *dropped = gone;
+    }
+    return left;
+}
 
 #ifdef __cplusplus
 }

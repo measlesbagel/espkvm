@@ -1,0 +1,291 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Blood-native on-chip temperature sensor service and sampling task.
+/// Replaces components/kvm_config/kvm_thermal.c; the hysteresis state machine
+/// lives in blood/kvm_core/thermal_policy.blood.
+namespace kvm_fw;
+
+const THERM_RANGE_MIN_C: i32 = 20i32
+const THERM_RANGE_MAX_C: i32 = 100i32
+const THERM_SAMPLE_MS: u32 = 1000u32
+const THERM_TASK_STACK: u32 = 6144u32
+const THERM_TASK_PRIO: i32 = 3i32
+
+// Matching kvm_thermal_state_t / kvm_core.THERMAL_*.
+const THERM_STATE_NORMAL: i32 = 0i32
+const THERM_STATE_HOT: i32 = 1i32
+const THERM_STATE_CRITICAL: i32 = 2i32
+const THERM_STATE_UNKNOWN: i32 = 3i32
+
+// PSRAM state block layout anchored at RT_SLOT_THERMAL (32 B total):
+//   0..8:   sensor_h: u64
+//   8..12:  temp_mc: i32 (millidegrees Celsius)
+//   12..16: state: i32   (initialized to THERM_STATE_UNKNOWN = 3)
+const THERM_BLOCK_SIZE: u64 = 32u64
+const THERM_OFF_SENSOR_H: u64 = 0u64
+const THERM_OFF_TEMP_MC: u64 = 8u64
+const THERM_OFF_STATE: u64 = 12u64
+
+// ---- Little-endian PSRAM helpers ------------------------------------------
+
+priv fn therm_rd_u32(addr: u64) -> u32 needs { Rt } {
+    let b: [u8; 4] = [0u8; 4]
+    Rt.read_bytes(addr, mut b[..])
+    b[0].to_u32()
+        | (b[1].to_u32() << 8u32)
+        | (b[2].to_u32() << 16u32)
+        | (b[3].to_u32() << 24u32)
+}
+
+priv fn therm_wr_u32(addr: u64, val: u32) needs { Rt } {
+    let b: [u8; 4] = [
+        (val & 0xffu32).to_u8(),
+        ((val >> 8u32) & 0xffu32).to_u8(),
+        ((val >> 16u32) & 0xffu32).to_u8(),
+        ((val >> 24u32) & 0xffu32).to_u8(),
+    ]
+    Rt.write_bytes(addr, b[..])
+}
+
+priv fn therm_rd_i32(addr: u64) -> i32 needs { Rt } {
+    therm_rd_u32(addr).to_i32()
+}
+
+priv fn therm_wr_i32(addr: u64, val: i32) needs { Rt } {
+    therm_wr_u32(addr, val.to_u32())
+}
+
+priv fn therm_rd_u64(addr: u64) -> u64 needs { Rt } {
+    let b: [u8; 8] = [0u8; 8]
+    Rt.read_bytes(addr, mut b[..])
+    b[0].to_u64()
+        | (b[1].to_u64() << 8u64)
+        | (b[2].to_u64() << 16u64)
+        | (b[3].to_u64() << 24u64)
+        | (b[4].to_u64() << 32u64)
+        | (b[5].to_u64() << 40u64)
+        | (b[6].to_u64() << 48u64)
+        | (b[7].to_u64() << 56u64)
+}
+
+priv fn therm_wr_u64(addr: u64, val: u64) needs { Rt } {
+    let b: [u8; 8] = [
+        (val & 0xffu64).to_u8(),
+        ((val >> 8u64) & 0xffu64).to_u8(),
+        ((val >> 16u64) & 0xffu64).to_u8(),
+        ((val >> 24u64) & 0xffu64).to_u8(),
+        ((val >> 32u64) & 0xffu64).to_u8(),
+        ((val >> 40u64) & 0xffu64).to_u8(),
+        ((val >> 48u64) & 0xffu64).to_u8(),
+        ((val >> 56u64) & 0xffu64).to_u8(),
+    ]
+    Rt.write_bytes(addr, b[..])
+}
+
+priv fn therm_hdr() -> u64 needs { Rt } {
+    Rt.slot_get(RT_SLOT_THERMAL)
+}
+
+priv fn therm_state_name(state: i32) -> str {
+    if state == THERM_STATE_NORMAL { return "normal" }
+    if state == THERM_STATE_HOT { return "hot" }
+    if state == THERM_STATE_CRITICAL { return "critical" }
+    "unknown"
+}
+
+// ---- Small stack-buffer formatting helpers --------------------------------
+
+priv fn therm_push_byte(mut dst: [u8], pos: u64, b: u8) -> u64 {
+    if pos >= dst.len {
+        return pos
+    }
+    dst[pos] = b
+    pos + 1u64
+}
+
+priv fn therm_push_str(mut dst: [u8], pos: u64, s: str) -> u64 {
+    let w = pos
+    let i: u64 = 0u64
+    while i < s.len && w < dst.len {
+        dst[w] = s.byte(i)
+        w += 1u64
+        i += 1u64
+    }
+    w
+}
+
+priv fn therm_push_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
+    let w = pos
+    let i: u64 = 0u64
+    while i < src.len && w < dst.len {
+        dst[w] = src[i]
+        w += 1u64
+        i += 1u64
+    }
+    w
+}
+
+priv fn therm_push_u32(mut dst: [u8], pos: u64, val: u32) -> u64 {
+    if val == 0u32 {
+        return therm_push_byte(mut dst, pos, 48u8)
+    }
+    let tmp: [u8; 10] = [0u8; 10]
+    let n: u64 = 0u64
+    let v = val
+    while v > 0u32 && n < 10u64 {
+        tmp[n] = (48u32 + (v % 10u32)).to_u8()
+        v = v / 10u32
+        n += 1u64
+    }
+    let w = pos
+    while n > 0u64 {
+        n -= 1u64
+        w = therm_push_byte(mut dst, w, tmp[n])
+    }
+    w
+}
+
+priv fn therm_push_dc(mut dst: [u8], pos: u64, temp_dc: i32) -> u64 {
+    let w = pos
+    let mag: u32 = if temp_dc < 0i32 {
+        w = therm_push_byte(mut dst, w, 45u8) // '-'
+        (0i64 - temp_dc.to_i64()).to_u32()
+    } else {
+        temp_dc.to_u32()
+    }
+    w = therm_push_u32(mut dst, w, mag / 10u32)
+    w = therm_push_byte(mut dst, w, 46u8) // '.'
+    therm_push_byte(mut dst, w, (48u32 + (mag % 10u32)).to_u8())
+}
+
+// ---- Background sampling task ---------------------------------------------
+
+@c_fn("kvm_blood_thermal_task")
+pub fn thermal_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps } {
+    let hdr = therm_hdr()
+    if hdr == 0u64 {
+        return
+    }
+    let mc_arr: [i32; 1] = [0i32]
+    let log_buf: [u8; 96] = [0u8; 96]
+    while true {
+        let sensor_h = therm_rd_u64(hdr + THERM_OFF_SENSOR_H)
+        if sensor_h == 0u64 {
+            return
+        }
+        if Rt.tsens_read_mc(sensor_h, mut mc_arr[..]) {
+            let mc = mc_arr[0]
+            therm_wr_i32(hdr + THERM_OFF_TEMP_MC, mc)
+            let state = therm_rd_i32(hdr + THERM_OFF_STATE)
+            let temp_dc = if mc >= 0i32 { (mc + 50i32) / 100i32 } else { (mc - 50i32) / 100i32 }
+            let guard = SysDeps.setting_bool(c"therm_guard")
+            let warn_c = SysDeps.setting_int(c"therm_warn")
+            let stop_c = SysDeps.setting_int(c"therm_stop")
+            let next = kvm_core.thermal_step(state, temp_dc, guard, warn_c, stop_c)
+            if next != state {
+                let p: u64 = 0u64
+                if !guard {
+                    p = therm_push_str(mut log_buf[..], p, "thermal guard switched off at ")
+                    p = therm_push_dc(mut log_buf[..], p, temp_dc)
+                    p = therm_push_str(mut log_buf[..], p, " C")
+                } else {
+                    p = therm_push_dc(mut log_buf[..], p, temp_dc)
+                    p = therm_push_str(mut log_buf[..], p, " C: ")
+                    p = therm_push_str(mut log_buf[..], p, therm_state_name(state))
+                    p = therm_push_str(mut log_buf[..], p, " -> ")
+                    p = therm_push_str(mut log_buf[..], p, therm_state_name(next))
+                }
+                Rt.log(RT_LOG_WARN, b"thermal", log_buf[0u64..p])
+            }
+            therm_wr_i32(hdr + THERM_OFF_STATE, next)
+        }
+        Rt.sleep_ms(THERM_SAMPLE_MS)
+    }
+}
+
+// ---- Internal pure-Blood API for sibling Blood modules --------------------
+
+pub fn thermal_celsius_dc_internal() -> i32 needs { Rt } {
+    thermal_svc_dc()
+}
+
+pub fn thermal_state_internal() -> i32 needs { Rt } {
+    thermal_svc_state()
+}
+
+// ---- Public C FFI exports (`kvm_blood_thermal_svc_*`) ---------------------
+
+@export("kvm_blood_thermal_svc_init")
+pub fn thermal_svc_init() needs { Rt, TaskSyms } {
+    let hdr = therm_hdr()
+    if hdr != 0u64 && therm_rd_u64(hdr + THERM_OFF_SENSOR_H) != 0u64 {
+        return
+    }
+    if hdr == 0u64 {
+        let nh = Rt.psram_calloc(THERM_BLOCK_SIZE)
+        if nh == 0u64 {
+            Rt.log(RT_LOG_WARN, b"thermal", b"no PSRAM for thermal state")
+            return
+        }
+        therm_wr_u64(nh + THERM_OFF_SENSOR_H, 0u64)
+        therm_wr_i32(nh + THERM_OFF_TEMP_MC, 0i32)
+        therm_wr_i32(nh + THERM_OFF_STATE, THERM_STATE_UNKNOWN)
+        Rt.slot_set(RT_SLOT_THERMAL, nh)
+        hdr = nh
+    }
+    let h_arr: [u64; 1] = [0u64]
+    let err = Rt.tsens_open(THERM_RANGE_MIN_C, THERM_RANGE_MAX_C, mut h_arr[..])
+    if err != ESP_OK || h_arr[0] == 0u64 {
+        let ename: [u8; 48] = [0u8; 48]
+        let elen = Rt.err_name(err, mut ename[..]).to_u64()
+        let msg: [u8; 80] = [0u8; 80]
+        let p = therm_push_str(mut msg[..], 0u64, "sensor open: ")
+        p = therm_push_bytes(mut msg[..], p, ename[0u64..elen])
+        Rt.log(RT_LOG_WARN, b"thermal", msg[0u64..p])
+        therm_wr_u64(hdr + THERM_OFF_SENSOR_H, 0u64)
+        therm_wr_i32(hdr + THERM_OFF_STATE, THERM_STATE_UNKNOWN)
+        return
+    }
+    therm_wr_u64(hdr + THERM_OFF_SENSOR_H, h_arr[0])
+    therm_wr_i32(hdr + THERM_OFF_STATE, THERM_STATE_NORMAL)
+    let ok = Rt.spawn_task(
+        TaskSyms.thermal_task().raw(),
+        0u64,
+        b"kvm_therm",
+        THERM_TASK_STACK,
+        THERM_TASK_PRIO,
+        false,
+    )
+    if !ok {
+        Rt.log(RT_LOG_WARN, b"thermal", b"thermal task spawn failed")
+        therm_wr_i32(hdr + THERM_OFF_STATE, THERM_STATE_UNKNOWN)
+    }
+}
+
+@export("kvm_blood_thermal_svc_mc")
+pub fn thermal_svc_mc() -> i32 needs { Rt } {
+    let hdr = therm_hdr()
+    if hdr == 0u64 {
+        return 0i32
+    }
+    therm_rd_i32(hdr + THERM_OFF_TEMP_MC)
+}
+
+@export("kvm_blood_thermal_svc_dc")
+pub fn thermal_svc_dc() -> i32 needs { Rt } {
+    let hdr = therm_hdr()
+    if hdr == 0u64 {
+        return 0i32
+    }
+    therm_rd_i32(hdr + THERM_OFF_TEMP_MC) / 100i32
+}
+
+@export("kvm_blood_thermal_svc_state")
+pub fn thermal_svc_state() -> i32 needs { Rt } {
+    let hdr = therm_hdr()
+    if hdr == 0u64 {
+        return THERM_STATE_UNKNOWN
+    }
+    therm_rd_i32(hdr + THERM_OFF_STATE)
+}

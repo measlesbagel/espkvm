@@ -370,9 +370,9 @@ priv fn mq_build_state_json() -> std.bytes.Bytes needs { Rt, SysDeps } {
     let flat_ms = vflat[5]
     let skipped_x100 = vflat[6]
 
-    let t10 = SysDeps.thermal_celsius_dc()
+    let t10 = thermal_celsius_dc_internal()
     let t_abs: u64 = if t10 < 0i32 { (0i64 - t10.to_i64()).to_u64() } else { t10.to_u64() }
-    let th_name = mq_thermal_name(SysDeps.thermal_state())
+    let th_name = mq_thermal_name(thermal_state_internal())
     let viewers = SysDeps.video_viewer_count()
     let codec = mq_codec_name(SysDeps.video_payload())
     let uptime_s: u64 = {
@@ -868,12 +868,12 @@ priv fn mq_publish_discovery(hdr: u64) needs { Rt, SysDeps } {
     if rtc_present() {
         mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "boardtemp", name: "Board temperature", cmd: "", val_tpl: "{{ value_json.boardTempC }}", dev_cla: "temperature", icon: "", ent_cat: "" }, MQ_UNIT_DEG_C[..], 0i32, 0i32)
     }
-    if SysDeps.cap_available(CAP_WOL) && mq_setting_nonempty(c"pwr_wol_mac") {
+    if cap_is_available_internal(CAP_WOL) && mq_setting_nonempty(c"pwr_wol_mac") {
         mq_disco_emit(hdr, 2u8, MqDiscoCfg { comp: "button", obj: "btn_wol", name: "Wake on LAN", cmd: "wol", val_tpl: "", dev_cla: "", icon: "mdi:lan-connect", ent_cat: "" }, b"", 0i32, 0i32)
     } else {
         mq_disco_clear(hdr, "button", "btn_wol")
     }
-    if SysDeps.cap_available(CAP_RUNBOOK) {
+    if cap_is_available_internal(CAP_RUNBOOK) {
         mq_disco_runbooks(hdr)
         mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "runbook", name: "Runbook", cmd: "", val_tpl: "{{ value_json.runbook }}", dev_cla: "", icon: "mdi:script-text-play", ent_cat: "" }, b"", 0i32, 0i32)
         mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "runbooktext", name: "Runbook progress", cmd: "", val_tpl: "{{ value_json.runbookText[:255] }}", dev_cla: "", icon: "mdi:script-text", ent_cat: "" }, b"", 0i32, 0i32)

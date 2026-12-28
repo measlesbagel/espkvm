@@ -4,5 +4,10 @@
  */
 #pragma once
 
+#include "kvm_blood.h"
+
 /** Start picking the device profile from the attached device. After CEC and USB. */
-void profile_auto_start(void);
+static inline void profile_auto_start(void)
+{
+    kvm_blood_profile_auto_start();
+}

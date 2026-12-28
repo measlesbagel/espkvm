@@ -899,7 +899,7 @@ pub fn runbook_task(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps } {
 
 // --- Public Blood & C FFI Entry Points -------------------------------------
 
-priv fn rb_init_internal() needs { Rt, SysDeps } {
+priv fn rb_init_internal() needs { Rt } {
     if rb_hdr_ptr() != 0u64 {
         return
     }
@@ -916,11 +916,11 @@ priv fn rb_init_internal() needs { Rt, SysDeps } {
     rb_wr_u8(hdr + RB_OFF_STATE, RB_STATE_IDLE)
     rb_cstr_write_str(hdr + RB_OFF_MSG, RB_ERR_MAX, "nothing has run")
     Rt.slot_set(RT_SLOT_RUNBOOK, hdr)
-    SysDeps.cap_report_ok(CAP_RUNBOOK)
+    cap_report_ok_internal(CAP_RUNBOOK)
 }
 
 @export("kvm_blood_runbook_init")
-pub fn runbook_init_ffi() needs { Rt, SysDeps } {
+pub fn runbook_init_ffi() needs { Rt } {
     rb_init_internal()
 }
 

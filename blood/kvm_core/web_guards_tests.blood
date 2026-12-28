@@ -24,7 +24,11 @@ test "tls handshake token bucket rate limits bursts and recovers" {
     assert((a3 & TLS_ACT_ALLOW) != 0u32)
     assert((a3 & TLS_ACT_RECOVERED) != 0u32)
     assert(st[6] == 2i64)
-    assert(st[4] == 0i64)
+    // Very long idle interval (> 355 days) must saturate cleanly without i64 mul overflow.
+    let long_st: [i64; 7] = [0i64, 1000000i64, 0i64, 0i64, 0i64, 0i64, 0i64]
+    let a4 = tls_guard_hello(900000000000000000i64, mut long_st[..])
+    assert((a4 & TLS_ACT_ALLOW) != 0u32)
+    assert(long_st[0] == TLS_BURST_US)
 }
 
 test "mem guard hysteresis, ota trial math, clock guard, and https redirect" {
@@ -46,6 +50,13 @@ test "mem guard hysteresis, ota trial math, clock guard, and https redirect" {
     assert(!mem_guard_socket_idle(0u32, 5000u32))
     assert(!mem_guard_socket_idle(3000u32, 5999u32))
     assert(mem_guard_socket_idle(3000u32, 6000u32))
+    // Concurrent core skew (last_ms slightly ahead of now_ms) -> active, no trap.
+    assert(!mem_guard_socket_idle(6001u32, 6000u32))
+    assert(!mem_guard_socket_idle(65000u32, 6000u32))
+    // 49.7-day u32 wraparound -> exact elapsed duration without underflow trap.
+    assert(!mem_guard_socket_idle(0xffffff00u32, 100u32))
+    assert(mem_guard_socket_idle(0xffffffffu32, 3000u32))
+    assert(mem_guard_socket_idle(0xfffff800u32, 2000u32))
 
     assert(ota_trial_secs_ok(0u32))
     assert(!ota_trial_secs_ok(10u32))

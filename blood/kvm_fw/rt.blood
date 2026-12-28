@@ -16,10 +16,22 @@ pub const RT_SLOT_SERIAL: u32 = 5u32
 pub const RT_SLOT_RTC: u32 = 6u32
 pub const RT_SLOT_MEDIA: u32 = 7u32
 pub const RT_SLOT_MQTT: u32 = 8u32
+pub const RT_SLOT_CAPS: u32 = 9u32
+pub const RT_SLOT_THERMAL: u32 = 10u32
+pub const RT_SLOT_PROF_AUTO: u32 = 11u32
+pub const RT_SLOT_OTA_TRIAL: u32 = 12u32
+pub const RT_SLOT_FW_WATCH: u32 = 13u32
+pub const RT_SLOT_TLS_GUARD: u32 = 14u32
+pub const RT_SLOT_MEM_GUARD: u32 = 15u32
+pub const RT_SLOT_NET_GUARD: u32 = 16u32
 
-// Spinlock IDs in `kvm_rt_crit_enter/exit` (0..3).
+// Spinlock IDs in `kvm_rt_crit_enter/exit` (0..7).
 pub const RT_CRIT_TIMING: u32 = 0u32
 pub const RT_CRIT_MEDIA: u32 = 1u32
+pub const RT_CRIT_OTA: u32 = 2u32
+pub const RT_CRIT_MEM: u32 = 3u32
+pub const RT_CRIT_NET: u32 = 4u32
+pub const RT_CRIT_TLS: u32 = 5u32
 
 // Log levels matching `kvm_rt_log`.
 pub const RT_LOG_ERR: i32 = 1i32
@@ -96,8 +108,17 @@ shareable extern service Rt {
         prio: i32,
         psram: bool,
     ) -> bool = "kvm_rt_spawn_task";
+    fn spawn_task_quiet(
+        fn_addr: u64,
+        arg: u64,
+        name: [u8],
+        stack: u32,
+        prio: i32,
+    ) -> bool = "kvm_rt_spawn_task_quiet";
 
     fn log(level: i32, tag: [u8], msg: [u8]) = "kvm_rt_log";
+    fn log_level_get(tag: [u8]) -> i32 = "kvm_rt_log_level_get";
+    fn log_level_set(tag: [u8], level: i32) = "kvm_rt_log_level_set";
     fn log_read(mut dst: [u8]) -> u32 = "kvm_rt_log_read";
     fn rtc_noinit_read(slot: u32, mut out: [u32]) = "kvm_rt_rtc_noinit_read";
     fn rtc_noinit_write(slot: u32, inp: [u32]) = "kvm_rt_rtc_noinit_write";
@@ -172,6 +193,74 @@ shareable extern service Rt {
         timeout_ms: i32,
         tx_buf_sz: i32,
     ) -> i32 = "kvm_rt_http_request_raw_body";
+
+    fn nvs_get_u32(ns: [u8], key: [u8], mut out: [u32]) -> i32 = "kvm_rt_nvs_get_u32";
+    fn nvs_set_u32(ns: [u8], key: [u8], val: u32) -> i32 = "kvm_rt_nvs_set_u32";
+    fn nvs_get_str(ns: [u8], key: [u8], mut out: [u8], mut out_len: [u32]) -> i32 = "kvm_rt_nvs_get_str";
+    fn nvs_set_str(ns: [u8], key: [u8], val: [u8]) -> i32 = "kvm_rt_nvs_set_str";
+    fn nvs_get_blob(ns: [u8], key: [u8], mut out: [u8], mut out_len: [u32]) -> i32 = "kvm_rt_nvs_get_blob";
+    fn nvs_set_blob(ns: [u8], key: [u8], val: [u8]) -> i32 = "kvm_rt_nvs_set_blob";
+    fn nvs_erase_key(ns: [u8], key: [u8]) -> i32 = "kvm_rt_nvs_erase_key";
+    fn nvs_erase_all(ns: [u8]) -> i32 = "kvm_rt_nvs_erase_all";
+
+    fn timer_new(cb_addr: u64, arg: u64, name: [u8]) -> u64 = "kvm_rt_timer_new";
+    fn timer_start_once(h: u64, us: u64) -> i32 = "kvm_rt_timer_start_once";
+    fn timer_start_periodic(h: u64, us: u64) -> i32 = "kvm_rt_timer_start_periodic";
+    fn timer_stop(h: u64) = "kvm_rt_timer_stop";
+
+    fn tsens_open(min_c: i32, max_c: i32, mut out_h: [u64]) -> i32 = "kvm_rt_tsens_open";
+    fn tsens_read_mc(h: u64, mut out_mc: [i32]) -> bool = "kvm_rt_tsens_read_mc";
+
+    fn bridge_count() -> u32 = "kvm_rt_bridge_count";
+    fn bridge_get(idx: u32, mut out_pair: [u64]) -> bool = "kvm_rt_bridge_get";
+    fn bridge_call_detect(
+        fn_addr: u64,
+        bus: u64,
+        out_bridge_ptr: u64,
+        mut out_name: [u8],
+        mut out_name_len: [u32],
+    ) -> i32 = "kvm_rt_bridge_call_detect";
+
+    fn ota_part_desc(
+        part_addr: u64,
+        mut out_ver: [u8],
+        mut out_ver_len: [u32],
+        mut out_sha: [u8],
+    ) -> i32 = "kvm_rt_ota_part_desc";
+    fn app_sha256(mut out_sha: [u8]) -> bool = "kvm_rt_app_sha256";
+    fn ota_is_pending_verify() -> bool = "kvm_rt_ota_is_pending_verify";
+    fn ota_mark_valid() -> i32 = "kvm_rt_ota_mark_valid";
+    fn ota_mark_invalid_rollback() -> i32 = "kvm_rt_ota_mark_invalid_rollback";
+    fn rwdt_set(seconds: u32) = "kvm_rt_rwdt_set";
+
+    fn alloc_fail_install() = "kvm_rt_alloc_fail_install";
+    fn alloc_fail_snapshot(
+        mut out_u32: [u32],
+        mut out_fn: [u8],
+        mut out_fn_len: [u32],
+    ) = "kvm_rt_alloc_fail_snapshot";
+    fn lwip_sock_offset() -> i32 = "kvm_rt_lwip_sock_offset";
+    fn lwip_max_sockets() -> i32 = "kvm_rt_lwip_max_sockets";
+    fn web_httpd() -> u64 = "kvm_rt_web_httpd";
+    fn web_auth_sweep(hd: u64) = "kvm_rt_web_auth_sweep";
+    fn httpd_list_http_fds(hd: u64, mut out_fds: [i32]) -> u32 = "kvm_rt_httpd_list_http_fds";
+    fn httpd_close_fd(hd: u64, fd: i32) -> bool = "kvm_rt_httpd_close_fd";
+    fn gw_arp_ok() -> bool = "kvm_rt_gw_arp_ok";
+
+    fn eth_link_up() -> bool = "kvm_rt_eth_link_up";
+    fn ipv6_routable() -> bool = "kvm_rt_ipv6_routable";
+    fn web_restart_soon(delay_ms: u32) = "kvm_rt_web_restart_soon";
+    fn usb_target_os(mut out: [u8]) -> u32 = "kvm_rt_usb_target_os";
+    fn net_snap_hold(snap: [u8]) = "kvm_rt_net_snap_hold";
+    fn net_snap_release() = "kvm_rt_net_snap_release";
+    fn net_snap_put_back(snap: [u8]) -> i32 = "kvm_rt_net_snap_put_back";
+    fn profiles_any() -> bool = "kvm_rt_profiles_any";
+    fn profiles_active() -> u8 = "kvm_rt_profiles_active";
+    fn profiles_manual() -> bool = "kvm_rt_profiles_manual";
+    fn profiles_restart_allowed() -> bool = "kvm_rt_profiles_restart_allowed";
+    fn profiles_uptime_ok() = "kvm_rt_profiles_uptime_ok";
+    fn profiles_note_seen_os(os: [u8], fp: [u8]) = "kvm_rt_profiles_note_seen_os";
+    fn profiles_device_settled_os(os: [u8], fp: [u8]) -> bool = "kvm_rt_profiles_device_settled_os";
 }
 
 shareable extern service SysDeps {
@@ -179,12 +268,6 @@ shareable extern service SysDeps {
     fn setting_set_int(key: std.ffi.CStr, val: i32) -> i32 = "kvm_setting_set_int";
     fn setting_bool(key: std.ffi.CStr) -> bool = "kvm_setting_bool";
     fn setting_str(key: std.ffi.CStr) -> std.ffi.Ptr<u8> = "kvm_setting_str";
-    fn cap_report_ok(cap: u32) = "kvm_cap_report_ok";
-    fn cap_report_msg(cap: u32, available: bool, msg: [u8]) = "kvm_cap_report_msg";
-    fn cap_available(cap: u32) -> bool = "kvm_cap_is_available";
-
-    fn thermal_celsius_dc() -> i32 = "kvm_thermal_celsius_dc";
-    fn thermal_state() -> i32 = "kvm_thermal_state_i32";
 
     fn hid_ready() -> bool = "usb_hid_ready";
     fn hid_bus_alive() -> bool = "usb_hid_bus_alive";
@@ -232,4 +315,18 @@ shareable extern service TaskSyms {
     fn mqtt_worker_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
     @c_symbol("kvm_blood_mqtt_fw_task")
     fn mqtt_fw_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_thermal_task")
+    fn thermal_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_prof_auto_task")
+    fn prof_auto_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_ota_trial_timeout")
+    fn ota_trial_timeout() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_fw_watch_tick")
+    fn fw_watch_tick() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_fw_watch_check_task")
+    fn fw_watch_check_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_mem_guard_task")
+    fn mem_guard_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_net_guard_task")
+    fn net_guard_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
 }

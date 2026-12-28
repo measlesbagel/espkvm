@@ -1,7 +1,6 @@
 idf_component_register(
     SRCS
         "http_server.c"
-        "tls_guard.c"
         "system_api.c"
         "screentext_api.c"
         "update_api.c"
@@ -16,13 +15,7 @@ idf_component_register(
         "tls_cert.c"
         "auth.c"
         "fw_install.c"
-        "fw_watch.c"
-        "fw_version.c"
-        "ota_trial.c"
-        "net_guard.c"
         "net_snap.c"
-        "mem_guard.c"
-        "totp.c"
         "profiles_api.c"
         "serial_api.c"
         "usb_api.c"
@@ -33,9 +26,9 @@ idf_component_register(
     REQUIRES
         esp_http_server
         esp_https_server
+        kvm_blood
     PRIV_REQUIRES
         kvm_proto
-        kvm_blood
         kvm_timing
         tcp_transport
         esp_driver_gpio
@@ -79,3 +72,7 @@ idf_component_register(
 if(CONFIG_KVM_ENABLE_OIDC)
     target_sources(${COMPONENT_LIB} PRIVATE oidc.c oidc_crypto.c oidc_http.c oidc_client.c oidc_api.c)
 endif()
+
+# `net_guard_mod.blood` (in `kvm_blood`) calls `net_snap_*`; keep `net_snap.c.obj`
+# linked even though no other C file in `kvm_web` references it directly.
+target_link_libraries(${COMPONENT_LIB} INTERFACE "-u net_snap_hold")

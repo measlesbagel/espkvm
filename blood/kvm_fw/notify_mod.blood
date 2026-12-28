@@ -1162,7 +1162,7 @@ priv fn nt_init_impl() needs { Rt, SysDeps, TaskSyms } {
         Rt.log(RT_LOG_ERR, b"notify", b"could not start the notify task")
         return
     }
-    SysDeps.cap_report_ok(CAP_NOTIFY)
+    cap_report_ok_internal(CAP_NOTIFY)
 }
 
 // ---- Background worker task entry -----------------------------------------

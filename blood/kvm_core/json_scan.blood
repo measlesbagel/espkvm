@@ -271,6 +271,103 @@ pub fn json_obj_bool_default(obj: [u8], key: [u8], default_val: bool) -> bool {
         && obj[vs + 3u64] == 101u8
 }
 
+/// Extract a top-level JSON scalar field (`string`, `bool`, or integer/number)
+/// as a NUL-terminated string into `out`:
+/// - string: unescaped string content (same as `json_obj_str`)
+/// - bool: `"1"` for `true`, `"0"` for `false`
+/// - number: truncated signed integer decimal (matching `(long)v->valuedouble`)
+/// Returns written length (`>= 0`), or `-1` if absent, `null`, object/array,
+/// malformed, or truncated.
+@budget(max_heap_allocs: 0)
+pub fn json_obj_scalar_str(obj: [u8], key: [u8], mut out: [u8]) -> i32 {
+    if out.len < 2u64 { return -1i32 }
+    out[0] = 0u8
+    let span: [u32; 2] = [0u32; 2]
+    if !js_find_member(obj, key, mut span[..]) { return -1i32 }
+    let vs = span[0].to_u64()
+    let ve = span[1].to_u64()
+    if ve <= vs { return -1i32 }
+    let c = obj[vs]
+    if c == 34u8 {
+        return json_obj_str(obj, key, mut out)
+    }
+    if (ve - vs) == 4u64
+        && obj[vs] == 116u8
+        && obj[vs + 1u64] == 114u8
+        && obj[vs + 2u64] == 117u8
+        && obj[vs + 3u64] == 101u8
+    {
+        out[0] = 49u8 // '1'
+        out[1] = 0u8
+        return 1i32
+    }
+    if (ve - vs) == 5u64
+        && obj[vs] == 102u8
+        && obj[vs + 1u64] == 97u8
+        && obj[vs + 2u64] == 108u8
+        && obj[vs + 3u64] == 115u8
+        && obj[vs + 4u64] == 101u8
+    {
+        out[0] = 48u8 // '0'
+        out[1] = 0u8
+        return 1i32
+    }
+    if c == 45u8 || (c >= 48u8 && c <= 57u8) {
+        let i = vs
+        let neg = c == 45u8
+        if neg { i += 1u64 }
+        if i >= ve || obj[i] < 48u8 || obj[i] > 57u8 { return -1i32 }
+        let acc: i64 = 0i64
+        while i < ve && obj[i] >= 48u8 && obj[i] <= 57u8 {
+            let d = (obj[i] - 48u8).to_i64()
+            if acc > 922337203685477580i64 || (acc == 922337203685477580i64 && d > 7i64) {
+                return -1i32
+            }
+            acc = acc * 10i64 + d
+            i += 1u64
+        }
+        // Reject trailing non-numeric garbage (allow optional fractional part).
+        if i < ve {
+            if obj[i] == 46u8 {
+                i += 1u64
+                if i >= ve || obj[i] < 48u8 || obj[i] > 57u8 { return -1i32 }
+                while i < ve && obj[i] >= 48u8 && obj[i] <= 57u8 { i += 1u64 }
+            }
+            if i < ve { return -1i32 }
+        }
+        let val: i64 = if neg { 0i64 - acc } else { acc }
+        let tmp: [u8; 24] = [0u8; 24]
+        let tlen: u64 = 0u64
+        let mag: u64 = if val < 0i64 { (0i64 - val).to_u64() } else { val.to_u64() }
+        if mag == 0u64 {
+            tmp[0] = 48u8
+            tlen = 1u64
+        } else {
+            while mag > 0u64 {
+                tmp[tlen] = (48u64 + (mag % 10u64)).to_u8()
+                tlen += 1u64
+                mag /= 10u64
+            }
+        }
+        let need = tlen + (if val < 0i64 { 1u64 } else { 0u64 })
+        if need >= out.len { return -1i32 }
+        let w: u64 = 0u64
+        if val < 0i64 {
+            out[w] = 45u8
+            w += 1u64
+        }
+        let r = tlen
+        while r > 0u64 {
+            r -= 1u64
+            out[w] = tmp[r]
+            w += 1u64
+        }
+        out[w] = 0u8
+        return w.to_i32()
+    }
+    -1i32
+}
+
 /// Standard RFC 4648 Base64 encode with `=` padding and trailing NUL.
 /// Returns written length (excluding NUL), or `0` if `out` is too small.
 @budget(max_heap_allocs: 0)

@@ -19,8 +19,6 @@ Package {
             "kvm_pal_*",
             "kvm_rt_*",
             "kvm_setting_*",
-            "kvm_cap_*",
-            "kvm_thermal_*",
             "kvm_usb_*",
             "kvm_wol_*",
             "kvm_log_*",

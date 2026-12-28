@@ -1,0 +1,452 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Blood-native capability registry backed by a PSRAM state block in
+/// RT_SLOT_CAPS. Replaces components/kvm_config/kvm_caps.c.
+namespace kvm_fw;
+
+const CAP_COUNT: u32 = 28u32
+const CAP_MSC_ID: u32 = 4u32
+const CAP_HTTPS_ID: u32 = 8u32
+const CAP_SERIAL_ID: u32 = 19u32
+const CAP_OIDC_ID: u32 = 27u32
+
+// PSRAM state block layout anchored at RT_SLOT_CAPS (2816 B total):
+//   0..4:    compiled_mask: u32
+//   4..8:    oidc_enabled: u32 (0 or 1)
+//   8..36:   available: [u8; 28] (0 or 1)
+//   64..2752: reasons[28][96] (NUL-terminated C strings)
+const CAPS_BLOCK_SIZE: u64 = 2816u64
+const CAPS_OFF_COMPILED_MASK: u64 = 0u64
+const CAPS_OFF_OIDC_ENABLED: u64 = 4u64
+const CAPS_OFF_AVAILABLE: u64 = 8u64
+const CAPS_OFF_REASONS: u64 = 64u64
+const CAPS_REASON_LEN: u64 = 96u64
+const CAPS_JSON_CAP: u64 = 8192u64
+
+// ---- Little-endian PSRAM helpers ------------------------------------------
+
+priv fn caps_rd_u8(addr: u64) -> u8 needs { Rt } {
+    let b: [u8; 1] = [0u8; 1]
+    Rt.read_bytes(addr, mut b[..])
+    b[0]
+}
+
+priv fn caps_wr_u8(addr: u64, val: u8) needs { Rt } {
+    let b: [u8; 1] = [val]
+    Rt.write_bytes(addr, b[..])
+}
+
+priv fn caps_rd_u32(addr: u64) -> u32 needs { Rt } {
+    let b: [u8; 4] = [0u8; 4]
+    Rt.read_bytes(addr, mut b[..])
+    b[0].to_u32()
+        | (b[1].to_u32() << 8u32)
+        | (b[2].to_u32() << 16u32)
+        | (b[3].to_u32() << 24u32)
+}
+
+priv fn caps_wr_u32(addr: u64, val: u32) needs { Rt } {
+    let b: [u8; 4] = [
+        (val & 0xffu32).to_u8(),
+        ((val >> 8u32) & 0xffu32).to_u8(),
+        ((val >> 16u32) & 0xffu32).to_u8(),
+        ((val >> 24u32) & 0xffu32).to_u8(),
+    ]
+    Rt.write_bytes(addr, b[..])
+}
+
+priv fn caps_hdr() -> u64 needs { Rt } {
+    Rt.slot_get(RT_SLOT_CAPS)
+}
+
+priv fn caps_ensure_hdr() -> u64 needs { Rt } {
+    let h = Rt.slot_get(RT_SLOT_CAPS)
+    if h != 0u64 {
+        return h
+    }
+    let nh = Rt.psram_calloc(CAPS_BLOCK_SIZE)
+    if nh != 0u64 {
+        Rt.slot_set(RT_SLOT_CAPS, nh)
+    }
+    nh
+}
+
+priv fn caps_reason_addr(hdr: u64, cap: u32) -> u64 {
+    hdr + CAPS_OFF_REASONS + cap.to_u64() * CAPS_REASON_LEN
+}
+
+// ---- Capability metadata matching kvm_caps.h enum ordinals 0..27 ----------
+
+priv fn caps_key_str(cap: u32) -> str {
+    if cap == 0u32 { return "video" }
+    if cap == 1u32 { return "mjpeg" }
+    if cap == 2u32 { return "h264" }
+    if cap == 3u32 { return "hid" }
+    if cap == 4u32 { return "msc" }
+    if cap == 5u32 { return "atx" }
+    if cap == 6u32 { return "wol" }
+    if cap == 7u32 { return "audio" }
+    if cap == 8u32 { return "https" }
+    if cap == 9u32 { return "ota" }
+    if cap == 10u32 { return "net_static" }
+    if cap == 11u32 { return "wireguard" }
+    if cap == 12u32 { return "tailscale" }
+    if cap == 13u32 { return "wifi" }
+    if cap == 14u32 { return "display" }
+    if cap == 15u32 { return "runbooks" }
+    if cap == 16u32 { return "scheduler" }
+    if cap == 17u32 { return "notify" }
+    if cap == 18u32 { return "cec" }
+    if cap == 19u32 { return "serial" }
+    if cap == 20u32 { return "netlog" }
+    if cap == 21u32 { return "edid" }
+    if cap == 22u32 { return "webrtc" }
+    if cap == 23u32 { return "gpio_header" }
+    if cap == 24u32 { return "speaker" }
+    if cap == 25u32 { return "usb_video" }
+    if cap == 26u32 { return "local_frames" }
+    if cap == 27u32 { return "oidc" }
+    "?"
+}
+
+priv fn caps_enable_key_str(cap: u32) -> str {
+    if cap == CAP_MSC_ID { return "msc_enable" }
+    if cap == CAP_HTTPS_ID { return "sec_https" }
+    if cap == CAP_SERIAL_ID { return "ser_enable" }
+    ""
+}
+
+// ---- Small stack-buffer formatting helpers --------------------------------
+
+priv fn caps_push_byte(mut dst: [u8], pos: u64, b: u8) -> u64 {
+    if pos >= dst.len {
+        return pos
+    }
+    dst[pos] = b
+    pos + 1u64
+}
+
+priv fn caps_push_str(mut dst: [u8], pos: u64, s: str) -> u64 {
+    let w = pos
+    let i: u64 = 0u64
+    while i < s.len && w < dst.len {
+        dst[w] = s.byte(i)
+        w += 1u64
+        i += 1u64
+    }
+    w
+}
+
+priv fn caps_push_str_pad6(mut dst: [u8], pos: u64, s: str) -> u64 {
+    let w = caps_push_str(mut dst, pos, s)
+    let len = s.len
+    while len < 6u64 && w < dst.len {
+        dst[w] = 32u8
+        w += 1u64
+        len += 1u64
+    }
+    w
+}
+
+priv fn caps_push_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
+    let w = pos
+    let i: u64 = 0u64
+    while i < src.len && w < dst.len {
+        dst[w] = src[i]
+        w += 1u64
+        i += 1u64
+    }
+    w
+}
+
+priv fn caps_push_bool(mut dst: [u8], pos: u64, v: bool) -> u64 {
+    if v {
+        return caps_push_str(mut dst, pos, "true")
+    }
+    caps_push_str(mut dst, pos, "false")
+}
+
+priv fn caps_flush_chunk(out: u64, out_pos: u64, max_out: u64, chunk: [u8], len: u64) -> u64 needs { Rt } {
+    if len == 0u64 || out_pos >= max_out {
+        return out_pos
+    }
+    let avail = max_out - out_pos
+    let take = if len < avail { len } else { avail }
+    Rt.write_bytes(out + out_pos, chunk[0u64..take])
+    out_pos + take
+}
+
+priv fn caps_set_reason_str(hdr: u64, cap: u32, text: str) needs { Rt } {
+    let buf: [u8; 96] = [0u8; 96]
+    let max_len = CAPS_REASON_LEN - 1u64
+    let n: u64 = 0u64
+    while n < text.len && n < max_len {
+        buf[n] = text.byte(n)
+        n += 1u64
+    }
+    buf[n] = 0u8
+    Rt.write_bytes(caps_reason_addr(hdr, cap), buf[0u64..(n + 1u64)])
+}
+
+priv fn caps_set_reason_bytes(hdr: u64, cap: u32, msg: [u8]) needs { Rt } {
+    let buf: [u8; 96] = [0u8; 96]
+    let max_len = CAPS_REASON_LEN - 1u64
+    let n: u64 = 0u64
+    while n < msg.len && n < max_len {
+        let b = msg[n]
+        if b == 0u8 {
+            break
+        }
+        buf[n] = b
+        n += 1u64
+    }
+    if n == 0u64 {
+        caps_set_reason_str(hdr, cap, "unavailable")
+        return
+    }
+    buf[n] = 0u8
+    Rt.write_bytes(caps_reason_addr(hdr, cap), buf[0u64..(n + 1u64)])
+}
+
+priv fn caps_read_reason(hdr: u64, cap: u32, mut dst: [u8]) -> u64 needs { Rt } {
+    Rt.read_bytes(caps_reason_addr(hdr, cap), mut dst)
+    let n: u64 = 0u64
+    while n < dst.len {
+        if dst[n] == 0u8 {
+            break
+        }
+        n += 1u64
+    }
+    n
+}
+
+// ---- Core state queries ---------------------------------------------------
+
+priv fn caps_compiled_with_hdr(hdr: u64, cap: u32) -> bool needs { Rt } {
+    if hdr == 0u64 || cap >= CAP_COUNT {
+        return false
+    }
+    (caps_rd_u32(hdr + CAPS_OFF_COMPILED_MASK) & (1u32 << cap)) != 0u32
+}
+
+priv fn caps_available_with_hdr(hdr: u64, cap: u32) -> bool needs { Rt } {
+    if !caps_compiled_with_hdr(hdr, cap) {
+        return false
+    }
+    caps_rd_u8(hdr + CAPS_OFF_AVAILABLE + cap.to_u64()) != 0u8
+}
+
+priv fn caps_enabled_with_hdr(hdr: u64, cap: u32) -> bool needs { Rt, SysDeps } {
+    if !caps_compiled_with_hdr(hdr, cap) {
+        return false
+    }
+    if cap == CAP_OIDC_ID {
+        return (caps_rd_u32(hdr + CAPS_OFF_OIDC_ENABLED) != 0u32)
+            && SysDeps.setting_bool(c"sec_auth")
+            && SysDeps.setting_bool(c"sec_https")
+    }
+    if cap == CAP_MSC_ID {
+        return SysDeps.setting_bool(c"msc_enable")
+    }
+    if cap == CAP_HTTPS_ID {
+        return SysDeps.setting_bool(c"sec_https")
+    }
+    if cap == CAP_SERIAL_ID {
+        return SysDeps.setting_bool(c"ser_enable")
+    }
+    true
+}
+
+priv fn caps_report_impl(cap: u32, available: bool, msg: [u8]) needs { Rt } {
+    if cap >= CAP_COUNT {
+        return
+    }
+    let hdr = caps_hdr()
+    if hdr == 0u64 {
+        return
+    }
+    if !caps_compiled_with_hdr(hdr, cap) {
+        let log_buf: [u8; 64] = [0u8; 64]
+        let p = caps_push_str(mut log_buf[..], 0u64, caps_key_str(cap))
+        p = caps_push_str(mut log_buf[..], p, " probed but not compiled in")
+        Rt.log(RT_LOG_WARN, b"kvm_caps", log_buf[0u64..p])
+        return
+    }
+    caps_wr_u8(hdr + CAPS_OFF_AVAILABLE + cap.to_u64(), if available { 1u8 } else { 0u8 })
+    if available {
+        caps_wr_u8(caps_reason_addr(hdr, cap), 0u8)
+        return
+    }
+    caps_set_reason_bytes(hdr, cap, msg)
+}
+
+// ---- Internal pure-Blood API for sibling Blood modules --------------------
+
+pub fn cap_report_ok_internal(cap: u32) needs { Rt } {
+    caps_report_impl(cap, true, b"")
+}
+
+pub fn cap_report_msg_internal(cap: u32, available: bool, msg: [u8]) needs { Rt } {
+    caps_report_impl(cap, available, msg)
+}
+
+pub fn cap_is_available_internal(cap: u32) -> bool needs { Rt } {
+    caps_available_ffi(cap)
+}
+
+// ---- Public C FFI exports (`kvm_blood_caps_*`) ----------------------------
+
+@export("kvm_blood_caps_init")
+pub fn caps_init_ffi(compiled_mask: u32) needs { Rt } {
+    let hdr = caps_ensure_hdr()
+    if hdr == 0u64 {
+        return
+    }
+    caps_wr_u32(hdr + CAPS_OFF_COMPILED_MASK, compiled_mask)
+    caps_wr_u32(hdr + CAPS_OFF_OIDC_ENABLED, 0u32)
+    let i: u32 = 0u32
+    while i < CAP_COUNT {
+        caps_wr_u8(hdr + CAPS_OFF_AVAILABLE + i.to_u64(), 0u8)
+        if (compiled_mask & (1u32 << i)) != 0u32 {
+            caps_set_reason_str(hdr, i, "not probed yet")
+        } else {
+            caps_set_reason_str(hdr, i, "not built into this firmware")
+        }
+        i += 1u32
+    }
+}
+
+@export("kvm_blood_caps_oidc_enabled")
+pub fn caps_oidc_enabled_ffi(enabled: bool) needs { Rt } {
+    let hdr = caps_hdr()
+    if hdr == 0u64 {
+        return
+    }
+    caps_wr_u32(hdr + CAPS_OFF_OIDC_ENABLED, if enabled { 1u32 } else { 0u32 })
+}
+
+@export("kvm_blood_caps_report")
+pub fn caps_report_ffi(cap: u32, available: bool, msg: [u8]) needs { Rt } {
+    caps_report_impl(cap, available, msg)
+}
+
+@export("kvm_blood_caps_compiled")
+pub fn caps_compiled_ffi(cap: u32) -> bool needs { Rt } {
+    caps_compiled_with_hdr(caps_hdr(), cap)
+}
+
+@export("kvm_blood_caps_available")
+pub fn caps_available_ffi(cap: u32) -> bool needs { Rt } {
+    caps_available_with_hdr(caps_hdr(), cap)
+}
+
+@export("kvm_blood_caps_active")
+pub fn caps_active_ffi(cap: u32) -> bool needs { Rt, SysDeps } {
+    let hdr = caps_hdr()
+    caps_available_with_hdr(hdr, cap) && caps_enabled_with_hdr(hdr, cap)
+}
+
+@export("kvm_blood_caps_reason_ptr")
+pub fn caps_reason_ptr_ffi(cap: u32) -> u64 needs { Rt } {
+    let hdr = caps_hdr()
+    if hdr == 0u64 || cap >= CAP_COUNT {
+        return 0u64
+    }
+    caps_reason_addr(hdr, cap)
+}
+
+@export("kvm_blood_caps_log")
+pub fn caps_log_ffi() needs { Rt, SysDeps } {
+    let hdr = caps_hdr()
+    if hdr == 0u64 {
+        return
+    }
+    let line: [u8; 160] = [0u8; 160]
+    let rbuf: [u8; 96] = [0u8; 96]
+    let i: u32 = 0u32
+    while i < CAP_COUNT {
+        let avail = caps_available_with_hdr(hdr, i)
+        let active = avail && caps_enabled_with_hdr(hdr, i)
+        let p = caps_push_str_pad6(mut line[..], 0u64, caps_key_str(i))
+        if active {
+            p = caps_push_str(mut line[..], p, " active")
+        } else if avail {
+            p = caps_push_str(mut line[..], p, " available, switched off in settings")
+        } else {
+            p = caps_push_str(mut line[..], p, " unavailable: ")
+            let rlen = caps_read_reason(hdr, i, mut rbuf[..])
+            p = caps_push_bytes(mut line[..], p, rbuf[0u64..rlen])
+        }
+        Rt.log(RT_LOG_INFO, b"kvm_caps", line[0u64..p])
+        i += 1u32
+    }
+}
+
+@export("kvm_blood_caps_to_json")
+pub fn caps_to_json_ffi() -> u64 needs { Rt, SysDeps } {
+    let hdr = caps_hdr()
+    if hdr == 0u64 {
+        return 0u64
+    }
+    let out = Rt.psram_calloc(CAPS_JSON_CAP)
+    if out == 0u64 {
+        return 0u64
+    }
+    let max_out = CAPS_JSON_CAP - 1u64
+    let out_pos: u64 = 0u64
+    let chunk: [u8; 160] = [0u8; 160]
+    let rbuf: [u8; 96] = [0u8; 96]
+    let esc: [u8; 200] = [0u8; 200]
+
+    chunk[0] = 123u8 // '{'
+    out_pos = caps_flush_chunk(out, out_pos, max_out, chunk[..], 1u64)
+
+    let i: u32 = 0u32
+    while i < CAP_COUNT {
+        let compiled = caps_compiled_with_hdr(hdr, i)
+        let avail = caps_available_with_hdr(hdr, i)
+        let enabled = caps_enabled_with_hdr(hdr, i)
+        let active = avail && enabled
+        let ekey = caps_enable_key_str(i)
+
+        let p: u64 = 0u64
+        if i > 0u32 {
+            p = caps_push_byte(mut chunk[..], p, 44u8) // ','
+        }
+        p = caps_push_byte(mut chunk[..], p, 34u8) // '"'
+        p = caps_push_str(mut chunk[..], p, caps_key_str(i))
+        p = caps_push_str(mut chunk[..], p, "\":{\"compiled\":")
+        p = caps_push_bool(mut chunk[..], p, compiled)
+        p = caps_push_str(mut chunk[..], p, ",\"available\":")
+        p = caps_push_bool(mut chunk[..], p, avail)
+        p = caps_push_str(mut chunk[..], p, ",\"enabled\":")
+        p = caps_push_bool(mut chunk[..], p, enabled)
+        p = caps_push_str(mut chunk[..], p, ",\"active\":")
+        p = caps_push_bool(mut chunk[..], p, active)
+        if ekey.len > 0u64 {
+            p = caps_push_str(mut chunk[..], p, ",\"setting\":\"")
+            p = caps_push_str(mut chunk[..], p, ekey)
+            p = caps_push_byte(mut chunk[..], p, 34u8) // '"'
+        }
+        if !avail {
+            p = caps_push_str(mut chunk[..], p, ",\"reason\":\"")
+            out_pos = caps_flush_chunk(out, out_pos, max_out, chunk[..], p)
+            let rlen = caps_read_reason(hdr, i, mut rbuf[..])
+            let elen = kvm_core.mqtt_json_escape(rbuf[0u64..rlen], mut esc[..]).to_u64()
+            out_pos = caps_flush_chunk(out, out_pos, max_out, esc[..], elen)
+            p = 0u64
+            p = caps_push_byte(mut chunk[..], p, 34u8) // '"'
+        }
+        p = caps_push_byte(mut chunk[..], p, 125u8) // '}'
+        out_pos = caps_flush_chunk(out, out_pos, max_out, chunk[..], p)
+        i += 1u32
+    }
+
+    chunk[0] = 125u8 // '}'
+    out_pos = caps_flush_chunk(out, out_pos, max_out, chunk[..], 1u64)
+
+    let nul: [u8; 1] = [0u8; 1]
+    Rt.write_bytes(out + out_pos, nul[..])
+    out
+}

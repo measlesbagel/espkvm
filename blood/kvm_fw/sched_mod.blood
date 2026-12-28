@@ -803,7 +803,7 @@ pub fn sched_init() needs { Rt, SysDeps, TaskSyms } {
         Rt.log(RT_LOG_ERR, tname, msg)
         return
     }
-    SysDeps.cap_report_ok(CAP_SCHED)
+    cap_report_ok_internal(CAP_SCHED)
 }
 
 @export("kvm_blood_sched_button_init")

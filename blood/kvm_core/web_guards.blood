@@ -30,9 +30,13 @@ pub fn tls_guard_hello(now_us: i64, mut st: [i64]) -> u32 {
     if st.len < 7u64 { return TLS_ACT_ALLOW }
     if st[1] != 0i64 && now_us > st[1] {
         let delta = now_us - st[1]
-        st[0] = st[0] + (delta * TLS_BUDGET_US_PER_S) / 1000000i64
-        if st[0] > TLS_BURST_US {
+        if delta >= 10000000i64 {
             st[0] = TLS_BURST_US
+        } else {
+            st[0] = st[0] + (delta * TLS_BUDGET_US_PER_S) / 1000000i64
+            if st[0] > TLS_BURST_US {
+                st[0] = TLS_BURST_US
+            }
         }
     }
     st[1] = now_us
@@ -128,7 +132,16 @@ pub fn mem_guard_step(
 @budget(max_heap_allocs: 0)
 pub fn mem_guard_socket_idle(last_ms: u32, now_ms: u32) -> bool {
     if last_ms == 0u32 { return false }
-    (now_ms - last_ms) >= MEM_IDLE_MS
+    let elapsed: u32 = if now_ms >= last_ms {
+        now_ms - last_ms
+    } else {
+        // Concurrent web_io_note() on the other core may advance last_ms past
+        // a slightly earlier now_ms snapshot; treat small ahead skew as active.
+        let ahead = last_ms - now_ms
+        if ahead < 60000u32 { return false }
+        (0xffffffffu32 - last_ms) + now_ms + 1u32
+    }
+    elapsed >= MEM_IDLE_MS
 }
 
 // --- OTA trial window & watchdog math --------------------------------------

@@ -1,0 +1,278 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Blood-native HDMI-to-CSI bridge registry facade, I2C bus scanner, bridge
+/// detection retry loop, and EDID profile builder.
+/// Replaces components/kvm_bridge/kvm_bridge.c and kvm_bridge_edid_data.h.
+namespace kvm_fw;
+
+const BR_SCAN_ADDR_START: u32 = 0x08u32
+const BR_SCAN_ADDR_END: u32 = 0x77u32
+const BR_PROBE_TIMEOUT_MS: i32 = 50i32
+const BR_DETECT_RETRY_MAX: u32 = 2u32
+const BR_DETECT_RETRY_MS: u32 = 1000u32
+
+// ---- Small byte-buffer formatting helpers ---------------------------------
+
+priv fn br_put_byte(mut dst: [u8], pos: u64, b: u8) -> u64 {
+    if pos < dst.len {
+        dst[pos] = b
+        return pos + 1u64
+    }
+    pos
+}
+
+priv fn br_put_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
+    let w = pos
+    let i: u64 = 0u64
+    while i < src.len && w < dst.len {
+        dst[w] = src[i]
+        w += 1u64
+        i += 1u64
+    }
+    w
+}
+
+priv fn br_put_str(mut dst: [u8], pos: u64, lit: str) -> u64 {
+    let w = pos
+    let i: u64 = 0u64
+    while i < lit.len && w < dst.len {
+        dst[w] = lit.byte(i)
+        w += 1u64
+        i += 1u64
+    }
+    w
+}
+
+priv fn br_hex_digit(nib: u8) -> u8 {
+    let d = nib & 0x0fu8
+    if d < 10u8 { 48u8 + d } else { 87u8 + d }
+}
+
+priv fn br_put_hex2(mut dst: [u8], pos: u64, val: u8) -> u64 {
+    let w = br_put_byte(mut dst, pos, br_hex_digit(val >> 4u8))
+    br_put_byte(mut dst, w, br_hex_digit(val & 0x0fu8))
+}
+
+priv fn br_cstr_len(buf: [u8]) -> u64 {
+    let n: u64 = 0u64
+    while n < buf.len && buf[n] != 0u8 {
+        n += 1u64
+    }
+    n
+}
+
+// Known on-board I2C chips that share the capture bus and are never bridges.
+priv fn br_board_chip(addr: u8) -> str {
+    if addr == 0x18u8 { return "ES8311 audio codec" }
+    if addr == 0x40u8 { return "ES7210 microphone ADC" }
+    if addr == 0x14u8 || addr == 0x5du8 { return "GT911 touch controller" }
+    if addr == 0x38u8 { return "FT5x06 touch controller" }
+    if addr == 0x3cu8 || addr == 0x3du8 { return "OLED" }
+    if addr == 0x34u8 { return "AXP power chip" }
+    if addr == 0x51u8 { return "PCF8563 clock" }
+    ""
+}
+
+priv fn br_scan_impl(bus: u64, mut out: [u8]) -> i32 needs { Rt } {
+    if out.len > 0u64 {
+        out[0] = 0u8
+    }
+    let count: i32 = 0i32
+    let len: u64 = 0u64
+    let addr_u32: u32 = BR_SCAN_ADDR_START
+    while addr_u32 <= BR_SCAN_ADDR_END {
+        let addr = addr_u32.to_u8()
+        if Rt.i2c_probe(bus, addr, BR_PROBE_TIMEOUT_MS) {
+            count += 1i32
+            if out.len > 0u64 && len + 6u64 < out.len {
+                let w = br_put_str(mut out, len, " 0x")
+                w = br_put_hex2(mut out, w, addr)
+                out[w] = 0u8
+                len = w
+            }
+        }
+        addr_u32 += 1u32
+    }
+    count
+}
+
+priv fn br_log_bus_scan(bus: u64, waited_s: u32) needs { Rt } {
+    let found: [u8; 96] = [0u8; 96]
+    let hits = br_scan_impl(bus, mut found[..])
+    let msg: [u8; 224] = [0u8; 224]
+    let n = br_put_byte(mut msg[..], 0u64, (48u32 + waited_s).to_u8())
+    if hits == 0i32 {
+        n = br_put_str(
+            mut msg[..],
+            n,
+            " s after reset: nothing at all answers on the capture I2C bus - is the ribbon to the capture board seated?",
+        )
+    } else {
+        let flen = br_cstr_len(found[..])
+        n = br_put_str(mut msg[..], n, " s after reset: on the bus, unrecognised:")
+        n = br_put_bytes(mut msg[..], n, found[0u64..flen])
+    }
+    Rt.log(RT_LOG_ERR, b"bridge", msg[0u64..n])
+}
+
+// ---- C FFI entry points (exposed through kvm_bridge.h static inlines) -----
+
+/// Return the number of bridge drivers registered before app_main.
+@export("kvm_blood_bridge_svc_driver_count")
+pub fn bridge_driver_count_ffi() -> u32 needs { Rt } {
+    Rt.bridge_count()
+}
+
+/// Probe I2C addresses 0x08..=0x77, formatting hits as " 0xXX" into `out`.
+/// Returns the total number of addresses that answered.
+@export("kvm_blood_bridge_svc_scan")
+pub fn bridge_scan_ffi(bus: u64, mut out: [u8]) -> i32 needs { Rt } {
+    br_scan_impl(bus, mut out)
+}
+
+/// Probe I2C addresses 0x08..=0x77, separating known board chips into `known`
+/// ("0xXX <name>, ...") and everything else into `unknown` (" 0xXX...").
+/// Returns the number of unknown addresses that answered.
+@export("kvm_blood_bridge_svc_scan_split")
+pub fn bridge_scan_split_ffi(bus: u64, mut unknown: [u8], mut known: [u8]) -> i32 needs { Rt } {
+    if unknown.len > 0u64 {
+        unknown[0] = 0u8
+    }
+    if known.len > 0u64 {
+        known[0] = 0u8
+    }
+    let count: i32 = 0i32
+    let ul: u64 = 0u64
+    let kl: u64 = 0u64
+    let addr_u32: u32 = BR_SCAN_ADDR_START
+    while addr_u32 <= BR_SCAN_ADDR_END {
+        let addr = addr_u32.to_u8()
+        if Rt.i2c_probe(bus, addr, BR_PROBE_TIMEOUT_MS) {
+            let what = br_board_chip(addr)
+            if what.len > 0u64 {
+                if known.len > 0u64 && kl + 40u64 < known.len {
+                    let cap = known.len - 1u64
+                    let w = kl
+                    if kl > 0u64 {
+                        w = br_put_str(mut known[0u64..cap], w, ", ")
+                    }
+                    w = br_put_str(mut known[0u64..cap], w, "0x")
+                    w = br_put_hex2(mut known[0u64..cap], w, addr)
+                    w = br_put_byte(mut known[0u64..cap], w, 32u8)
+                    w = br_put_str(mut known[0u64..cap], w, what)
+                    known[w] = 0u8
+                    kl = w
+                }
+            } else {
+                count += 1i32
+                if unknown.len > 0u64 && ul + 6u64 < unknown.len {
+                    let w = br_put_str(mut unknown, ul, " 0x")
+                    w = br_put_hex2(mut unknown, w, addr)
+                    unknown[w] = 0u8
+                    ul = w
+                }
+            }
+        }
+        addr_u32 += 1u32
+    }
+    count
+}
+
+/// Probe every registered bridge driver, retrying for up to 2 seconds after reset.
+@export("kvm_blood_bridge_svc_detect")
+pub fn bridge_detect_ffi(bus: u64, out_bridge_ptr: u64) -> i32 needs { Rt } {
+    if bus == 0u64 || out_bridge_ptr == 0u64 {
+        return ESP_ERR_INVALID_ARG
+    }
+    let count = Rt.bridge_count()
+    if count == 0u32 {
+        Rt.log(RT_LOG_ERR, b"bridge", b"no bridge drivers registered - none were linked in")
+        return ESP_ERR_INVALID_STATE
+    }
+
+    let waited_s: u32 = 0u32
+    while waited_s <= BR_DETECT_RETRY_MAX {
+        if waited_s > 0u32 {
+            Rt.sleep_ms(BR_DETECT_RETRY_MS)
+        }
+        let i: u32 = 0u32
+        while i < count {
+            let pair: [u64; 2] = [0u64; 2]
+            if Rt.bridge_get(i, mut pair[..]) {
+                let name_ptr = pair[0]
+                let fn_addr = pair[1]
+                let out_name: [u8; 64] = [0u8; 64]
+                let out_name_len: [u32; 1] = [0u32; 1]
+                let err = Rt.bridge_call_detect(
+                    fn_addr,
+                    bus,
+                    out_bridge_ptr,
+                    mut out_name[..],
+                    mut out_name_len[..],
+                )
+                if err == ESP_OK {
+                    let msg: [u8; 96] = [0u8; 96]
+                    let n: u64 = 0u64
+                    if out_name_len[0] > 0u32 {
+                        let nlen = out_name_len[0].to_u64()
+                        let take = if nlen < 64u64 { nlen } else { 64u64 }
+                        n = br_put_bytes(mut msg[..], 0u64, out_name[0u64..take])
+                    } else {
+                        let drv_name: [u8; 64] = [0u8; 64]
+                        let dlen = Rt.cstr_read(name_ptr, mut drv_name[..]).to_u64()
+                        let take = if dlen < 64u64 { dlen } else { 64u64 }
+                        n = br_put_bytes(mut msg[..], 0u64, drv_name[0u64..take])
+                    }
+                    n = br_put_str(mut msg[..], n, " found")
+                    Rt.log(RT_LOG_INFO, b"bridge", msg[0u64..n])
+                    return ESP_OK
+                }
+                if err != ESP_ERR_NOT_FOUND {
+                    let drv_name: [u8; 64] = [0u8; 64]
+                    let dlen = Rt.cstr_read(name_ptr, mut drv_name[..]).to_u64()
+                    let dtake = if dlen < 64u64 { dlen } else { 64u64 }
+                    let ename: [u8; 64] = [0u8; 64]
+                    let elen = Rt.err_name(err, mut ename[..]).to_u64()
+                    let etake = if elen < 64u64 { elen } else { 64u64 }
+                    let msg: [u8; 160] = [0u8; 160]
+                    let n = br_put_bytes(mut msg[..], 0u64, drv_name[0u64..dtake])
+                    n = br_put_str(mut msg[..], n, ": ")
+                    n = br_put_bytes(mut msg[..], n, ename[0u64..etake])
+                    Rt.log(RT_LOG_WARN, b"bridge", msg[0u64..n])
+                }
+            }
+            i += 1u32
+        }
+        br_log_bus_scan(bus, waited_s)
+        waited_s += 1u32
+    }
+    ESP_ERR_NOT_FOUND
+}
+
+/// Copy the 256-byte EDID image for `profile` into `out` and optionally apply
+/// identity overrides (bit 0 = has_product, bit 1 = has_serial, bit 2 = has_id).
+/// Returns the normalized profile index in 0..=5.
+@export("kvm_blood_bridge_svc_edid_build")
+@budget(max_heap_allocs: 0)
+pub fn bridge_edid_build_ffi(
+    profile: u32,
+    flags: u8,
+    mfr: [u8],
+    product: u16,
+    serial: u32,
+    name: [u8],
+    mut out: [u8],
+) -> u32 {
+    let _ = kvm_drivers.edid_profile_copy(profile, mut out)
+    if (flags & 4u8) != 0u8 {
+        let ov = kvm_drivers.EdidOverride {
+            has_product: (flags & 1u8) != 0u8,
+            product,
+            has_serial: (flags & 2u8) != 0u8,
+            serial,
+        }
+        let _ = kvm_drivers.edid_apply_id(mut out, mfr, ov, name)
+    }
+    if profile >= 1u32 && profile <= 5u32 { profile } else { 0u32 }
+}
