@@ -633,11 +633,11 @@ priv fn wo_prune(hdr: u64, now: i64) needs { Rt } {
 
 // ---- Readiness, clock, console origin, bearer extraction ------------------
 
-priv fn wo_ready() -> bool needs { Rt, SysDeps } {
+priv fn wo_ready() -> bool needs { Rt } {
     cap_is_available_internal(CAP_OIDC)
-        && SysDeps.setting_bool(c"sec_https")
-        && Rt.auth_required()
-        && Rt.auth_password_set()
+        && cfg_bool_internal(b"sec_https")
+        && auth_required_internal()
+        && auth_password_set_internal()
 }
 
 priv fn wo_clock_ready(hdr: u64) -> bool needs { Rt } {
@@ -1119,7 +1119,7 @@ pub fn oidc_login_finish_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps
         && wo_rd_u32(job + WO_JOB_OFF_GENERATION) == wo_rd_u32(hdr + WO_OFF_GENERATION)
         && wo_ready()
         && wo_clock_ready(hdr)
-        && (!is_test || Rt.auth_session_alive(owner[..]))
+        && (!is_test || auth_session_alive_internal(owner[..]))
         && Rt.time_us() < deadline
 
     let keep_job = false
@@ -1152,7 +1152,7 @@ pub fn oidc_login_finish_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps
                 Rt.read_bytes(job + WO_JOB_OFF_ID + kvm_core.OIDC_ID_OFF_USERNAME, mut user[..])
                 let slen = wo_cstr_len(subj[..])
                 let ulen = wo_cstr_len(user[..])
-                let _ = Rt.auth_oidc_login_and_redirect(
+                let _ = auth_oidc_login_and_redirect_internal(
                     req,
                     role,
                     subj[0u64..slen],
@@ -1310,8 +1310,8 @@ pub fn oidc_mcp_finish_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps, 
 // ---- REST endpoint handlers -----------------------------------------------
 
 priv fn wo_config_get(req: u64) -> i32 needs { Rt, SysDeps } {
-    if !wo_ready() || !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !wo_ready() || !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     let hdr = wo_hdr()
     if hdr == 0u64 {
@@ -1359,10 +1359,10 @@ priv fn wo_config_get(req: u64) -> i32 needs { Rt, SysDeps } {
 }
 
 priv fn wo_config_put(req: u64) -> i32 needs { Rt, SysDeps } {
-    if !wo_ready() || !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !wo_ready() || !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
-    if Rt.auth_attempt_locked() {
+    if auth_attempt_locked_internal() {
         return wo_error(req, b"429 Too Many Requests", b"try again later")
     }
     let hdr = wo_hdr()
@@ -1405,7 +1405,7 @@ priv fn wo_config_put(req: u64) -> i32 needs { Rt, SysDeps } {
                     let cur: [u8; 96] = [0u8; 96]
                     let cur_len = kvm_core.json_obj_str(body_view, b"current", mut cur[..])
                     if cur_len > 0i32 && cur_len < 80i32 {
-                        password = Rt.auth_oidc_password(cur[0u64..cur_len.to_u64()])
+                        password = auth_oidc_password_internal(cur[0u64..cur_len.to_u64()])
                     }
                     wo_wipe_slice(mut cur[..])
                 }
@@ -1432,7 +1432,7 @@ priv fn wo_config_put(req: u64) -> i32 needs { Rt, SysDeps } {
     let any_en = (next_view[kvm_core.OIDC_CFG_OFF_ENABLED] != 0u8)
         || (next_view[kvm_core.OIDC_CFG_OFF_MCP] != 0u8)
     caps_oidc_enabled_ffi(any_en)
-    Rt.auth_oidc_revoke(Rt.http_req_handle(req))
+    auth_oidc_revoke_internal(Rt.http_req_handle(req))
     wh_send_ok(req)
 }
 
@@ -1440,7 +1440,7 @@ priv fn wo_start_post(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
     let hdr = wo_hdr()
     let marker: [u8; 8] = [0u8; 8]
     let mlen = Rt.http_get_hdr(req, b"X-ESP-KVM", mut marker[..])
-    if hdr == 0u64 || !wo_ready() || mlen != 1i32 || marker[0] != 49u8 || !Rt.auth_origin_ok(req) {
+    if hdr == 0u64 || !wo_ready() || mlen != 1i32 || marker[0] != 49u8 || !auth_origin_ok_internal(req) {
         return wo_error(req, b"403 Forbidden", b"OIDC sign-in unavailable")
     }
     let clen = Rt.http_content_len(req)
@@ -1464,8 +1464,8 @@ priv fn wo_start_post(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
 
     let test_span: [u32; 2] = [0u32; 2]
     let has_test = wo_json_find_member(body_view, b"test", mut test_span[..])
-    if has_test && !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if has_test && !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     let now = Rt.time_us()
     wo_prune(hdr, now)
@@ -1490,7 +1490,7 @@ priv fn wo_start_post(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
         if ve > vs && ve <= clen_u64 {
             let cdst = cfg_buf.slice_mut(0u64, kvm_core.OIDC_CFG_BYTES)
             ok = kvm_core.oidc_cfg_read(body_view[vs..ve], mut cdst)
-                && Rt.auth_session_of(req, mut owner[..])
+                && auth_session_of_internal(req, mut owner[..])
         }
         if ok {
             Rt.write_bytes(job + WO_JOB_OFF_CFG, cfg_buf.view_range(0u64, kvm_core.OIDC_CFG_BYTES))
@@ -1526,7 +1526,7 @@ priv fn wo_callback_get(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
     let now = Rt.time_us()
     wo_prune(hdr, now)
     let binding: [u8; 44] = [0u8; 44]
-    if !wo_ready() || !wo_clock_ready(hdr) || !Rt.auth_cookie(req, b"__Host-kvm_oidc", mut binding[..]) {
+    if !wo_ready() || !wo_clock_ready(hdr) || !auth_cookie_internal(req, b"__Host-kvm_oidc", mut binding[..]) {
         wo_wipe_slice(mut binding[..])
         return wo_redirect(req, b"/#oidc-error")
     }
@@ -1635,7 +1635,7 @@ priv fn wo_callback_get(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
     if is_test {
         let owner: [u8; 32] = [0u8; 32]
         Rt.read_bytes(job + WO_JOB_OFF_OWNER, mut owner[..])
-        owner_alive = Rt.auth_session_alive(owner[..])
+        owner_alive = auth_session_alive_internal(owner[..])
     }
     if job == 0u64 || wo_rd_u64(job + WO_JOB_OFF_CODE_PTR) == 0u64 || (is_test && !owner_alive) {
         let had_job = job != 0u64
@@ -1651,8 +1651,8 @@ priv fn wo_callback_get(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
 
 priv fn wo_test_get(req: u64) -> i32 needs { Rt, SysDeps } {
     let owner: [u8; 32] = [0u8; 32]
-    if !wo_ready() || !Rt.http_auth_check(req) || !Rt.auth_session_of(req, mut owner[..]) {
-        return Rt.http_auth_challenge(req)
+    if !wo_ready() || !auth_check_internal(req) || !auth_session_of_internal(req, mut owner[..]) {
+        return auth_challenge_internal(req)
     }
     let hdr = wo_hdr()
     if hdr == 0u64 {

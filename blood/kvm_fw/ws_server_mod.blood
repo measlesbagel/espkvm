@@ -644,14 +644,14 @@ pub fn ws_sess_close_ffi(_hd: u64, fd: i32) needs { Rt } {
     video_remove_client_internal(fd)
     web_serial_drop_ffi(fd)
     media_ws_drop_ffi(fd)
-    Rt.auth_forget_socket(fd)
+    auth_forget_socket_internal(fd)
 }
 
 @export("kvm_blood_ws_input_handler")
 pub fn ws_input_handler_ffi(req: u64) -> i32 needs { Rt, SysDeps } {
     let my_fd = Rt.http_sockfd(req)
-    if !Rt.http_auth_socket_ok(my_fd) {
-        return Rt.http_auth_reject_ws(req)
+    if !auth_socket_ok_internal(my_fd) {
+        return auth_reject_ws_internal(req)
     }
 
     let buf: [u8; 32] = [0u8; 32]
@@ -677,7 +677,7 @@ pub fn ws_input_handler_ffi(req: u64) -> i32 needs { Rt, SysDeps } {
     let _ = wss_ctrl_client_add(my_fd)
     let op: u8 = if pkt_len > 0u64 { buf[0] } else { 0u8 }
 
-    if Rt.http_auth_socket_view_only(my_fd) {
+    if auth_socket_view_only_internal(my_fd) {
         wss_send_control(my_fd, kvm_shared.CTRL_VIEW_ONLY)
         if op == kvm_shared.WS_C2D_PING {
             wss_send_pong(my_fd)
@@ -741,11 +741,11 @@ pub fn ws_input_handler_ffi(req: u64) -> i32 needs { Rt, SysDeps } {
 
 @export("kvm_blood_ws_viewers_get")
 pub fn ws_viewers_get_ffi(req: u64) -> i32 needs { Rt } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     let mine: [u8; 32] = [0u8; 32]
-    let know_mine = Rt.auth_required() && Rt.auth_session_of(req, mut mine[..])
+    let know_mine = auth_required_internal() && auth_session_of_internal(req, mut mine[..])
 
     let hdr = wss_hdr()
     let ws_mu: u64 = if hdr != 0u64 { wss_rd_u64(hdr + WSS_OFF_WS_MU) } else { 0u64 }
@@ -774,9 +774,9 @@ pub fn ws_viewers_get_ffi(req: u64) -> i32 needs { Rt } {
             if ip_len > 48u64 {
                 ip_len = 48u64
             }
-            let known = Rt.auth_socket_session(fd, mut theirs[..])
+            let known = auth_socket_session_internal(fd, mut theirs[..])
             let is_ctrl = fd == holder
-            let is_vo = known && Rt.auth_session_view_only(theirs[..])
+            let is_vo = known && auth_session_view_only_internal(theirs[..])
             let is_you = know_mine && known && wss_bytes32_eq(mine[..], theirs[..])
 
             if !first {

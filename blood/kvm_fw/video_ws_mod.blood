@@ -240,8 +240,8 @@ pub fn vws_stream_worker_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
     let xmit_mu = if hdr != 0u64 { vws_rd_u64(hdr + VWS_OFF_XMIT_MU) } else { 0u64 }
 
     let sess: [u8; 32] = [0u8; 32]
-    let by_session = Rt.auth_session_of(req, mut sess[..])
-    let by_token = !by_session && Rt.http_auth_token_ok(req)
+    let by_session = auth_session_of_internal(req, mut sess[..])
+    let by_token = !by_session && auth_token_ok_internal(req)
 
     Rt.ws_set_stream_sender(true)
     Rt.vf_viewer_enter()
@@ -257,7 +257,7 @@ pub fn vws_stream_worker_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
     let f_u64: [u64; 6] = [0u64; 6]
     let f_i64: [i64; 2] = [0i64; 2]
 
-    while by_token || (by_session && Rt.auth_session_alive(sess[..])) {
+    while by_token || (by_session && auth_session_alive_internal(sess[..])) {
         if !Rt.vf_wait_new(last_seq, 500u32) {
             if Rt.sock_peek_disconnected(Rt.http_sockfd(req)) {
                 break
@@ -1578,17 +1578,17 @@ priv fn vws_log_refusal(req: u64, why: [u8]) needs { Rt } {
 
 @export("kvm_blood_ws_pre_handshake")
 pub fn ws_pre_handshake_ffi(req: u64) -> i32 needs { Rt } {
-    if !Rt.auth_origin_ok(req) {
+    if !auth_origin_ok_internal(req) {
         vws_log_refusal(req, b"another site opened it")
         return ESP_FAIL
     }
-    if !Rt.http_auth_check(req) {
+    if !auth_check_internal(req) {
         vws_log_refusal(req, b"no session")
         return ESP_FAIL
     }
     let session: [u8; 32] = [0u8; 32]
-    if !Rt.auth_session_of(req, mut session[..])
-        || !Rt.auth_mark_socket(Rt.http_sockfd(req), session[..])
+    if !auth_session_of_internal(req, mut session[..])
+        || !auth_mark_socket_internal(Rt.http_sockfd(req), session[..])
     {
         vws_log_refusal(req, b"too many sockets")
         return ESP_FAIL
@@ -1599,8 +1599,8 @@ pub fn ws_pre_handshake_ffi(req: u64) -> i32 needs { Rt } {
 @export("kvm_blood_video_ws_handler")
 pub fn video_ws_handler_ffi(req: u64) -> i32 needs { Rt } {
     let fd = Rt.http_sockfd(req)
-    if !Rt.http_auth_socket_ok(fd) {
-        return Rt.http_auth_reject_ws(req)
+    if !auth_socket_ok_internal(fd) {
+        return auth_reject_ws_internal(req)
     }
 
     let hello: [u8; 8] = [0u8; 8]

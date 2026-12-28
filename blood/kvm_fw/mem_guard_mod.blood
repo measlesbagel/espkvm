@@ -368,7 +368,7 @@ pub fn mem_guard_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
     while true {
         let sleep_ms: u32 = if mg[0] != 0i64 { 250u32 } else { 500u32 }
         Rt.sleep_ms(sleep_ms)
-        Rt.web_auth_sweep(Rt.web_httpd())
+        auth_sweep_internal(Rt.web_httpd())
 
         let now = Rt.time_us()
         let free_now = Rt.internal_free_bytes()

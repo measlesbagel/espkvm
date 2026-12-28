@@ -196,10 +196,10 @@ pub fn wh_send_owned_json(req: u64, json_ptr: u64) -> i32 needs { Rt } {
 
 /// Gate for read-only viewing endpoints: valid session OR valid viewing token.
 pub fn wh_viewing_allowed(req: u64, mut out_err: [i32]) -> bool needs { Rt } {
-    if Rt.http_auth_check(req) || Rt.http_auth_token_ok(req) {
+    if auth_check_internal(req) || auth_token_ok_internal(req) {
         return true
     }
-    let rc = Rt.http_auth_challenge(req)
+    let rc = auth_challenge_internal(req)
     if out_err.len > 0u64 {
         out_err[0] = rc
     }
@@ -228,8 +228,8 @@ pub fn wh_send_json(req: u64, body: [u8], flags: u32) -> i32 needs { Rt } {
 /// Shared gate for agent/CUA endpoints: valid session AND `agent_api` setting enabled.
 /// On `false`, the response has already been sent and its status stored in `out_err[0]`.
 pub fn wh_agent_allowed(req: u64, mut out_err: [i32]) -> bool needs { Rt, SysDeps } {
-    if !Rt.http_auth_check(req) {
-        let rc = Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        let rc = auth_challenge_internal(req)
         if out_err.len > 0u64 {
             out_err[0] = rc
         }

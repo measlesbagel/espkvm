@@ -81,7 +81,7 @@ priv fn whid_bad_button(req: u64, bad: [u8]) -> i32 needs { Rt } {
 
 priv fn whid_video_frame(req: u64) -> i32 needs { Rt, SysDeps } {
     let gate: [i32; 1] = [0i32; 1]
-    if !Rt.http_auth_token_ok(req) && !wh_agent_allowed(req, mut gate[..]) {
+    if !auth_token_ok_internal(req) && !wh_agent_allowed(req, mut gate[..]) {
         return gate[0]
     }
     let ptr_len: [u64; 2] = [0u64; 2]
@@ -118,8 +118,8 @@ priv fn whid_video_frame(req: u64) -> i32 needs { Rt, SysDeps } {
 }
 
 priv fn whid_reattach(req: u64) -> i32 needs { Rt } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     Rt.usb_reattach()
     wh_send_ok(req)

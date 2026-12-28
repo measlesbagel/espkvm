@@ -166,8 +166,8 @@ pub fn web_restart_soon_ffi(delay_ms: u32) needs { Rt, SysDeps, TaskSyms } {
 // ---- Route handlers -------------------------------------------------------
 
 priv fn wu_update_post_body(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     if ota_trial_left_ffi() > 0u32 {
         return wu_refuse_during_trial(req)
@@ -310,8 +310,8 @@ priv fn wu_update_post(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
 }
 
 priv fn wu_install_post(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     let body_buf = std.bytes.Bytes.zeroed(WU_BODY_MAX.to_u64())
     let blen: i32 = -1i32
@@ -382,8 +382,8 @@ priv fn wu_install_post(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
 }
 
 priv fn wu_install_get(req: u64) -> i32 needs { Rt } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     let st_pct: [i32; 2] = [0i32; 2]
     let ver: [u8; 32] = [0u8; 32]
@@ -403,8 +403,8 @@ priv fn wu_install_get(req: u64) -> i32 needs { Rt } {
 }
 
 priv fn wu_update_keep_post(req: u64) -> i32 needs { Rt } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     let err = ota_trial_keep_ffi()
     if err == ESP_ERR_INVALID_STATE {
@@ -417,8 +417,8 @@ priv fn wu_update_keep_post(req: u64) -> i32 needs { Rt } {
 }
 
 priv fn wu_update_rollback_post(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     if ota_trial_left_ffi() == 0u32 {
         return wh_send_json_err(req, b"409 Conflict", b"no update is on trial")
@@ -431,8 +431,8 @@ priv fn wu_update_rollback_post(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms }
 }
 
 priv fn wu_boot_slot_post(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     let label: [u8; 16] = [0u8; 16]
     let llen: u64 = 0u64

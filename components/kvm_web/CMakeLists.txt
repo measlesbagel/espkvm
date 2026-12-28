@@ -1,7 +1,6 @@
 idf_component_register(
     SRCS
         "http_server.c"
-        "auth.c"
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "."
     REQUIRES
@@ -21,8 +20,6 @@ idf_component_register(
         kvm_net
         kvm_log
         kvm_mqtt
-        espressif__cjson
-        espressif__qrcode
         kvm_runbook
         kvm_sched
         kvm_notify

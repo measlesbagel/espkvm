@@ -95,8 +95,8 @@ priv fn tls_pem_key_offset(body: u64, len: u64) -> Option<u64> needs { Rt } {
 }
 
 priv fn tls_get(req: u64) -> i32 needs { Rt } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     let body: [u8; 128] = [0u8; 128]
     let p = wh_push_bytes(mut body[..], 0u64, b"{\"https\":")
@@ -108,8 +108,8 @@ priv fn tls_get(req: u64) -> i32 needs { Rt } {
 }
 
 priv fn tls_cert_put(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     let clen = Rt.http_content_len(req)
     if clen == 0u32 || clen >= TLS_BODY_MAX {
@@ -185,8 +185,8 @@ priv fn tls_cert_put(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
 }
 
 priv fn tls_cert_delete(req: u64) -> i32 needs { Rt, SysDeps } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     if !tls_byo_present_internal() {
         return wh_send_json_err(

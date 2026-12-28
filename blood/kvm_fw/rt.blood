@@ -41,6 +41,7 @@ pub const RT_SLOT_PROFILES: u32 = 30u32
 pub const RT_SLOT_NET_SNAP: u32 = 31u32
 pub const RT_SLOT_WS_SERVER: u32 = 32u32
 pub const RT_SLOT_VIDEO_WS: u32 = 33u32
+pub const RT_SLOT_AUTH: u32 = 34u32
 
 // Spinlock IDs in `kvm_rt_crit_enter/exit` (0..15).
 pub const RT_CRIT_TIMING: u32 = 0u32
@@ -302,7 +303,6 @@ shareable extern service Rt {
     fn lwip_sock_offset() -> i32 = "kvm_rt_lwip_sock_offset";
     fn lwip_max_sockets() -> i32 = "kvm_rt_lwip_max_sockets";
     fn web_httpd() -> u64 = "kvm_rt_web_httpd";
-    fn web_auth_sweep(hd: u64) = "kvm_rt_web_auth_sweep";
     fn httpd_list_http_fds(hd: u64, mut out_fds: [i32]) -> u32 = "kvm_rt_httpd_list_http_fds";
     fn httpd_close_fd(hd: u64, fd: i32) -> bool = "kvm_rt_httpd_close_fd";
     fn gw_arp_ok() -> bool = "kvm_rt_gw_arp_ok";
@@ -331,12 +331,6 @@ shareable extern service Rt {
         body_len: u64,
     ) -> i32 = "kvm_rt_http_send_resp_raw";
     fn http_ws_recv(req: u64, mut dst: [u8], mut out_meta: [i32]) -> i32 = "kvm_rt_http_ws_recv";
-    fn http_auth_check(req: u64) -> bool = "kvm_rt_http_auth_check";
-    fn http_auth_challenge(req: u64) -> i32 = "kvm_rt_http_auth_challenge";
-    fn http_auth_token_ok(req: u64) -> bool = "kvm_rt_http_auth_token_ok";
-    fn http_auth_socket_ok(fd: i32) -> bool = "kvm_rt_http_auth_socket_ok";
-    fn http_auth_socket_view_only(fd: i32) -> bool = "kvm_rt_http_auth_socket_view_only";
-    fn http_auth_reject_ws(req: u64) -> i32 = "kvm_rt_http_auth_reject_ws";
 
     fn usb_functions(mut out_pair: [u32]) = "kvm_rt_usb_functions";
     fn usb_reattach() = "kvm_rt_usb_reattach";
@@ -478,8 +472,6 @@ shareable extern service Rt {
     fn log_cap() -> u32 = "kvm_rt_log_cap";
     fn log_tail_raw(mut io_pos_head: [u64], dst_addr: u64, cap: u32) -> u32 = "kvm_rt_log_tail_raw";
     fn log_read_raw(dst_addr: u64, cap: u32) -> u32 = "kvm_rt_log_read_raw";
-    fn auth_token_create(mut out: [u8]) -> i32 = "kvm_rt_auth_token_create";
-    fn auth_token_revoke() -> i32 = "kvm_rt_auth_token_revoke";
     fn usb_probe_trace(mut out: [u8]) -> u32 = "kvm_rt_usb_probe_trace";
     fn usb_pad_kind(mut out: [u8]) -> u32 = "kvm_rt_usb_pad_kind";
     fn usb_msc_set_type(cdrom: bool) = "kvm_rt_usb_msc_set_type";
@@ -549,28 +541,6 @@ shareable extern service Rt {
         timeout_ms: u32,
         mut out_ptr_len: [u64],
     ) -> i32 = "kvm_rt_capture_snapshot_jpeg_region";
-    fn auth_origin_ok(req: u64) -> bool = "kvm_rt_auth_origin_ok";
-    fn auth_required() -> bool = "kvm_rt_auth_required";
-    fn auth_password_set() -> bool = "kvm_rt_auth_password_set";
-    fn auth_attempt_locked() -> bool = "kvm_rt_auth_attempt_locked";
-    fn auth_cookie(req: u64, name: [u8], mut out: [u8]) -> bool = "kvm_rt_auth_cookie";
-    fn auth_session_of(req: u64, mut out32: [u8]) -> bool = "kvm_rt_auth_session_of";
-    fn auth_session_alive(hash32: [u8]) -> bool = "kvm_rt_auth_session_alive";
-    fn auth_agent_token_ok(req: u64, mut out_scopes: [u8]) -> bool = "kvm_rt_auth_agent_token_ok";
-    fn auth_agent_token_info(mut out_scopes: [u8]) -> bool = "kvm_rt_auth_agent_token_info";
-    fn auth_agent_token_create(scopes: u8, mut out: [u8]) -> i32 = "kvm_rt_auth_agent_token_create";
-    fn auth_agent_token_revoke() -> i32 = "kvm_rt_auth_agent_token_revoke";
-    fn auth_oidc_password(cur: [u8]) -> bool = "kvm_rt_auth_oidc_password";
-    fn auth_oidc_login_and_redirect(
-        req: u64,
-        role: i32,
-        subject: [u8],
-        username: [u8],
-        expires_at: i64,
-        clear_cookie: [u8],
-        fallback_loc: [u8],
-    ) -> i32 = "kvm_rt_auth_oidc_login_and_redirect";
-    fn auth_oidc_revoke(hd: u64) = "kvm_rt_auth_oidc_revoke";
 
     // Wave 3E-1: WebSocket server, video streaming, and TLS certificate primitives.
     fn rmutex_new() -> u64 = "kvm_rt_rmutex_new";
@@ -606,10 +576,6 @@ shareable extern service Rt {
     fn usb_release_console() = "kvm_rt_usb_release_console";
     fn usb_leds() -> u8 = "kvm_rt_usb_leds";
     fn capture_source_is_usb() -> bool = "kvm_rt_capture_source_is_usb";
-    fn auth_forget_socket(fd: i32) = "kvm_rt_auth_forget_socket";
-    fn auth_mark_socket(fd: i32, session32: [u8]) -> bool = "kvm_rt_auth_mark_socket";
-    fn auth_socket_session(fd: i32, mut out32: [u8]) -> bool = "kvm_rt_auth_socket_session";
-    fn auth_session_view_only(hash32: [u8]) -> bool = "kvm_rt_auth_session_view_only";
 
     fn sock_peek_disconnected(fd: i32) -> bool = "kvm_rt_sock_peek_disconnected";
     fn sock_wait_writable(fd: i32, timeout_ms: u32) -> i32 = "kvm_rt_sock_wait_writable";
@@ -671,6 +637,43 @@ shareable extern service Rt {
         err_out_addr: u64,
         err_cap: u32,
     ) -> i32 = "kvm_rt_tls_validate_pair_raw";
+
+    // Wave 3E-2: Auth NVS u64/blob-len, HTTP method/URI/security-headers, QR code, reset button.
+    fn nvs_get_u64(ns: [u8], key: [u8], mut out: [u64]) -> i32 = "kvm_rt_nvs_get_u64";
+    fn nvs_set_u64(ns: [u8], key: [u8], val: u64) -> i32 = "kvm_rt_nvs_set_u64";
+    fn nvs_blob_len(ns: [u8], key: [u8]) -> i32 = "kvm_rt_nvs_blob_len";
+    fn http_req_method(req: u64) -> i32 = "kvm_rt_http_req_method";
+    fn http_req_uri(req: u64, mut out: [u8]) -> u32 = "kvm_rt_http_req_uri";
+    fn http_send_sec_resp(
+        req: u64,
+        status: [u8],
+        h1k: [u8],
+        h1v: [u8],
+        body: [u8],
+    ) -> i32 = "kvm_rt_http_send_sec_resp";
+    fn http_send_sec_resp_raw(
+        req: u64,
+        status: [u8],
+        h1k: [u8],
+        h1v: [u8],
+        body_addr: u64,
+        body_len: u64,
+    ) -> i32 = "kvm_rt_http_send_sec_resp_raw";
+    fn http_send_redirect_cookies(
+        req: u64,
+        status: [u8],
+        loc: [u8],
+        c1: [u8],
+        c2: [u8],
+    ) -> i32 = "kvm_rt_http_send_redirect_cookies";
+    fn qrcode_generate_raw(
+        uri: [u8],
+        out_addr: u64,
+        out_cap: u32,
+        mut out_size: [i32],
+    ) -> bool = "kvm_rt_qrcode_generate_raw";
+    fn board_button_gpio() -> i32 = "kvm_rt_board_button_gpio";
+    fn call_reset_ui(cb_addr: u64, pct: i32, done_msg: [u8]) = "kvm_rt_call_reset_ui";
 }
 
 shareable extern service SysDeps {
@@ -787,4 +790,6 @@ shareable extern service TaskSyms {
     fn vws_demand_cb() -> std.ffi.CFn<fn(i64) -> bool>;
     @c_symbol("kvm_blood_tls_worker_task")
     fn tls_worker_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_auth_close_dead")
+    fn auth_close_dead() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
 }

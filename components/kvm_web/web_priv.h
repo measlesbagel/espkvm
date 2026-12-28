@@ -60,7 +60,10 @@ static inline void web_mem_guard_start(void)
     kvm_blood_mem_svc_start();
 }
 
-void web_auth_sweep(httpd_handle_t h);
+static inline void web_auth_sweep(httpd_handle_t h)
+{
+    kvm_blood_auth_sweep((uint64_t)(uintptr_t)h);
+}
 
 static inline void web_io_note(int fd)
 {
@@ -125,8 +128,6 @@ static inline bool kvm_web_agent_allowed(httpd_req_t *req, esp_err_t *out)
     }
     return ok;
 }
-
-void kvm_web_clock_from_browser(long long t);
 
 static inline void kvm_web_restart_soon(uint32_t delay_ms)
 {

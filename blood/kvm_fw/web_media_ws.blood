@@ -694,7 +694,7 @@ priv fn mws_attach(hdr: u64, fd: i32, rx_buf: u64, len: u64) needs { Rt, SysDeps
     }
     name[nlen] = 0u8
 
-    if Rt.http_auth_socket_view_only(fd) {
+    if auth_socket_view_only_internal(fd) {
         mws_send_state(fd, MWS_ST_VIEW_ONLY)
         return
     }
@@ -982,8 +982,8 @@ pub fn media_ws_init_ffi() -> i32 needs { Rt, TaskSyms } {
 @export("kvm_blood_media_ws_handler")
 pub fn media_ws_handler_ffi(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
     let fd = Rt.http_sockfd(req)
-    if !Rt.http_auth_socket_ok(fd) {
-        return Rt.http_auth_reject_ws(req)
+    if !auth_socket_ok_internal(fd) {
+        return auth_reject_ws_internal(req)
     }
     let hdr = mws_hdr()
     if hdr == 0u64 {

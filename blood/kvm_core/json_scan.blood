@@ -429,6 +429,47 @@ pub fn json_obj_int(obj: [u8], key: [u8], mut out: [i32]) -> bool {
     js_parse_i32_span(obj, span[0].to_u64(), span[1].to_u64(), mut out)
 }
 
+/// Extract a top-level JSON numeric field `key` as `i64` into `out[0]`
+/// (truncating any optional fractional part, strictly rejecting strings,
+/// booleans, null, arrays, and objects).
+@budget(max_heap_allocs: 0)
+pub fn json_obj_i64(obj: [u8], key: [u8], mut out: [i64]) -> bool {
+    if out.len == 0u64 { return false }
+    let span: [u32; 2] = [0u32; 2]
+    if !js_find_member(obj, key, mut span[..]) { return false }
+    let vs = span[0].to_u64()
+    let ve = span[1].to_u64()
+    if ve <= vs { return false }
+    let i = vs
+    let neg = false
+    if obj[i] == 45u8 {
+        neg = true
+        i += 1u64
+        if i >= ve { return false }
+    }
+    if obj[i] < 48u8 || obj[i] > 57u8 { return false }
+    let acc: i64 = 0i64
+    while i < ve && obj[i] >= 48u8 && obj[i] <= 57u8 {
+        let d = (obj[i] - 48u8).to_i64()
+        if acc > 922337203685477580i64 || (acc == 922337203685477580i64 && d > 7i64) {
+            return false
+        }
+        acc = acc * 10i64 + d
+        i += 1u64
+    }
+    if i < ve {
+        if obj[i] != 46u8 { return false }
+        i += 1u64
+        if i >= ve || obj[i] < 48u8 || obj[i] > 57u8 { return false }
+        while i < ve && obj[i] >= 48u8 && obj[i] <= 57u8 {
+            i += 1u64
+        }
+        if i != ve { return false }
+    }
+    out[0] = if neg { 0i64 - acc } else { acc }
+    true
+}
+
 /// Strictly parse an optional OTA `"trial"` numeric field in `obj`:
 /// - absent or non-number (`null`, string, bool): returns `0` (matching `cJSON_IsNumber ? d : 0`)
 /// - exact `0` (or `0.0`): returns `0`

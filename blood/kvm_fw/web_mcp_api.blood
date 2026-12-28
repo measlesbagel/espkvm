@@ -1656,13 +1656,13 @@ priv fn mcp_read_body_psram(
 }
 
 priv fn mcp_handle_post(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
-    if !Rt.auth_origin_ok(req) {
+    if !auth_origin_ok_internal(req) {
         return wh_send_json_err(req, b"403 Forbidden", b"not from this device")
     }
     let sc_arr: [u8; 1] = [0u8; 1]
-    let authed = Rt.auth_agent_token_ok(req, mut sc_arr[..])
+    let authed = auth_agent_token_ok_internal(req, mut sc_arr[..])
     let scopes = sc_arr[0]
-    if !authed && Rt.http_auth_check(req) {
+    if !authed && auth_check_internal(req) {
         scopes = MCP_SCOPE_ALL
         authed = true
     }
@@ -1727,11 +1727,11 @@ priv fn mcp_handle_other(req: u64) -> i32 needs { Rt } {
 }
 
 priv fn mcp_handle_agent_token_get(req: u64) -> i32 needs { Rt } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     let sc: [u8; 1] = [0u8; 1]
-    let exists = Rt.auth_agent_token_info(mut sc[..])
+    let exists = auth_agent_token_info_internal(mut sc[..])
     let body: [u8; 96] = [0u8; 96]
     let p = wh_push_bytes(mut body[..], 0u64, b"{\"exists\":")
     p = wh_push_bool(mut body[..], p, exists)
@@ -1744,8 +1744,8 @@ priv fn mcp_handle_agent_token_get(req: u64) -> i32 needs { Rt } {
 }
 
 priv fn mcp_handle_agent_token_post(req: u64) -> i32 needs { Rt } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     let scopes: u8 = 0u8
     let clen = Rt.http_content_len(req)
@@ -1780,7 +1780,8 @@ priv fn mcp_handle_agent_token_post(req: u64) -> i32 needs { Rt } {
         }
     }
     let tok: [u8; 68] = [0u8; 68]
-    if Rt.auth_agent_token_create(scopes, mut tok[..]) != ESP_OK {
+    if auth_agent_token_create_internal(scopes, mut tok[..]) != ESP_OK {
+        Rt.zeroize_slice(mut tok[..])
         return wh_send_json_err(req, b"500 Internal Server Error", b"could not store the token")
     }
     let lmsg: [u8; 64] = [0u8; 64]
@@ -1811,10 +1812,10 @@ priv fn mcp_handle_agent_token_post(req: u64) -> i32 needs { Rt } {
 }
 
 priv fn mcp_handle_agent_token_delete(req: u64) -> i32 needs { Rt } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
-    if Rt.auth_agent_token_revoke() != ESP_OK {
+    if auth_agent_token_revoke_internal() != ESP_OK {
         return wh_send_json_err(req, b"500 Internal Server Error", b"could not revoke the token")
     }
     Rt.log(RT_LOG_WARN, b"mcp", b"the agent token was revoked")

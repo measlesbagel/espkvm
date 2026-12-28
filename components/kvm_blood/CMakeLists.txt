@@ -33,6 +33,7 @@ idf_component_register(
         mbedtls
         lwip
         mqtt
+        espressif__qrcode
 )
 
 set(blood_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../blood")

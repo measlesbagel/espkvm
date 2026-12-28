@@ -291,8 +291,8 @@ priv fn st_api_append_alert(json_ptr: u64, json_cap: u64, pos: u64) -> u64 needs
 
 @export("kvm_blood_web_screentext_get")
 pub fn web_screentext_get(req: u64) -> i32 needs { Rt, SysDeps } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
 
     st_request()

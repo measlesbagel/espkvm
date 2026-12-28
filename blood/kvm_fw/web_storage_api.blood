@@ -10,8 +10,8 @@ priv const STORAGE_JSON_CAP: u64 = 4096u64
 /// Return virtual media status over REST (network URL and browser-served images).
 @export("kvm_blood_web_storage_images_get")
 pub fn web_storage_images_get(req: u64) -> i32 needs { Rt, SysDeps } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
 
     let buf = Rt.psram_calloc(STORAGE_JSON_CAP)

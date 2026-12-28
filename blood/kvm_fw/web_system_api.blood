@@ -198,8 +198,8 @@ priv fn wsys_mark_dump_erased() needs { Rt } {
 // ---- Action 0: GET /api/capabilities --------------------------------------
 
 priv fn wsys_capabilities_get(req: u64) -> i32 needs { Rt, SysDeps } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     wh_send_owned_json(req, caps_to_json_ffi())
 }
@@ -207,8 +207,8 @@ priv fn wsys_capabilities_get(req: u64) -> i32 needs { Rt, SysDeps } {
 // ---- Action 1: GET /api/v1/settings/schema --------------------------------
 
 priv fn wsys_settings_schema_get(req: u64) -> i32 needs { Rt } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     wh_send_owned_json(req, cfg_schema_json_alloc_internal())
 }
@@ -360,8 +360,8 @@ priv fn wsys_pins_push_headers(
 }
 
 priv fn wsys_pins_get(req: u64) -> i32 needs { Rt } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     let buf = Rt.psram_calloc(WSYS_PINS_JSON_CAP)
     if buf == 0u64 {
@@ -411,11 +411,12 @@ priv fn wsys_pins_get(req: u64) -> i32 needs { Rt } {
 // ---- Action 3: POST /api/v1/auth/token ------------------------------------
 
 priv fn wsys_token_post(req: u64) -> i32 needs { Rt } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     let tok: [u8; 40] = [0u8; 40]
-    if Rt.auth_token_create(mut tok[..]) != ESP_OK {
+    if auth_token_create_internal(mut tok[..]) != ESP_OK {
+        Rt.zeroize_slice(mut tok[..])
         return wh_send_json_err(
             req,
             b"500 Internal Server Error",
@@ -427,16 +428,19 @@ priv fn wsys_token_post(req: u64) -> i32 needs { Rt } {
     let p = wh_push_bytes(mut body[..], 0u64, b"{\"token\":")
     p = wh_push_json_str(mut body[..], p, tok[..])
     p = wh_push_bytes(mut body[..], p, b"}")
-    wh_send_json(req, body[0u64..p], HTTP_HDR_NO_STORE)
+    let rc = wh_send_json(req, body[0u64..p], HTTP_HDR_NO_STORE)
+    Rt.zeroize_slice(mut tok[..])
+    Rt.zeroize_slice(mut body[..])
+    rc
 }
 
 // ---- Action 4: DELETE /api/v1/auth/token ----------------------------------
 
 priv fn wsys_token_delete(req: u64) -> i32 needs { Rt } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
-    if Rt.auth_token_revoke() != ESP_OK {
+    if auth_token_revoke_internal() != ESP_OK {
         return wh_send_json_err(
             req,
             b"500 Internal Server Error",
@@ -450,8 +454,8 @@ priv fn wsys_token_delete(req: u64) -> i32 needs { Rt } {
 // ---- Action 5: GET /api/v1/settings ---------------------------------------
 
 priv fn wsys_settings_get(req: u64) -> i32 needs { Rt } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     let prof: [u8; 16] = [0u8; 16]
     let plen = Rt.http_query_param(req, b"profile", mut prof[..])
@@ -462,8 +466,8 @@ priv fn wsys_settings_get(req: u64) -> i32 needs { Rt } {
 // ---- Action 6: PUT /api/v1/settings ---------------------------------------
 
 priv fn wsys_settings_put(req: u64) -> i32 needs { Rt, SysDeps } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     let clen = Rt.http_content_len(req)
     if clen == 0u32 || clen >= WSYS_SETTINGS_BODY_MAX {
@@ -917,8 +921,8 @@ priv fn wsys_info_push_tail(buf: u64, cap: u64, pos: u64) -> u64 needs { Rt, Sys
 }
 
 priv fn wsys_system_info_get(req: u64) -> i32 needs { Rt, SysDeps } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     let buf = Rt.psram_calloc(WSYS_INFO_JSON_CAP)
     if buf == 0u64 {
@@ -944,8 +948,8 @@ priv fn wsys_system_info_get(req: u64) -> i32 needs { Rt, SysDeps } {
 // ---- Action 9: GET /api/v1/system/usbprobe --------------------------------
 
 priv fn wsys_usbprobe_get(req: u64) -> i32 needs { Rt, SysDeps } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     let buf = Rt.psram_calloc(WSYS_USBPROBE_JSON_CAP)
     if buf == 0u64 {
@@ -991,8 +995,8 @@ priv fn wsys_usbprobe_get(req: u64) -> i32 needs { Rt, SysDeps } {
 // ---- Action 10: GET /api/v1/system/log ------------------------------------
 
 priv fn wsys_log_get(req: u64) -> i32 needs { Rt } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     let sval: [u8; 24] = [0u8; 24]
     let slen = Rt.http_query_param(req, b"since", mut sval[..])
@@ -1072,8 +1076,8 @@ priv fn wsys_log_get(req: u64) -> i32 needs { Rt } {
 // ---- Action 11: GET /api/v1/video/timing ----------------------------------
 
 priv fn wsys_video_timing_get(req: u64) -> i32 needs { Rt } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     let v: [u8; 16] = [0u8; 16]
     let vlen = Rt.http_query_param(req, b"do", mut v[..])
@@ -1108,8 +1112,8 @@ priv fn wsys_video_timing_get(req: u64) -> i32 needs { Rt } {
 // ---- Action 12: GET /api/v1/system/coredump -------------------------------
 
 priv fn wsys_coredump_get(req: u64) -> i32 needs { Rt } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     let ps: [u64; 2] = [0u64; 2]
     if !Rt.coredump_find(mut ps[..]) {
@@ -1172,8 +1176,8 @@ priv fn wsys_coredump_get(req: u64) -> i32 needs { Rt } {
 // ---- Action 13: DELETE /api/v1/system/coredump ----------------------------
 
 priv fn wsys_coredump_delete(req: u64) -> i32 needs { Rt } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     if Rt.coredump_erase() != ESP_OK {
         return wh_send_json_err(
@@ -1190,8 +1194,8 @@ priv fn wsys_coredump_delete(req: u64) -> i32 needs { Rt } {
 // ---- Action 14: POST /api/v1/system/restart -------------------------------
 
 priv fn wsys_restart_post(req: u64) -> i32 needs { Rt, SysDeps } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     Rt.log(RT_LOG_WARN, b"web", b"restart requested")
     let sent = wh_send_json(req, b"{\"status\":\"restarting\"}", 0u32)
@@ -1203,8 +1207,8 @@ priv fn wsys_restart_post(req: u64) -> i32 needs { Rt, SysDeps } {
 // ---- Action 15: POST /api/v1/power/wake -----------------------------------
 
 priv fn wsys_power_wake_post(req: u64) -> i32 needs { Rt, SysDeps } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     let mac_ptr = SysDeps.setting_str(c"pwr_wol_mac")
     let mac: [u8; 32] = [0u8; 32]
@@ -1241,8 +1245,8 @@ priv fn wsys_power_wake_post(req: u64) -> i32 needs { Rt, SysDeps } {
 // ---- Action 16: POST /api/v1/power/usb ------------------------------------
 
 priv fn wsys_power_usb_post(req: u64) -> i32 needs { Rt, SysDeps } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     let r = SysDeps.hid_power_on()
     if r == 0i32 {
@@ -1257,8 +1261,8 @@ priv fn wsys_power_usb_post(req: u64) -> i32 needs { Rt, SysDeps } {
 // ---- Action 17: POST /api/v1/settings/reset -------------------------------
 
 priv fn wsys_settings_reset_post(req: u64) -> i32 needs { Rt } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     let _ = cfg_reset_internal()
     net_guard_forget_ffi()

@@ -269,8 +269,8 @@ priv fn wa_notify_test_post(req: u64) -> i32 needs { Rt } {
 /// 7 = POST /api/v1/notify/test
 @export("kvm_blood_web_automation_route")
 pub fn web_automation_route(action: u32, req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
-    if !Rt.http_auth_check(req) {
-        return Rt.http_auth_challenge(req)
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
     }
     if action == 0u32 {
         return wa_runbooks_status_get(req)

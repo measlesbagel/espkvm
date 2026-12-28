@@ -244,17 +244,6 @@ static esp_err_t blood_stream_get(httpd_req_t *req)
     return (esp_err_t)kvm_blood_video_stream_get((uint64_t)(uintptr_t)req);
 }
 
-void kvm_web_clock_from_browser(long long t)
-{
-    if (!kvm_blood_http_clock_accept((int64_t)time(NULL), (int64_t)t)) {
-        return;
-    }
-    const struct timeval tv = {.tv_sec = (time_t)t};
-    if (settimeofday(&tv, NULL) == 0) {
-        ESP_LOGI(TAG, "clock set from the console");
-    }
-}
-
 /*
  * Headers every answer carries.
  *
