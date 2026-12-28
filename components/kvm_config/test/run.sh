@@ -12,7 +12,6 @@ trap 'rm -rf "$out"' EXIT
 
 blood_exe=${BLOOD:-blood}
 mkdir -p "$out/blood"
-(cd "$repo" && env -u BLOOD_CC "$blood_exe" check . && env -u BLOOD_CC "$blood_exe" lint . && env -u BLOOD_CC "$blood_exe" test)
 (cd "$repo/blood" && env -u BLOOD_CC "$blood_exe" check . && env -u BLOOD_CC "$blood_exe" lint . && env -u BLOOD_CC "$blood_exe" test)
 (cd "$repo/blood" && env -u BLOOD_CC "$blood_exe" build kvm_fw --emit staticlib \
     -o "$out/blood/libkvm_blood.a" --emit-header "$out/blood/kvm_blood.h")
