@@ -1,0 +1,71 @@
+{
+  "nodes": {
+    "blood-esp": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1798481965,
+        "narHash": "sha256-ho1nocRPF3HYCObP1Cscye6fcb2ISV63NGXtutlGrYQ=",
+        "ref": "esp-v0.0.25",
+        "rev": "a26c5593de9a7c0e06255b2775908172311f19d9",
+        "shallow": true,
+        "type": "git",
+        "url": "file:///home/measles/Projects/blood-esp-lab/blood-esp"
+      },
+      "original": {
+        "ref": "esp-v0.0.25",
+        "shallow": true,
+        "type": "git",
+        "url": "file:///home/measles/Projects/blood-esp-lab/blood-esp"
+      }
+    },
+    "esp-idf": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1787628068,
+        "narHash": "sha256-6+mPhof81Yrre8CFar33ufzmPHedSnVfTG5G9A6MbYM=",
+        "ref": "refs/tags/v6.1",
+        "rev": "fff9895c82d744c7237be8847347bdd1b07c6643",
+        "shallow": true,
+        "submodules": true,
+        "type": "git",
+        "url": "https://github.com/espressif/esp-idf.git"
+      },
+      "original": {
+        "ref": "refs/tags/v6.1",
+        "shallow": true,
+        "submodules": true,
+        "type": "git",
+        "url": "https://github.com/espressif/esp-idf.git"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1798263493,
+        "narHash": "sha256-Xzd94Vb2UCVgPn2bCJ3LAsga+oRiIb8/d8sUdNqcZNY=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "dc6ea0273c338051f4e9a3cbfc6f6525e1a04aa0",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixpkgs-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "blood-esp": "blood-esp",
+        "esp-idf": "esp-idf",
+        "nixpkgs": "nixpkgs"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
