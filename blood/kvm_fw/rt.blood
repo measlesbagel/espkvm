@@ -220,6 +220,9 @@ shareable extern service Rt {
     fn i2c_get_or_new_bus1(sda: i32, scl: i32) -> u64 = "kvm_rt_i2c_get_or_new_bus1";
     fn i2c_txrx(dev: u64, reg: u8, mut dst: [u8]) -> bool = "kvm_rt_i2c_txrx";
     fn i2c_tx(dev: u64, reg: u8, data: [u8]) -> bool = "kvm_rt_i2c_tx";
+    fn i2c_txrx16(dev: u64, reg: u16, mut dst: [u8]) -> i32 = "kvm_rt_i2c_txrx16";
+    fn i2c_tx16(dev: u64, reg: u16, data: [u8]) -> i32 = "kvm_rt_i2c_tx16";
+    fn tc_board_cfg(mut out2: [u32]) = "kvm_rt_tc_board_cfg";
 
     fn call_media_read(fn_addr: u64, ctx: u64, off: u64, buf: u64, len: u32) -> i32 = "kvm_rt_call_media_read";
     fn call_media_write(fn_addr: u64, ctx: u64, off: u64, buf: u64, len: u32) -> i32 = "kvm_rt_call_media_write";
@@ -296,15 +299,6 @@ shareable extern service Rt {
     fn tsens_open(min_c: i32, max_c: i32, mut out_h: [u64]) -> i32 = "kvm_rt_tsens_open";
     fn tsens_read_mc(h: u64, mut out_mc: [i32]) -> bool = "kvm_rt_tsens_read_mc";
 
-    fn bridge_count() -> u32 = "kvm_rt_bridge_count";
-    fn bridge_get(idx: u32, mut out_pair: [u64]) -> bool = "kvm_rt_bridge_get";
-    fn bridge_call_detect(
-        fn_addr: u64,
-        bus: u64,
-        out_bridge_ptr: u64,
-        mut out_name: [u8],
-        mut out_name_len: [u32],
-    ) -> i32 = "kvm_rt_bridge_call_detect";
 
     fn ota_part_desc(
         part_addr: u64,

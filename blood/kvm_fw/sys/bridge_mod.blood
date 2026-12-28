@@ -148,100 +148,37 @@ pub fn bridge_scan_split_ffi(bus: u64, mut unknown: [u8], mut known: [u8]) -> i3
     count
 }
 
-/// Probe every registered bridge driver, retrying for up to 2 seconds after reset.
+/// Probe the pure-Blood TC358743 bridge driver, retrying for up to 2 seconds after reset.
+/// On success writes the opaque Blood device handle into `out_dev[0]`.
 @export("kvm_blood_bridge_svc_detect")
-pub fn bridge_detect_ffi(bus: u64, out_bridge_ptr: u64) -> i32 needs { Rt } {
-    if bus == 0u64 || out_bridge_ptr == 0u64 {
+pub fn bridge_detect_ffi(bus: u64, mut out_dev: [u64]) -> i32 needs { Rt } {
+    if bus == 0u64 || out_dev.len == 0u64 {
         return ESP_ERR_INVALID_ARG
     }
-    let count = Rt.bridge_count()
-    if count == 0u32 {
-        Rt.log(RT_LOG_ERR, b"bridge", b"no bridge drivers registered - none were linked in")
-        return ESP_ERR_INVALID_STATE
-    }
+    out_dev[0] = 0u64
 
     let waited_s: u32 = 0u32
     while waited_s <= BR_DETECT_RETRY_MAX {
         if waited_s > 0u32 {
             Rt.sleep_ms(BR_DETECT_RETRY_MS)
         }
-        let i: u32 = 0u32
-        while i < count {
-            let pair: [u64; 2] = [0u64; 2]
-            if Rt.bridge_get(i, mut pair[..]) {
-                let name_ptr = pair[0]
-                let fn_addr = pair[1]
-                let out_name: [u8; 64] = [0u8; 64]
-                let out_name_len: [u32; 1] = [0u32; 1]
-                let err = Rt.bridge_call_detect(
-                    fn_addr,
-                    bus,
-                    out_bridge_ptr,
-                    mut out_name[..],
-                    mut out_name_len[..],
-                )
-                if err == ESP_OK {
-                    let msg: [u8; 96] = [0u8; 96]
-                    let n: u64 = 0u64
-                    if out_name_len[0] > 0u32 {
-                        let nlen = out_name_len[0].to_u64()
-                        let take = if nlen < 64u64 { nlen } else { 64u64 }
-                        n = br_put_bytes(mut msg[..], 0u64, out_name[0u64..take])
-                    } else {
-                        let drv_name: [u8; 64] = [0u8; 64]
-                        let dlen = Rt.cstr_read(name_ptr, mut drv_name[..]).to_u64()
-                        let take = if dlen < 64u64 { dlen } else { 64u64 }
-                        n = br_put_bytes(mut msg[..], 0u64, drv_name[0u64..take])
-                    }
-                    n = br_put_str(mut msg[..], n, " found")
-                    Rt.log(RT_LOG_INFO, b"bridge", msg[0u64..n])
-                    return ESP_OK
-                }
-                if err != ESP_ERR_NOT_FOUND {
-                    let drv_name: [u8; 64] = [0u8; 64]
-                    let dlen = Rt.cstr_read(name_ptr, mut drv_name[..]).to_u64()
-                    let dtake = if dlen < 64u64 { dlen } else { 64u64 }
-                    let ename: [u8; 64] = [0u8; 64]
-                    let elen = Rt.err_name(err, mut ename[..]).to_u64()
-                    let etake = if elen < 64u64 { elen } else { 64u64 }
-                    let msg: [u8; 160] = [0u8; 160]
-                    let n = br_put_bytes(mut msg[..], 0u64, drv_name[0u64..dtake])
-                    n = br_put_str(mut msg[..], n, ": ")
-                    n = br_put_bytes(mut msg[..], n, ename[0u64..etake])
-                    Rt.log(RT_LOG_WARN, b"bridge", msg[0u64..n])
-                }
-            }
-            i += 1u32
+        let (err, dev_h) = tc_probe_internal(bus)
+        if err == ESP_OK {
+            out_dev[0] = dev_h
+            Rt.log(RT_LOG_INFO, b"bridge", b"TC358743 found")
+            return ESP_OK
+        }
+        if err != ESP_ERR_NOT_FOUND {
+            let ename: [u8; 64] = [0u8; 64]
+            let elen = Rt.err_name(err, mut ename[..]).to_u64()
+            let etake = if elen < 64u64 { elen } else { 64u64 }
+            let msg: [u8; 128] = [0u8; 128]
+            let n = br_put_str(mut msg[..], 0u64, "tc358743: ")
+            n = br_put_bytes(mut msg[..], n, ename[0u64..etake])
+            Rt.log(RT_LOG_WARN, b"bridge", msg[0u64..n])
         }
         br_log_bus_scan(bus, waited_s)
         waited_s += 1u32
     }
     ESP_ERR_NOT_FOUND
-}
-
-/// Copy the 256-byte EDID image for `profile` into `out` and optionally apply
-/// identity overrides (bit 0 = has_product, bit 1 = has_serial, bit 2 = has_id).
-/// Returns the normalized profile index in 0..=5.
-@export("kvm_blood_bridge_svc_edid_build")
-@budget(max_heap_allocs: 0)
-pub fn bridge_edid_build_ffi(
-    profile: u32,
-    flags: u8,
-    mfr: [u8],
-    product: u16,
-    serial: u32,
-    name: [u8],
-    mut out: [u8],
-) -> u32 {
-    let _ = kvm_drivers.edid_profile_copy(profile, mut out)
-    if (flags & 4u8) != 0u8 {
-        let ov = kvm_drivers.EdidOverride {
-            has_product: (flags & 1u8) != 0u8,
-            product,
-            has_serial: (flags & 2u8) != 0u8,
-            serial,
-        }
-        let _ = kvm_drivers.edid_apply_id(mut out, mfr, ov, name)
-    }
-    if profile >= 1u32 && profile <= 5u32 { profile } else { 0u32 }
 }

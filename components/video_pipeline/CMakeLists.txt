@@ -18,7 +18,6 @@ idf_component_register(
         kvm_config
     PRIV_REQUIRES
         kvm_timing
-        tc358743
         kvm_board
         kvm_screentext
         espressif__esp_h264

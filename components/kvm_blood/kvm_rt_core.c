@@ -1232,6 +1232,64 @@ bool kvm_rt_i2c_tx(uint64_t dev, uint8_t reg, const uint8_t *data, size_t len)
 #endif
 }
 
+int32_t kvm_rt_i2c_txrx16(uint64_t dev, uint16_t reg, uint8_t *dst, size_t len)
+{
+#ifdef ESP_PLATFORM
+    if (!dev || (!dst && len > 0)) {
+        return (int32_t)ESP_ERR_INVALID_ARG;
+    }
+    const uint8_t addr[2] = {(uint8_t)(reg >> 8), (uint8_t)(reg & 0xff)};
+    return (int32_t)i2c_master_transmit_receive((i2c_master_dev_handle_t)(uintptr_t)dev, addr,
+                                                sizeof(addr), dst, len, 200);
+#else
+    (void)dev;
+    (void)reg;
+    (void)dst;
+    (void)len;
+    return 0x106; /* ESP_ERR_NOT_SUPPORTED */
+#endif
+}
+
+int32_t kvm_rt_i2c_tx16(uint64_t dev, uint16_t reg, const uint8_t *data, size_t len)
+{
+#ifdef ESP_PLATFORM
+    /* Largest single write is a 128-byte EDID block + 2-byte big-endian register address. */
+    uint8_t buf[2 + 128];
+    if (!dev || (!data && len > 0)) {
+        return (int32_t)ESP_ERR_INVALID_ARG;
+    }
+    if (len > sizeof(buf) - 2) {
+        return (int32_t)ESP_ERR_INVALID_SIZE;
+    }
+    buf[0] = (uint8_t)(reg >> 8);
+    buf[1] = (uint8_t)(reg & 0xff);
+    if (len > 0) {
+        memcpy(buf + 2, data, len);
+    }
+    return (int32_t)i2c_master_transmit((i2c_master_dev_handle_t)(uintptr_t)dev, buf, len + 2, 200);
+#else
+    (void)dev;
+    (void)reg;
+    (void)data;
+    (void)len;
+    return 0x106; /* ESP_ERR_NOT_SUPPORTED */
+#endif
+}
+
+void kvm_rt_tc_board_cfg(uint32_t *out2, size_t len)
+{
+    if (!out2 || len < 2) {
+        return;
+    }
+#ifdef ESP_PLATFORM
+    out2[0] = (uint32_t)CONFIG_KVM_TC358743_REFCLK_HZ;
+    out2[1] = (uint32_t)CONFIG_KVM_MIPI_LANE_MBPS;
+#else
+    out2[0] = 27000000u;
+    out2[1] = 972u;
+#endif
+}
+
 /* ---- C function-pointer dispatchers for virtual media sources ------------ */
 
 int32_t kvm_rt_call_media_read(uint64_t fn_addr, uint64_t ctx, uint64_t off, uint64_t buf,
