@@ -15,6 +15,17 @@
 
 #define TAG "video"
 
+_Static_assert(sizeof(video_frame_ref_t) == 40 &&
+                   offsetof(video_frame_ref_t, slot) == 0 &&
+                   offsetof(video_frame_ref_t, data) == 4 &&
+                   offsetof(video_frame_ref_t, len) == 8 &&
+                   offsetof(video_frame_ref_t, seq) == 12 &&
+                   offsetof(video_frame_ref_t, payload) == 16 &&
+                   offsetof(video_frame_ref_t, keyframe) == 20 &&
+                   offsetof(video_frame_ref_t, at_us) == 24 &&
+                   offsetof(video_frame_ref_t, src_us) == 32,
+               "video_frame_ref_t layout must match rt_video_frame_ref_t in kvm_blood_rt.c");
+
 static struct {
     SemaphoreHandle_t mutex;
     /** Created once: the store is usable when this is non-NULL. */

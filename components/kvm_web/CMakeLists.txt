@@ -1,9 +1,6 @@
 idf_component_register(
     SRCS
         "http_server.c"
-        "ws_server.c"
-        "video_ws.c"
-        "tls_cert.c"
         "auth.c"
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "."

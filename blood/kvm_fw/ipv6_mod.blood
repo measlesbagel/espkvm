@@ -15,7 +15,7 @@ const IP6_STRLEN: u64 = 46u64
 const IP6_MAX_TEXT: u64 = 45u64
 const IP6_MAX_SLOTS: u64 = 4u64
 const IP6_IDENT_SIZE: u64 = 96u64
-const IP6_IDENT_STACK: u32 = 4096u32
+const IP6_IDENT_STACK: u32 = 6144u32
 const IP6_IDENT_PRIO: i32 = 4i32
 
 const IP6_RANK_GLOBAL: u8 = 3u8

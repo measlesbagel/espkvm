@@ -80,7 +80,13 @@ static inline int web_mem_guard_json(char *out, size_t cap)
     return (int)kvm_blood_mem_svc_json((uint8_t *)out, cap);
 }
 
-void kvm_web_peer_ip(int fd, char *out, size_t cap);
+static inline void kvm_web_peer_ip(int fd, char *out, size_t cap)
+{
+    if (!out || cap == 0) {
+        return;
+    }
+    (void)kvm_blood_ws_peer_ip((int32_t)fd, (uint8_t *)out, cap);
+}
 
 esp_transport_handle_t kvm_web_chacha_transport(void);
 
@@ -99,8 +105,16 @@ static inline void serial_api_drop(int fd)
     kvm_blood_web_serial_drop((int32_t)fd);
 }
 
-esp_err_t kvm_web_ws_pre_handshake(httpd_req_t *req);
-esp_err_t kvm_web_ws_send_binary(int fd, const uint8_t *data, size_t len);
+static inline esp_err_t kvm_web_ws_pre_handshake(httpd_req_t *req)
+{
+    return (esp_err_t)kvm_blood_ws_pre_handshake((uint64_t)(uintptr_t)req);
+}
+
+static inline esp_err_t kvm_web_ws_send_binary(int fd, const uint8_t *data, size_t len)
+{
+    static const uint8_t z = 0;
+    return (esp_err_t)kvm_blood_ws_send_binary((int32_t)fd, data ? data : &z, data ? len : 0u);
+}
 
 static inline bool kvm_web_agent_allowed(httpd_req_t *req, esp_err_t *out)
 {

@@ -235,7 +235,7 @@ pub fn serial_pump_task(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
                 }
                 let next_pos = pos_arr[0]
                 if n > 0u32
-                    && Rt.http_ws_send_binary(fd, buf.view_range(0u64, n.to_u64())) != ESP_OK
+                    && ws_send_binary_internal(fd, buf.view_range(0u64, n.to_u64())) != ESP_OK
                 {
                     web_serial_drop_ffi(fd)
                 } else {

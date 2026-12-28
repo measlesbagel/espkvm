@@ -94,20 +94,20 @@ priv fn tls_pem_key_offset(body: u64, len: u64) -> Option<u64> needs { Rt } {
     best
 }
 
-priv fn tls_get(req: u64) -> i32 needs { Rt, SysDeps } {
+priv fn tls_get(req: u64) -> i32 needs { Rt } {
     if !Rt.http_auth_check(req) {
         return Rt.http_auth_challenge(req)
     }
     let body: [u8; 128] = [0u8; 128]
     let p = wh_push_bytes(mut body[..], 0u64, b"{\"https\":")
-    p = wh_push_bool(mut body[..], p, SysDeps.setting_bool(c"sec_https"))
+    p = wh_push_bool(mut body[..], p, cfg_bool_internal(b"sec_https"))
     p = wh_push_bytes(mut body[..], p, b",\"custom\":")
-    p = wh_push_bool(mut body[..], p, Rt.tls_byo_present())
+    p = wh_push_bool(mut body[..], p, tls_byo_present_internal())
     p = wh_push_bytes(mut body[..], p, b",\"acme\":null}")
     wh_send_json(req, body[0u64..p], HTTP_HDR_NO_STORE)
 }
 
-priv fn tls_cert_put(req: u64) -> i32 needs { Rt, SysDeps } {
+priv fn tls_cert_put(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
     if !Rt.http_auth_check(req) {
         return Rt.http_auth_challenge(req)
     }
@@ -122,6 +122,7 @@ priv fn tls_cert_put(req: u64) -> i32 needs { Rt, SysDeps } {
     }
     let got = Rt.http_recv_body_raw(req, body, clen)
     if got < 0i32 {
+        Rt.zeroize_raw(body, clen_u64 + 1u64)
         Rt.free_mem(body)
         return wh_send_json_err(req, b"400 Bad Request", b"truncated body")
     }
@@ -132,6 +133,7 @@ priv fn tls_cert_put(req: u64) -> i32 needs { Rt, SysDeps } {
             key_off = off
         }
         Option.None => {
+            Rt.zeroize_raw(body, clen_u64 + 1u64)
             Rt.free_mem(body)
             return wh_send_json_err(
                 req,
@@ -151,6 +153,7 @@ priv fn tls_cert_put(req: u64) -> i32 needs { Rt, SysDeps } {
         if key_buf != 0u64 {
             Rt.free_mem(key_buf)
         }
+        Rt.zeroize_raw(body, clen_u64 + 1u64)
         Rt.free_mem(body)
         return wh_send_json_err(req, b"500 Internal Server Error", b"out of memory")
     }
@@ -160,11 +163,13 @@ priv fn tls_cert_put(req: u64) -> i32 needs { Rt, SysDeps } {
     if key_len > 0u64 {
         Rt.memcpy_raw(key_buf, body + key_off, key_len)
     }
+    Rt.zeroize_raw(body, clen_u64 + 1u64)
     Rt.free_mem(body)
 
     let err: [u8; 128] = [0u8; 128]
-    let res = Rt.tls_byo_set_raw(cert_buf, key_buf, mut err[..])
+    let res = tls_byo_set_internal(cert_buf, key_buf, mut err[..])
     Rt.free_mem(cert_buf)
+    Rt.zeroize_raw(key_buf, key_len + 1u64)
     Rt.free_mem(key_buf)
     if res != ESP_OK {
         if res == ESP_ERR_INVALID_SIZE {
@@ -183,14 +188,14 @@ priv fn tls_cert_delete(req: u64) -> i32 needs { Rt, SysDeps } {
     if !Rt.http_auth_check(req) {
         return Rt.http_auth_challenge(req)
     }
-    if !Rt.tls_byo_present() {
+    if !tls_byo_present_internal() {
         return wh_send_json_err(
             req,
             b"404 Not Found",
             b"no operator certificate is installed",
         )
     }
-    let res = Rt.tls_byo_clear()
+    let res = tls_byo_clear_internal()
     if res != ESP_OK {
         let name: [u8; 48] = [0u8; 48]
         let nlen = Rt.err_name(res, mut name[..])
@@ -206,7 +211,7 @@ priv fn tls_cert_delete(req: u64) -> i32 needs { Rt, SysDeps } {
 /// Dispatch TLS REST handlers (`0`: GET `/api/v1/tls`, `1`: PUT `/api/v1/tls/cert`,
 /// `2`: DELETE `/api/v1/tls/cert`).
 @export("kvm_blood_web_tls_route")
-pub fn web_tls_route(action: u32, req: u64) -> i32 needs { Rt, SysDeps } {
+pub fn web_tls_route(action: u32, req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
     if action == 0u32 {
         return tls_get(req)
     }

@@ -14,8 +14,11 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
+#include <string.h>
 
 #include "esp_err.h"
+#include "kvm_blood.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -49,12 +52,43 @@ typedef struct {
  *
  * @return ESP_OK with @p out filled, and the caller owning both buffers.
  */
-esp_err_t kvm_tls_identity_get(kvm_tls_identity_t *out, bool allow_byo);
+static inline esp_err_t kvm_tls_identity_get(kvm_tls_identity_t *out, bool allow_byo)
+{
+    if (!out) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    memset(out, 0, sizeof(*out));
+    uint64_t ptrs[3] = {0, 0, 0};
+    uint64_t meta[4] = {0, 0, 0, 0};
+    int32_t rc = kvm_blood_tls_identity_get(allow_byo, ptrs, 3, meta, 4);
+    if (rc == ESP_OK) {
+        out->cert_pem = (char *)(uintptr_t)ptrs[0];
+        out->key_pem = (char *)(uintptr_t)ptrs[1];
+        out->ca_pem = (char *)(uintptr_t)ptrs[2];
+        out->cert_len = (size_t)meta[0];
+        out->key_len = (size_t)meta[1];
+        out->ca_len = (size_t)meta[2];
+        out->byo = meta[3] != 0;
+    }
+    return (esp_err_t)rc;
+}
 
-void kvm_tls_identity_free(kvm_tls_identity_t *id);
+static inline void kvm_tls_identity_free(kvm_tls_identity_t *id)
+{
+    if (!id) {
+        return;
+    }
+    kvm_blood_tls_identity_free((uint64_t)(uintptr_t)id->cert_pem,
+                                (uint64_t)(uintptr_t)id->key_pem,
+                                (uint64_t)(uintptr_t)id->ca_pem);
+    memset(id, 0, sizeof(*id));
+}
 
 /** Discard the stored self-signed identity so the next start generates a new one. */
-esp_err_t kvm_tls_identity_reset(void);
+static inline esp_err_t kvm_tls_identity_reset(void)
+{
+    return (esp_err_t)kvm_blood_tls_identity_reset();
+}
 
 /**
  * Record the device's Tailscale identity (100.x address and MagicDNS FQDN, either
@@ -65,10 +99,32 @@ esp_err_t kvm_tls_identity_reset(void);
  * @return true if the stored values changed - the caller should restart so the
  *         leaf is re-issued and served (the certificate is only applied at boot).
  */
-bool kvm_tls_set_tailnet(const char *ip, const char *fqdn);
+static inline bool kvm_tls_set_tailnet(const char *ip, const char *fqdn)
+{
+    static const uint8_t z = 0;
+    return kvm_blood_tls_set_tailnet(ip ? (const uint8_t *)ip : &z, ip ? strlen(ip) : 0,
+                                     fqdn ? (const uint8_t *)fqdn : &z, fqdn ? strlen(fqdn) : 0);
+}
 
 /** Room for the longest textual IPv6 address plus its terminator. */
 #define KVM_TLS_IP6_MAX 46
+
+/**
+ * Record the IPv4 address the device was given by DHCP, so the certificate can
+ * name it from the next restart. Returns true if it changed anything.
+ *
+ * A no-op when Ethernet's address is static: that one is named from the
+ * setting already, and is known before the network is even up. @p link is one
+ * of kvm_net's KVM_IP4_*: the main link's lease, the WiFi station standing by
+ * in net_mode "auto", or the network over the target's USB cable; each is
+ * named.
+ */
+static inline bool kvm_tls_set_ip4(const char *ip, int link)
+{
+    static const uint8_t z = 0;
+    return kvm_blood_tls_set_ip4(ip ? (const uint8_t *)ip : &z, ip ? strlen(ip) : 0,
+                                 (int32_t)link);
+}
 
 /**
  * Record the routable IPv6 addresses the device is answering on, so the leaf
@@ -85,19 +141,14 @@ bool kvm_tls_set_tailnet(const char *ip, const char *fqdn);
  *
  * @return true if the stored values changed.
  */
-/**
- * Record the IPv4 address the device was given by DHCP, so the certificate can
- * name it from the next restart. Returns true if it changed anything.
- *
- * A no-op when Ethernet's address is static: that one is named from the
- * setting already, and is known before the network is even up. @p link is one
- * of kvm_net's KVM_IP4_*: the main link's lease, the WiFi station standing by
- * in net_mode "auto", or the network over the target's USB cable; each is
- * named.
- */
-bool kvm_tls_set_ip4(const char *ip, int link);
-
-bool kvm_tls_set_ip6(const char *global, const char *ula);
+static inline bool kvm_tls_set_ip6(const char *global, const char *ula)
+{
+    static const uint8_t z = 0;
+    return kvm_blood_tls_set_ip6(global ? (const uint8_t *)global : &z,
+                                 global ? strlen(global) : 0,
+                                 ula ? (const uint8_t *)ula : &z,
+                                 ula ? strlen(ula) : 0);
+}
 
 /**
  * Install an operator-supplied certificate and matching private key (both PEM),
@@ -106,13 +157,27 @@ bool kvm_tls_set_ip6(const char *global, const char *ula);
  * stored; on failure nothing is written and @p err carries a short reason.
  * @p cert_pem may be a chain (leaf first). Takes effect after a restart.
  */
-esp_err_t kvm_tls_byo_set(const char *cert_pem, const char *key_pem, char *err, size_t errlen);
+static inline esp_err_t kvm_tls_byo_set(const char *cert_pem, const char *key_pem, char *err,
+                                        size_t errlen)
+{
+    uint8_t dummy = 0;
+    uint8_t *ep = (err && errlen > 0) ? (uint8_t *)err : &dummy;
+    size_t el = (err && errlen > 0) ? errlen : 1;
+    return (esp_err_t)kvm_blood_tls_byo_set((uint64_t)(uintptr_t)cert_pem,
+                                            (uint64_t)(uintptr_t)key_pem, ep, el);
+}
 
 /** Remove any operator-supplied certificate, reverting to the self-signed one. */
-esp_err_t kvm_tls_byo_clear(void);
+static inline esp_err_t kvm_tls_byo_clear(void)
+{
+    return (esp_err_t)kvm_blood_tls_byo_clear();
+}
 
 /** True when an operator-supplied certificate is installed. */
-bool kvm_tls_byo_present(void);
+static inline bool kvm_tls_byo_present(void)
+{
+    return kvm_blood_tls_byo_present();
+}
 
 #ifdef __cplusplus
 }

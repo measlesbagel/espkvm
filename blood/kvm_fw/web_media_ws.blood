@@ -331,7 +331,7 @@ priv fn mws_slow_check(hdr: u64, force_now: bool) needs { Rt } {
 priv fn mws_send_state(fd: i32, st: u8) needs { Rt } {
     if fd >= 0i32 {
         let msg: [u8; 2] = [MWS_OP_STATE, st]
-        let _ = Rt.http_ws_send_binary(fd, msg[..])
+        let _ = ws_send_binary_internal(fd, msg[..])
     }
 }
 
@@ -373,7 +373,7 @@ priv fn mws_ask_parts(hdr: u64) needs { Rt } {
     let i: u64 = 0u64
     while i < n {
         let base = i * MWS_READ_MSG_LEN
-        if Rt.http_ws_send_binary(fd, msgs[base..(base + MWS_READ_MSG_LEN)]) != ESP_OK {
+        if ws_send_binary_internal(fd, msgs[base..(base + MWS_READ_MSG_LEN)]) != ESP_OK {
             // Re-mark unsent parts so the next round asks again.
             Rt.mutex_lock(mu)
             let k = i

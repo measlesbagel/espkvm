@@ -53,8 +53,6 @@
 
 #include "lwip/sockets.h"
 
-#include "cJSON.h"
-
 #include "http_recv.h"
 
 #include "capture.h"
@@ -76,7 +74,6 @@
 #include "kvm_settings.h"
 #include "kvm_profiles.h"
 #include "web_priv.h"
-#include "http_priv.h"
 #include "kvm_thermal.h"
 #include "kvm_tls.h"
 #include "kvm_proto.h"
@@ -206,6 +203,47 @@ static esp_err_t blood_oidc_route(httpd_req_t *req)
 }
 #endif
 
+static esp_err_t blood_ws_sess_open(httpd_handle_t hd, int sockfd)
+{
+    return (esp_err_t)kvm_blood_ws_sess_open((uint64_t)(uintptr_t)hd, (int32_t)sockfd);
+}
+
+static void blood_ws_sess_close(httpd_handle_t hd, int sockfd)
+{
+    kvm_blood_ws_sess_close((uint64_t)(uintptr_t)hd, (int32_t)sockfd);
+}
+
+static void blood_on_hid_leds(uint8_t leds, void *user)
+{
+    (void)user;
+    kvm_blood_ws_on_hid_leds(leds);
+}
+
+static esp_err_t blood_ws_pre_handshake(httpd_req_t *req)
+{
+    return (esp_err_t)kvm_blood_ws_pre_handshake((uint64_t)(uintptr_t)req);
+}
+
+static esp_err_t blood_ws_input_handler(httpd_req_t *req)
+{
+    return (esp_err_t)kvm_blood_ws_input_handler((uint64_t)(uintptr_t)req);
+}
+
+static esp_err_t blood_ws_viewers_get(httpd_req_t *req)
+{
+    return (esp_err_t)kvm_blood_ws_viewers_get((uint64_t)(uintptr_t)req);
+}
+
+static esp_err_t blood_video_ws_handler(httpd_req_t *req)
+{
+    return (esp_err_t)kvm_blood_video_ws_handler((uint64_t)(uintptr_t)req);
+}
+
+static esp_err_t blood_stream_get(httpd_req_t *req)
+{
+    return (esp_err_t)kvm_blood_video_stream_get((uint64_t)(uintptr_t)req);
+}
+
 void kvm_web_clock_from_browser(long long t)
 {
     if (!kvm_blood_http_clock_accept((int64_t)time(NULL), (int64_t)t)) {
@@ -259,20 +297,6 @@ void kvm_web_security_headers(httpd_req_t *req)
     httpd_resp_set_hdr(req, "X-Frame-Options", "DENY");
 }
 
-/** Send a malloc'd JSON document and free it. NULL means the generator failed. */
-
-esp_err_t send_json_owned(httpd_req_t *req, char *json)
-{
-    if (!json) {
-        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
-    }
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    esp_err_t err = httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
-    free(json);
-    return err;
-}
-
 esp_err_t send_json_error(httpd_req_t *req, const char *status, const char *message)
 {
     char body[192];
@@ -285,60 +309,6 @@ esp_err_t send_json_error(httpd_req_t *req, const char *status, const char *mess
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_status(req, status);
     return httpd_resp_send(req, body, o);
-}
-
-esp_err_t send_ok(httpd_req_t *req)
-{
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    return httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
-}
-
-/* Read a small JSON request body. Caller frees with cJSON_Delete. NULL on any
- * problem (missing, too large, malformed). */
-cJSON *read_json_body(httpd_req_t *req)
-{
-    if (req->content_len <= 0 || req->content_len >= 4096) {
-        return NULL;
-    }
-    char *buf = malloc((size_t)req->content_len + 1u);
-    if (!buf) {
-        return NULL;
-    }
-    int got = 0, stalls = 0;
-    while (got < req->content_len) {
-        int n = httpd_req_recv(req, buf + got, (size_t)(req->content_len - got));
-        if (kvm_recv_stalled(n) && ++stalls <= KVM_RECV_MAX_STALLS) {
-            continue;
-        }
-        if (n <= 0) {
-            free(buf);
-            return NULL;
-        }
-        stalls = 0;
-        got += n;
-    }
-    buf[got] = '\0';
-    cJSON *j = cJSON_Parse(buf);
-    free(buf);
-    return j;
-}
-
-/*
- * The picture, to a session or to the viewing token.
- *
- * These three - the stream, one frame, the figures that describe them - are the
- * only endpoints a token opens, and they are all read-only. Everything else
- * goes on asking for a session, which is what keeps a dashboard credential from
- * being a way to type at somebody's server.
- */
-bool viewing_allowed(httpd_req_t *req, esp_err_t *out)
-{
-    if (kvm_auth_check(req) || kvm_auth_token_ok(req)) {
-        return true;
-    }
-    *out = kvm_auth_challenge(req);
-    return false;
 }
 
 /* The Blood WASM console is embedded already compressed: it costs a third of
@@ -603,7 +573,7 @@ static httpd_handle_t start_redirect_server(void)
 
 httpd_handle_t http_server_start(void)
 {
-    if (!ws_server_init()) {
+    if (!kvm_blood_ws_server_init()) {
         return NULL;
     }
 
@@ -628,8 +598,8 @@ httpd_handle_t http_server_start(void)
     cfg.recv_wait_timeout = 5;
     cfg.keep_alive_enable = true;
     cfg.uri_match_fn = httpd_uri_match_wildcard;
-    cfg.open_fn = http_sess_open_cb;
-    cfg.close_fn = http_sess_close_cb;
+    cfg.open_fn = blood_ws_sess_open;
+    cfg.close_fn = blood_ws_sess_close;
     /*
      * Sessions must be reclaimable. Upstream disabled LRU purging to protect the
      * long-lived /stream from being evicted, but the server does not free a
@@ -741,9 +711,10 @@ httpd_handle_t http_server_start(void)
         return NULL;
     }
     s_httpd = h;
+    kvm_blood_ws_set_httpd((uint64_t)(uintptr_t)h);
     web_mem_guard_start();
-    video_ws_init(h);
-    usb_hid_set_led_callback(on_hid_leds, NULL);
+    kvm_blood_video_ws_init((uint64_t)(uintptr_t)h);
+    usb_hid_set_led_callback(blood_on_hid_leds, NULL);
 
     register_err_handlers(h);
 
@@ -770,14 +741,14 @@ httpd_handle_t http_server_start(void)
     register_route(h, &u_icon192);
     httpd_uri_t u_icon512 = {.uri = "/icon-512.png", .method = HTTP_GET, .handler = icon512_get};
     register_route(h, &u_icon512);
-    httpd_uri_t u_stream = {.uri = "/stream", .method = HTTP_GET, .handler = stream_get};
+    httpd_uri_t u_stream = {.uri = "/stream", .method = HTTP_GET, .handler = blood_stream_get};
     register_route(h, &u_stream);
     static const httpd_uri_t api_uris[] = {
         {.uri = "/api/capabilities", .method = HTTP_GET, .handler = blood_system_route, .user_ctx = (void *)0},
         {.uri = "/api/v1/settings/schema", .method = HTTP_GET, .handler = blood_system_route, .user_ctx = (void *)1},
         {.uri = "/api/v1/pins", .method = HTTP_GET, .handler = blood_system_route, .user_ctx = (void *)2},
         {.uri = "/api/v1/video/status", .method = HTTP_GET, .handler = blood_system_route, .user_ctx = (void *)7},
-        {.uri = "/api/v1/viewers", .method = HTTP_GET, .handler = api_viewers_get},
+        {.uri = "/api/v1/viewers", .method = HTTP_GET, .handler = blood_ws_viewers_get},
         {.uri = "/api/v1/system/info", .method = HTTP_GET, .handler = blood_system_route, .user_ctx = (void *)8},
         {.uri = "/api/v1/system/usbprobe", .method = HTTP_GET, .handler = blood_system_route, .user_ctx = (void *)9},
         {.uri = "/api/v1/system/update", .method = HTTP_POST, .handler = blood_update_route, .user_ctx = (void *)0},
@@ -847,7 +818,7 @@ httpd_handle_t http_server_start(void)
         .handler = blood_serial_route,
         .user_ctx = (void *)0,
         .is_websocket = true,
-        .ws_pre_handshake_cb = kvm_web_ws_pre_handshake,
+        .ws_pre_handshake_cb = blood_ws_pre_handshake,
     };
     register_route(h, &u_serial_ws);
     if (media_ws_init() != ESP_OK) {
@@ -858,7 +829,7 @@ httpd_handle_t http_server_start(void)
         .method = HTTP_GET,
         .handler = blood_media_ws_handler,
         .is_websocket = true,
-        .ws_pre_handshake_cb = kvm_web_ws_pre_handshake,
+        .ws_pre_handshake_cb = blood_ws_pre_handshake,
     };
     register_route(h, &u_media_ws);
 
@@ -886,20 +857,20 @@ httpd_handle_t http_server_start(void)
     httpd_uri_t u_video = {
         .uri = "/video",
         .method = HTTP_GET,
-        .handler = video_ws_handler,
+        .handler = blood_video_ws_handler,
         .user_ctx = NULL,
         .is_websocket = true,
-        .ws_pre_handshake_cb = ws_pre_handshake,
+        .ws_pre_handshake_cb = blood_ws_pre_handshake,
     };
     register_route(h, &u_video);
 
     httpd_uri_t u_ws = {
         .uri = "/ws",
         .method = HTTP_GET,
-        .handler = ws_input_handler,
+        .handler = blood_ws_input_handler,
         .user_ctx = NULL,
         .is_websocket = true,
-        .ws_pre_handshake_cb = ws_pre_handshake,
+        .ws_pre_handshake_cb = blood_ws_pre_handshake,
     };
     register_route(h, &u_ws);
 

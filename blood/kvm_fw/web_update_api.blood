@@ -144,7 +144,7 @@ pub fn restart_soon_cb(_arg: Option<std.ffi.Ptr<u8>>) needs { SysDeps } {
 /// from a clean context after `delay_ms`. Falls back to an inline restart if
 /// the timer cannot be created.
 pub fn web_restart_soon_internal(delay_ms: u32) needs { Rt, SysDeps, TaskSyms } {
-    Rt.ws_broadcast_update(WU_RESTARTING, 100u8)
+    ws_broadcast_update_internal(WU_RESTARTING, 100u8)
     let timer = Rt.slot_get(RT_SLOT_RESTART_TIMER)
     if timer == 0u64 {
         timer = Rt.timer_new(TaskSyms.restart_soon_cb().raw(), 0u64, b"restart")
@@ -220,7 +220,7 @@ priv fn wu_update_post_body(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
 
     let label_view = label[0u64..label_len]
     wu_log_update_start(clen, label_view)
-    Rt.ws_broadcast_update(WU_RECEIVING, 0u8)
+    ws_broadcast_update_internal(WU_RECEIVING, 0u8)
 
     let received: u32 = 0u32
     let shown: i32 = -1i32
@@ -242,14 +242,14 @@ priv fn wu_update_post_body(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
         if act == kvm_core.FW_READ_FATAL && stalled[0] != 0u8 {
             Rt.free_mem(chunk)
             let _ = Rt.ota_abort(ota)
-            Rt.ws_broadcast_update(WU_FAILED, 0u8)
+            ws_broadcast_update_internal(WU_FAILED, 0u8)
             wu_log_stalled(received, clen)
             return wh_send_json_err(req, b"408 Request Timeout", b"the upload went quiet")
         }
         if act != kvm_core.FW_READ_DATA {
             Rt.free_mem(chunk)
             let _ = Rt.ota_abort(ota)
-            Rt.ws_broadcast_update(WU_FAILED, 0u8)
+            ws_broadcast_update_internal(WU_FAILED, 0u8)
             wu_log_aborted(received, clen, n)
             return wh_send_json_err(req, b"400 Bad Request", b"upload was cut short")
         }
@@ -257,7 +257,7 @@ priv fn wu_update_post_body(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
         if err != ESP_OK {
             Rt.free_mem(chunk)
             let _ = Rt.ota_abort(ota)
-            Rt.ws_broadcast_update(WU_FAILED, 0u8)
+            ws_broadcast_update_internal(WU_FAILED, 0u8)
             wu_log_err_code(b"esp_ota_write: ", err)
             return wu_send_err_name(req, b"500 Internal Server Error", err)
         }
@@ -265,15 +265,15 @@ priv fn wu_update_post_body(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
         let pct = kvm_core.fw_progress_step(received.to_i64(), clen.to_i64(), shown)
         if pct >= 0i32 {
             shown = pct / 5i32
-            Rt.ws_broadcast_update(WU_RECEIVING, pct.to_u8())
+            ws_broadcast_update_internal(WU_RECEIVING, pct.to_u8())
         }
     }
 
     Rt.free_mem(chunk)
-    Rt.ws_broadcast_update(WU_VERIFYING, 100u8)
+    ws_broadcast_update_internal(WU_VERIFYING, 100u8)
     err = Rt.ota_end(ota)
     if err != ESP_OK {
-        Rt.ws_broadcast_update(WU_FAILED, 0u8)
+        ws_broadcast_update_internal(WU_FAILED, 0u8)
         wu_log_err_code(b"esp_ota_end: ", err)
         if err == ESP_ERR_OTA_VALIDATE_FAILED {
             return wh_send_json_err(req, b"400 Bad Request", b"not a valid firmware image")
@@ -282,7 +282,7 @@ priv fn wu_update_post_body(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
     }
     err = ota_trial_arm_ffi(part_addr, trial.to_u32())
     if err != ESP_OK {
-        Rt.ws_broadcast_update(WU_FAILED, 0u8)
+        ws_broadcast_update_internal(WU_FAILED, 0u8)
         wu_log_err_code(b"kvm_ota_trial_arm: ", err)
         return wh_send_json_err(
             req,

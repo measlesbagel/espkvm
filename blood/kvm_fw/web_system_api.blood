@@ -530,7 +530,7 @@ priv fn wsys_video_status_get(req: u64) -> i32 needs { Rt, SysDeps } {
     let v: [u32; 24] = [0u32; 24]
     SysDeps.capture_status_flat(mut v[..])
     let cc: [i32; 3] = [0i32; 3]
-    Rt.video_client_counts(mut cc[..])
+    video_client_counts_internal(mut cc[..])
     let viewers = SysDeps.video_viewer_count()
     let codec = wsys_codec_name(SysDeps.video_payload())
     let signal = v[0] != 0u32
