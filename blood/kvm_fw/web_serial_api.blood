@@ -1,0 +1,442 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood serial console WebSocket and REST endpoints (zero `cJSON`):
+///   WS   /serial             0x01 subscribe; 0x02 + bytes to type
+///   GET  /api/v1/serial      state: enabled, running, usb, pins, baud, counts
+///   GET  /api/v1/serial/log  tail ?bytes= (default 4096, max 65536) as text
+///   POST /api/v1/serial/send {"text":"...","enter":true} behind agent_api
+/// Replaces `components/kvm_web/serial_api.c`.
+namespace kvm_fw;
+
+const SA_WS_SUBSCRIBE: u8 = 1u8
+const SA_WS_INPUT: u8 = 2u8
+const SA_MAX_CLIENTS: u64 = 4u64
+const SA_CHUNK: u64 = 2048u64
+const SA_WS_MAX_PKT: u64 = 4096u64
+const SA_LOG_DEFAULT: u64 = 4096u64
+const SA_LOG_MAX: u64 = 65536u64
+const SA_PUMP_STACK: u32 = 8192u32
+const SA_PUMP_PRIO: i32 = 4i32
+const SA_WS_TYPE_CLOSE: i32 = 8i32
+
+// PSRAM state block layout anchored at `RT_SLOT_SERIAL_API` (80 bytes total).
+// 0..8:     mu: u64 (mutex protecting `clients[4]`)
+// 8..16:    pump_handle: u64 (TaskHandle_t from `Rt.spawn_task_handle`)
+// 16..80:   clients[4], stride 16 bytes: +0 fd: i32 (init -1), +8 pos: u64
+const SA_STATE_BYTES: u64 = 80u64
+const SA_OFF_MU: u64 = 0u64
+const SA_OFF_PUMP: u64 = 8u64
+const SA_OFF_CLIENTS: u64 = 16u64
+const SA_CLIENT_STRIDE: u64 = 16u64
+
+const SA_CR: [u8; 1] = [13u8]
+
+// ---- Little-endian PSRAM accessors ----------------------------------------
+
+priv fn sa_rd_u32(addr: u64) -> u32 needs { Rt } {
+    let b: [u8; 4] = [0u8; 4]
+    Rt.read_bytes(addr, mut b[..])
+    b[0].to_u32()
+        | (b[1].to_u32() << 8u32)
+        | (b[2].to_u32() << 16u32)
+        | (b[3].to_u32() << 24u32)
+}
+
+priv fn sa_wr_u32(addr: u64, val: u32) needs { Rt } {
+    let b: [u8; 4] = [
+        (val & 0xffu32).to_u8(),
+        ((val >> 8u32) & 0xffu32).to_u8(),
+        ((val >> 16u32) & 0xffu32).to_u8(),
+        ((val >> 24u32) & 0xffu32).to_u8(),
+    ]
+    Rt.write_bytes(addr, b[..])
+}
+
+priv fn sa_rd_i32(addr: u64) -> i32 needs { Rt } {
+    sa_rd_u32(addr).to_i32()
+}
+
+priv fn sa_wr_i32(addr: u64, val: i32) needs { Rt } {
+    sa_wr_u32(addr, val.to_u32())
+}
+
+priv fn sa_rd_u64(addr: u64) -> u64 needs { Rt } {
+    let b: [u8; 8] = [0u8; 8]
+    Rt.read_bytes(addr, mut b[..])
+    b[0].to_u64()
+        | (b[1].to_u64() << 8u64)
+        | (b[2].to_u64() << 16u64)
+        | (b[3].to_u64() << 24u64)
+        | (b[4].to_u64() << 32u64)
+        | (b[5].to_u64() << 40u64)
+        | (b[6].to_u64() << 48u64)
+        | (b[7].to_u64() << 56u64)
+}
+
+priv fn sa_wr_u64(addr: u64, val: u64) needs { Rt } {
+    let b: [u8; 8] = [
+        (val & 0xffu64).to_u8(),
+        ((val >> 8u64) & 0xffu64).to_u8(),
+        ((val >> 16u64) & 0xffu64).to_u8(),
+        ((val >> 24u64) & 0xffu64).to_u8(),
+        ((val >> 32u64) & 0xffu64).to_u8(),
+        ((val >> 40u64) & 0xffu64).to_u8(),
+        ((val >> 48u64) & 0xffu64).to_u8(),
+        ((val >> 56u64) & 0xffu64).to_u8(),
+    ]
+    Rt.write_bytes(addr, b[..])
+}
+
+priv fn sa_hdr() -> u64 needs { Rt } {
+    Rt.slot_get(RT_SLOT_SERIAL_API)
+}
+
+// ---- Subscriber table & background pump task ------------------------------
+
+priv fn sa_ensure_started() needs { Rt, TaskSyms } {
+    if sa_hdr() != 0u64 {
+        return
+    }
+    let hdr = Rt.psram_calloc(SA_STATE_BYTES)
+    if hdr == 0u64 {
+        Rt.log(RT_LOG_ERR, b"serial_api", b"no memory for the serial pump")
+        return
+    }
+    let mu = Rt.mutex_new()
+    if mu == 0u64 {
+        Rt.free_mem(hdr)
+        Rt.log(RT_LOG_ERR, b"serial_api", b"no memory for the serial pump")
+        return
+    }
+    sa_wr_u64(hdr + SA_OFF_MU, mu)
+    sa_wr_u64(hdr + SA_OFF_PUMP, 0u64)
+    let i: u64 = 0u64
+    while i < SA_MAX_CLIENTS {
+        let off = hdr + SA_OFF_CLIENTS + i * SA_CLIENT_STRIDE
+        sa_wr_i32(off, -1i32)
+        sa_wr_u64(off + 8u64, 0u64)
+        i += 1u64
+    }
+    // Publish state slot before spawning so the pump task sees valid `hdr` immediately.
+    Rt.slot_set(RT_SLOT_SERIAL_API, hdr)
+
+    let fn_addr = TaskSyms.serial_pump_task().raw()
+    let handle = Rt.spawn_task_handle(
+        fn_addr, 0u64, b"ser_pump", SA_PUMP_STACK, SA_PUMP_PRIO, true,
+    )
+    if handle == 0u64 {
+        handle = Rt.spawn_task_handle(
+            fn_addr, 0u64, b"ser_pump", SA_PUMP_STACK, SA_PUMP_PRIO, false,
+        )
+    }
+    if handle == 0u64 {
+        Rt.log(RT_LOG_ERR, b"serial_api", b"no memory for the serial pump")
+    }
+    sa_wr_u64(hdr + SA_OFF_PUMP, handle)
+}
+
+@export("kvm_blood_web_serial_drop")
+pub fn web_serial_drop_ffi(fd: i32) needs { Rt } {
+    let hdr = sa_hdr()
+    if hdr == 0u64 {
+        return
+    }
+    let mu = sa_rd_u64(hdr + SA_OFF_MU)
+    if mu == 0u64 {
+        return
+    }
+    Rt.mutex_lock(mu)
+    let i: u64 = 0u64
+    while i < SA_MAX_CLIENTS {
+        let off = hdr + SA_OFF_CLIENTS + i * SA_CLIENT_STRIDE
+        if sa_rd_i32(off) == fd {
+            sa_wr_i32(off, -1i32)
+        }
+        i += 1u64
+    }
+    Rt.mutex_unlock(mu)
+}
+
+priv fn sa_insert_client_locked(hdr: u64, fd: i32, oldest: u64) -> bool needs { Rt } {
+    let i: u64 = 0u64
+    while i < SA_MAX_CLIENTS {
+        let off = hdr + SA_OFF_CLIENTS + i * SA_CLIENT_STRIDE
+        if sa_rd_i32(off) == fd {
+            sa_wr_u64(off + 8u64, oldest)
+            return true
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < SA_MAX_CLIENTS {
+        let off = hdr + SA_OFF_CLIENTS + j * SA_CLIENT_STRIDE
+        if sa_rd_i32(off) < 0i32 {
+            sa_wr_i32(off, fd)
+            sa_wr_u64(off + 8u64, oldest)
+            return true
+        }
+        j += 1u64
+    }
+    false
+}
+
+priv fn sa_add_client(fd: i32) -> bool needs { Rt } {
+    let hdr = sa_hdr()
+    if hdr == 0u64 {
+        return false
+    }
+    let mu = sa_rd_u64(hdr + SA_OFF_MU)
+    if mu == 0u64 {
+        return false
+    }
+    let oldest = serial_oldest()
+    Rt.mutex_lock(mu)
+    let ok = sa_insert_client_locked(hdr, fd, oldest)
+    Rt.mutex_unlock(mu)
+    if ok {
+        let pump = sa_rd_u64(hdr + SA_OFF_PUMP)
+        if pump != 0u64 {
+            Rt.task_notify_give(pump)
+        }
+    }
+    ok
+}
+
+@c_fn("kvm_blood_serial_pump_task")
+pub fn serial_pump_task(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
+    let hdr = sa_hdr()
+    if hdr == 0u64 {
+        return
+    }
+    let mu = sa_rd_u64(hdr + SA_OFF_MU)
+    if mu == 0u64 {
+        return
+    }
+    // Single 2 KiB PSRAM buffer reused across all iterations (zero stack bloat).
+    let buf = std.bytes.Bytes.zeroed(SA_CHUNK)
+    let pos_arr: [u64; 1] = [0u64; 1]
+    while true {
+        let active: u32 = 0u32
+        let lowest: u64 = 0xffff_ffff_ffff_ffffu64
+        let i: u64 = 0u64
+        while i < SA_MAX_CLIENTS {
+            let off = hdr + SA_OFF_CLIENTS + i * SA_CLIENT_STRIDE
+            Rt.mutex_lock(mu)
+            let fd = sa_rd_i32(off)
+            let pos = sa_rd_u64(off + 8u64)
+            Rt.mutex_unlock(mu)
+            if fd >= 0i32 {
+                active += 1u32
+                pos_arr[0] = pos
+                let n: u32 = {
+                    let dst: [u8] = buf.slice_mut(0u64, SA_CHUNK)
+                    serial_read_from(mut pos_arr[..], mut dst)
+                }
+                let next_pos = pos_arr[0]
+                if n > 0u32
+                    && Rt.http_ws_send_binary(fd, buf.view_range(0u64, n.to_u64())) != ESP_OK
+                {
+                    web_serial_drop_ffi(fd)
+                } else {
+                    Rt.mutex_lock(mu)
+                    if sa_rd_i32(off) == fd {
+                        sa_wr_u64(off + 8u64, next_pos)
+                    }
+                    Rt.mutex_unlock(mu)
+                    if next_pos < lowest {
+                        lowest = next_pos
+                    }
+                }
+            }
+            i += 1u64
+        }
+        if active == 0u32 {
+            let _ = Rt.task_notify_take(-1i32)
+        } else {
+            let _ = serial_wait(lowest, 200u32)
+        }
+    }
+}
+
+// ---- HTTP / WebSocket handlers --------------------------------------------
+
+priv fn sa_ws_handler(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
+    let fd = Rt.http_sockfd(req)
+    if !Rt.http_auth_socket_ok(fd) {
+        return Rt.http_auth_reject_ws(req)
+    }
+    sa_ensure_started()
+    let pkt = std.bytes.Bytes.zeroed(SA_WS_MAX_PKT)
+    let meta: [i32; 2] = [0i32; 2]
+    let rc: i32 = {
+        let dst: [u8] = pkt.slice_mut(0u64, SA_WS_MAX_PKT)
+        Rt.http_ws_recv(req, mut dst, mut meta[..])
+    }
+    if rc == -2i32 {
+        return ESP_FAIL
+    }
+    if rc != ESP_OK {
+        return rc
+    }
+    if meta[0] == SA_WS_TYPE_CLOSE {
+        web_serial_drop_ffi(fd)
+        return ESP_OK
+    }
+    if meta[1] <= 0i32 {
+        return ESP_OK
+    }
+    let plen = meta[1].to_u64()
+    if plen > SA_WS_MAX_PKT {
+        return ESP_FAIL
+    }
+    let data = pkt.view_range(0u64, plen)
+    if data[0] == SA_WS_SUBSCRIBE {
+        if !sa_add_client(fd) {
+            Rt.log(RT_LOG_WARN, b"serial_api", b"serial console: already 4 viewers")
+        }
+    } else if data[0] == SA_WS_INPUT
+        && plen > 1u64
+        && !Rt.http_auth_socket_view_only(fd)
+    {
+        let _ = serial_write(data[1u64..plen])
+    }
+    ESP_OK
+}
+
+priv fn sa_status_get(req: u64) -> i32 needs { Rt, SysDeps } {
+    if !Rt.http_auth_check(req) {
+        return Rt.http_auth_challenge(req)
+    }
+    let st_u32: [u32; 5] = [0u32; 5]
+    let st_u64: [u64; 2] = [0u64; 2]
+    serial_status(mut st_u32[..], mut st_u64[..])
+    let enabled = SysDeps.setting_bool(c"ser_enable")
+
+    let body: [u8; 256] = [0u8; 256]
+    let p = wh_push_bytes(mut body[..], 0u64, b"{\"enabled\":")
+    p = wh_push_bool(mut body[..], p, enabled)
+    p = wh_push_bytes(mut body[..], p, b",\"running\":")
+    p = wh_push_bool(mut body[..], p, st_u32[0] != 0u32)
+    p = wh_push_bytes(mut body[..], p, b",\"usb\":")
+    p = wh_push_bool(mut body[..], p, st_u32[1] != 0u32)
+    p = wh_push_bytes(mut body[..], p, b",\"tx\":")
+    p = wh_push_i64(mut body[..], p, st_u32[2].to_i32().to_i64())
+    p = wh_push_bytes(mut body[..], p, b",\"rx\":")
+    p = wh_push_i64(mut body[..], p, st_u32[3].to_i32().to_i64())
+    p = wh_push_bytes(mut body[..], p, b",\"baud\":")
+    p = wh_push_u64(mut body[..], p, st_u32[4].to_u64())
+    p = wh_push_bytes(mut body[..], p, b",\"rxBytes\":")
+    p = wh_push_u64(mut body[..], p, st_u64[0])
+    p = wh_push_bytes(mut body[..], p, b",\"txBytes\":")
+    p = wh_push_u64(mut body[..], p, st_u64[1])
+    p = wh_push_bytes(mut body[..], p, b"}")
+    wh_send_json(req, body[0u64..p], 0u32)
+}
+
+priv fn sa_parse_bytes_param(src: [u8]) -> u64 {
+    let i: u64 = 0u64
+    while i < src.len
+        && (src[i] == 32u8 || src[i] == 9u8 || src[i] == 10u8 || src[i] == 13u8)
+    {
+        i += 1u64
+    }
+    if i >= src.len || src[i] == 45u8 {
+        return SA_LOG_DEFAULT
+    }
+    if src[i] == 43u8 {
+        i += 1u64
+    }
+    if i >= src.len || src[i] < 48u8 || src[i] > 57u8 {
+        return SA_LOG_DEFAULT
+    }
+    let acc: u64 = 0u64
+    while i < src.len && src[i] >= 48u8 && src[i] <= 57u8 {
+        let d = (src[i] - 48u8).to_u64()
+        if acc > SA_LOG_MAX {
+            return SA_LOG_MAX
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    if acc == 0u64 {
+        return SA_LOG_DEFAULT
+    }
+    if acc > SA_LOG_MAX { SA_LOG_MAX } else { acc }
+}
+
+priv fn sa_log_get(req: u64) -> i32 needs { Rt } {
+    if !Rt.http_auth_check(req) {
+        return Rt.http_auth_challenge(req)
+    }
+    let want: u64 = SA_LOG_DEFAULT
+    let val_buf: [u8; 16] = [0u8; 16]
+    let qlen = Rt.http_query_param(req, b"bytes", mut val_buf[..])
+    if qlen > 0i32 {
+        want = sa_parse_bytes_param(val_buf[0u64..qlen.to_u64()])
+    }
+    let st_u32: [u32; 5] = [0u32; 5]
+    let st_u64: [u64; 2] = [0u64; 2]
+    serial_status(mut st_u32[..], mut st_u64[..])
+    let rx_bytes = st_u64[0]
+    let pos_arr: [u64; 1] = [if rx_bytes > want { rx_bytes - want } else { 0u64 }]
+
+    let buf = std.bytes.Bytes.zeroed(want)
+    let n: u32 = {
+        let dst: [u8] = buf.slice_mut(0u64, want)
+        serial_read_from(mut pos_arr[..], mut dst)
+    }
+    Rt.http_send_resp(
+        req,
+        b"200 OK",
+        b"text/plain; charset=utf-8",
+        0u32,
+        buf.view_range(0u64, n.to_u64()),
+    )
+}
+
+priv fn sa_send_post(req: u64) -> i32 needs { Rt, SysDeps } {
+    let gate: [i32; 1] = [0i32; 1]
+    if !wh_agent_allowed(req, mut gate[..]) {
+        return gate[0]
+    }
+    let body: [u8; 512] = [0u8; 512]
+    let got = Rt.http_recv_body(req, mut body[0u64..511u64])
+    if got < 0i32 {
+        return wh_send_json_err(req, b"400 Bad Request", b"could not read the body")
+    }
+    let glen = got.to_u64()
+    body[glen] = 0u8
+    let bslice = body[0u64..glen]
+
+    let text_buf: [u8; 512] = [0u8; 512]
+    let tlen = kvm_core.json_obj_str(bslice, b"text", mut text_buf[..])
+    if tlen < 0i32 {
+        return wh_send_json_err(req, b"400 Bad Request", b"expected {\"text\":\"...\"}")
+    }
+    let err = serial_write(text_buf[0u64..tlen.to_u64()])
+    if err == ESP_OK && kvm_core.json_obj_bool_default(bslice, b"enter", false) {
+        err = serial_write(SA_CR[..])
+    }
+    if err != ESP_OK {
+        return wh_send_json_err(req, b"409 Conflict", b"the serial console is not running")
+    }
+    wh_send_ok(req)
+}
+
+@export("kvm_blood_web_serial_route")
+pub fn web_serial_route(action: u32, req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
+    if action == 0u32 {
+        return sa_ws_handler(req)
+    }
+    if action == 1u32 {
+        return sa_status_get(req)
+    }
+    if action == 2u32 {
+        return sa_log_get(req)
+    }
+    if action == 3u32 {
+        return sa_send_post(req)
+    }
+    ESP_ERR_INVALID_ARG
+}

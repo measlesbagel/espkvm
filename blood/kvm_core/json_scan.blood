@@ -368,6 +368,160 @@ pub fn json_obj_scalar_str(obj: [u8], key: [u8], mut out: [u8]) -> i32 {
     -1i32
 }
 
+/// Check whether `src` is a syntactically complete JSON object `{ ... }`
+/// (ignoring surrounding whitespace and trailing NULs).
+@budget(max_heap_allocs: 0)
+pub fn json_is_object(src: [u8]) -> bool {
+    let n: u64 = 0u64
+    while n < src.len && src[n] != 0u8 { n += 1u64 }
+    let i: u64 = 0u64
+    while i < n && js_is_ws(src[i]) { i += 1u64 }
+    if i >= n || src[i] != 123u8 { return false }
+    let end = js_skip_val(src, i, n)
+    if end < i + 2u64 || end > n || src[end - 1u64] != 125u8 { return false }
+    let j = end
+    while j < n && js_is_ws(src[j]) { j += 1u64 }
+    j == n
+}
+
+/// Check whether top-level key `key` exists in JSON object `obj`.
+@budget(max_heap_allocs: 0)
+pub fn json_obj_has_key(obj: [u8], key: [u8]) -> bool {
+    let span: [u32; 2] = [0u32; 2]
+    js_find_member(obj, key, mut span[..])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn js_parse_i32_span(buf: [u8], vs: u64, ve: u64, mut out: [i32]) -> bool {
+    if ve <= vs || out.len == 0u64 { return false }
+    let i = vs
+    let neg = buf[i] == 45u8
+    if neg { i += 1u64 }
+    if i >= ve || buf[i] < 48u8 || buf[i] > 57u8 { return false }
+    let acc: i64 = 0i64
+    while i < ve && buf[i] >= 48u8 && buf[i] <= 57u8 {
+        let d = (buf[i] - 48u8).to_i64()
+        if acc > 922337203685477580i64 || (acc == 922337203685477580i64 && d > 7i64) {
+            return false
+        }
+        acc = acc * 10i64 + d
+        i += 1u64
+    }
+    if i < ve {
+        if buf[i] == 46u8 {
+            i += 1u64
+            if i >= ve || buf[i] < 48u8 || buf[i] > 57u8 { return false }
+            while i < ve && buf[i] >= 48u8 && buf[i] <= 57u8 { i += 1u64 }
+        }
+        if i < ve { return false }
+    }
+    let val = if neg { 0i64 - acc } else { acc }
+    if val < -2147483648i64 || val > 2147483647i64 { return false }
+    out[0] = val.to_i32()
+    true
+}
+
+/// Extract a top-level JSON numeric field `key` as truncated `i32` into `out[0]`.
+@budget(max_heap_allocs: 0)
+pub fn json_obj_int(obj: [u8], key: [u8], mut out: [i32]) -> bool {
+    let span: [u32; 2] = [0u32; 2]
+    if !js_find_member(obj, key, mut span[..]) { return false }
+    js_parse_i32_span(obj, span[0].to_u64(), span[1].to_u64(), mut out)
+}
+
+/// Parse a top-level JSON array of integers `"key": [n0, n1, ...]` into `out`.
+/// Returns count of parsed integer items (capped at `out.len`), or `-1` if
+/// absent or not an array. Non-numeric elements are skipped (matching `hid_api.c`).
+@budget(max_heap_allocs: 0)
+pub fn json_obj_int_array(obj: [u8], key: [u8], mut out: [i32]) -> i32 {
+    let span: [u32; 2] = [0u32; 2]
+    if !js_find_member(obj, key, mut span[..]) { return -1i32 }
+    let vs = span[0].to_u64()
+    let ve = span[1].to_u64()
+    if ve < vs + 2u64 || obj[vs] != 91u8 || obj[ve - 1u64] != 93u8 { return -1i32 }
+    let i = vs + 1u64
+    let end = ve - 1u64
+    let count: u64 = 0u64
+    let tmp: [i32; 1] = [0i32; 1]
+    while i < end {
+        while i < end && (js_is_ws(obj[i]) || obj[i] == 44u8) { i += 1u64 }
+        if i >= end { break }
+        let elem_end = js_skip_val(obj, i, end)
+        if elem_end <= i { break }
+        if count < out.len && js_parse_i32_span(obj, i, elem_end, mut tmp[..]) {
+            out[count] = tmp[0]
+            count += 1u64
+        }
+        i = elem_end
+    }
+    count.to_i32()
+}
+
+/// Extract the `index`-th string element from a top-level JSON array `"key": [...]`
+/// into NUL-terminated `out`.
+/// Returns:
+/// - `>= 0`: unescaped byte length written to `out`
+/// - `-2`: `index` reached the end of the array (no more elements)
+/// - `-1`: `"key"` absent, not an array, element is not a string, or overflow
+@budget(max_heap_allocs: 0)
+pub fn json_obj_str_array_item(obj: [u8], key: [u8], index: u32, mut out: [u8]) -> i32 {
+    if out.len == 0u64 { return -1i32 }
+    out[0] = 0u8
+    let span: [u32; 2] = [0u32; 2]
+    if !js_find_member(obj, key, mut span[..]) { return -1i32 }
+    let vs = span[0].to_u64()
+    let ve = span[1].to_u64()
+    if ve < vs + 2u64 || obj[vs] != 91u8 || obj[ve - 1u64] != 93u8 { return -1i32 }
+    let i = vs + 1u64
+    let end = ve - 1u64
+    let cur: u32 = 0u32
+    while i < end {
+        while i < end && (js_is_ws(obj[i]) || obj[i] == 44u8) { i += 1u64 }
+        if i >= end { return -2i32 }
+        let elem_end = js_skip_val(obj, i, end)
+        if elem_end <= i { return -1i32 }
+        if cur == index {
+            if elem_end < i + 2u64 || obj[i] != 34u8 || obj[elem_end - 1u64] != 34u8 {
+                return -1i32
+            }
+            let p = i + 1u64
+            let pend = elem_end - 1u64
+            let w: u64 = 0u64
+            let max_w = out.len - 1u64
+            while p < pend {
+                let c = obj[p]
+                if c == 92u8 {
+                    if p + 1u64 >= pend { out[0] = 0u8; return -1i32 }
+                    let esc = obj[p + 1u64]
+                    let ob: u8 = if esc == 34u8 { 34u8 }
+                        else if esc == 92u8 { 92u8 }
+                        else if esc == 47u8 { 47u8 }
+                        else if esc == 98u8 { 8u8 }
+                        else if esc == 102u8 { 12u8 }
+                        else if esc == 110u8 { 10u8 }
+                        else if esc == 114u8 { 13u8 }
+                        else if esc == 116u8 { 9u8 }
+                        else { esc }
+                    if w + 1u64 > max_w { out[0] = 0u8; return -1i32 }
+                    out[w] = ob
+                    w += 1u64
+                    p += 2u64
+                } else {
+                    if w + 1u64 > max_w { out[0] = 0u8; return -1i32 }
+                    out[w] = c
+                    w += 1u64
+                    p += 1u64
+                }
+            }
+            out[w] = 0u8
+            return w.to_i32()
+        }
+        cur += 1u32
+        i = elem_end
+    }
+    -2i32
+}
+
 /// Standard RFC 4648 Base64 encode with `=` padding and trailing NUL.
 /// Returns written length (excluding NUL), or `0` if `out` is too small.
 @budget(max_heap_allocs: 0)

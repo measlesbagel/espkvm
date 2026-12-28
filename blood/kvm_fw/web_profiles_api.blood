@@ -1,0 +1,290 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Blood-native REST API for device profiles (`/api/v1/profiles*`).
+/// Replaces `components/kvm_web/profiles_api.c` with zero `cJSON`.
+namespace kvm_fw;
+
+const WPA_BODY_MAX: u32 = 2048u32
+const WPA_LIST_CAP: u64 = 8192u64
+const WPA_PROFILES_MAX: i32 = 8i32
+
+priv fn wpa_cstr_len(s: [u8]) -> u64 {
+    let n: u64 = 0u64
+    while n < s.len && s[n] != 0u8 {
+        n += 1u64
+    }
+    n
+}
+
+priv fn wpa_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// Locate the final `}` in a JSON object slice, skipping trailing whitespace.
+/// Returns `-1` when no closing brace is present.
+priv fn wpa_find_closing_brace(view: [u8], len: u64) -> i64 {
+    let i = len
+    while i > 0u64 && wpa_is_ws(view[i - 1u64]) {
+        i -= 1u64
+    }
+    if i > 0u64 && view[i - 1u64] == 125u8 {
+        return (i - 1u64).to_i64()
+    }
+    -1i64
+}
+
+/// Return true if only whitespace precedes `close_idx` after the opening `{`.
+priv fn wpa_is_empty_obj_before(view: [u8], close_idx: u64) -> bool {
+    let j = close_idx
+    while j > 0u64 && wpa_is_ws(view[j - 1u64]) {
+        j -= 1u64
+    }
+    j > 0u64 && view[j - 1u64] == 123u8
+}
+
+priv fn wpa_send_list(req: u64, reboot: bool) -> i32 needs { Rt } {
+    let buf = std.bytes.Bytes.zeroed(WPA_LIST_CAP)
+    let raw_ptr = Rt.profiles_json_alloc()
+    if raw_ptr == 0u64 {
+        return wh_send_json_err(req, b"500 Internal Server Error", b"out of memory")
+    }
+    let raw_len: u64 = 0u64
+    {
+        let dst = buf.slice_mut(0u64, WPA_LIST_CAP)
+        raw_len = Rt.cstr_read(raw_ptr, mut dst).to_u64()
+    }
+    Rt.free_mem(raw_ptr)
+    if raw_len == 0u64 || raw_len >= WPA_LIST_CAP - 20u64 {
+        return wh_send_json_err(req, b"500 Internal Server Error", b"out of memory")
+    }
+
+    let close_pos: i64 = -1i64
+    let empty_obj = false
+    {
+        let view = buf.view_range(0u64, raw_len)
+        close_pos = wpa_find_closing_brace(view, raw_len)
+        if close_pos >= 0i64 {
+            empty_obj = wpa_is_empty_obj_before(view, close_pos.to_u64())
+        }
+    }
+    if close_pos < 0i64 {
+        return wh_send_json_err(req, b"500 Internal Server Error", b"out of memory")
+    }
+
+    let end_pos: u64 = 0u64
+    {
+        let dst = buf.slice_mut(0u64, WPA_LIST_CAP)
+        let cidx = close_pos.to_u64()
+        if empty_obj {
+            if reboot {
+                end_pos = wh_push_bytes(mut dst, cidx, b"\"reboot\":true}")
+            } else {
+                end_pos = wh_push_bytes(mut dst, cidx, b"\"reboot\":false}")
+            }
+        } else {
+            if reboot {
+                end_pos = wh_push_bytes(mut dst, cidx, b",\"reboot\":true}")
+            } else {
+                end_pos = wh_push_bytes(mut dst, cidx, b",\"reboot\":false}")
+            }
+        }
+    }
+    wh_send_json(req, buf.view_range(0u64, end_pos), 0u32)
+}
+
+/// Read the HTTP request body into `dst` (NUL-terminated).
+/// On `true`, `out_len[0]` holds the byte count received.
+/// On `false`, an error response has already been sent and `out_len[0]` holds its status.
+priv fn wpa_read_body(req: u64, mut dst: [u8], mut out_len: [i32]) -> bool needs { Rt } {
+    let clen = Rt.http_content_len(req)
+    if clen == 0u32 || clen >= WPA_BODY_MAX || clen.to_u64() + 1u64 > dst.len {
+        let rc = wh_send_json_err(req, b"413 Payload Too Large", b"body missing or too large")
+        if out_len.len > 0u64 {
+            out_len[0] = rc
+        }
+        return false
+    }
+    let got = Rt.http_recv_body(req, mut dst[0u64..(clen.to_u64() + 1u64)])
+    if got < 0i32 || got.to_u32() < clen {
+        let rc = wh_send_json_err(req, b"400 Bad Request", b"truncated body")
+        if out_len.len > 0u64 {
+            out_len[0] = rc
+        }
+        return false
+    }
+    dst[got.to_u64()] = 0u8
+    if out_len.len > 0u64 {
+        out_len[0] = got
+    }
+    true
+}
+
+priv fn wpa_answer(req: u64, res: i32, err: [u8], reboot: bool) -> i32 needs { Rt } {
+    if res == ESP_OK {
+        return wpa_send_list(req, reboot)
+    }
+    let elen = wpa_cstr_len(err)
+    if res == ESP_ERR_NOT_FOUND {
+        if elen > 0u64 {
+            return wh_send_json_err(req, b"404 Not Found", err[0u64..elen])
+        }
+        return wh_send_json_err(req, b"404 Not Found", b"no such profile")
+    }
+    if res == ESP_ERR_NOT_ALLOWED {
+        if elen > 0u64 {
+            return wh_send_json_err(req, b"409 Conflict", err[0u64..elen])
+        }
+        return wh_send_json_err(req, b"409 Conflict", b"Default cannot be changed here")
+    }
+    if res == ESP_ERR_NO_MEM {
+        if elen > 0u64 {
+            return wh_send_json_err(req, b"409 Conflict", err[0u64..elen])
+        }
+        return wh_send_json_err(req, b"409 Conflict", b"no room for another profile")
+    }
+    if elen > 0u64 {
+        return wh_send_json_err(req, b"400 Bad Request", err[0u64..elen])
+    }
+    wh_send_json_err(req, b"400 Bad Request", b"invalid profile")
+}
+
+/// Extract `{"id": n}` from `body` in range `0..=WPA_PROFILES_MAX`, or `-1`.
+priv fn wpa_body_id(body: [u8]) -> i32 {
+    let idv: [i32; 1] = [0i32; 1]
+    if kvm_core.json_obj_int(body, b"id", mut idv[..])
+        && idv[0] >= 0i32
+        && idv[0] <= WPA_PROFILES_MAX
+    {
+        return idv[0]
+    }
+    -1i32
+}
+
+priv fn wpa_create(req: u64) -> i32 needs { Rt } {
+    let body_buf = std.bytes.Bytes.zeroed(WPA_BODY_MAX.to_u64())
+    let blen: [i32; 1] = [0i32; 1]
+    let ok = false
+    {
+        let dst = body_buf.slice_mut(0u64, WPA_BODY_MAX.to_u64())
+        ok = wpa_read_body(req, mut dst, mut blen[..])
+    }
+    if !ok {
+        return blen[0]
+    }
+    let body = body_buf.view_range(0u64, blen[0].to_u64())
+    let err: [u8; 192] = [0u8; 192]
+    let flags: [u32; 1] = [0u32; 1]
+    let res = Rt.profiles_create(body, mut flags[..], mut err[..])
+    wpa_answer(req, res, err[..], (flags[0] & 1u32) != 0u32)
+}
+
+priv fn wpa_update(req: u64) -> i32 needs { Rt } {
+    let body_buf = std.bytes.Bytes.zeroed(WPA_BODY_MAX.to_u64())
+    let blen: [i32; 1] = [0i32; 1]
+    let ok = false
+    {
+        let dst = body_buf.slice_mut(0u64, WPA_BODY_MAX.to_u64())
+        ok = wpa_read_body(req, mut dst, mut blen[..])
+    }
+    if !ok {
+        return blen[0]
+    }
+    let body = body_buf.view_range(0u64, blen[0].to_u64())
+    let err: [u8; 192] = [0u8; 192]
+    let flags: [u32; 1] = [0u32; 1]
+    let res = Rt.profiles_update(body, mut flags[..], mut err[..])
+    wpa_answer(req, res, err[..], (flags[0] & 1u32) != 0u32)
+}
+
+priv fn wpa_delete(req: u64) -> i32 needs { Rt } {
+    let body_buf = std.bytes.Bytes.zeroed(WPA_BODY_MAX.to_u64())
+    let blen: [i32; 1] = [0i32; 1]
+    let ok = false
+    {
+        let dst = body_buf.slice_mut(0u64, WPA_BODY_MAX.to_u64())
+        ok = wpa_read_body(req, mut dst, mut blen[..])
+    }
+    if !ok {
+        return blen[0]
+    }
+    let id = wpa_body_id(body_buf.view_range(0u64, blen[0].to_u64()))
+    let flags: [u32; 1] = [0u32; 1]
+    let res = if id < 0i32 {
+        ESP_ERR_NOT_FOUND
+    } else {
+        Rt.profiles_delete(id.to_u8(), mut flags[..])
+    }
+    wpa_answer(req, res, b"", (flags[0] & 1u32) != 0u32)
+}
+
+priv fn wpa_select(req: u64) -> i32 needs { Rt } {
+    let body_buf = std.bytes.Bytes.zeroed(WPA_BODY_MAX.to_u64())
+    let blen: [i32; 1] = [0i32; 1]
+    let ok = false
+    {
+        let dst = body_buf.slice_mut(0u64, WPA_BODY_MAX.to_u64())
+        ok = wpa_read_body(req, mut dst, mut blen[..])
+    }
+    if !ok {
+        return blen[0]
+    }
+    let id = wpa_body_id(body_buf.view_range(0u64, blen[0].to_u64()))
+    let flags: [u32; 1] = [0u32; 1]
+    let res = if id < 0i32 {
+        ESP_ERR_NOT_FOUND
+    } else {
+        Rt.profiles_select(id.to_u8(), true, mut flags[..])
+    }
+    wpa_answer(req, res, b"", (flags[0] & 1u32) != 0u32)
+}
+
+priv fn wpa_dismiss(req: u64) -> i32 needs { Rt } {
+    let body_buf = std.bytes.Bytes.zeroed(WPA_BODY_MAX.to_u64())
+    let blen: [i32; 1] = [0i32; 1]
+    let ok = false
+    {
+        let dst = body_buf.slice_mut(0u64, WPA_BODY_MAX.to_u64())
+        ok = wpa_read_body(req, mut dst, mut blen[..])
+    }
+    if !ok {
+        return blen[0]
+    }
+    let body = body_buf.view_range(0u64, blen[0].to_u64())
+    let err: [u8; 192] = [0u8; 192]
+    let res = Rt.profiles_dismiss(body, mut err[..])
+    wpa_answer(req, res, err[..], false)
+}
+
+/// Dispatch table for `/api/v1/profiles*`:
+/// 0 = GET /api/v1/profiles
+/// 1 = POST /api/v1/profiles
+/// 2 = POST /api/v1/profiles/update
+/// 3 = POST /api/v1/profiles/delete
+/// 4 = POST /api/v1/profiles/select
+/// 5 = POST /api/v1/profiles/dismiss
+@export("kvm_blood_web_profiles_route")
+pub fn web_profiles_route(action: u32, req: u64) -> i32 needs { Rt } {
+    if !Rt.http_auth_check(req) {
+        return Rt.http_auth_challenge(req)
+    }
+    if action == 0u32 {
+        return wpa_send_list(req, false)
+    }
+    if action == 1u32 {
+        return wpa_create(req)
+    }
+    if action == 2u32 {
+        return wpa_update(req)
+    }
+    if action == 3u32 {
+        return wpa_delete(req)
+    }
+    if action == 4u32 {
+        return wpa_select(req)
+    }
+    if action == 5u32 {
+        return wpa_dismiss(req)
+    }
+    wh_send_json_err(req, b"404 Not Found", b"not found")
+}

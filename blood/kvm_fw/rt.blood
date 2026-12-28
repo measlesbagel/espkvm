@@ -24,6 +24,8 @@ pub const RT_SLOT_FW_WATCH: u32 = 13u32
 pub const RT_SLOT_TLS_GUARD: u32 = 14u32
 pub const RT_SLOT_MEM_GUARD: u32 = 15u32
 pub const RT_SLOT_NET_GUARD: u32 = 16u32
+pub const RT_SLOT_JIGGLER: u32 = 17u32
+pub const RT_SLOT_SERIAL_API: u32 = 18u32
 
 // Spinlock IDs in `kvm_rt_crit_enter/exit` (0..7).
 pub const RT_CRIT_TIMING: u32 = 0u32
@@ -55,6 +57,10 @@ pub const ESP_ERR_INVALID_SIZE: i32 = 0x104i32
 pub const ESP_ERR_NOT_FOUND: i32 = 0x105i32
 pub const ESP_ERR_NOT_SUPPORTED: i32 = 0x106i32
 pub const ESP_ERR_TIMEOUT: i32 = 0x107i32
+pub const ESP_ERR_NOT_ALLOWED: i32 = 0x10di32
+
+// Flags for `Rt.http_send_resp` / `Rt.http_send_resp_raw`.
+pub const HTTP_HDR_NO_STORE: u32 = 1u32
 
 shareable extern service Rt {
     fn slot_get(id: u32) -> u64 = "kvm_rt_slot_get";
@@ -115,6 +121,16 @@ shareable extern service Rt {
         stack: u32,
         prio: i32,
     ) -> bool = "kvm_rt_spawn_task_quiet";
+    fn spawn_task_handle(
+        fn_addr: u64,
+        arg: u64,
+        name: [u8],
+        stack: u32,
+        prio: i32,
+        psram: bool,
+    ) -> u64 = "kvm_rt_spawn_task_handle";
+    fn task_notify_give(handle: u64) = "kvm_rt_task_notify_give";
+    fn task_notify_take(timeout_ms: i32) -> u32 = "kvm_rt_task_notify_take";
 
     fn log(level: i32, tag: [u8], msg: [u8]) = "kvm_rt_log";
     fn log_level_get(tag: [u8]) -> i32 = "kvm_rt_log_level_get";
@@ -261,6 +277,65 @@ shareable extern service Rt {
     fn profiles_uptime_ok() = "kvm_rt_profiles_uptime_ok";
     fn profiles_note_seen_os(os: [u8], fp: [u8]) = "kvm_rt_profiles_note_seen_os";
     fn profiles_device_settled_os(os: [u8], fp: [u8]) -> bool = "kvm_rt_profiles_device_settled_os";
+
+    fn http_content_len(req: u64) -> u32 = "kvm_rt_http_content_len";
+    fn http_sockfd(req: u64) -> i32 = "kvm_rt_http_sockfd";
+    fn http_query_param(req: u64, key: [u8], mut dst: [u8]) -> i32 = "kvm_rt_http_query_param";
+    fn http_recv_body(req: u64, mut dst: [u8]) -> i32 = "kvm_rt_http_recv_body";
+    fn http_recv_body_raw(req: u64, dst_addr: u64, want: u32) -> i32 = "kvm_rt_http_recv_body_raw";
+    fn http_send_resp(
+        req: u64,
+        status: [u8],
+        ct: [u8],
+        flags: u32,
+        body: [u8],
+    ) -> i32 = "kvm_rt_http_send_resp";
+    fn http_send_resp_raw(
+        req: u64,
+        status: [u8],
+        ct: [u8],
+        flags: u32,
+        body_addr: u64,
+        body_len: u64,
+    ) -> i32 = "kvm_rt_http_send_resp_raw";
+    fn http_ws_recv(req: u64, mut dst: [u8], mut out_meta: [i32]) -> i32 = "kvm_rt_http_ws_recv";
+    fn http_auth_check(req: u64) -> bool = "kvm_rt_http_auth_check";
+    fn http_auth_challenge(req: u64) -> i32 = "kvm_rt_http_auth_challenge";
+    fn http_auth_token_ok(req: u64) -> bool = "kvm_rt_http_auth_token_ok";
+    fn http_auth_socket_ok(fd: i32) -> bool = "kvm_rt_http_auth_socket_ok";
+    fn http_auth_socket_view_only(fd: i32) -> bool = "kvm_rt_http_auth_socket_view_only";
+    fn http_auth_reject_ws(req: u64) -> i32 = "kvm_rt_http_auth_reject_ws";
+    fn http_ws_send_binary(fd: i32, data: [u8]) -> i32 = "kvm_rt_http_ws_send_binary";
+
+    fn usb_functions(mut out_pair: [u32]) = "kvm_rt_usb_functions";
+    fn usb_reattach() = "kvm_rt_usb_reattach";
+    fn usb_mouse_abs(btn: u8, x: u16, y: u16, wheel: i8, hwheel: i8) = "kvm_rt_usb_mouse_abs";
+    fn usb_mouse_nudge(dx: i16, dy: i16) = "kvm_rt_usb_mouse_nudge";
+    fn usb_last_input_us() -> i64 = "kvm_rt_usb_last_input_us";
+    fn usb_target_suspended() -> bool = "kvm_rt_usb_target_suspended";
+    fn usb_pad_present() -> bool = "kvm_rt_usb_pad_present";
+    fn usb_pad_hat(name: [u8]) -> u8 = "kvm_rt_usb_pad_hat";
+    fn usb_pad_button(name: [u8]) -> u16 = "kvm_rt_usb_pad_button";
+    fn usb_pad_tap(bits: u16, hat: u8, hold_ms: u16) = "kvm_rt_usb_pad_tap";
+    fn usb_pad(bits: u16, hat: u8, lx: u8, ly: u8, rx: u8, ry: u8) = "kvm_rt_usb_pad";
+
+    fn capture_reconnect() -> i32 = "kvm_rt_capture_reconnect";
+    fn capture_snapshot_jpeg_timeout(timeout_ms: u32, mut out_ptr_len: [u64]) -> i32 = "kvm_rt_capture_snapshot_jpeg_timeout";
+    fn url_media_status(mut out_state: [u8], mut out_msg: [u8], mut out_size: [u64]) = "kvm_rt_url_media_status";
+    fn url_media_shown(url: [u8], mut out: [u8]) -> u32 = "kvm_rt_url_media_shown";
+    fn browser_media_status(mut out_state: [u8], mut out_name: [u8], mut out_size: [u64]) = "kvm_rt_browser_media_status";
+
+    fn profiles_json_alloc() -> u64 = "kvm_rt_profiles_json_alloc";
+    fn profiles_create(body: [u8], mut out_flags: [u32], mut out_err: [u8]) -> i32 = "kvm_rt_profiles_create";
+    fn profiles_update(body: [u8], mut out_flags: [u32], mut out_err: [u8]) -> i32 = "kvm_rt_profiles_update";
+    fn profiles_delete(id: u8, mut out_flags: [u32]) -> i32 = "kvm_rt_profiles_delete";
+    fn profiles_select(id: u8, manual: bool, mut out_flags: [u32]) -> i32 = "kvm_rt_profiles_select";
+    fn profiles_dismiss(body: [u8], mut out_err: [u8]) -> i32 = "kvm_rt_profiles_dismiss";
+    fn profiles_usb_net_blocker(mut out: [u8]) -> bool = "kvm_rt_profiles_usb_net_blocker";
+
+    fn tls_byo_present() -> bool = "kvm_rt_tls_byo_present";
+    fn tls_byo_set_raw(cert_addr: u64, key_addr: u64, mut out_err: [u8]) -> i32 = "kvm_rt_tls_byo_set_raw";
+    fn tls_byo_clear() -> i32 = "kvm_rt_tls_byo_clear";
 }
 
 shareable extern service SysDeps {
@@ -271,7 +346,6 @@ shareable extern service SysDeps {
 
     fn hid_ready() -> bool = "usb_hid_ready";
     fn hid_bus_alive() -> bool = "usb_hid_bus_alive";
-    fn hid_jiggler_nudges() -> u32 = "usb_hid_jiggler_nudges";
     fn hid_serial_present() -> bool = "usb_hid_serial_present";
     fn hid_serial_set_rx(cb: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, u32) -> ()>) = "kvm_usb_serial_set_rx_u32";
     fn hid_serial_write(data: [u8]) -> u32 = "kvm_usb_serial_write_u32";
@@ -329,4 +403,8 @@ shareable extern service TaskSyms {
     fn mem_guard_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
     @c_symbol("kvm_blood_net_guard_task")
     fn net_guard_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_jiggler_tick")
+    fn jiggler_tick() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_serial_pump_task")
+    fn serial_pump_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
 }

@@ -47,6 +47,8 @@
 
 #include "esp_https_server.h"
 #include "esp_tls.h"
+#include "esp_crt_bundle.h"
+#include "esp_transport_ssl.h"
 #include "esp_netif.h"
 
 #include "lwip/sockets.h"
@@ -84,6 +86,94 @@
 
 
 static const char *TAG = "web";
+
+static const int *chacha_suites(void)
+{
+    static int list[4];
+    static bool built;
+    if (!built) {
+        built = true;
+        static const int want[] = {0xCCA9, 0xCCA8, 0xCCAA};
+        const int *have = esp_tls_get_ciphersuites_list();
+        size_t n = 0;
+        for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+            for (const int *h = have; h && *h; h++) {
+                if (*h == want[i]) {
+                    list[n++] = want[i];
+                    break;
+                }
+            }
+        }
+        list[n] = 0;
+    }
+    return list[0] ? list : NULL;
+}
+
+esp_transport_handle_t kvm_web_chacha_transport(void)
+{
+    const int *suites = chacha_suites();
+    if (!suites) {
+        return NULL;
+    }
+    esp_transport_handle_t ssl = esp_transport_ssl_init();
+    if (!ssl) {
+        return NULL;
+    }
+    esp_transport_set_default_port(ssl, 443);
+    esp_transport_ssl_crt_bundle_attach(ssl, esp_crt_bundle_attach);
+    esp_transport_ssl_set_ciphersuites_list(ssl, suites);
+    return ssl;
+}
+
+static esp_err_t blood_storage_images_get(httpd_req_t *req)
+{
+    return (esp_err_t)kvm_blood_web_storage_images_get((uint64_t)(uintptr_t)req);
+}
+
+static esp_err_t blood_usb_get(httpd_req_t *req)
+{
+#if CONFIG_KVM_ENABLE_USB_NET
+    const bool usb_net = true;
+#else
+    const bool usb_net = false;
+#endif
+    return (esp_err_t)kvm_blood_web_usb_get((uint64_t)(uintptr_t)req, usb_net);
+}
+
+static esp_err_t blood_screentext_get(httpd_req_t *req)
+{
+    return (esp_err_t)kvm_blood_web_screentext_get((uint64_t)(uintptr_t)req);
+}
+
+static esp_err_t blood_tls_route(httpd_req_t *req)
+{
+    return (esp_err_t)kvm_blood_web_tls_route((uint32_t)(uintptr_t)req->user_ctx,
+                                              (uint64_t)(uintptr_t)req);
+}
+
+static esp_err_t blood_profiles_route(httpd_req_t *req)
+{
+    return (esp_err_t)kvm_blood_web_profiles_route((uint32_t)(uintptr_t)req->user_ctx,
+                                                   (uint64_t)(uintptr_t)req);
+}
+
+static esp_err_t blood_automation_route(httpd_req_t *req)
+{
+    return (esp_err_t)kvm_blood_web_automation_route((uint32_t)(uintptr_t)req->user_ctx,
+                                                     (uint64_t)(uintptr_t)req);
+}
+
+static esp_err_t blood_hid_route(httpd_req_t *req)
+{
+    return (esp_err_t)kvm_blood_web_hid_route((uint32_t)(uintptr_t)req->user_ctx,
+                                              (uint64_t)(uintptr_t)req);
+}
+
+static esp_err_t blood_serial_route(httpd_req_t *req)
+{
+    return (esp_err_t)kvm_blood_web_serial_route((uint32_t)(uintptr_t)req->user_ctx,
+                                                 (uint64_t)(uintptr_t)req);
+}
 
 void kvm_web_clock_from_browser(long long t)
 {
@@ -383,15 +473,26 @@ static esp_err_t redirect_to_https(httpd_req_t *req, httpd_err_code_t err)
  */
 /*
  * Every ordinary route is answered through here, so the security headers are
- * set once for all of them. The real handler travels in user_ctx, which no
- * route of ours uses for anything else; a WebSocket keeps its own handler,
- * because by the time it runs the handshake response is long gone.
+ * set once for all of them. Each slot keeps both the original handler and its
+ * original user_ctx (used by multi-action Blood route dispatchers) and restores
+ * req->user_ctx before invoking the handler.
  */
+#define ROUTE_SLOT_MAX 96
+
+typedef struct {
+    esp_err_t (*handler)(httpd_req_t *);
+    void *orig_ctx;
+} route_slot_t;
+
+static route_slot_t s_route_slots[ROUTE_SLOT_MAX];
+static size_t s_route_slot_count;
+
 static esp_err_t route_with_headers(httpd_req_t *req)
 {
     kvm_web_security_headers(req);
-    esp_err_t (*const handler)(httpd_req_t *) = (esp_err_t (*)(httpd_req_t *))req->user_ctx;
-    return handler(req);
+    const route_slot_t *slot = (const route_slot_t *)req->user_ctx;
+    req->user_ctx = slot->orig_ctx;
+    return slot->handler(req);
 }
 
 /*
@@ -421,9 +522,16 @@ static void register_err_handlers(httpd_handle_t h)
 static void register_route(httpd_handle_t h, const httpd_uri_t *u)
 {
     httpd_uri_t wrapped = *u;
-    if (!u->is_websocket && !u->user_ctx) {
-        wrapped.handler = route_with_headers;
-        wrapped.user_ctx = (void *)u->handler;
+    if (!u->is_websocket) {
+        if (s_route_slot_count >= ROUTE_SLOT_MAX) {
+            ESP_LOGE(TAG, "route %s NOT wrapped: raise ROUTE_SLOT_MAX", u->uri);
+        } else {
+            route_slot_t *slot = &s_route_slots[s_route_slot_count++];
+            slot->handler = u->handler;
+            slot->orig_ctx = u->user_ctx;
+            wrapped.handler = route_with_headers;
+            wrapped.user_ctx = slot;
+        }
     }
     const esp_err_t err = httpd_register_uri_handler(h, &wrapped);
     if (err != ESP_OK) {
@@ -656,7 +764,7 @@ httpd_handle_t http_server_start(void)
         {.uri = "/api/v1/system/boot-slot", .method = HTTP_POST, .handler = api_system_boot_slot_post},
         {.uri = "/api/v1/system/install", .method = HTTP_POST, .handler = api_system_install_post},
         {.uri = "/api/v1/system/install", .method = HTTP_GET, .handler = api_system_install_get},
-        {.uri = "/api/v1/tls", .method = HTTP_GET, .handler = api_tls_get},
+        {.uri = "/api/v1/tls", .method = HTTP_GET, .handler = blood_tls_route, .user_ctx = (void *)0},
         {.uri = "/api/v1/auth/token", .method = HTTP_POST, .handler = api_token_post},
         {.uri = "/api/v1/auth/token", .method = HTTP_DELETE, .handler = api_token_delete},
         {.uri = "/api/v1/auth/agent-token", .method = HTTP_GET, .handler = api_agent_token_get},
@@ -665,49 +773,53 @@ httpd_handle_t http_server_start(void)
         {.uri = "/mcp", .method = HTTP_POST, .handler = api_mcp_post},
         {.uri = "/mcp", .method = HTTP_GET, .handler = api_mcp_other},
         {.uri = "/mcp", .method = HTTP_DELETE, .handler = api_mcp_other},
-        {.uri = "/api/v1/tls/cert", .method = HTTP_PUT, .handler = api_tls_cert_put},
-        {.uri = "/api/v1/tls/cert", .method = HTTP_DELETE, .handler = api_tls_cert_delete},
+        {.uri = "/api/v1/tls/cert", .method = HTTP_PUT, .handler = blood_tls_route, .user_ctx = (void *)1},
+        {.uri = "/api/v1/tls/cert", .method = HTTP_DELETE, .handler = blood_tls_route, .user_ctx = (void *)2},
         {.uri = "/api/v1/power/wake", .method = HTTP_POST, .handler = api_power_wake_post},
         {.uri = "/api/v1/power/usb", .method = HTTP_POST, .handler = api_power_usb_post},
         {.uri = "/api/v1/settings", .method = HTTP_GET, .handler = api_settings_get},
         {.uri = "/api/v1/settings", .method = HTTP_PUT, .handler = api_settings_put},
-        {.uri = "/api/v1/storage/images", .method = HTTP_GET, .handler = api_storage_images_get},
+        {.uri = "/api/v1/storage/images", .method = HTTP_GET, .handler = blood_storage_images_get},
         /* Agent / CUA surface: a still frame and HID primitives over plain REST. */
-        {.uri = "/api/v1/video/frame.jpg", .method = HTTP_GET, .handler = api_video_frame_get},
-        {.uri = "/api/v1/screen/text", .method = HTTP_GET, .handler = api_screen_text_get},
-        {.uri = "/api/v1/hid/move", .method = HTTP_POST, .handler = api_hid_move_post},
-        {.uri = "/api/v1/hid/click", .method = HTTP_POST, .handler = api_hid_click_post},
-        {.uri = "/api/v1/hid/key", .method = HTTP_POST, .handler = api_hid_key_post},
-        {.uri = "/api/v1/hid/type", .method = HTTP_POST, .handler = api_hid_type_post},
-        {.uri = "/api/v1/hid/pad", .method = HTTP_POST, .handler = api_hid_pad_post},
-        {.uri = "/api/v1/hid/reattach", .method = HTTP_POST, .handler = api_hid_reattach_post},
-        {.uri = "/api/v1/runbooks/status", .method = HTTP_GET, .handler = api_runbooks_status_get},
-        {.uri = "/api/v1/runbooks/run", .method = HTTP_POST, .handler = api_runbooks_run_post},
-        {.uri = "/api/v1/runbooks/stop", .method = HTTP_POST, .handler = api_runbooks_stop_post},
-        {.uri = "/api/v1/video/reconnect", .method = HTTP_POST, .handler = api_video_reconnect_post},
-        {.uri = "/api/v1/schedules/status", .method = HTTP_GET, .handler = api_schedules_status_get},
-        {.uri = "/api/v1/schedules/run", .method = HTTP_POST, .handler = api_schedules_run_post},
-        {.uri = "/api/v1/notify/status", .method = HTTP_GET, .handler = api_notify_status_get},
-        {.uri = "/api/v1/notify/test", .method = HTTP_POST, .handler = api_notify_test_post},
+        {.uri = "/api/v1/video/frame.jpg", .method = HTTP_GET, .handler = blood_hid_route, .user_ctx = (void *)0},
+        {.uri = "/api/v1/screen/text", .method = HTTP_GET, .handler = blood_screentext_get},
+        {.uri = "/api/v1/hid/move", .method = HTTP_POST, .handler = blood_hid_route, .user_ctx = (void *)2},
+        {.uri = "/api/v1/hid/click", .method = HTTP_POST, .handler = blood_hid_route, .user_ctx = (void *)3},
+        {.uri = "/api/v1/hid/key", .method = HTTP_POST, .handler = blood_hid_route, .user_ctx = (void *)4},
+        {.uri = "/api/v1/hid/type", .method = HTTP_POST, .handler = blood_hid_route, .user_ctx = (void *)6},
+        {.uri = "/api/v1/hid/pad", .method = HTTP_POST, .handler = blood_hid_route, .user_ctx = (void *)5},
+        {.uri = "/api/v1/hid/reattach", .method = HTTP_POST, .handler = blood_hid_route, .user_ctx = (void *)1},
+        {.uri = "/api/v1/runbooks/status", .method = HTTP_GET, .handler = blood_automation_route, .user_ctx = (void *)0},
+        {.uri = "/api/v1/runbooks/run", .method = HTTP_POST, .handler = blood_automation_route, .user_ctx = (void *)1},
+        {.uri = "/api/v1/runbooks/stop", .method = HTTP_POST, .handler = blood_automation_route, .user_ctx = (void *)2},
+        {.uri = "/api/v1/video/reconnect", .method = HTTP_POST, .handler = blood_automation_route, .user_ctx = (void *)3},
+        {.uri = "/api/v1/schedules/status", .method = HTTP_GET, .handler = blood_automation_route, .user_ctx = (void *)4},
+        {.uri = "/api/v1/schedules/run", .method = HTTP_POST, .handler = blood_automation_route, .user_ctx = (void *)5},
+        {.uri = "/api/v1/notify/status", .method = HTTP_GET, .handler = blood_automation_route, .user_ctx = (void *)6},
+        {.uri = "/api/v1/notify/test", .method = HTTP_POST, .handler = blood_automation_route, .user_ctx = (void *)7},
+        {.uri = "/api/v1/profiles", .method = HTTP_GET, .handler = blood_profiles_route, .user_ctx = (void *)0},
+        {.uri = "/api/v1/profiles", .method = HTTP_POST, .handler = blood_profiles_route, .user_ctx = (void *)1},
+        {.uri = "/api/v1/profiles/update", .method = HTTP_POST, .handler = blood_profiles_route, .user_ctx = (void *)2},
+        {.uri = "/api/v1/profiles/delete", .method = HTTP_POST, .handler = blood_profiles_route, .user_ctx = (void *)3},
+        {.uri = "/api/v1/profiles/select", .method = HTTP_POST, .handler = blood_profiles_route, .user_ctx = (void *)4},
+        {.uri = "/api/v1/profiles/dismiss", .method = HTTP_POST, .handler = blood_profiles_route, .user_ctx = (void *)5},
+        {.uri = "/api/v1/serial", .method = HTTP_GET, .handler = blood_serial_route, .user_ctx = (void *)1},
+        {.uri = "/api/v1/serial/log", .method = HTTP_GET, .handler = blood_serial_route, .user_ctx = (void *)2},
+        {.uri = "/api/v1/serial/send", .method = HTTP_POST, .handler = blood_serial_route, .user_ctx = (void *)3},
+        {.uri = "/api/v1/usb", .method = HTTP_GET, .handler = blood_usb_get},
     };
     for (size_t i = 0; i < sizeof(api_uris) / sizeof(api_uris[0]); i++) {
         register_route(h, &api_uris[i]);
     }
-    size_t n_prof = 0;
-    const httpd_uri_t *prof_uris = profiles_api_routes(&n_prof);
-    for (size_t i = 0; i < n_prof; i++) {
-        register_route(h, &prof_uris[i]);
-    }
-    size_t n_serial = 0;
-    const httpd_uri_t *serial_uris = serial_api_routes(&n_serial);
-    for (size_t i = 0; i < n_serial; i++) {
-        register_route(h, &serial_uris[i]);
-    }
-    size_t n_usb = 0;
-    const httpd_uri_t *usb_uris = usb_api_routes(&n_usb);
-    for (size_t i = 0; i < n_usb; i++) {
-        register_route(h, &usb_uris[i]);
-    }
+    httpd_uri_t u_serial_ws = {
+        .uri = "/serial",
+        .method = HTTP_GET,
+        .handler = blood_serial_route,
+        .user_ctx = (void *)0,
+        .is_websocket = true,
+        .ws_pre_handshake_cb = kvm_web_ws_pre_handshake,
+    };
+    register_route(h, &u_serial_ws);
     if (media_ws_init() != ESP_OK) {
         ESP_LOGW(TAG, "media socket: no memory");
     }

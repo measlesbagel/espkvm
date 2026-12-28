@@ -480,7 +480,7 @@ priv fn mq_build_state_json() -> std.bytes.Bytes needs { Rt, SysDeps } {
     j.push_str("\",\"jigglerSec\":")
     j.push_i64(jiggle_s.to_i64())
     j.push_str(",\"jigglerNudges\":")
-    j.push_u64(SysDeps.hid_jiggler_nudges().to_u64())
+    j.push_u64(jiggler_nudges_internal().to_u64())
     j.push_str(",\"runbook\":\"")
     j.push_str(mq_rb_state_name(rb_state))
     j.push_str("\",\"runbookText\":\"")

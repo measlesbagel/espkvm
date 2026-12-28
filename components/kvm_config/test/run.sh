@@ -71,7 +71,7 @@ cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_web" \
 "$out/test_fw_version"
 
 cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../kvm_hid/include" \
-   "$here/../../kvm_hid/test/test_mmc.c" "$here/../../kvm_hid/mmc.c" \
+   "$here/../../kvm_hid/test/test_mmc.c" \
    "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_mmc"
 "$out/test_mmc"
 

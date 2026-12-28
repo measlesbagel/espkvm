@@ -83,3 +83,35 @@ test "json_obj_scalar_str handles strings, bools, numbers, and rejects non-scala
     assert(json_obj_scalar_str(eobj, std.bytes.of_str("ov8").view_of(), mut buf[..]) == -1i32)
     assert(json_obj_scalar_str(eobj, std.bytes.of_str("ov9").view_of(), mut buf[..]) == -1i32)
 }
+
+test "json_obj_int, json_obj_int_array, and json_obj_str_array_item parse arrays safely" {
+    let raw = std.bytes.of_str(
+        "{\"x\":123.7,\"neg\":-5,\"keys\":[4,40,\"skip\",44],\"press\":[\"a\",\"zl\",99]}",
+    )
+    let obj = raw.view_of()
+    let iv: [i32; 1] = [0i32; 1]
+    assert(json_obj_has_key(obj, std.bytes.of_str("keys").view_of()))
+    assert(!json_obj_has_key(obj, std.bytes.of_str("nope").view_of()))
+    assert(json_obj_int(obj, std.bytes.of_str("x").view_of(), mut iv[..]) && iv[0] == 123i32)
+    assert(json_obj_int(obj, std.bytes.of_str("neg").view_of(), mut iv[..]) && iv[0] == -5i32)
+    assert(!json_obj_int(obj, std.bytes.of_str("keys").view_of(), mut iv[..]))
+
+    let arr: [i32; 6] = [0i32; 6]
+    let n = json_obj_int_array(obj, std.bytes.of_str("keys").view_of(), mut arr[..])
+    assert(n == 3i32 && arr[0] == 4i32 && arr[1] == 40i32 && arr[2] == 44i32)
+    assert(json_obj_int_array(obj, std.bytes.of_str("x").view_of(), mut arr[..]) == -1i32)
+
+    let item: [u8; 16] = [0u8; 16]
+    assert(json_obj_str_array_item(obj, std.bytes.of_str("press").view_of(), 0u32, mut item[..]) == 1i32)
+    assert(item[0] == 97u8 && item[1] == 0u8)
+    assert(json_obj_str_array_item(obj, std.bytes.of_str("press").view_of(), 1u32, mut item[..]) == 2i32)
+    assert(item[0] == 122u8 && item[1] == 108u8 && item[2] == 0u8)
+    assert(json_obj_str_array_item(obj, std.bytes.of_str("press").view_of(), 2u32, mut item[..]) == -1i32)
+    assert(json_obj_str_array_item(obj, std.bytes.of_str("press").view_of(), 3u32, mut item[..]) == -2i32)
+
+    assert(json_is_object(obj))
+    assert(json_is_object(std.bytes.of_str(" { } ").view_of()))
+    assert(!json_is_object(std.bytes.of_str("[1,2]").view_of()))
+    assert(!json_is_object(std.bytes.of_str("bad").view_of()))
+    assert(!json_is_object(std.bytes.of_str("{\"a\":1} trailing").view_of()))
+}

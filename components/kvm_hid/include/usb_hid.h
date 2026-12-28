@@ -23,6 +23,7 @@
 #include <stdint.h>
 
 #include "esp_err.h"
+#include "kvm_blood.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -145,10 +146,16 @@ int64_t usb_hid_last_input_us(void);
  * because the point of it is a machine left alone - a browser tab that is closed
  * would take a console-side jiggler with it.
  */
-void usb_hid_jiggler_start(void);
+static inline void usb_hid_jiggler_start(void)
+{
+    kvm_blood_jiggler_start();
+}
 
 /** How many nudges it has sent since boot - what makes it testable. */
-uint32_t usb_hid_jiggler_nudges(void);
+static inline uint32_t usb_hid_jiggler_nudges(void)
+{
+    return kvm_blood_jiggler_nudges();
+}
 
 /** Boot keyboard report: modifier bitmap plus up to six key usages. */
 void usb_hid_keyboard(uint8_t modifier, const uint8_t keycode[6]);

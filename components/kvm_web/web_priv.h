@@ -82,17 +82,28 @@ static inline int web_mem_guard_json(char *out, size_t cap)
 
 void kvm_web_peer_ip(int fd, char *out, size_t cap);
 
-const httpd_uri_t *profiles_api_routes(size_t *count);
-const httpd_uri_t *serial_api_routes(size_t *count);
-const httpd_uri_t *usb_api_routes(size_t *count);
 esp_transport_handle_t kvm_web_chacha_transport(void);
 const httpd_uri_t *media_ws_routes(size_t *count);
 esp_err_t media_ws_init(void);
 void media_ws_drop(int fd);
-void serial_api_drop(int fd);
+
+static inline void serial_api_drop(int fd)
+{
+    kvm_blood_web_serial_drop((int32_t)fd);
+}
 
 esp_err_t kvm_web_ws_pre_handshake(httpd_req_t *req);
 esp_err_t kvm_web_ws_send_binary(int fd, const uint8_t *data, size_t len);
-bool kvm_web_agent_allowed(httpd_req_t *req, esp_err_t *out);
+
+static inline bool kvm_web_agent_allowed(httpd_req_t *req, esp_err_t *out)
+{
+    int32_t err = 0;
+    const bool ok = kvm_blood_web_agent_allowed((uint64_t)(uintptr_t)req, &err, 1);
+    if (!ok && out) {
+        *out = (esp_err_t)err;
+    }
+    return ok;
+}
+
 void kvm_web_clock_from_browser(long long t);
 void kvm_web_restart_soon(uint32_t delay_ms);

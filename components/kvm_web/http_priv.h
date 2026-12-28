@@ -12,9 +12,12 @@
 #include <stdint.h>
 
 #include "cJSON.h"
+#include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "freertos/FreeRTOS.h"
+#include "kvm_blood.h"
 #include "screentext.h"
+#include "screentext_store.h"
 
 /** Body limit for settings writes; the whole table serialises well under this. */
 #define API_BODY_MAX 4096
@@ -55,13 +58,79 @@ esp_err_t api_power_wake_post(httpd_req_t *req);
 esp_err_t api_power_usb_post(httpd_req_t *req);
 esp_err_t api_settings_reset_post(httpd_req_t *req);
 
-/* screentext_api.c */
-char *screentext_utf8_alloc(const screentext_grid_t *g);
-int highlight_runs(const screentext_grid_t *grid, uint16_t out[][3]);
-void json_add_highlight(cJSON *o, const screentext_grid_t *grid);
-void json_add_alert(cJSON *o);
-void json_add_geometry(cJSON *o, const screentext_grid_t *grid, uint32_t age_ms);
-esp_err_t api_screen_text_get(httpd_req_t *req);
+/* screentext JSON helpers shared with video_ws.c and mcp_api.c
+ * (REST endpoint GET /api/v1/screen/text lives in blood/kvm_fw/web_screentext_api.blood). */
+_Static_assert(offsetof(screentext_grid_t, marks) == 32656 && sizeof(screentext_grid_t) == 34696,
+               "screentext_grid_t layout must match blood/kvm_fw/web_screentext_api.blood");
+
+static inline char *screentext_utf8_alloc(const screentext_grid_t *g)
+{
+    const size_t cap = (size_t)g->cols * g->rows * 3u + g->rows + 1u;
+    char *text = (char *)heap_caps_malloc(cap, MALLOC_CAP_SPIRAM);
+    if (!text) {
+        return NULL;
+    }
+    screentext_to_utf8(g, text, cap);
+    return text;
+}
+
+static inline int highlight_runs(const screentext_grid_t *grid, uint16_t out[][3])
+{
+    if (!grid || !out) {
+        return 0;
+    }
+    return (int)kvm_blood_st_highlight_runs((uint64_t)(uintptr_t)grid, &out[0][0],
+                                            (size_t)HIGHLIGHT_RUNS_MAX * 3u);
+}
+
+static inline void json_add_highlight_runs(cJSON *o, const uint16_t runs[][3], int n)
+{
+    if (n <= 0) {
+        return;
+    }
+    cJSON *arr = cJSON_CreateArray();
+    if (!arr) {
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        const int run[3] = {runs[i][0], runs[i][1], runs[i][2]};
+        cJSON *item = cJSON_CreateIntArray(run, 3);
+        if (!item) {
+            break;
+        }
+        cJSON_AddItemToArray(arr, item);
+    }
+    cJSON_AddItemToObject(o, "highlight", arr);
+}
+
+__attribute__((noinline, unused)) static void json_add_highlight(cJSON *o,
+                                                                 const screentext_grid_t *grid)
+{
+    uint16_t runs[HIGHLIGHT_RUNS_MAX][3];
+    json_add_highlight_runs(o, runs, highlight_runs(grid, runs));
+}
+
+__attribute__((noinline, unused)) static void json_add_alert(cJSON *o)
+{
+    char alert[SCREENTEXT_ALERT_MAX];
+    if (screentext_alert_get(alert, sizeof(alert), NULL)) {
+        cJSON_AddStringToObject(o, "alert", alert);
+    }
+}
+
+static inline void json_add_geometry(cJSON *o, const screentext_grid_t *grid, uint32_t age_ms)
+{
+    cJSON_AddNumberToObject(o, "cols", grid->cols);
+    cJSON_AddNumberToObject(o, "rows", grid->rows);
+    cJSON_AddNumberToObject(o, "cellWidth", grid->cell_w);
+    cJSON_AddNumberToObject(o, "cellHeight", grid->cell_h);
+    cJSON_AddNumberToObject(o, "originX", grid->x0);
+    cJSON_AddNumberToObject(o, "originY", grid->y0);
+    cJSON_AddNumberToObject(o, "width", grid->width);
+    cJSON_AddNumberToObject(o, "height", grid->height);
+    cJSON_AddNumberToObject(o, "confidence", grid->confidence);
+    cJSON_AddNumberToObject(o, "ageMs", (double)age_ms);
+}
 
 /* update_api.c */
 esp_err_t api_system_update_post(httpd_req_t *req);
@@ -70,28 +139,6 @@ esp_err_t api_system_install_get(httpd_req_t *req);
 esp_err_t api_system_update_keep_post(httpd_req_t *req);
 esp_err_t api_system_update_rollback_post(httpd_req_t *req);
 esp_err_t api_system_boot_slot_post(httpd_req_t *req);
-
-/* storage_api.c */
-esp_err_t api_storage_images_get(httpd_req_t *req);
-
-/* hid_api.c */
-esp_err_t api_video_frame_get(httpd_req_t *req);
-esp_err_t api_hid_reattach_post(httpd_req_t *req);
-esp_err_t api_hid_move_post(httpd_req_t *req);
-esp_err_t api_hid_click_post(httpd_req_t *req);
-esp_err_t api_hid_key_post(httpd_req_t *req);
-esp_err_t api_hid_pad_post(httpd_req_t *req);
-esp_err_t api_hid_type_post(httpd_req_t *req);
-
-/* automation_api.c */
-esp_err_t api_runbooks_status_get(httpd_req_t *req);
-esp_err_t api_runbooks_run_post(httpd_req_t *req);
-esp_err_t api_video_reconnect_post(httpd_req_t *req);
-esp_err_t api_runbooks_stop_post(httpd_req_t *req);
-esp_err_t api_schedules_status_get(httpd_req_t *req);
-esp_err_t api_schedules_run_post(httpd_req_t *req);
-esp_err_t api_notify_status_get(httpd_req_t *req);
-esp_err_t api_notify_test_post(httpd_req_t *req);
 
 /* ws_server.c */
 extern __thread bool t_stream_sender;
@@ -104,11 +151,6 @@ void http_sess_close_cb(httpd_handle_t hd, int sockfd);
 esp_err_t ws_input_handler(httpd_req_t *req);
 esp_err_t api_viewers_get(httpd_req_t *req);
 bool ws_server_init(void);
-
-/* tls_api.c */
-esp_err_t api_tls_get(httpd_req_t *req);
-esp_err_t api_tls_cert_put(httpd_req_t *req);
-esp_err_t api_tls_cert_delete(httpd_req_t *req);
 
 /* video_ws.c */
 extern uint8_t s_video_client_count;

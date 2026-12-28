@@ -1,0 +1,356 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood `GET /api/v1/screen/text` endpoint and highlight-run extractor
+/// (zero `cJSON`). Replaces `components/kvm_web/screentext_api.c`.
+///
+/// Exact C `screentext_grid_t` layout (`components/kvm_screentext/include/screentext.h`):
+///   0..2:       cols: u16
+///   2..4:       rows: u16
+///   4..5:       cell_w: u8
+///   5..6:       cell_h: u8
+///   6..8:       x0: u16
+///   8..10:      y0: u16
+///   10..12:     width: u16
+///   12..14:     height: u16
+///   14..15:     confidence: u8 (1 byte pad at 15)
+///   16..32656:  cells[240 * 68 = 16320]: u16 (32640 bytes)
+///   32656..34696: marks[(16320 + 7) / 8 = 2040]: u8 (1 bit/cell, row-major)
+///   Total size: 34696 bytes.
+namespace kvm_fw;
+
+const ST_API_MAX_COLS: u16 = 240u16
+const ST_API_MAX_ROWS: u16 = 68u16
+const ST_API_UNPROMPTED_MAX_COLS: u16 = 128u16
+const ST_API_HIGHLIGHT_MAX: u64 = 128u64
+
+const ST_API_OFF_CELLS: u64 = 16u64
+const ST_API_OFF_MARKS: u64 = 32656u64
+const ST_API_GRID_BYTES: u64 = 34696u64
+
+const ST_API_WAIT_STEP_MS: u32 = 100u32
+const ST_API_WAIT_MAX_MS: u32 = 1200u32
+
+// ---- Helpers --------------------------------------------------------------
+
+priv fn st_api_u16_le(buf: [u8], off: u64) -> u16 {
+    (buf[off].to_u32() | (buf[off + 1u64].to_u32() << 8u32)).to_u16()
+}
+
+priv fn st_api_hex_lo(nibble: u8) -> u8 {
+    let v = nibble & 0x0fu8
+    if v < 10u8 { 48u8 + v } else { 97u8 + (v - 10u8) }
+}
+
+/// Append raw UTF-8 bytes escaped for JSON string content (without surrounding quotes)
+/// into a PSRAM buffer at `base + pos`.
+priv fn st_api_psram_push_json_escaped(
+    base: u64,
+    cap: u64,
+    pos: u64,
+    src: [u8],
+) -> u64 needs { Rt } {
+    let chunk: [u8; 128] = [0u8; 128]
+    let cw: u64 = 0u64
+    let w = pos
+    let i: u64 = 0u64
+    while i < src.len {
+        if cw + 8u64 > 128u64 {
+            w = wh_psram_push_bytes(base, cap, w, chunk[0u64..cw])
+            cw = 0u64
+        }
+        let c = src[i]
+        if c == 34u8 || c == 92u8 {
+            chunk[cw] = 92u8
+            chunk[cw + 1u64] = c
+            cw += 2u64
+        } else if c == 8u8 {
+            chunk[cw] = 92u8
+            chunk[cw + 1u64] = 98u8
+            cw += 2u64
+        } else if c == 12u8 {
+            chunk[cw] = 92u8
+            chunk[cw + 1u64] = 102u8
+            cw += 2u64
+        } else if c == 10u8 {
+            chunk[cw] = 92u8
+            chunk[cw + 1u64] = 110u8
+            cw += 2u64
+        } else if c == 13u8 {
+            chunk[cw] = 92u8
+            chunk[cw + 1u64] = 114u8
+            cw += 2u64
+        } else if c == 9u8 {
+            chunk[cw] = 92u8
+            chunk[cw + 1u64] = 116u8
+            cw += 2u64
+        } else if c < 0x20u8 {
+            chunk[cw] = 92u8
+            chunk[cw + 1u64] = 117u8
+            chunk[cw + 2u64] = 48u8
+            chunk[cw + 3u64] = 48u8
+            chunk[cw + 4u64] = st_api_hex_lo(c >> 4u8)
+            chunk[cw + 5u64] = st_api_hex_lo(c)
+            cw += 6u64
+        } else {
+            chunk[cw] = c
+            cw += 1u64
+        }
+        i += 1u64
+    }
+    if cw > 0u64 {
+        w = wh_psram_push_bytes(base, cap, w, chunk[0u64..cw])
+    }
+    w
+}
+
+/// Extract inverted/highlighted cell runs as `[row, start_col, run_len]` triples
+/// from a `screentext_grid_t` pointer. Zero heap allocations; reads marks row by row.
+@export("kvm_blood_st_highlight_runs")
+pub fn st_highlight_runs_ffi(grid_ptr: u64, mut out_runs: [u16]) -> i32 needs { Rt } {
+    if grid_ptr == 0u64 || out_runs.len < 3u64 {
+        return 0i32
+    }
+    let dims: [u8; 4] = [0u8; 4]
+    Rt.read_bytes(grid_ptr, mut dims[..])
+    let cols = st_api_u16_le(dims[..], 0u64)
+    let rows = st_api_u16_le(dims[..], 2u64)
+    if cols == 0u16 || rows == 0u16 || cols > ST_API_MAX_COLS || rows > ST_API_MAX_ROWS {
+        return 0i32
+    }
+    let cols_u = cols.to_u64()
+    let rows_u = rows.to_u64()
+    let cap_runs = out_runs.len / 3u64
+    let max_runs = if cap_runs < ST_API_HIGHLIGHT_MAX { cap_runs } else { ST_API_HIGHLIGHT_MAX }
+
+    let made: u64 = 0u64
+    let r: u64 = 0u64
+    // At most 240 bits per row -> at most 31 bytes even when row_start is unaligned.
+    let row_marks: [u8; 32] = [0u8; 32]
+    while r < rows_u && made < max_runs {
+        let row_start = r * cols_u
+        let first_byte = row_start >> 3u64
+        let last_byte = (row_start + cols_u - 1u64) >> 3u64
+        let n_bytes = last_byte - first_byte + 1u64
+        Rt.read_bytes(grid_ptr + ST_API_OFF_MARKS + first_byte, mut row_marks[0u64..n_bytes])
+        let c: u64 = 0u64
+        while c < cols_u && made < max_runs {
+            let idx = row_start + c
+            let marked =
+                ((row_marks[(idx >> 3u64) - first_byte] >> (idx & 7u64).to_u8()) & 1u8) != 0u8
+            if !marked {
+                c += 1u64
+                continue
+            }
+            let start = c
+            while c < cols_u {
+                let idx2 = row_start + c
+                let m2 =
+                    ((row_marks[(idx2 >> 3u64) - first_byte] >> (idx2 & 7u64).to_u8()) & 1u8) != 0u8
+                if !m2 {
+                    break
+                }
+                c += 1u64
+            }
+            let ob = made * 3u64
+            out_runs[ob] = r.to_u16()
+            out_runs[ob + 1u64] = start.to_u16()
+            out_runs[ob + 2u64] = (c - start).to_u16()
+            made += 1u64
+        }
+        r += 1u64
+    }
+    made.to_i32()
+}
+
+priv fn st_api_append_geometry(
+    json_ptr: u64,
+    json_cap: u64,
+    hdr_raw: [u8],
+    age_ms: u32,
+) -> u64 needs { Rt } {
+    let cols = st_api_u16_le(hdr_raw, 0u64).to_u64()
+    let rows = st_api_u16_le(hdr_raw, 2u64).to_u64()
+    let cell_w = hdr_raw[4].to_u64()
+    let cell_h = hdr_raw[5].to_u64()
+    let x0 = st_api_u16_le(hdr_raw, 6u64).to_u64()
+    let y0 = st_api_u16_le(hdr_raw, 8u64).to_u64()
+    let width = st_api_u16_le(hdr_raw, 10u64).to_u64()
+    let height = st_api_u16_le(hdr_raw, 12u64).to_u64()
+    let confidence = hdr_raw[14].to_u64()
+
+    let buf: [u8; 256] = [0u8; 256]
+    let p = wh_push_bytes(mut buf[..], 0u64, b"{\"cols\":")
+    p = wh_push_u64(mut buf[..], p, cols)
+    p = wh_push_bytes(mut buf[..], p, b",\"rows\":")
+    p = wh_push_u64(mut buf[..], p, rows)
+    p = wh_push_bytes(mut buf[..], p, b",\"cellWidth\":")
+    p = wh_push_u64(mut buf[..], p, cell_w)
+    p = wh_push_bytes(mut buf[..], p, b",\"cellHeight\":")
+    p = wh_push_u64(mut buf[..], p, cell_h)
+    p = wh_push_bytes(mut buf[..], p, b",\"originX\":")
+    p = wh_push_u64(mut buf[..], p, x0)
+    p = wh_push_bytes(mut buf[..], p, b",\"originY\":")
+    p = wh_push_u64(mut buf[..], p, y0)
+    p = wh_push_bytes(mut buf[..], p, b",\"width\":")
+    p = wh_push_u64(mut buf[..], p, width)
+    p = wh_push_bytes(mut buf[..], p, b",\"height\":")
+    p = wh_push_u64(mut buf[..], p, height)
+    p = wh_push_bytes(mut buf[..], p, b",\"confidence\":")
+    p = wh_push_u64(mut buf[..], p, confidence)
+    p = wh_push_bytes(mut buf[..], p, b",\"ageMs\":")
+    p = wh_push_u64(mut buf[..], p, age_ms.to_u64())
+    wh_psram_push_bytes(json_ptr, json_cap, 0u64, buf[0u64..p])
+}
+
+priv fn st_api_append_text(
+    json_ptr: u64,
+    json_cap: u64,
+    pos: u64,
+    grid_ptr: u64,
+    cols: u16,
+    rows: u16,
+) -> u64 needs { Rt } {
+    let w = wh_psram_push_bytes(json_ptr, json_cap, pos, b",\"text\":\"")
+    let cols_u = if cols > ST_API_MAX_COLS { ST_API_MAX_COLS.to_u64() } else { cols.to_u64() }
+    let rows_u = if rows > ST_API_MAX_ROWS { ST_API_MAX_ROWS.to_u64() } else { rows.to_u64() }
+    if cols_u > 0u64 && rows_u > 0u64 {
+        let row_raw: [u8; 480] = [0u8; 480]
+        let row_cells: [u16; 240] = [0u16; 240]
+        let row_utf8: [u8; 728] = [0u8; 728]
+        let nbytes = cols_u * 2u64
+        let r: u64 = 0u64
+        while r < rows_u {
+            Rt.read_bytes(
+                grid_ptr + ST_API_OFF_CELLS + r * nbytes,
+                mut row_raw[0u64..nbytes],
+            )
+            let c: u64 = 0u64
+            while c < cols_u {
+                let lo = row_raw[c * 2u64].to_u32()
+                let hi = row_raw[c * 2u64 + 1u64].to_u32()
+                row_cells[c] = (lo | (hi << 8u32)).to_u16()
+                c += 1u64
+            }
+            let rlen = kvm_core.screentext_to_utf8(
+                row_cells[0u64..cols_u],
+                cols_u.to_u16(),
+                1u16,
+                mut row_utf8[..],
+            ).to_u64()
+            w = st_api_psram_push_json_escaped(json_ptr, json_cap, w, row_utf8[0u64..rlen])
+            r += 1u64
+        }
+    }
+    wh_psram_push_bytes(json_ptr, json_cap, w, b"\"")
+}
+
+priv fn st_api_append_highlights(
+    json_ptr: u64,
+    json_cap: u64,
+    pos: u64,
+    grid_ptr: u64,
+) -> u64 needs { Rt } {
+    let runs: [u16; 384] = [0u16; 384]
+    let n = st_highlight_runs_ffi(grid_ptr, mut runs[..])
+    if n <= 0i32 {
+        return pos
+    }
+    let w = wh_psram_push_bytes(json_ptr, json_cap, pos, b",\"highlight\":[")
+    let item: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    let count = n.to_u64()
+    while i < count {
+        let b = i * 3u64
+        let ip: u64 = 0u64
+        if i > 0u64 {
+            ip = wh_push_bytes(mut item[..], ip, b",")
+        }
+        ip = wh_push_bytes(mut item[..], ip, b"[")
+        ip = wh_push_u64(mut item[..], ip, runs[b].to_u64())
+        ip = wh_push_bytes(mut item[..], ip, b",")
+        ip = wh_push_u64(mut item[..], ip, runs[b + 1u64].to_u64())
+        ip = wh_push_bytes(mut item[..], ip, b",")
+        ip = wh_push_u64(mut item[..], ip, runs[b + 2u64].to_u64())
+        ip = wh_push_bytes(mut item[..], ip, b"]")
+        w = wh_psram_push_bytes(json_ptr, json_cap, w, item[0u64..ip])
+        i += 1u64
+    }
+    wh_psram_push_bytes(json_ptr, json_cap, w, b"]")
+}
+
+priv fn st_api_append_alert(json_ptr: u64, json_cap: u64, pos: u64) -> u64 needs { Rt } {
+    let alert: [u8; 384] = [0u8; 384]
+    let seq: [u32; 1] = [0u32; 1]
+    if !st_alert_get_buf(mut alert[..], mut seq[..]) {
+        return pos
+    }
+    let w = wh_psram_push_bytes(json_ptr, json_cap, pos, b",\"alert\":")
+    wh_psram_push_json_str(json_ptr, json_cap, w, alert[..])
+}
+
+@export("kvm_blood_web_screentext_get")
+pub fn web_screentext_get(req: u64) -> i32 needs { Rt, SysDeps } {
+    if !Rt.http_auth_check(req) {
+        return Rt.http_auth_challenge(req)
+    }
+
+    st_request()
+
+    let grid_ptr = Rt.psram_calloc(ST_API_GRID_BYTES)
+    if grid_ptr == 0u64 {
+        return wh_send_json_err(req, b"500 Internal Server Error", b"out of memory")
+    }
+
+    let vflat: [u32; 7] = [0u32; 7]
+    SysDeps.capture_status_flat(mut vflat[..])
+    let signal = vflat[0] != 0u32
+    let hres = vflat[1]
+    let vres = vflat[2]
+    let wakes_on_ask = signal
+        && kvm_core.screentext_mode_ok(hres, vres, ST_API_MAX_COLS)
+        && !kvm_core.screentext_mode_ok(hres, vres, ST_API_UNPROMPTED_MAX_COLS)
+
+    let age_arr: [u32; 1] = [0u32; 1]
+    let waited: u32 = 0u32
+    while !st_latest(grid_ptr, mut age_arr[..]) {
+        if !wakes_on_ask || waited >= ST_API_WAIT_MAX_MS {
+            Rt.free_mem(grid_ptr)
+            return Rt.http_send_resp(req, b"204 No Content", b"", HTTP_HDR_NO_STORE, b"")
+        }
+        Rt.sleep_ms(ST_API_WAIT_STEP_MS)
+        waited += ST_API_WAIT_STEP_MS
+    }
+
+    let hdr_raw: [u8; 16] = [0u8; 16]
+    Rt.read_bytes(grid_ptr, mut hdr_raw[..])
+    let cols = st_api_u16_le(hdr_raw[..], 0u64)
+    let rows = st_api_u16_le(hdr_raw[..], 2u64)
+    let cols_u = if cols > ST_API_MAX_COLS { ST_API_MAX_COLS.to_u64() } else { cols.to_u64() }
+    let rows_u = if rows > ST_API_MAX_ROWS { ST_API_MAX_ROWS.to_u64() } else { rows.to_u64() }
+
+    let json_cap = cols_u * rows_u * 6u64 + 6144u64
+    let json_ptr = Rt.psram_calloc(json_cap)
+    if json_ptr == 0u64 {
+        Rt.free_mem(grid_ptr)
+        return wh_send_json_err(req, b"500 Internal Server Error", b"out of memory")
+    }
+
+    let pos = st_api_append_geometry(json_ptr, json_cap, hdr_raw[..], age_arr[0])
+    pos = st_api_append_text(json_ptr, json_cap, pos, grid_ptr, cols, rows)
+    pos = st_api_append_highlights(json_ptr, json_cap, pos, grid_ptr)
+    pos = st_api_append_alert(json_ptr, json_cap, pos)
+    pos = wh_psram_push_bytes(json_ptr, json_cap, pos, b"}")
+
+    Rt.free_mem(grid_ptr)
+    let rc = Rt.http_send_resp_raw(
+        req,
+        b"200 OK",
+        b"application/json",
+        HTTP_HDR_NO_STORE,
+        json_ptr,
+        pos,
+    )
+    Rt.free_mem(json_ptr)
+    rc
+}

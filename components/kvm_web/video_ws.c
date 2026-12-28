@@ -645,7 +645,7 @@ static void text_push(httpd_handle_t server)
                     cJSON_AddBoolToObject(o, "full", false);
                     cJSON_AddNumberToObject(o, "ageMs", (double)age_ms);
                     cJSON_AddItemToObject(o, "lines", lines);
-                    json_add_highlight(o, s_push_grid);
+                    json_add_highlight_runs(o, runs, runs_n);
                     json_add_alert(o);
                     char *json = cJSON_PrintUnformatted(o);
                     cJSON_Delete(o);
@@ -673,7 +673,7 @@ static void text_push(httpd_handle_t server)
             cJSON_AddBoolToObject(o, "full", true);
             json_add_geometry(o, s_push_grid, age_ms);
             cJSON_AddStringToObject(o, "text", text);
-            json_add_highlight(o, s_push_grid);
+            json_add_highlight_runs(o, runs, runs_n);
             json_add_alert(o);
             char *json = cJSON_PrintUnformatted(o);
             cJSON_Delete(o);
@@ -1203,7 +1203,7 @@ void video_ws_init(httpd_handle_t h)
     s_xmit_mu = xSemaphoreCreateMutex();
     s_video_mu = xSemaphoreCreateMutex();
     if (s_video_mu) {
-        xTaskCreate(text_pump_task, "kvm_text", 4096, h, STREAM_WORKER_PRIO, NULL);
+        xTaskCreate(text_pump_task, "kvm_text", 6144, h, STREAM_WORKER_PRIO, NULL);
         video_frame_set_demand_cb(video_demand);
     }
 }
