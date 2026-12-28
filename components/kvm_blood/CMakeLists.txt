@@ -23,7 +23,11 @@ idf_component_register(
         esp_hw_support
         esp_hal_wdt
         esp_netif
+        esp_event
         esp_http_server
+        espcoredump
+        tcp_transport
+        kvm_board
         nvs_flash
         esp-tls
         mbedtls

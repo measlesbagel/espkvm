@@ -1,0 +1,864 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Blood-native OTA release fetcher and installer: HTTPS download worker
+/// (PSRAM stack), internal-RAM flash/OTA/NVS worker task, status snapshot API,
+/// and update manifest version check (pure-Blood JSON scanner).
+/// Replaces components/kvm_web/fw_install.c.
+namespace kvm_fw;
+
+// PSRAM state block layout anchored at RT_SLOT_FW_INSTALL (256 bytes total).
+priv const FWI_OFF_STATE: u64 = 0u64
+priv const FWI_OFF_PERCENT: u64 = 4u64
+priv const FWI_OFF_TRIAL_S: u64 = 8u64
+priv const FWI_OFF_ACTIVE: u64 = 12u64
+priv const FWI_OFF_FLASH_Q: u64 = 16u64
+priv const FWI_OFF_FLASH_DONE_Q: u64 = 24u64
+priv const FWI_OFF_STATUS_VER: u64 = 32u64
+priv const FWI_OFF_STATUS_MSG: u64 = 64u64
+priv const FWI_OFF_REQ_VER: u64 = 160u64
+priv const FWI_HDR_SIZE: u64 = 256u64
+
+priv const FWI_VER_CAP: u64 = 32u64
+
+// Status ordinals matching fw_install_state_t.
+priv const FWI_STATE_IDLE: i32 = 0i32
+priv const FWI_STATE_RUNNING: i32 = 1i32
+priv const FWI_STATE_DONE: i32 = 2i32
+priv const FWI_STATE_FAILED: i32 = 3i32
+
+// Flash worker queue packet sizes and opcodes.
+priv const FWI_JOB_BYTES: u32 = 32u32
+priv const FWI_REPLY_BYTES: u32 = 8u32
+priv const FWI_OP_STOP: u32 = 0u32
+priv const FWI_OP_OTA_BEGIN: u32 = 1u32
+priv const FWI_OP_OTA_WRITE: u32 = 2u32
+priv const FWI_OP_OTA_END: u32 = 3u32
+priv const FWI_OP_OTA_ABORT: u32 = 4u32
+priv const FWI_OP_ARM_AND_BOOT: u32 = 5u32
+priv const FWI_OP_RESTART: u32 = 6u32
+
+// Task, network, and retry parameters matching legacy fw_install.c.
+priv const FWI_FLASH_STACK: u32 = 4096u32
+priv const FWI_TASK_STACK: u32 = 12288u32
+priv const FWI_TASK_PRIO: i32 = 5i32
+priv const FWI_CHUNK_BYTES: u64 = 2048u64
+priv const FWI_HTTP_TIMEOUT_MS: i32 = 20000i32
+priv const FWI_HTTP_BUF: i32 = 2048i32
+priv const FWI_MAX_REDIRECTS: i32 = 5i32
+priv const FWI_MAX_STALLS: i32 = 3i32
+priv const FWI_TLS_MEM_RETRIES: i32 = 3i32
+priv const FWI_TLS_MEM_WAIT_MS: u32 = 3000u32
+priv const FWI_RESTART_DELAY_MS: u32 = 1500u32
+priv const FWI_NOTIFY_RELEASE: u32 = 6u32
+
+// ---- Little-endian byte & PSRAM scalar helpers ----------------------------
+
+priv fn fwi_get_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn fwi_put_u32_le(mut buf: [u8], off: u64, val: u32) {
+    buf[off] = (val & 0xffu32).to_u8()
+    buf[off + 1u64] = ((val >> 8u32) & 0xffu32).to_u8()
+    buf[off + 2u64] = ((val >> 16u32) & 0xffu32).to_u8()
+    buf[off + 3u64] = ((val >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn fwi_get_u64_le(buf: [u8], off: u64) -> u64 {
+    buf[off].to_u64()
+        | (buf[off + 1u64].to_u64() << 8u64)
+        | (buf[off + 2u64].to_u64() << 16u64)
+        | (buf[off + 3u64].to_u64() << 24u64)
+        | (buf[off + 4u64].to_u64() << 32u64)
+        | (buf[off + 5u64].to_u64() << 40u64)
+        | (buf[off + 6u64].to_u64() << 48u64)
+        | (buf[off + 7u64].to_u64() << 56u64)
+}
+
+priv fn fwi_put_u64_le(mut buf: [u8], off: u64, val: u64) {
+    buf[off] = (val & 0xffu64).to_u8()
+    buf[off + 1u64] = ((val >> 8u64) & 0xffu64).to_u8()
+    buf[off + 2u64] = ((val >> 16u64) & 0xffu64).to_u8()
+    buf[off + 3u64] = ((val >> 24u64) & 0xffu64).to_u8()
+    buf[off + 4u64] = ((val >> 32u64) & 0xffu64).to_u8()
+    buf[off + 5u64] = ((val >> 40u64) & 0xffu64).to_u8()
+    buf[off + 6u64] = ((val >> 48u64) & 0xffu64).to_u8()
+    buf[off + 7u64] = ((val >> 56u64) & 0xffu64).to_u8()
+}
+
+priv fn fwi_rd_u32(addr: u64) -> u32 needs { Rt } {
+    let b: [u8; 4] = [0u8; 4]
+    Rt.read_bytes(addr, mut b[..])
+    fwi_get_u32_le(b[..], 0u64)
+}
+
+priv fn fwi_wr_u32(addr: u64, val: u32) needs { Rt } {
+    let b: [u8; 4] = [0u8; 4]
+    fwi_put_u32_le(mut b[..], 0u64, val)
+    Rt.write_bytes(addr, b[..])
+}
+
+priv fn fwi_rd_i32(addr: u64) -> i32 needs { Rt } {
+    fwi_rd_u32(addr).to_i32()
+}
+
+priv fn fwi_wr_i32(addr: u64, val: i32) needs { Rt } {
+    fwi_wr_u32(addr, val.to_u32())
+}
+
+priv fn fwi_rd_u64(addr: u64) -> u64 needs { Rt } {
+    let b: [u8; 8] = [0u8; 8]
+    Rt.read_bytes(addr, mut b[..])
+    fwi_get_u64_le(b[..], 0u64)
+}
+
+priv fn fwi_wr_u64(addr: u64, val: u64) needs { Rt } {
+    let b: [u8; 8] = [0u8; 8]
+    fwi_put_u64_le(mut b[..], 0u64, val)
+    Rt.write_bytes(addr, b[..])
+}
+
+// ---- Small byte-slice & formatting helpers --------------------------------
+
+priv fn fwi_cstr_len(s: [u8]) -> u64 {
+    let n: u64 = 0u64
+    while n < s.len && s[n] != 0u8 {
+        n += 1u64
+    }
+    n
+}
+
+priv fn fwi_copy_cstr_buf(mut dst: [u8], src: [u8]) -> u64 {
+    if dst.len == 0u64 {
+        return 0u64
+    }
+    let limit = dst.len - 1u64
+    let i: u64 = 0u64
+    while i < src.len && i < limit && src[i] != 0u8 {
+        dst[i] = src[i]
+        i += 1u64
+    }
+    dst[i] = 0u8
+    i
+}
+
+priv fn fwi_buf_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
+    let w = pos
+    let i: u64 = 0u64
+    while i < src.len && w < dst.len {
+        dst[w] = src[i]
+        w += 1u64
+        i += 1u64
+    }
+    w
+}
+
+priv fn fwi_buf_i64(mut dst: [u8], pos: u64, val: i64) -> u64 {
+    let w = pos
+    let mag: u64 = if val < 0i64 {
+        if w < dst.len {
+            dst[w] = 45u8 // '-'
+            w += 1u64
+        }
+        (-(val + 1i64)).to_u64() + 1u64
+    } else {
+        val.to_u64()
+    }
+    let tmp: [u8; 24] = [0u8; 24]
+    let n: u64 = 0u64
+    if mag == 0u64 {
+        tmp[0] = 48u8
+        n = 1u64
+    } else {
+        while mag > 0u64 && n < 24u64 {
+            tmp[n] = (48u64 + (mag % 10u64)).to_u8()
+            mag = mag / 10u64
+            n += 1u64
+        }
+    }
+    while n > 0u64 && w < dst.len {
+        n -= 1u64
+        dst[w] = tmp[n]
+        w += 1u64
+    }
+    w
+}
+
+// ---- Spinlock-protected state updates -------------------------------------
+
+priv fn fwi_ensure_hdr() -> u64 needs { Rt } {
+    let hdr = Rt.slot_get(RT_SLOT_FW_INSTALL)
+    if hdr != 0u64 {
+        return hdr
+    }
+    let mem = Rt.psram_calloc(FWI_HDR_SIZE)
+    if mem == 0u64 {
+        return 0u64
+    }
+    let fq = Rt.queue_new(1u32, FWI_JOB_BYTES)
+    let dq = Rt.queue_new(1u32, FWI_REPLY_BYTES)
+    if fq == 0u64 || dq == 0u64 {
+        if fq != 0u64 {
+            Rt.queue_delete(fq)
+        }
+        if dq != 0u64 {
+            Rt.queue_delete(dq)
+        }
+        Rt.free_mem(mem)
+        return 0u64
+    }
+    fwi_wr_u64(mem + FWI_OFF_FLASH_Q, fq)
+    fwi_wr_u64(mem + FWI_OFF_FLASH_DONE_Q, dq)
+    Rt.crit_enter(RT_CRIT_FW_INSTALL)
+    let existing = Rt.slot_get(RT_SLOT_FW_INSTALL)
+    if existing == 0u64 {
+        Rt.slot_set(RT_SLOT_FW_INSTALL, mem)
+    }
+    Rt.crit_exit(RT_CRIT_FW_INSTALL)
+    if existing != 0u64 {
+        Rt.queue_delete(fq)
+        Rt.queue_delete(dq)
+        Rt.free_mem(mem)
+        return existing
+    }
+    mem
+}
+
+priv fn fwi_set_state(hdr: u64, state: i32, percent: i32, msg: [u8]) needs { Rt } {
+    let text: [u8; 96] = [0u8; 96]
+    let mlen = fwi_copy_cstr_buf(mut text[..], msg)
+    Rt.crit_enter(RT_CRIT_FW_INSTALL)
+    fwi_wr_i32(hdr + FWI_OFF_STATE, state)
+    fwi_wr_i32(hdr + FWI_OFF_PERCENT, percent)
+    if msg.len > 0u64 {
+        Rt.write_bytes(hdr + FWI_OFF_STATUS_MSG, text[0u64..(mlen + 1u64)])
+    }
+    Rt.crit_exit(RT_CRIT_FW_INSTALL)
+}
+
+// ---- Internal-RAM flash worker task & RPC client --------------------------
+
+priv fn fwi_send_reply(done_q: u64, err: i32, out_val: u32) needs { Rt } {
+    let rep: [u8; 8] = [0u8; 8]
+    fwi_put_u32_le(mut rep[..], 0u64, err.to_u32())
+    fwi_put_u32_le(mut rep[..], 4u64, out_val)
+    let _ = Rt.queue_send(done_q, rep[..], -1i32)
+}
+
+@c_fn("kvm_blood_fw_flash_task")
+pub fn fw_flash_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps } {
+    let hdr = Rt.slot_get(RT_SLOT_FW_INSTALL)
+    if hdr == 0u64 {
+        return
+    }
+    let flash_q = fwi_rd_u64(hdr + FWI_OFF_FLASH_Q)
+    let flash_done_q = fwi_rd_u64(hdr + FWI_OFF_FLASH_DONE_Q)
+    if flash_q == 0u64 || flash_done_q == 0u64 {
+        return
+    }
+    let job: [u8; 32] = [0u8; 32]
+    while Rt.queue_recv(flash_q, mut job[..], -1i32) {
+        let op = fwi_get_u32_le(job[..], 0u64)
+        let arg0 = fwi_get_u64_le(job[..], 8u64)
+        let arg1 = fwi_get_u64_le(job[..], 16u64)
+        let arg2 = fwi_get_u32_le(job[..], 24u64)
+        if op == FWI_OP_STOP {
+            fwi_send_reply(flash_done_q, ESP_OK, 0u32)
+            break
+        }
+        let err: i32 = ESP_ERR_INVALID_ARG
+        let out_val: u32 = 0u32
+        if op == FWI_OP_OTA_BEGIN {
+            let out_h: [u32; 1] = [0u32]
+            err = Rt.ota_begin(arg0, arg1, mut out_h[..])
+            out_val = out_h[0]
+        } else if op == FWI_OP_OTA_WRITE {
+            err = Rt.ota_write_raw(arg2, arg0, arg1.to_u32())
+        } else if op == FWI_OP_OTA_END {
+            err = Rt.ota_end(arg2)
+        } else if op == FWI_OP_OTA_ABORT {
+            err = Rt.ota_abort(arg2)
+        } else if op == FWI_OP_ARM_AND_BOOT {
+            if ota_trial_arm_ffi(arg0, arg2) != ESP_OK {
+                err = ESP_ERR_INVALID_STATE
+            } else {
+                err = Rt.ota_set_boot(arg0)
+            }
+        } else if op == FWI_OP_RESTART {
+            SysDeps.restart()
+            err = ESP_OK
+        }
+        fwi_send_reply(flash_done_q, err, out_val)
+    }
+}
+
+priv fn fwi_flash_call(
+    hdr: u64,
+    op: u32,
+    a0: u64,
+    a1: u64,
+    a2: u32,
+    mut out_u32: [u32],
+) -> i32 needs { Rt } {
+    let flash_q = fwi_rd_u64(hdr + FWI_OFF_FLASH_Q)
+    let flash_done_q = fwi_rd_u64(hdr + FWI_OFF_FLASH_DONE_Q)
+    let pkt: [u8; 32] = [0u8; 32]
+    fwi_put_u32_le(mut pkt[..], 0u64, op)
+    fwi_put_u64_le(mut pkt[..], 8u64, a0)
+    fwi_put_u64_le(mut pkt[..], 16u64, a1)
+    fwi_put_u32_le(mut pkt[..], 24u64, a2)
+    if !Rt.queue_send(flash_q, pkt[..], -1i32) {
+        return ESP_FAIL
+    }
+    let rep: [u8; 8] = [0u8; 8]
+    if !Rt.queue_recv(flash_done_q, mut rep[..], -1i32) {
+        return ESP_FAIL
+    }
+    if out_u32.len >= 1u64 {
+        out_u32[0] = fwi_get_u32_le(rep[..], 4u64)
+    }
+    fwi_get_u32_le(rep[..], 0u64).to_i32()
+}
+
+priv fn fwi_flash_stop(hdr: u64) needs { Rt } {
+    let dummy: [u32; 1] = [0u32]
+    let _ = fwi_flash_call(hdr, FWI_OP_STOP, 0u64, 0u64, 0u32, mut dummy[..])
+}
+
+// ---- Logging & failure helpers for download worker ------------------------
+
+priv fn fwi_log_installing(ver: [u8], url: [u8]) needs { Rt } {
+    let m: [u8; 320] = [0u8; 320]
+    let p: u64 = 0u64
+    p = fwi_buf_bytes(mut m[..], p, b"installing ")
+    p = fwi_buf_bytes(mut m[..], p, ver)
+    p = fwi_buf_bytes(mut m[..], p, b" from ")
+    p = fwi_buf_bytes(mut m[..], p, url)
+    Rt.log(RT_LOG_WARN, b"fw_install", m[0u64..p])
+}
+
+priv fn fwi_log_tls_retry(retries: i32) needs { Rt } {
+    let m: [u8; 80] = [0u8; 80]
+    let p: u64 = 0u64
+    p = fwi_buf_bytes(mut m[..], p, b"TLS out of memory; trying again in 3 s (")
+    p = fwi_buf_i64(mut m[..], p, retries.to_i64())
+    p = fwi_buf_bytes(mut m[..], p, b"/3)")
+    Rt.log(RT_LOG_WARN, b"fw_install", m[0u64..p])
+}
+
+priv fn fwi_log_writing(total: i64, label: [u8]) needs { Rt } {
+    let m: [u8; 96] = [0u8; 96]
+    let p: u64 = 0u64
+    p = fwi_buf_bytes(mut m[..], p, b"writing ")
+    p = fwi_buf_i64(mut m[..], p, total)
+    p = fwi_buf_bytes(mut m[..], p, b" bytes into ")
+    p = fwi_buf_bytes(mut m[..], p, label)
+    Rt.log(RT_LOG_WARN, b"fw_install", m[0u64..p])
+}
+
+priv fn fwi_log_quiet(received: i64, total: i64, stalls: i32) needs { Rt } {
+    let m: [u8; 96] = [0u8; 96]
+    let p: u64 = 0u64
+    p = fwi_buf_bytes(mut m[..], p, b"quiet at ")
+    p = fwi_buf_i64(mut m[..], p, received)
+    p = fwi_buf_bytes(mut m[..], p, b" of ")
+    p = fwi_buf_i64(mut m[..], p, total)
+    p = fwi_buf_bytes(mut m[..], p, b" bytes (")
+    p = fwi_buf_i64(mut m[..], p, stalls.to_i64())
+    p = fwi_buf_bytes(mut m[..], p, b"/3)")
+    Rt.log(RT_LOG_WARN, b"fw_install", m[0u64..p])
+}
+
+priv fn fwi_log_written(ver: [u8], label: [u8]) needs { Rt } {
+    let m: [u8; 96] = [0u8; 96]
+    let p: u64 = 0u64
+    p = fwi_buf_bytes(mut m[..], p, ver)
+    p = fwi_buf_bytes(mut m[..], p, b" written to ")
+    p = fwi_buf_bytes(mut m[..], p, label)
+    p = fwi_buf_bytes(mut m[..], p, b", restarting")
+    Rt.log(RT_LOG_WARN, b"fw_install", m[0u64..p])
+}
+
+priv fn fwi_log_check_failed(url: [u8]) needs { Rt } {
+    let m: [u8; 320] = [0u8; 320]
+    let p: u64 = 0u64
+    p = fwi_buf_bytes(mut m[..], p, b"update check failed (")
+    p = fwi_buf_bytes(mut m[..], p, url)
+    p = fwi_buf_bytes(mut m[..], p, b")")
+    Rt.log(RT_LOG_WARN, b"fw_install", m[0u64..p])
+}
+
+priv fn fwi_fail(hdr: u64, http: u64, ota: u32, why: [u8]) needs { Rt } {
+    if ota != 0u32 {
+        let dummy: [u32; 1] = [0u32]
+        let _ = fwi_flash_call(hdr, FWI_OP_OTA_ABORT, 0u64, 0u64, ota, mut dummy[..])
+    }
+    if http != 0u64 {
+        Rt.httpc_close_free(http)
+    }
+    Rt.log(RT_LOG_ERR, b"fw_install", why)
+    fwi_set_state(hdr, FWI_STATE_FAILED, -1i32, why)
+}
+
+priv fn fwi_fail_err(hdr: u64, http: u64, ota: u32, err: i32) needs { Rt } {
+    let ename: [u8; 48] = [0u8; 48]
+    let elen = Rt.err_name(err, mut ename[..]).to_u64()
+    fwi_fail(hdr, http, ota, ename[0u64..elen])
+}
+
+priv fn fwi_fail_status(hdr: u64, http: u64, status: i32) needs { Rt } {
+    let why: [u8; 64] = [0u8; 64]
+    let wp: u64 = 0u64
+    wp = fwi_buf_bytes(mut why[..], wp, b"the download answered ")
+    wp = fwi_buf_i64(mut why[..], wp, status.to_i64())
+    fwi_fail(hdr, http, 0u32, why[0u64..wp])
+}
+
+priv fn fwi_fail_broke_off(
+    hdr: u64,
+    http: u64,
+    ota: u32,
+    received: i64,
+    total: i64,
+) needs { Rt } {
+    let why: [u8; 96] = [0u8; 96]
+    let wp: u64 = 0u64
+    wp = fwi_buf_bytes(mut why[..], wp, b"the download broke off after ")
+    wp = fwi_buf_i64(mut why[..], wp, received)
+    wp = fwi_buf_bytes(mut why[..], wp, b" of ")
+    wp = fwi_buf_i64(mut why[..], wp, total)
+    wp = fwi_buf_bytes(mut why[..], wp, b" bytes")
+    fwi_fail(hdr, http, ota, why[0u64..wp])
+}
+
+priv fn fwi_build_release_url(ver: [u8], mut url_buf: [u8]) -> u64 needs { Rt } {
+    let bname: [u8; 64] = [0u8; 64]
+    let bid_buf: [u8; 64] = [0u8; 64]
+    let _ = Rt.board_info(mut bname[..], mut bid_buf[..])
+    let bid_len = fwi_cstr_len(bid_buf[..])
+    let bid = bid_buf[0u64..bid_len]
+    let up: u64 = 0u64
+    up = fwi_buf_bytes(mut url_buf, up, b"https://github.com/espkvm/espkvm/releases/download/")
+    up = fwi_buf_bytes(mut url_buf, up, ver)
+    up = fwi_buf_bytes(mut url_buf, up, b"/espkvm-")
+    up = fwi_buf_bytes(mut url_buf, up, ver)
+    up = fwi_buf_bytes(mut url_buf, up, b"-")
+    up = fwi_buf_bytes(mut url_buf, up, bid)
+    up = fwi_buf_bytes(mut url_buf, up, b".bin")
+    up
+}
+
+// ---- Download/install worker task -----------------------------------------
+
+priv fn fwi_install_run(hdr: u64) needs { Rt } {
+    let ver_buf: [u8; 32] = [0u8; 32]
+    let vlen = Rt.cstr_read(hdr + FWI_OFF_REQ_VER, mut ver_buf[..]).to_u64()
+    let ver = ver_buf[0u64..vlen]
+    let trial_s = fwi_rd_u32(hdr + FWI_OFF_TRIAL_S)
+
+    let url_buf: [u8; 256] = [0u8; 256]
+    let ulen = fwi_build_release_url(ver, mut url_buf[..])
+    let url = url_buf[0u64..ulen]
+
+    fwi_log_installing(ver, url)
+    fwi_set_state(hdr, FWI_STATE_RUNNING, -1i32, b"asking GitHub for the image")
+
+    let part_info: [u64; 2] = [0u64; 2]
+    let label_buf: [u8; 24] = [0u8; 24]
+    let label_len = Rt.ota_next_part(mut part_info[..], mut label_buf[..]).to_u64()
+    let part_addr = part_info[0]
+    let part_size = part_info[1]
+    let label = label_buf[0u64..label_len]
+    if part_addr == 0u64 {
+        fwi_fail(hdr, 0u64, 0u32, b"no second app slot to write into")
+        return
+    }
+
+    let use_chacha = true
+    let h = Rt.httpc_open(url, FWI_HTTP_TIMEOUT_MS, FWI_HTTP_BUF, 1u32)
+    if h == 0u64 {
+        fwi_fail(hdr, 0u64, 0u32, b"could not start an HTTPS client")
+        return
+    }
+
+    let total: i64 = 0i64
+    let status: i32 = 0i32
+    let mem_retries: i32 = 0i32
+    let hop: i32 = 0i32
+    while hop <= FWI_MAX_REDIRECTS {
+        let cerr = Rt.httpc_connect(h)
+        if cerr != ESP_OK && use_chacha && Rt.httpc_tls_oom(h) && mem_retries < FWI_TLS_MEM_RETRIES {
+            mem_retries += 1i32
+            fwi_log_tls_retry(mem_retries)
+            Rt.httpc_close(h)
+            Rt.sleep_ms(FWI_TLS_MEM_WAIT_MS)
+            continue
+        }
+        if cerr != ESP_OK && use_chacha {
+            Rt.log(RT_LOG_INFO, b"fw_install", b"no ChaCha20 there; trying the default cipher suites")
+            Rt.httpc_close_free(h)
+            use_chacha = false
+            h = Rt.httpc_open(url, FWI_HTTP_TIMEOUT_MS, FWI_HTTP_BUF, 0u32)
+            if h == 0u64 {
+                fwi_fail(hdr, 0u64, 0u32, b"could not start an HTTPS client")
+                return
+            }
+            hop = 0i32
+            continue
+        }
+        if cerr != ESP_OK {
+            fwi_fail(hdr, h, 0u32, b"could not reach GitHub - is the device online?")
+            return
+        }
+        let sl: [i64; 2] = [0i64; 2]
+        let _ = Rt.httpc_fetch_headers(h, mut sl[..])
+        status = sl[0].to_i32()
+        total = sl[1]
+        if !kvm_core.fw_is_redirect(status) {
+            break
+        }
+        if hop == FWI_MAX_REDIRECTS {
+            fwi_fail(hdr, h, 0u32, b"the download redirected too many times")
+            return
+        }
+        let _ = Rt.httpc_redirect(h)
+        hop += 1i32
+    }
+
+    let http_v = kvm_core.fw_http_status_verdict(status, total, part_size)
+    if http_v == kvm_core.FW_HTTP_NOT_FOUND {
+        fwi_fail(hdr, h, 0u32, b"that release has no image for this board")
+        return
+    }
+    if http_v == kvm_core.FW_HTTP_BAD_STATUS {
+        fwi_fail_status(hdr, h, status)
+        return
+    }
+    if http_v == kvm_core.FW_HTTP_TOO_LARGE {
+        fwi_fail(hdr, h, 0u32, b"that image is larger than the app slot")
+        return
+    }
+
+    let ota_h: [u32; 1] = [0u32]
+    let req_sz = if total > 0i64 { total.to_u64() } else { 0u64 }
+    let err = fwi_flash_call(hdr, FWI_OP_OTA_BEGIN, part_addr, req_sz, 0u32, mut ota_h[..])
+    if err != ESP_OK {
+        fwi_fail_err(hdr, h, 0u32, err)
+        return
+    }
+    let ota = ota_h[0]
+
+    fwi_log_writing(total, label)
+    fwi_set_state(hdr, FWI_STATE_RUNNING, if total > 0i64 { 0i32 } else { -1i32 }, b"downloading")
+
+    let chunk = Rt.dram_calloc(FWI_CHUNK_BYTES)
+    if chunk == 0u64 {
+        fwi_fail(hdr, h, ota, b"out of memory")
+        return
+    }
+
+    let received: i64 = 0i64
+    let shown: i32 = -1i32
+    let stalls: [i32; 1] = [0i32]
+    let eagain: [u8; 1] = [0u8]
+    let dummy_u32: [u32; 1] = [0u32]
+    while total <= 0i64 || received < total {
+        let n = Rt.httpc_read_raw(h, chunk, FWI_CHUNK_BYTES.to_u32(), mut eagain[..])
+        let act = kvm_core.fw_read_stall_action(n, eagain[0] != 0u8, FWI_MAX_STALLS, mut stalls[..])
+        if act == kvm_core.FW_READ_RETRY {
+            fwi_log_quiet(received, total, stalls[0])
+            continue
+        }
+        if act == kvm_core.FW_READ_FATAL {
+            Rt.free_mem(chunk)
+            fwi_fail_broke_off(hdr, h, ota, received, total)
+            return
+        }
+        if act == kvm_core.FW_READ_EOF {
+            if total > 0i64 && received < total {
+                Rt.free_mem(chunk)
+                fwi_fail(hdr, h, ota, b"the download stopped part-way")
+                return
+            }
+            break
+        }
+        let werr = fwi_flash_call(hdr, FWI_OP_OTA_WRITE, chunk, n.to_u64(), ota, mut dummy_u32[..])
+        if werr != ESP_OK {
+            Rt.free_mem(chunk)
+            fwi_fail_err(hdr, h, ota, werr)
+            return
+        }
+        received += n.to_i64()
+        let pct = kvm_core.fw_progress_step(received, total, shown)
+        if pct >= 0i32 {
+            shown = pct / 5i32
+            fwi_set_state(hdr, FWI_STATE_RUNNING, pct, b"downloading")
+        }
+    }
+    Rt.free_mem(chunk)
+    Rt.httpc_close_free(h)
+
+    fwi_set_state(hdr, FWI_STATE_RUNNING, 100i32, b"checking the image")
+    let end_err = fwi_flash_call(hdr, FWI_OP_OTA_END, 0u64, 0u64, ota, mut dummy_u32[..])
+    if end_err != ESP_OK {
+        if end_err == ESP_ERR_OTA_VALIDATE_FAILED {
+            fwi_fail(hdr, 0u64, 0u32, b"what arrived is not a valid firmware image")
+        } else {
+            fwi_fail_err(hdr, 0u64, 0u32, end_err)
+        }
+        return
+    }
+    let arm_err = fwi_flash_call(hdr, FWI_OP_ARM_AND_BOOT, part_addr, 0u64, trial_s, mut dummy_u32[..])
+    if arm_err != ESP_OK {
+        if arm_err == ESP_ERR_INVALID_STATE {
+            fwi_fail(hdr, 0u64, 0u32, b"could not store the trial")
+        } else {
+            fwi_fail_err(hdr, 0u64, 0u32, arm_err)
+        }
+        return
+    }
+
+    fwi_log_written(ver, label)
+    fwi_set_state(hdr, FWI_STATE_DONE, 100i32, b"installed; restarting")
+    Rt.sleep_ms(FWI_RESTART_DELAY_MS)
+    let _ = fwi_flash_call(hdr, FWI_OP_RESTART, 0u64, 0u64, 0u32, mut dummy_u32[..])
+}
+
+@c_fn("kvm_blood_fw_install_task")
+pub fn fw_install_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps } {
+    let hdr = Rt.slot_get(RT_SLOT_FW_INSTALL)
+    if hdr == 0u64 {
+        return
+    }
+    fwi_install_run(hdr)
+    fwi_flash_stop(hdr)
+    Rt.crit_enter(RT_CRIT_FW_INSTALL)
+    fwi_wr_u32(hdr + FWI_OFF_ACTIVE, 0u32)
+    Rt.crit_exit(RT_CRIT_FW_INSTALL)
+}
+
+// ---- Pure-Blood internal APIs ---------------------------------------------
+
+pub fn fw_may_check_internal() -> bool needs { Rt, SysDeps } {
+    let flags: u32 = (if SysDeps.setting_bool(c"fw_fetch") { kvm_core.FW_CHECK_FETCH } else { 0u32 })
+        | (if SysDeps.setting_bool(c"upd_check") { kvm_core.FW_CHECK_UPD_CHECK } else { 0u32 })
+        | (if notify_svc_routes(FWI_NOTIFY_RELEASE) { kvm_core.FW_CHECK_NOTIFY_RELEASE } else { 0u32 })
+    kvm_core.fw_may_check(flags)
+}
+
+pub fn fw_install_busy_internal() -> bool needs { Rt } {
+    let hdr = Rt.slot_get(RT_SLOT_FW_INSTALL)
+    if hdr == 0u64 {
+        return false
+    }
+    Rt.crit_enter(RT_CRIT_FW_INSTALL)
+    let active = fwi_rd_u32(hdr + FWI_OFF_ACTIVE)
+    let st = fwi_rd_i32(hdr + FWI_OFF_STATE)
+    Rt.crit_exit(RT_CRIT_FW_INSTALL)
+    active != 0u32 || st == FWI_STATE_RUNNING
+}
+
+pub fn fw_install_get_status_internal(
+    mut out_st_pct: [i32],
+    mut out_ver: [u8],
+    mut out_msg: [u8],
+) needs { Rt } {
+    let hdr = Rt.slot_get(RT_SLOT_FW_INSTALL)
+    if hdr == 0u64 {
+        if out_st_pct.len >= 2u64 {
+            out_st_pct[0] = FWI_STATE_IDLE
+            out_st_pct[1] = 0i32
+        }
+        if out_ver.len > 0u64 {
+            out_ver[0] = 0u8
+        }
+        if out_msg.len > 0u64 {
+            out_msg[0] = 0u8
+        }
+        return
+    }
+    let ver_snap: [u8; 32] = [0u8; 32]
+    let msg_snap: [u8; 96] = [0u8; 96]
+    Rt.crit_enter(RT_CRIT_FW_INSTALL)
+    let st = fwi_rd_i32(hdr + FWI_OFF_STATE)
+    let pct = fwi_rd_i32(hdr + FWI_OFF_PERCENT)
+    Rt.read_bytes(hdr + FWI_OFF_STATUS_VER, mut ver_snap[..])
+    Rt.read_bytes(hdr + FWI_OFF_STATUS_MSG, mut msg_snap[..])
+    Rt.crit_exit(RT_CRIT_FW_INSTALL)
+
+    if out_st_pct.len >= 2u64 {
+        out_st_pct[0] = st
+        out_st_pct[1] = pct
+    }
+    if out_ver.len > 0u64 {
+        let _ = fwi_copy_cstr_buf(mut out_ver, ver_snap[..])
+    }
+    if out_msg.len > 0u64 {
+        let _ = fwi_copy_cstr_buf(mut out_msg, msg_snap[..])
+    }
+}
+
+pub fn fw_latest_version_internal(mut out: [u8]) -> i32 needs { Rt, SysDeps } {
+    if out.len == 0u64 {
+        return ESP_ERR_INVALID_ARG
+    }
+    out[0] = 0u8
+    if !fw_may_check_internal() {
+        return ESP_ERR_NOT_ALLOWED
+    }
+    let url_ptr = SysDeps.setting_str(c"upd_url")
+    let url_buf: [u8; 256] = [0u8; 256]
+    let ulen = Rt.cstr_read(url_ptr.raw(), mut url_buf[..]).to_u64()
+    if ulen == 0u64 {
+        return ESP_ERR_INVALID_ARG
+    }
+    let url = url_buf[0u64..ulen]
+
+    let h = Rt.httpc_open(url, FWI_HTTP_TIMEOUT_MS, FWI_HTTP_BUF, 0u32)
+    if h == 0u64 {
+        return ESP_ERR_NO_MEM
+    }
+
+    let res: i32 = ESP_FAIL
+    let open = false
+    let status: i32 = 0i32
+    let hop: i32 = 0i32
+    while hop <= FWI_MAX_REDIRECTS {
+        if Rt.httpc_connect(h) != ESP_OK {
+            break
+        }
+        open = true
+        let sl: [i64; 2] = [0i64; 2]
+        let _ = Rt.httpc_fetch_headers(h, mut sl[..])
+        status = sl[0].to_i32()
+        if !kvm_core.fw_is_redirect(status) {
+            break
+        }
+        let _ = Rt.httpc_redirect(h)
+        open = false
+        hop += 1i32
+    }
+    if open && status == 200i32 {
+        let raw = Rt.psram_calloc(512u64)
+        if raw != 0u64 {
+            let ea: [u8; 1] = [0u8]
+            let n = Rt.httpc_read_raw(h, raw, 511u32, mut ea[..])
+            if n > 0i32 {
+                let n64 = if n > 511i32 { 511u64 } else { n.to_u64() }
+                let body = std.bytes.Bytes.zeroed(512u64)
+                {
+                    let dst = body.slice_mut(0u64, n64)
+                    Rt.read_bytes(raw, mut dst)
+                }
+                let bview = body.view_range(0u64, n64)
+                let vlen = kvm_core.json_obj_str(bview, b"version", mut out)
+                if vlen > 0i32 {
+                    res = ESP_OK
+                }
+            }
+            Rt.free_mem(raw)
+        }
+    }
+    Rt.httpc_close_free(h)
+    if res != ESP_OK {
+        fwi_log_check_failed(url)
+    }
+    res
+}
+
+pub fn fw_install_start_internal(version: [u8], trial_s: u32) -> i32 needs { Rt, SysDeps, TaskSyms } {
+    let vlen_in = fwi_cstr_len(version)
+    let ver = version[0u64..vlen_in]
+    if !kvm_core.fw_tag_ok(ver, FWI_VER_CAP) {
+        return ESP_ERR_INVALID_ARG
+    }
+    if ota_trial_left_ffi() > 0u32 {
+        return ESP_ERR_INVALID_STATE
+    }
+    if !SysDeps.setting_bool(c"fw_fetch") {
+        return ESP_ERR_NOT_ALLOWED
+    }
+    let hdr = fwi_ensure_hdr()
+    if hdr == 0u64 {
+        return ESP_ERR_NO_MEM
+    }
+
+    let ver_buf: [u8; 32] = [0u8; 32]
+    let vlen = fwi_copy_cstr_buf(mut ver_buf[..], ver)
+    let msg_buf: [u8; 96] = [0u8; 96]
+    let mlen = fwi_copy_cstr_buf(mut msg_buf[..], b"starting")
+    Rt.crit_enter(RT_CRIT_FW_INSTALL)
+    let already_busy = fwi_rd_u32(hdr + FWI_OFF_ACTIVE) != 0u32
+        || fwi_rd_i32(hdr + FWI_OFF_STATE) == FWI_STATE_RUNNING
+    if !already_busy {
+        fwi_wr_u32(hdr + FWI_OFF_ACTIVE, 1u32)
+        fwi_wr_i32(hdr + FWI_OFF_STATE, FWI_STATE_RUNNING)
+        fwi_wr_i32(hdr + FWI_OFF_PERCENT, -1i32)
+        fwi_wr_u32(hdr + FWI_OFF_TRIAL_S, trial_s)
+        Rt.write_bytes(hdr + FWI_OFF_STATUS_VER, ver_buf[0u64..(vlen + 1u64)])
+        Rt.write_bytes(hdr + FWI_OFF_STATUS_MSG, msg_buf[0u64..(mlen + 1u64)])
+        Rt.write_bytes(hdr + FWI_OFF_REQ_VER, ver_buf[0u64..(vlen + 1u64)])
+    }
+    Rt.crit_exit(RT_CRIT_FW_INSTALL)
+    if already_busy {
+        return ESP_ERR_INVALID_STATE
+    }
+
+    let flash_fn = TaskSyms.fw_flash_task().raw()
+    if !Rt.spawn_task(flash_fn, 0u64, b"fw_flash", FWI_FLASH_STACK, FWI_TASK_PRIO, false) {
+        fwi_set_state(hdr, FWI_STATE_FAILED, -1i32, b"could not start the flash task")
+        Rt.crit_enter(RT_CRIT_FW_INSTALL)
+        fwi_wr_u32(hdr + FWI_OFF_ACTIVE, 0u32)
+        Rt.crit_exit(RT_CRIT_FW_INSTALL)
+        return ESP_ERR_NO_MEM
+    }
+    let inst_fn = TaskSyms.fw_install_task().raw()
+    let spawned = Rt.spawn_task(inst_fn, 0u64, b"fw_install", FWI_TASK_STACK, FWI_TASK_PRIO, true)
+    if !spawned {
+        spawned = Rt.spawn_task(inst_fn, 0u64, b"fw_install", FWI_TASK_STACK, FWI_TASK_PRIO, false)
+    }
+    if !spawned {
+        fwi_flash_stop(hdr)
+        fwi_set_state(hdr, FWI_STATE_FAILED, -1i32, b"could not start the download task")
+        Rt.crit_enter(RT_CRIT_FW_INSTALL)
+        fwi_wr_u32(hdr + FWI_OFF_ACTIVE, 0u32)
+        Rt.crit_exit(RT_CRIT_FW_INSTALL)
+        return ESP_ERR_NO_MEM
+    }
+    ESP_OK
+}
+
+// ---- C FFI exports --------------------------------------------------------
+
+@export("kvm_blood_fw_svc_may_check")
+pub fn fw_svc_may_check() -> bool needs { Rt, SysDeps } {
+    fw_may_check_internal()
+}
+
+@export("kvm_blood_fw_svc_latest_version")
+pub fn fw_svc_latest_version(mut out: [u8]) -> i32 needs { Rt, SysDeps } {
+    fw_latest_version_internal(mut out)
+}
+
+@export("kvm_blood_fw_svc_install_start")
+pub fn fw_svc_install_start(version: [u8], trial_s: u32) -> i32 needs { Rt, SysDeps, TaskSyms } {
+    fw_install_start_internal(version, trial_s)
+}
+
+@export("kvm_blood_fw_svc_get_status")
+pub fn fw_svc_get_status(
+    mut out_st_pct: [i32],
+    mut out_ver: [u8],
+    mut out_msg: [u8],
+) needs { Rt } {
+    fw_install_get_status_internal(mut out_st_pct, mut out_ver, mut out_msg)
+}
+
+@export("kvm_blood_fw_svc_busy")
+pub fn fw_svc_busy() -> bool needs { Rt } {
+    fw_install_busy_internal()
+}

@@ -43,7 +43,7 @@ pub fn web_storage_images_get(req: u64) -> i32 needs { Rt, SysDeps } {
     let b_state: [u8; 24] = [0u8; 24]
     let b_name: [u8; 64] = [0u8; 64]
     let b_size: [u64; 1] = [0u64; 1]
-    Rt.browser_media_status(mut b_state[..], mut b_name[..], mut b_size[..])
+    browser_media_status_internal(mut b_state[..], mut b_name[..], mut b_size[..])
 
     let num: [u8; 24] = [0u8; 24]
     let p = wh_psram_push_bytes(

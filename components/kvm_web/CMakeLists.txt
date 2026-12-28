@@ -1,18 +1,14 @@
 idf_component_register(
     SRCS
         "http_server.c"
-        "system_api.c"
-        "update_api.c"
         "mcp_api.c"
         "mcp_rpc.c"
         "ws_server.c"
         "video_ws.c"
         "tls_cert.c"
         "auth.c"
-        "fw_install.c"
         "net_snap.c"
         "url_media.c"
-        "media_ws.c"
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "."
     REQUIRES

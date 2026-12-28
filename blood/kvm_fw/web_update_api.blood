@@ -1,0 +1,520 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Blood-native firmware update REST handlers: image upload, published release
+/// install start/status, OTA trial keep/rollback, boot-slot switch, and
+/// timer-backed restart. Replaces `components/kvm_web/update_api.c`.
+namespace kvm_fw;
+
+// WS_D2C_UPDATE phases.
+priv const WU_RECEIVING: u8 = 0u8
+priv const WU_VERIFYING: u8 = 1u8
+priv const WU_RESTARTING: u8 = 2u8
+priv const WU_FAILED: u8 = 3u8
+
+priv const WU_CHUNK_BYTES: u32 = 2048u32
+priv const WU_RECV_MAX_STALLS: i32 = 8i32
+priv const WU_BODY_MAX: u32 = 4096u32
+priv const WU_TRIAL_MIN_S: i32 = 60i32
+priv const WU_TRIAL_MAX_S: i32 = 3600i32
+
+// ---- Small byte, logging, and response helpers ----------------------------
+
+priv fn wu_cstr_len(s: [u8]) -> u64 {
+    let n: u64 = 0u64
+    while n < s.len && s[n] != 0u8 {
+        n += 1u64
+    }
+    n
+}
+
+priv fn wu_log_err_code(prefix: [u8], err: i32) needs { Rt } {
+    let ename: [u8; 48] = [0u8; 48]
+    let elen = Rt.err_name(err, mut ename[..]).to_u64()
+    let msg: [u8; 128] = [0u8; 128]
+    let p = wh_push_bytes(mut msg[..], 0u64, prefix)
+    p = wh_push_bytes(mut msg[..], p, ename[0u64..elen])
+    Rt.log(RT_LOG_ERR, b"web", msg[0u64..p])
+}
+
+priv fn wu_log_part_err(prefix: [u8], label: [u8], err: i32) needs { Rt } {
+    let ename: [u8; 48] = [0u8; 48]
+    let elen = Rt.err_name(err, mut ename[..]).to_u64()
+    let msg: [u8; 128] = [0u8; 128]
+    let p = wh_push_bytes(mut msg[..], 0u64, prefix)
+    p = wh_push_bytes(mut msg[..], p, label)
+    p = wh_push_bytes(mut msg[..], p, b"): ")
+    p = wh_push_bytes(mut msg[..], p, ename[0u64..elen])
+    Rt.log(RT_LOG_ERR, b"web", msg[0u64..p])
+}
+
+priv fn wu_log_update_start(clen: u32, label: [u8]) needs { Rt } {
+    let msg: [u8; 96] = [0u8; 96]
+    let p = wh_push_bytes(mut msg[..], 0u64, b"firmware update: ")
+    p = wh_push_u64(mut msg[..], p, clen.to_u64())
+    p = wh_push_bytes(mut msg[..], p, b" bytes into ")
+    p = wh_push_bytes(mut msg[..], p, label)
+    Rt.log(RT_LOG_WARN, b"web", msg[0u64..p])
+}
+
+priv fn wu_log_stalled(received: u32, total: u32) needs { Rt } {
+    let msg: [u8; 96] = [0u8; 96]
+    let p = wh_push_bytes(mut msg[..], 0u64, b"update stalled after ")
+    p = wh_push_u64(mut msg[..], p, received.to_u64())
+    p = wh_push_bytes(mut msg[..], p, b" of ")
+    p = wh_push_u64(mut msg[..], p, total.to_u64())
+    p = wh_push_bytes(mut msg[..], p, b" bytes")
+    Rt.log(RT_LOG_ERR, b"web", msg[0u64..p])
+}
+
+priv fn wu_log_aborted(received: u32, total: u32, n: i32) needs { Rt } {
+    let msg: [u8; 112] = [0u8; 112]
+    let p = wh_push_bytes(mut msg[..], 0u64, b"update aborted after ")
+    p = wh_push_u64(mut msg[..], p, received.to_u64())
+    p = wh_push_bytes(mut msg[..], p, b" of ")
+    p = wh_push_u64(mut msg[..], p, total.to_u64())
+    p = wh_push_bytes(mut msg[..], p, b" bytes (recv ")
+    p = wh_push_i64(mut msg[..], p, n.to_i64())
+    p = wh_push_bytes(mut msg[..], p, b")")
+    Rt.log(RT_LOG_ERR, b"web", msg[0u64..p])
+}
+
+priv fn wu_log_written(label: [u8]) needs { Rt } {
+    let msg: [u8; 80] = [0u8; 80]
+    let p = wh_push_bytes(mut msg[..], 0u64, b"update written to ")
+    p = wh_push_bytes(mut msg[..], p, label)
+    p = wh_push_bytes(mut msg[..], p, b", restarting")
+    Rt.log(RT_LOG_WARN, b"web", msg[0u64..p])
+}
+
+priv fn wu_log_slot_switched(label: [u8], ver: [u8]) needs { Rt } {
+    let msg: [u8; 112] = [0u8; 112]
+    let p = wh_push_bytes(mut msg[..], 0u64, b"boot slot switched to ")
+    p = wh_push_bytes(mut msg[..], p, label)
+    p = wh_push_bytes(mut msg[..], p, b" (")
+    p = wh_push_bytes(mut msg[..], p, ver)
+    p = wh_push_bytes(mut msg[..], p, b"); restarting")
+    Rt.log(RT_LOG_WARN, b"web", msg[0u64..p])
+}
+
+priv fn wu_send_err_name(req: u64, status: [u8], err: i32) -> i32 needs { Rt } {
+    let ename: [u8; 48] = [0u8; 48]
+    let elen = Rt.err_name(err, mut ename[..]).to_u64()
+    wh_send_json_err(req, status, ename[0u64..elen])
+}
+
+priv fn wu_refuse_during_trial(req: u64) -> i32 needs { Rt } {
+    wh_send_json_err(
+        req,
+        b"409 Conflict",
+        b"the last update is still on trial: keep it or roll it back first",
+    )
+}
+
+priv fn wu_update_trial_seconds(req: u64) -> i32 needs { Rt } {
+    let v: [u8; 12] = [0u8; 12]
+    let n = Rt.http_query_param(req, b"trial", mut v[..])
+    if n < 0i32 {
+        return 0i32
+    }
+    kvm_core.fw_parse_trial_param(v[0u64..n.to_u64()])
+}
+
+priv fn wu_read_body(req: u64, mut dst: [u8]) -> i32 needs { Rt } {
+    let clen = Rt.http_content_len(req)
+    if clen == 0u32 || clen >= WU_BODY_MAX || clen.to_u64() + 1u64 > dst.len {
+        return -1i32
+    }
+    let got = Rt.http_recv_body(req, mut dst[0u64..(clen.to_u64() + 1u64)])
+    if got < 0i32 || got.to_u32() < clen {
+        return -1i32
+    }
+    dst[got.to_u64()] = 0u8
+    got
+}
+
+// ---- Timer-backed restart -------------------------------------------------
+
+@c_fn("kvm_blood_restart_soon_cb")
+pub fn restart_soon_cb(_arg: Option<std.ffi.Ptr<u8>>) needs { SysDeps } {
+    SysDeps.restart()
+}
+
+/// Broadcast a restart notice and arm a one-shot timer to call `esp_restart`
+/// from a clean context after `delay_ms`. Falls back to an inline restart if
+/// the timer cannot be created.
+pub fn web_restart_soon_internal(delay_ms: u32) needs { Rt, SysDeps, TaskSyms } {
+    Rt.ws_broadcast_update(WU_RESTARTING, 100u8)
+    let timer = Rt.slot_get(RT_SLOT_RESTART_TIMER)
+    if timer == 0u64 {
+        timer = Rt.timer_new(TaskSyms.restart_soon_cb().raw(), 0u64, b"restart")
+        if timer == 0u64 {
+            SysDeps.restart()
+            return
+        }
+        Rt.slot_set(RT_SLOT_RESTART_TIMER, timer)
+    }
+    Rt.timer_stop(timer)
+    let _ = Rt.timer_start_once(timer, delay_ms.to_u64() * 1000u64)
+}
+
+@export("kvm_blood_web_restart_soon")
+pub fn web_restart_soon_ffi(delay_ms: u32) needs { Rt, SysDeps, TaskSyms } {
+    web_restart_soon_internal(delay_ms)
+}
+
+// ---- Route handlers -------------------------------------------------------
+
+priv fn wu_update_post_body(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
+    if !Rt.http_auth_check(req) {
+        return Rt.http_auth_challenge(req)
+    }
+    if ota_trial_left_ffi() > 0u32 {
+        return wu_refuse_during_trial(req)
+    }
+    let trial = wu_update_trial_seconds(req)
+    if trial < 0i32 {
+        return wh_send_json_err(
+            req,
+            b"400 Bad Request",
+            b"trial must be 60 to 3600 seconds",
+        )
+    }
+    let info: [u64; 2] = [0u64; 2]
+    let label: [u8; 20] = [0u8; 20]
+    let label_len = Rt.ota_next_part(mut info[..], mut label[..]).to_u64()
+    let part_addr = info[0]
+    let part_size = info[1]
+    if part_addr == 0u64 {
+        return wh_send_json_err(
+            req,
+            b"409 Conflict",
+            b"no second app slot to write into",
+        )
+    }
+    let clen = Rt.http_content_len(req)
+    if clen == 0u32 {
+        return wh_send_json_err(req, b"400 Bad Request", b"empty body")
+    }
+    if clen.to_u64() > part_size {
+        return wh_send_json_err(
+            req,
+            b"413 Payload Too Large",
+            b"image larger than the app slot",
+        )
+    }
+
+    let ota_h: [u32; 1] = [0u32]
+    let err = Rt.ota_begin(part_addr, clen.to_u64(), mut ota_h[..])
+    if err != ESP_OK {
+        wu_log_err_code(b"esp_ota_begin: ", err)
+        return wu_send_err_name(req, b"500 Internal Server Error", err)
+    }
+    let ota = ota_h[0]
+
+    let chunk = Rt.dram_calloc(WU_CHUNK_BYTES.to_u64())
+    if chunk == 0u64 {
+        let _ = Rt.ota_abort(ota)
+        return wh_send_json_err(req, b"500 Internal Server Error", b"out of memory")
+    }
+
+    let label_view = label[0u64..label_len]
+    wu_log_update_start(clen, label_view)
+    Rt.ws_broadcast_update(WU_RECEIVING, 0u8)
+
+    let received: u32 = 0u32
+    let shown: i32 = -1i32
+    let stalls: [i32; 1] = [0i32]
+    let stalled: [u8; 1] = [0u8]
+    while received < clen {
+        let rem = clen - received
+        let want = if WU_CHUNK_BYTES < rem { WU_CHUNK_BYTES } else { rem }
+        let n = Rt.http_recv_once_raw(req, chunk, want, mut stalled[..])
+        let act = kvm_core.fw_read_stall_action(
+            n,
+            stalled[0] != 0u8,
+            WU_RECV_MAX_STALLS,
+            mut stalls[..],
+        )
+        if act == kvm_core.FW_READ_RETRY {
+            continue
+        }
+        if act == kvm_core.FW_READ_FATAL && stalled[0] != 0u8 {
+            Rt.free_mem(chunk)
+            let _ = Rt.ota_abort(ota)
+            Rt.ws_broadcast_update(WU_FAILED, 0u8)
+            wu_log_stalled(received, clen)
+            return wh_send_json_err(req, b"408 Request Timeout", b"the upload went quiet")
+        }
+        if act != kvm_core.FW_READ_DATA {
+            Rt.free_mem(chunk)
+            let _ = Rt.ota_abort(ota)
+            Rt.ws_broadcast_update(WU_FAILED, 0u8)
+            wu_log_aborted(received, clen, n)
+            return wh_send_json_err(req, b"400 Bad Request", b"upload was cut short")
+        }
+        err = Rt.ota_write_raw(ota, chunk, n.to_u32())
+        if err != ESP_OK {
+            Rt.free_mem(chunk)
+            let _ = Rt.ota_abort(ota)
+            Rt.ws_broadcast_update(WU_FAILED, 0u8)
+            wu_log_err_code(b"esp_ota_write: ", err)
+            return wu_send_err_name(req, b"500 Internal Server Error", err)
+        }
+        received += n.to_u32()
+        let pct = kvm_core.fw_progress_step(received.to_i64(), clen.to_i64(), shown)
+        if pct >= 0i32 {
+            shown = pct / 5i32
+            Rt.ws_broadcast_update(WU_RECEIVING, pct.to_u8())
+        }
+    }
+
+    Rt.free_mem(chunk)
+    Rt.ws_broadcast_update(WU_VERIFYING, 100u8)
+    err = Rt.ota_end(ota)
+    if err != ESP_OK {
+        Rt.ws_broadcast_update(WU_FAILED, 0u8)
+        wu_log_err_code(b"esp_ota_end: ", err)
+        if err == ESP_ERR_OTA_VALIDATE_FAILED {
+            return wh_send_json_err(req, b"400 Bad Request", b"not a valid firmware image")
+        }
+        return wu_send_err_name(req, b"400 Bad Request", err)
+    }
+    err = ota_trial_arm_ffi(part_addr, trial.to_u32())
+    if err != ESP_OK {
+        Rt.ws_broadcast_update(WU_FAILED, 0u8)
+        wu_log_err_code(b"kvm_ota_trial_arm: ", err)
+        return wh_send_json_err(
+            req,
+            b"500 Internal Server Error",
+            b"could not store the trial",
+        )
+    }
+    err = Rt.ota_set_boot(part_addr)
+    if err != ESP_OK {
+        wu_log_err_code(b"esp_ota_set_boot_partition: ", err)
+        return wu_send_err_name(req, b"500 Internal Server Error", err)
+    }
+
+    wu_log_written(label_view)
+    // Arm the reboot before replying so it fires even if sending blocks.
+    web_restart_soon_internal(1000u32)
+    wh_send_json(req, b"{\"status\":\"written\",\"restarting\":true}", 0u32)
+}
+
+priv fn wu_update_post(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
+    Rt.video_upload_begin()
+    let ret = wu_update_post_body(req)
+    Rt.video_upload_end()
+    ret
+}
+
+priv fn wu_install_post(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
+    if !Rt.http_auth_check(req) {
+        return Rt.http_auth_challenge(req)
+    }
+    let body_buf = std.bytes.Bytes.zeroed(WU_BODY_MAX.to_u64())
+    let blen: i32 = -1i32
+    {
+        let dst = body_buf.slice_mut(0u64, WU_BODY_MAX.to_u64())
+        blen = wu_read_body(req, mut dst)
+    }
+    if blen <= 0i32 {
+        return wh_send_json_err(
+            req,
+            b"400 Bad Request",
+            b"expected JSON {version:\"v.X.Y.Z\"}",
+        )
+    }
+    let view = body_buf.view_range(0u64, blen.to_u64())
+    if !kvm_core.json_is_object(view) {
+        return wh_send_json_err(
+            req,
+            b"400 Bad Request",
+            b"expected JSON {version:\"v.X.Y.Z\"}",
+        )
+    }
+    let ver: [u8; 32] = [0u8; 32]
+    let vn = kvm_core.json_obj_str(view, b"version", mut ver[..])
+    let vlen: u64 = if vn > 0i32 { vn.to_u64() } else { 0u64 }
+
+    let trial = kvm_core.json_obj_trial_secs(view, b"trial")
+
+    if ota_trial_left_ffi() > 0u32 {
+        return wu_refuse_during_trial(req)
+    }
+    if trial < 0i32 || (trial != 0i32 && (trial < WU_TRIAL_MIN_S || trial > WU_TRIAL_MAX_S)) {
+        return wh_send_json_err(
+            req,
+            b"400 Bad Request",
+            b"trial must be 60 to 3600 seconds",
+        )
+    }
+
+    let err = fw_install_start_internal(ver[0u64..vlen], trial.to_u32())
+    if err == ESP_ERR_INVALID_ARG {
+        return wh_send_json_err(
+            req,
+            b"400 Bad Request",
+            b"that is not a published version",
+        )
+    }
+    if err == ESP_ERR_INVALID_STATE {
+        return wh_send_json_err(req, b"409 Conflict", b"an install is already running")
+    }
+    if err == ESP_ERR_NOT_ALLOWED {
+        return wh_send_json_err(
+            req,
+            b"403 Forbidden",
+            b"the device is not allowed to fetch releases itself (turn it on in Settings > System)",
+        )
+    }
+    if err != ESP_OK {
+        return wu_send_err_name(req, b"500 Internal Server Error", err)
+    }
+    Rt.http_send_resp(
+        req,
+        b"202 Accepted",
+        b"application/json",
+        0u32,
+        b"{\"status\":\"started\"}",
+    )
+}
+
+priv fn wu_install_get(req: u64) -> i32 needs { Rt } {
+    if !Rt.http_auth_check(req) {
+        return Rt.http_auth_challenge(req)
+    }
+    let st_pct: [i32; 2] = [0i32; 2]
+    let ver: [u8; 32] = [0u8; 32]
+    let msg: [u8; 96] = [0u8; 96]
+    fw_install_get_status_internal(mut st_pct[..], mut ver[..], mut msg[..])
+    let vlen = wu_cstr_len(ver[..])
+    let mlen = wu_cstr_len(msg[..])
+    let body: [u8; 512] = [0u8; 512]
+    let n = kvm_core.fw_install_status_json(
+        st_pct[0].to_u8(),
+        st_pct[1],
+        ver[0u64..vlen],
+        msg[0u64..mlen],
+        mut body[..],
+    )
+    wh_send_json(req, body[0u64..n.to_u64()], 0u32)
+}
+
+priv fn wu_update_keep_post(req: u64) -> i32 needs { Rt } {
+    if !Rt.http_auth_check(req) {
+        return Rt.http_auth_challenge(req)
+    }
+    let err = ota_trial_keep_ffi()
+    if err == ESP_ERR_INVALID_STATE {
+        return wh_send_json_err(req, b"409 Conflict", b"no update is on trial")
+    }
+    if err != ESP_OK {
+        return wu_send_err_name(req, b"500 Internal Server Error", err)
+    }
+    wh_send_json(req, b"{\"status\":\"kept\"}", 0u32)
+}
+
+priv fn wu_update_rollback_post(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
+    if !Rt.http_auth_check(req) {
+        return Rt.http_auth_challenge(req)
+    }
+    if ota_trial_left_ffi() == 0u32 {
+        return wh_send_json_err(req, b"409 Conflict", b"no update is on trial")
+    }
+    ota_trial_rollback_ffi()
+    Rt.log(RT_LOG_WARN, b"web", b"update rolled back by the operator; restarting")
+    let sent = wh_send_json(req, b"{\"status\":\"restarting\"}", 0u32)
+    web_restart_soon_internal(300u32)
+    sent
+}
+
+priv fn wu_boot_slot_post(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
+    if !Rt.http_auth_check(req) {
+        return Rt.http_auth_challenge(req)
+    }
+    let label: [u8; 16] = [0u8; 16]
+    let llen: u64 = 0u64
+    let body_buf = std.bytes.Bytes.zeroed(WU_BODY_MAX.to_u64())
+    let blen: i32 = -1i32
+    {
+        let dst = body_buf.slice_mut(0u64, WU_BODY_MAX.to_u64())
+        blen = wu_read_body(req, mut dst)
+    }
+    if blen > 0i32 {
+        let view = body_buf.view_range(0u64, blen.to_u64())
+        if kvm_core.json_is_object(view) {
+            let ln = kvm_core.json_obj_str(view, b"label", mut label[..])
+            if ln > 0i32 {
+                llen = ln.to_u64()
+            }
+        }
+    }
+    if llen == 0u64 {
+        return wh_send_json_err(
+            req,
+            b"400 Bad Request",
+            b"which slot? send {\"label\":\"ota_1\"}",
+        )
+    }
+
+    let label_view = label[0u64..llen]
+    let part: [u64; 1] = [0u64]
+    let flags: [u32; 1] = [0u32]
+    let ver: [u8; 32] = [0u8; 32]
+    let vlen = Rt.ota_find_slot(label_view, mut part[..], mut flags[..], mut ver[..]).to_u64()
+    let verdict = kvm_core.fw_boot_slot_verdict(flags[0])
+    if verdict == 1u8 {
+        return wh_send_json_err(req, b"404 Not Found", b"no such OTA slot")
+    }
+    if verdict == 2u8 {
+        return wh_send_json_err(req, b"409 Conflict", b"that slot is already running")
+    }
+    if verdict == 3u8 {
+        return wh_send_json_err(req, b"409 Conflict", b"that slot has no firmware")
+    }
+    if verdict != 0u8 {
+        return wh_send_json_err(req, b"409 Conflict", b"that slot's image was marked bad")
+    }
+    let err = Rt.ota_set_boot(part[0])
+    if err != ESP_OK {
+        wu_log_part_err(b"set_boot_partition(", label_view, err)
+        return wh_send_json_err(req, b"500 Internal Server Error", b"could not switch slot")
+    }
+    wu_log_slot_switched(label_view, ver[0u64..vlen])
+    let sent = wh_send_json(req, b"{\"status\":\"restarting\"}", 0u32)
+    // From a timer, a moment after the reply reaches the browser.
+    web_restart_soon_internal(300u32)
+    sent
+}
+
+/// Dispatch firmware update REST handlers:
+/// - `0`: POST `/api/v1/system/update`
+/// - `1`: POST `/api/v1/system/install`
+/// - `2`: GET `/api/v1/system/install`
+/// - `3`: POST `/api/v1/system/update/keep`
+/// - `4`: POST `/api/v1/system/update/rollback`
+/// - `5`: POST `/api/v1/system/boot-slot`
+@export("kvm_blood_web_update_route")
+pub fn web_update_route(action: u32, req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
+    if action == 0u32 {
+        return wu_update_post(req)
+    }
+    if action == 1u32 {
+        return wu_install_post(req)
+    }
+    if action == 2u32 {
+        return wu_install_get(req)
+    }
+    if action == 3u32 {
+        return wu_update_keep_post(req)
+    }
+    if action == 4u32 {
+        return wu_update_rollback_post(req)
+    }
+    if action == 5u32 {
+        return wu_boot_slot_post(req)
+    }
+    ESP_ERR_INVALID_ARG
+}

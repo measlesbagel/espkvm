@@ -1,0 +1,1335 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Blood-native REST handlers for system info, settings, pins, auth tokens,
+/// video status/timing, logs, coredump, restart, and power endpoints.
+/// Replaces all 18 handlers of `components/kvm_web/system_api.c` (zero `cJSON`).
+namespace kvm_fw;
+
+// PSRAM state block anchored at `RT_SLOT_SYSTEM_API` (16 bytes total):
+// 0:    dump_known: u8 (0 = unchecked, 1 = cached)
+// 4..8: dump_bytes: u32 (little-endian)
+priv const WSYS_STATE_BYTES: u64 = 16u64
+priv const WSYS_OFF_DUMP_KNOWN: u64 = 0u64
+priv const WSYS_OFF_DUMP_BYTES: u64 = 4u64
+
+priv const WSYS_PINS_JSON_CAP: u64 = 8192u64
+priv const WSYS_PINS_MAX_RES: u64 = 64u64
+priv const WSYS_PINS_USE_STRIDE: u64 = 96u64
+priv const WSYS_PINS_USES_OFF: u64 = 256u64
+priv const WSYS_PINS_SCRATCH_CAP: u64 = 6400u64
+
+priv const WSYS_SETTINGS_BODY_MAX: u32 = 4096u32
+priv const WSYS_VSTATUS_JSON_CAP: u64 = 2048u64
+priv const WSYS_INFO_JSON_CAP: u64 = 4096u64
+priv const WSYS_USBPROBE_JSON_CAP: u64 = 1024u64
+priv const WSYS_ST_MAX_COLS: u16 = 240u16
+priv const WSYS_IP6_MAX: u32 = 4u32
+priv const WSYS_IP6_STRIDE: u64 = 46u64
+priv const WSYS_DUMP_CHUNK: u64 = 1024u64
+
+// ---- PSRAM little-endian & slice helpers ----------------------------------
+
+priv fn wsys_rd_u8(addr: u64) -> u8 needs { Rt } {
+    let b: [u8; 1] = [0u8; 1]
+    Rt.read_bytes(addr, mut b[..])
+    b[0]
+}
+
+priv fn wsys_wr_u8(addr: u64, val: u8) needs { Rt } {
+    let b: [u8; 1] = [val]
+    Rt.write_bytes(addr, b[..])
+}
+
+priv fn wsys_rd_u32(addr: u64) -> u32 needs { Rt } {
+    let b: [u8; 4] = [0u8; 4]
+    Rt.read_bytes(addr, mut b[..])
+    b[0].to_u32()
+        | (b[1].to_u32() << 8u32)
+        | (b[2].to_u32() << 16u32)
+        | (b[3].to_u32() << 24u32)
+}
+
+priv fn wsys_wr_u32(addr: u64, val: u32) needs { Rt } {
+    let b: [u8; 4] = [
+        (val & 0xffu32).to_u8(),
+        ((val >> 8u32) & 0xffu32).to_u8(),
+        ((val >> 16u32) & 0xffu32).to_u8(),
+        ((val >> 24u32) & 0xffu32).to_u8(),
+    ]
+    Rt.write_bytes(addr, b[..])
+}
+
+priv fn wsys_rd_i32(addr: u64) -> i32 needs { Rt } {
+    wsys_rd_u32(addr).to_i32()
+}
+
+priv fn wsys_wr_i32(addr: u64, val: i32) needs { Rt } {
+    wsys_wr_u32(addr, val.to_u32())
+}
+
+priv fn wsys_cstr_len(s: [u8]) -> u64 {
+    let n: u64 = 0u64
+    while n < s.len && s[n] != 0u8 {
+        n += 1u64
+    }
+    n
+}
+
+priv fn wsys_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn wsys_parse_u64(s: [u8]) -> u64 {
+    let i: u64 = 0u64
+    while i < s.len && (s[i] == 32u8 || s[i] == 9u8) {
+        i += 1u64
+    }
+    let acc: u64 = 0u64
+    while i < s.len && s[i] >= 48u8 && s[i] <= 57u8 {
+        let d = (s[i] - 48u8).to_u64()
+        if acc > 1844674407370955161u64 || (acc == 1844674407370955161u64 && d > 5u64) {
+            return 0xffff_ffff_ffff_ffffu64
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    acc
+}
+
+/// Format an unsigned hundredths fixed-point value as `%u.%02u`.
+priv fn wsys_push_x100(base: u64, cap: u64, pos: u64, val: u32) -> u64 needs { Rt } {
+    let whole = (val / 100u32).to_u64()
+    let frac = (val % 100u32).to_u64()
+    let p = wh_psram_push_u64(base, cap, pos, whole)
+    p = wh_psram_push_bytes(base, cap, p, b".")
+    if frac < 10u64 {
+        p = wh_psram_push_bytes(base, cap, p, b"0")
+    }
+    wh_psram_push_u64(base, cap, p, frac)
+}
+
+/// Format millidegrees Celsius (`i32`) as `%d.%01u`, preserving `-0.x`.
+priv fn wsys_push_temp_mc(base: u64, cap: u64, pos: u64, mc: i32) -> u64 needs { Rt } {
+    let tenths: i64 = mc.to_i64() / 100i64
+    let p = pos
+    let mag: u64 = if tenths < 0i64 {
+        p = wh_psram_push_bytes(base, cap, p, b"-")
+        (0i64 - tenths).to_u64()
+    } else {
+        tenths.to_u64()
+    }
+    let whole = mag / 10u64
+    let frac = mag % 10u64
+    p = wh_psram_push_u64(base, cap, p, whole)
+    p = wh_psram_push_bytes(base, cap, p, b".")
+    wh_psram_push_u64(base, cap, p, frac)
+}
+
+/// Format quarter-degrees Celsius (`i32`, where `C = q / 4`) as `%.2f`.
+priv fn wsys_push_quarter_c(base: u64, cap: u64, pos: u64, q: i32) -> u64 needs { Rt } {
+    let centi: i64 = q.to_i64() * 25i64
+    let p = pos
+    let mag: u64 = if centi < 0i64 {
+        p = wh_psram_push_bytes(base, cap, p, b"-")
+        (0i64 - centi).to_u64()
+    } else {
+        centi.to_u64()
+    }
+    let whole = mag / 100u64
+    let frac = mag % 100u64
+    p = wh_psram_push_u64(base, cap, p, whole)
+    p = wh_psram_push_bytes(base, cap, p, b".")
+    if frac < 10u64 {
+        p = wh_psram_push_bytes(base, cap, p, b"0")
+    }
+    wh_psram_push_u64(base, cap, p, frac)
+}
+
+// ---- Lazy state slot (`RT_SLOT_SYSTEM_API`) -------------------------------
+
+priv fn wsys_ensure_state() -> u64 needs { Rt } {
+    let cur = Rt.slot_get(RT_SLOT_SYSTEM_API)
+    if cur != 0u64 {
+        return cur
+    }
+    let fresh = Rt.psram_calloc(WSYS_STATE_BYTES)
+    if fresh == 0u64 {
+        return 0u64
+    }
+    Rt.slot_set(RT_SLOT_SYSTEM_API, fresh)
+    fresh
+}
+
+priv fn wsys_crash_dump_bytes() -> u32 needs { Rt } {
+    if !Rt.coredump_enabled() {
+        return 0u32
+    }
+    let st = wsys_ensure_state()
+    if st != 0u64 && wsys_rd_u8(st + WSYS_OFF_DUMP_KNOWN) != 0u8 {
+        return wsys_rd_u32(st + WSYS_OFF_DUMP_BYTES)
+    }
+    let bytes = Rt.coredump_check()
+    if st != 0u64 {
+        wsys_wr_u32(st + WSYS_OFF_DUMP_BYTES, bytes)
+        wsys_wr_u8(st + WSYS_OFF_DUMP_KNOWN, 1u8)
+    }
+    bytes
+}
+
+priv fn wsys_mark_dump_erased() needs { Rt } {
+    let st = wsys_ensure_state()
+    if st != 0u64 {
+        wsys_wr_u32(st + WSYS_OFF_DUMP_BYTES, 0u32)
+        wsys_wr_u8(st + WSYS_OFF_DUMP_KNOWN, 1u8)
+    }
+}
+
+// ---- Action 0: GET /api/capabilities --------------------------------------
+
+priv fn wsys_capabilities_get(req: u64) -> i32 needs { Rt, SysDeps } {
+    if !Rt.http_auth_check(req) {
+        return Rt.http_auth_challenge(req)
+    }
+    wh_send_owned_json(req, caps_to_json_ffi())
+}
+
+// ---- Action 1: GET /api/v1/settings/schema --------------------------------
+
+priv fn wsys_settings_schema_get(req: u64) -> i32 needs { Rt } {
+    if !Rt.http_auth_check(req) {
+        return Rt.http_auth_challenge(req)
+    }
+    wh_send_owned_json(req, Rt.settings_schema_json_alloc())
+}
+
+// ---- Action 2: GET /api/v1/pins -------------------------------------------
+
+priv fn wsys_pins_push_reserved(buf: u64, cap: u64, pos: u64, scratch: u64) -> u64 needs { Rt } {
+    let uses_base = scratch + WSYS_PINS_USES_OFF
+    let r_count: u64 = 0u64
+    let raw_count = Rt.board_reserved_count()
+    let use_buf: [u8; 96] = [0u8; 96]
+    let existing: [u8; 96] = [0u8; 96]
+    let merged: [u8; 96] = [0u8; 96]
+
+    let i: u32 = 0u32
+    while i < raw_count {
+        let gpio = Rt.board_reserved_get(i, mut use_buf[..])
+        if gpio >= 0i32 {
+            let found = false
+            let k: u64 = 0u64
+            while k < r_count {
+                if wsys_rd_i32(scratch + k * 4u64) == gpio {
+                    let slot_addr = uses_base + k * WSYS_PINS_USE_STRIDE
+                    Rt.read_bytes(slot_addr, mut existing[..])
+                    let mp = wh_push_cstr(mut merged[..], 0u64, existing[..])
+                    mp = wh_push_bytes(mut merged[..], mp, b" / ")
+                    mp = wh_push_cstr(mut merged[..], mp, use_buf[..])
+                    Rt.write_bytes(slot_addr, merged[0u64..(mp + 1u64)])
+                    found = true
+                    break
+                }
+                k += 1u64
+            }
+            if !found && r_count < WSYS_PINS_MAX_RES {
+                let ulen = wsys_cstr_len(use_buf[..])
+                let take = if ulen < WSYS_PINS_USE_STRIDE - 1u64 {
+                    ulen
+                } else {
+                    WSYS_PINS_USE_STRIDE - 1u64
+                }
+                use_buf[take] = 0u8
+                wsys_wr_i32(scratch + r_count * 4u64, gpio)
+                Rt.write_bytes(
+                    uses_base + r_count * WSYS_PINS_USE_STRIDE,
+                    use_buf[0u64..(take + 1u64)],
+                )
+                r_count += 1u64
+            }
+        }
+        i += 1u32
+    }
+
+    let p = pos
+    let j: u64 = 0u64
+    while j < r_count {
+        if j > 0u64 {
+            p = wh_psram_push_bytes(buf, cap, p, b",")
+        }
+        let gpio = wsys_rd_i32(scratch + j * 4u64)
+        Rt.read_bytes(uses_base + j * WSYS_PINS_USE_STRIDE, mut existing[..])
+        p = wh_psram_push_bytes(buf, cap, p, b"{\"pin\":")
+        p = wh_psram_push_i64(buf, cap, p, gpio.to_i64())
+        p = wh_psram_push_bytes(buf, cap, p, b",\"use\":")
+        p = wh_psram_push_json_str(buf, cap, p, existing[..])
+        p = wh_psram_push_bytes(buf, cap, p, b"}")
+        j += 1u64
+    }
+    p
+}
+
+priv fn wsys_pins_push_col(
+    buf: u64,
+    cap: u64,
+    pos: u64,
+    h_idx: u32,
+    col: u32,
+    rows: u32,
+) -> u64 needs { Rt } {
+    let p = pos
+    let meta: [i32; 2] = [0i32; 2]
+    let label: [u8; 32] = [0u8; 32]
+    let note: [u8; 96] = [0u8; 96]
+    let emitted: u32 = 0u32
+    let r: u32 = 0u32
+    while r < rows {
+        if Rt.board_header_pin(h_idx, col, r, mut meta[..], mut label[..], mut note[..]) {
+            if emitted > 0u32 {
+                p = wh_psram_push_bytes(buf, cap, p, b",")
+            }
+            if meta[0] >= 0i32 {
+                p = wh_psram_push_bytes(buf, cap, p, b"{\"gpio\":")
+                p = wh_psram_push_i64(buf, cap, p, meta[0].to_i64())
+            } else {
+                p = wh_psram_push_bytes(buf, cap, p, b"{\"label\":")
+                p = wh_psram_push_json_str(buf, cap, p, label[..])
+            }
+            if meta[1] != 0i32 {
+                p = wh_psram_push_bytes(buf, cap, p, b",\"note\":")
+                p = wh_psram_push_json_str(buf, cap, p, note[..])
+            }
+            p = wh_psram_push_bytes(buf, cap, p, b"}")
+            emitted += 1u32
+        }
+        r += 1u32
+    }
+    p
+}
+
+priv fn wsys_pins_push_headers(
+    buf: u64,
+    cap: u64,
+    pos: u64,
+    verified: bool,
+    hcount: u32,
+) -> u64 needs { Rt } {
+    let p = wh_psram_push_bytes(buf, cap, pos, b",\"headerVerified\":")
+    p = wh_psram_push_bool(buf, cap, p, verified)
+    p = wh_psram_push_bytes(buf, cap, p, b",\"headers\":[")
+
+    let meta: [u32; 4] = [0u32; 4]
+    let hname: [u8; 64] = [0u8; 64]
+    let emitted: u32 = 0u32
+    let hi: u32 = 0u32
+    while hi < hcount {
+        if Rt.board_header_info(hi, mut meta[..], mut hname[..]) {
+            if emitted > 0u32 {
+                p = wh_psram_push_bytes(buf, cap, p, b",")
+            }
+            p = wh_psram_push_bytes(buf, cap, p, b"{\"name\":")
+            p = wh_psram_push_json_str(buf, cap, p, hname[..])
+            p = wh_psram_push_bytes(buf, cap, p, b",\"numbered\":")
+            p = wh_psram_push_bool(buf, cap, p, meta[1] != 0u32)
+            if meta[2] != 0u32 {
+                p = wh_psram_push_bytes(buf, cap, p, b",\"left\":[")
+                p = wsys_pins_push_col(buf, cap, p, hi, 0u32, meta[0])
+                p = wh_psram_push_bytes(buf, cap, p, b"]")
+            }
+            if meta[3] != 0u32 {
+                p = wh_psram_push_bytes(buf, cap, p, b",\"right\":[")
+                p = wsys_pins_push_col(buf, cap, p, hi, 1u32, meta[0])
+                p = wh_psram_push_bytes(buf, cap, p, b"]")
+            }
+            p = wh_psram_push_bytes(buf, cap, p, b"}")
+            emitted += 1u32
+        }
+        hi += 1u32
+    }
+    wh_psram_push_bytes(buf, cap, p, b"]")
+}
+
+priv fn wsys_pins_get(req: u64) -> i32 needs { Rt } {
+    if !Rt.http_auth_check(req) {
+        return Rt.http_auth_challenge(req)
+    }
+    let buf = Rt.psram_calloc(WSYS_PINS_JSON_CAP)
+    if buf == 0u64 {
+        return wh_send_json_err(req, b"500 Internal Server Error", b"out of memory")
+    }
+    let scratch = Rt.psram_calloc(WSYS_PINS_SCRATCH_CAP)
+    if scratch == 0u64 {
+        Rt.free_mem(buf)
+        return wh_send_json_err(req, b"500 Internal Server Error", b"out of memory")
+    }
+
+    let p = wh_psram_push_bytes(
+        buf,
+        WSYS_PINS_JSON_CAP,
+        0u64,
+        b"{\"usableMin\":0,\"usableMax\":54,\"reserved\":[",
+    )
+    p = wsys_pins_push_reserved(buf, WSYS_PINS_JSON_CAP, p, scratch)
+    Rt.free_mem(scratch)
+
+    let bname: [u8; 64] = [0u8; 64]
+    let bid: [u8; 48] = [0u8; 48]
+    let verified = Rt.board_info(mut bname[..], mut bid[..])
+    p = wh_psram_push_bytes(buf, WSYS_PINS_JSON_CAP, p, b"],\"board\":")
+    p = wh_psram_push_json_str(buf, WSYS_PINS_JSON_CAP, p, bname[..])
+    p = wh_psram_push_bytes(buf, WSYS_PINS_JSON_CAP, p, b",\"boardId\":")
+    p = wh_psram_push_json_str(buf, WSYS_PINS_JSON_CAP, p, bid[..])
+
+    let hcount = Rt.board_header_count()
+    if hcount > 0u32 {
+        p = wsys_pins_push_headers(buf, WSYS_PINS_JSON_CAP, p, verified, hcount)
+    }
+    p = wh_psram_push_bytes(buf, WSYS_PINS_JSON_CAP, p, b"}")
+
+    let rc = Rt.http_send_resp_raw(
+        req,
+        b"200 OK",
+        b"application/json",
+        HTTP_HDR_NO_STORE,
+        buf,
+        p,
+    )
+    Rt.free_mem(buf)
+    rc
+}
+
+// ---- Action 3: POST /api/v1/auth/token ------------------------------------
+
+priv fn wsys_token_post(req: u64) -> i32 needs { Rt } {
+    if !Rt.http_auth_check(req) {
+        return Rt.http_auth_challenge(req)
+    }
+    let tok: [u8; 40] = [0u8; 40]
+    if Rt.auth_token_create(mut tok[..]) != ESP_OK {
+        return wh_send_json_err(
+            req,
+            b"500 Internal Server Error",
+            b"could not store the token",
+        )
+    }
+    Rt.log(RT_LOG_WARN, b"web", b"a viewing token was created")
+    let body: [u8; 96] = [0u8; 96]
+    let p = wh_push_bytes(mut body[..], 0u64, b"{\"token\":")
+    p = wh_push_json_str(mut body[..], p, tok[..])
+    p = wh_push_bytes(mut body[..], p, b"}")
+    wh_send_json(req, body[0u64..p], HTTP_HDR_NO_STORE)
+}
+
+// ---- Action 4: DELETE /api/v1/auth/token ----------------------------------
+
+priv fn wsys_token_delete(req: u64) -> i32 needs { Rt } {
+    if !Rt.http_auth_check(req) {
+        return Rt.http_auth_challenge(req)
+    }
+    if Rt.auth_token_revoke() != ESP_OK {
+        return wh_send_json_err(
+            req,
+            b"500 Internal Server Error",
+            b"could not revoke the token",
+        )
+    }
+    Rt.log(RT_LOG_WARN, b"web", b"the viewing token was revoked")
+    wh_send_json(req, b"{\"status\":\"revoked\"}", HTTP_HDR_NO_STORE)
+}
+
+// ---- Action 5: GET /api/v1/settings ---------------------------------------
+
+priv fn wsys_settings_get(req: u64) -> i32 needs { Rt } {
+    if !Rt.http_auth_check(req) {
+        return Rt.http_auth_challenge(req)
+    }
+    let prof: [u8; 16] = [0u8; 16]
+    let plen = Rt.http_query_param(req, b"profile", mut prof[..])
+    let is_def = plen >= 0i32 && wsys_bytes_eq(prof[0u64..plen.to_u64()], b"default")
+    wh_send_owned_json(req, Rt.settings_values_json_alloc(is_def))
+}
+
+// ---- Action 6: PUT /api/v1/settings ---------------------------------------
+
+priv fn wsys_settings_put(req: u64) -> i32 needs { Rt, SysDeps } {
+    if !Rt.http_auth_check(req) {
+        return Rt.http_auth_challenge(req)
+    }
+    let clen = Rt.http_content_len(req)
+    if clen == 0u32 || clen >= WSYS_SETTINGS_BODY_MAX {
+        return wh_send_json_err(req, b"413 Payload Too Large", b"settings body too large")
+    }
+    let clen_u64 = clen.to_u64()
+    let body_buf = std.bytes.Bytes.zeroed(clen_u64 + 1u64)
+    let got: i32 = -1i32
+    {
+        let dst = body_buf.slice_mut(0u64, clen_u64 + 1u64)
+        got = Rt.http_recv_body(req, mut dst)
+        if got >= 0i32 && got.to_u64() <= clen_u64 {
+            dst[got.to_u64()] = 0u8
+        }
+    }
+    if got < 0i32 || got.to_u32() < clen {
+        return wh_send_json_err(req, b"400 Bad Request", b"truncated body")
+    }
+
+    let raw = Rt.psram_calloc(clen_u64 + 1u64)
+    if raw == 0u64 {
+        return wh_send_json_err(req, b"500 Internal Server Error", b"out of memory")
+    }
+    let body_view = body_buf.view_range(0u64, got.to_u64())
+    Rt.write_bytes(raw, body_view)
+
+    let err: [u8; 192] = [0u8; 192]
+    net_guard_before_put_ffi(body_view)
+    let res = Rt.settings_apply_json_raw(raw, mut err[..])
+    Rt.free_mem(raw)
+    net_guard_after_put_ffi(res == ESP_OK)
+
+    if res != ESP_OK {
+        let elen = wsys_cstr_len(err[..])
+        if res == ESP_ERR_NOT_FOUND {
+            if elen > 0u64 {
+                return wh_send_json_err(req, b"404 Not Found", err[0u64..elen])
+            }
+            return wh_send_json_err(req, b"404 Not Found", b"invalid settings")
+        }
+        if elen > 0u64 {
+            return wh_send_json_err(req, b"400 Bad Request", err[0u64..elen])
+        }
+        return wh_send_json_err(req, b"400 Bad Request", b"invalid settings")
+    }
+    wh_send_owned_json(req, Rt.settings_values_json_alloc(false))
+}
+
+// ---- Action 7: GET /api/v1/video/status -----------------------------------
+
+priv fn wsys_codec_name(payload: i32) -> [u8] {
+    if payload == 1i32 {
+        return b"mjpeg"
+    }
+    if payload == 2i32 {
+        return b"h264"
+    }
+    b"none"
+}
+
+priv fn wsys_video_status_get(req: u64) -> i32 needs { Rt, SysDeps } {
+    let gate: [i32; 1] = [0i32; 1]
+    if !wh_viewing_allowed(req, mut gate[..]) {
+        return gate[0]
+    }
+    let buf = Rt.psram_calloc(WSYS_VSTATUS_JSON_CAP)
+    if buf == 0u64 {
+        return wh_send_json_err(req, b"500 Internal Server Error", b"out of memory")
+    }
+
+    let v: [u32; 24] = [0u32; 24]
+    SysDeps.capture_status_flat(mut v[..])
+    let cc: [i32; 3] = [0i32; 3]
+    Rt.video_client_counts(mut cc[..])
+    let viewers = SysDeps.video_viewer_count()
+    let codec = wsys_codec_name(SysDeps.video_payload())
+    let signal = v[0] != 0u32
+    let text_mode = signal && kvm_core.screentext_mode_ok(v[1], v[2], WSYS_ST_MAX_COLS)
+
+    let p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, 0u64, b"{\"knowsDdc5v\":")
+    p = wh_psram_push_bool(buf, WSYS_VSTATUS_JSON_CAP, p, Rt.capture_source_power_known())
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"signal\":")
+    p = wh_psram_push_bool(buf, WSYS_VSTATUS_JSON_CAP, p, signal)
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"width\":")
+    p = wh_psram_push_u64(buf, WSYS_VSTATUS_JSON_CAP, p, v[1].to_u64())
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"height\":")
+    p = wh_psram_push_u64(buf, WSYS_VSTATUS_JSON_CAP, p, v[2].to_u64())
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"interlaced\":")
+    p = wh_psram_push_bool(buf, WSYS_VSTATUS_JSON_CAP, p, v[7] != 0u32)
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"inputHz\":")
+    p = wh_psram_push_u64(buf, WSYS_VSTATUS_JSON_CAP, p, v[8].to_u64())
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"tooFast\":")
+    p = wh_psram_push_bool(buf, WSYS_VSTATUS_JSON_CAP, p, v[9] != 0u32)
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"audioHz\":")
+    p = wh_psram_push_u64(buf, WSYS_VSTATUS_JSON_CAP, p, v[10].to_u64())
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"fps\":")
+    p = wsys_push_x100(buf, WSYS_VSTATUS_JSON_CAP, p, v[3])
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"skippedFps\":")
+    p = wsys_push_x100(buf, WSYS_VSTATUS_JSON_CAP, p, v[6])
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"kbps\":")
+    p = wh_psram_push_u64(buf, WSYS_VSTATUS_JSON_CAP, p, v[4].to_u64())
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"encodeUs\":")
+    p = wh_psram_push_u64(buf, WSYS_VSTATUS_JSON_CAP, p, v[11].to_u64())
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"ppaUs\":")
+    p = wh_psram_push_u64(buf, WSYS_VSTATUS_JSON_CAP, p, v[12].to_u64())
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"encoderBusyPct\":")
+    p = wh_psram_push_u64(buf, WSYS_VSTATUS_JSON_CAP, p, v[13].to_u64())
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"modeChanges\":")
+    p = wh_psram_push_u64(buf, WSYS_VSTATUS_JSON_CAP, p, v[14].to_u64())
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"sysStatus\":")
+    p = wh_psram_push_u64(buf, WSYS_VSTATUS_JSON_CAP, p, v[15].to_u64())
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"viewers\":")
+    p = wh_psram_push_i64(buf, WSYS_VSTATUS_JSON_CAP, p, viewers.to_i64())
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"wsClients\":")
+    p = wh_psram_push_i64(buf, WSYS_VSTATUS_JSON_CAP, p, cc[0].to_i64())
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"textClients\":")
+    p = wh_psram_push_i64(buf, WSYS_VSTATUS_JSON_CAP, p, cc[1].to_i64())
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"imgClients\":")
+    p = wh_psram_push_i64(buf, WSYS_VSTATUS_JSON_CAP, p, cc[2].to_i64())
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"codec\":\"")
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, codec)
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b"\",\"textMode\":")
+    p = wh_psram_push_bool(buf, WSYS_VSTATUS_JSON_CAP, p, text_mode)
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"flatMs\":")
+    p = wh_psram_push_u64(buf, WSYS_VSTATUS_JSON_CAP, p, v[5].to_u64())
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"frames\":")
+    p = wh_psram_push_u64(buf, WSYS_VSTATUS_JSON_CAP, p, v[16].to_u64())
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"frameAgeMs\":")
+    if v[17] == 0xffffffffu32 {
+        p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b"null")
+    } else {
+        p = wh_psram_push_u64(buf, WSYS_VSTATUS_JSON_CAP, p, v[17].to_u64())
+    }
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"h264Cpu\":")
+    p = wh_psram_push_bool(buf, WSYS_VSTATUS_JSON_CAP, p, v[18] != 0u32)
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"lagMs\":{\"wait\":")
+    p = wh_psram_push_u64(buf, WSYS_VSTATUS_JSON_CAP, p, v[19].to_u64())
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"send\":")
+    p = wh_psram_push_u64(buf, WSYS_VSTATUS_JSON_CAP, p, v[20].to_u64())
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"total\":")
+    p = wh_psram_push_u64(buf, WSYS_VSTATUS_JSON_CAP, p, v[21].to_u64())
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"totalMax\":")
+    p = wh_psram_push_u64(buf, WSYS_VSTATUS_JSON_CAP, p, v[22].to_u64())
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b"},\"linkPct\":")
+    p = wh_psram_push_u64(buf, WSYS_VSTATUS_JSON_CAP, p, v[23].to_u64())
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"profile\":")
+    p = wh_psram_push_u64(buf, WSYS_VSTATUS_JSON_CAP, p, Rt.profiles_active().to_u64())
+
+    let mem: [u8; 112] = [0u8; 112]
+    let mlen = mem_guard_json_ffi(mut mem[..])
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"memLow\":")
+    if mlen > 0i32 && mlen.to_u64() <= 112u64 {
+        p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, mem[0u64..mlen.to_u64()])
+    } else {
+        p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b"null")
+    }
+
+    let csi: [u32; 6] = [0u32; 6]
+    if Rt.capture_csi_link(mut csi[..]) {
+        p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"csi\":{\"clkHs\":")
+        p = wh_psram_push_u64(buf, WSYS_VSTATUS_JSON_CAP, p, csi[0].to_u64())
+        p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"stop\":[")
+        p = wh_psram_push_u64(buf, WSYS_VSTATUS_JSON_CAP, p, csi[1].to_u64())
+        p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",")
+        p = wh_psram_push_u64(buf, WSYS_VSTATUS_JSON_CAP, p, csi[2].to_u64())
+        p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b"],\"stopClk\":")
+        p = wh_psram_push_u64(buf, WSYS_VSTATUS_JSON_CAP, p, csi[3].to_u64())
+        p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"phyErr\":")
+        p = wh_psram_push_u64(buf, WSYS_VSTATUS_JSON_CAP, p, csi[4].to_u64())
+        p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b",\"ageMs\":")
+        p = wh_psram_push_u64(buf, WSYS_VSTATUS_JSON_CAP, p, csi[5].to_u64())
+        p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b"}")
+    }
+    p = wh_psram_push_bytes(buf, WSYS_VSTATUS_JSON_CAP, p, b"}")
+
+    let rc = Rt.http_send_resp_raw(
+        req,
+        b"200 OK",
+        b"application/json",
+        HTTP_HDR_NO_STORE,
+        buf,
+        p,
+    )
+    Rt.free_mem(buf)
+    rc
+}
+
+// ---- Action 8: GET /api/v1/system/info ------------------------------------
+
+priv fn wsys_ota_state_name(ord: u32) -> [u8] {
+    if ord == 0u32 {
+        return b"new"
+    }
+    if ord == 1u32 {
+        return b"pending"
+    }
+    if ord == 2u32 {
+        return b"valid"
+    }
+    if ord == 3u32 {
+        return b"invalid"
+    }
+    if ord == 4u32 {
+        return b"aborted"
+    }
+    b"undefined"
+}
+
+priv fn wsys_thermal_state_name(st: i32) -> [u8] {
+    if st == 0i32 {
+        return b"normal"
+    }
+    if st == 1i32 {
+        return b"hot"
+    }
+    if st == 2i32 {
+        return b"critical"
+    }
+    b"unknown"
+}
+
+priv fn wsys_rtc_chip_name(id: u8) -> [u8] {
+    if id == 2u8 {
+        return b"DS3231"
+    }
+    if id == 3u8 {
+        return b"PCF8563"
+    }
+    if id == 4u8 {
+        return b"PCF85063"
+    }
+    if id == 5u8 {
+        return b"PCF8523"
+    }
+    b""
+}
+
+priv fn wsys_info_push_ota_slots(buf: u64, cap: u64, pos: u64) -> u64 needs { Rt } {
+    let p = wh_psram_push_bytes(buf, cap, pos, b"[")
+    let flags: [u32; 2] = [0u32; 2]
+    let lbl: [u8; 20] = [0u8; 20]
+    let ver: [u8; 36] = [0u8; 36]
+    let idx: u32 = 0u32
+    while idx < 16u32 {
+        if !Rt.ota_slot_info(idx, mut flags[..], mut lbl[..], mut ver[..]) {
+            break
+        }
+        if idx > 0u32 {
+            p = wh_psram_push_bytes(buf, cap, p, b",")
+        }
+        p = wh_psram_push_bytes(buf, cap, p, b"{\"label\":")
+        p = wh_psram_push_json_str(buf, cap, p, lbl[..])
+        p = wh_psram_push_bytes(buf, cap, p, b",\"version\":")
+        p = wh_psram_push_json_str(buf, cap, p, ver[..])
+        p = wh_psram_push_bytes(buf, cap, p, b",\"state\":\"")
+        p = wh_psram_push_bytes(buf, cap, p, wsys_ota_state_name(flags[0]))
+        p = wh_psram_push_bytes(buf, cap, p, b"\",\"running\":")
+        p = wh_psram_push_bool(buf, cap, p, (flags[1] & 1u32) != 0u32)
+        p = wh_psram_push_bytes(buf, cap, p, b",\"boot\":")
+        p = wh_psram_push_bool(buf, cap, p, (flags[1] & 2u32) != 0u32)
+        p = wh_psram_push_bytes(buf, cap, p, b"}")
+        idx += 1u32
+    }
+    wh_psram_push_bytes(buf, cap, p, b"]")
+}
+
+priv fn wsys_info_push_app(buf: u64, cap: u64, pos: u64) -> u64 needs { Rt } {
+    let proj: [u8; 36] = [0u8; 36]
+    let ver: [u8; 36] = [0u8; 36]
+    let date: [u8; 20] = [0u8; 20]
+    let time: [u8; 20] = [0u8; 20]
+    let idf: [u8; 36] = [0u8; 36]
+    Rt.app_info(mut proj[..], mut ver[..], mut date[..], mut time[..], mut idf[..])
+
+    let built: [u8; 44] = [0u8; 44]
+    let bp = wh_push_cstr(mut built[..], 0u64, date[..])
+    bp = wh_push_bytes(mut built[..], bp, b" ")
+    bp = wh_push_cstr(mut built[..], bp, time[..])
+
+    let p = wh_psram_push_bytes(buf, cap, pos, b"{\"project\":")
+    p = wh_psram_push_json_str(buf, cap, p, proj[..])
+    p = wh_psram_push_bytes(buf, cap, p, b",\"version\":")
+    p = wh_psram_push_json_str(buf, cap, p, ver[..])
+    p = wh_psram_push_bytes(buf, cap, p, b",\"built\":")
+    p = wh_psram_push_json_str(buf, cap, p, built[0u64..bp])
+
+    let bname: [u8; 48] = [0u8; 48]
+    let bid: [u8; 48] = [0u8; 48]
+    let _ = Rt.board_info(mut bname[..], mut bid[..])
+    p = wh_psram_push_bytes(buf, cap, p, b",\"boardId\":")
+    p = wh_psram_push_json_str(buf, cap, p, bid[..])
+    p = wh_psram_push_bytes(buf, cap, p, b",\"idf\":")
+    p = wh_psram_push_json_str(buf, cap, p, idf[..])
+
+    let slot: [u8; 20] = [0u8; 20]
+    let _ = Rt.running_slot(mut slot[..])
+    p = wh_psram_push_bytes(buf, cap, p, b",\"partition\":")
+    p = wh_psram_push_json_str(buf, cap, p, slot[..])
+
+    let next_info: [u64; 2] = [0u64; 2]
+    let next_lbl: [u8; 20] = [0u8; 20]
+    let _ = Rt.ota_next_part(mut next_info[..], mut next_lbl[..])
+    p = wh_psram_push_bytes(buf, cap, p, b",\"updatable\":")
+    p = wh_psram_push_bool(buf, cap, p, next_info[0] != 0u64)
+    p = wh_psram_push_bytes(buf, cap, p, b",\"ota\":")
+    wsys_info_push_ota_slots(buf, cap, p)
+}
+
+priv fn wsys_info_push_stats(buf: u64, cap: u64, pos: u64) -> u64 needs { Rt } {
+    let p = wh_psram_push_bytes(buf, cap, pos, b",\"trialSeconds\":")
+    p = wh_psram_push_u64(buf, cap, p, ota_trial_left_ffi().to_u64())
+    p = wh_psram_push_bytes(buf, cap, p, b",\"netTrialSeconds\":")
+    p = wh_psram_push_u64(buf, cap, p, net_guard_trial_left_ffi().to_u64())
+
+    let rev: [u8; 160] = [0u8; 160]
+    let _ = Rt.cstr_read(net_guard_last_revert_ptr_ffi(), mut rev[..])
+    p = wh_psram_push_bytes(buf, cap, p, b",\"netReverted\":")
+    p = wh_psram_push_json_str(buf, cap, p, rev[..])
+
+    let now_us = Rt.time_us()
+    let up_s: u64 = if now_us > 0i64 { (now_us / 1000000i64).to_u64() } else { 0u64 }
+    let hp: [u32; 7] = [0u32; 7]
+    Rt.heap_stats(mut hp[..])
+
+    p = wh_psram_push_bytes(buf, cap, p, b",\"uptimeSeconds\":")
+    p = wh_psram_push_u64(buf, cap, p, up_s)
+    p = wh_psram_push_bytes(buf, cap, p, b",\"heapFree\":")
+    p = wh_psram_push_u64(buf, cap, p, hp[0].to_u64())
+    p = wh_psram_push_bytes(buf, cap, p, b",\"psramFree\":")
+    p = wh_psram_push_u64(buf, cap, p, hp[1].to_u64())
+    p = wh_psram_push_bytes(buf, cap, p, b",\"psramLargest\":")
+    p = wh_psram_push_u64(buf, cap, p, hp[2].to_u64())
+    p = wh_psram_push_bytes(buf, cap, p, b",\"internalFree\":")
+    p = wh_psram_push_u64(buf, cap, p, hp[3].to_u64())
+    p = wh_psram_push_bytes(buf, cap, p, b",\"internalLargest\":")
+    p = wh_psram_push_u64(buf, cap, p, hp[4].to_u64())
+    p = wh_psram_push_bytes(buf, cap, p, b",\"internalMin\":")
+    p = wh_psram_push_u64(buf, cap, p, hp[5].to_u64())
+    p = wh_psram_push_bytes(buf, cap, p, b",\"dmaFree\":")
+    p = wh_psram_push_u64(buf, cap, p, hp[6].to_u64())
+    p = wh_psram_push_bytes(buf, cap, p, b",\"tempC\":")
+    p = wsys_push_temp_mc(buf, cap, p, thermal_svc_mc())
+    p = wh_psram_push_bytes(buf, cap, p, b",\"thermal\":\"")
+    p = wh_psram_push_bytes(buf, cap, p, wsys_thermal_state_name(thermal_svc_state()))
+    wh_psram_push_bytes(buf, cap, p, b"\"")
+}
+
+priv fn wsys_info_push_ipv6(buf: u64, cap: u64, pos: u64) -> u64 needs { Rt, SysDeps } {
+    let ip6: [u8; 184] = [0u8; 184]
+    let n6 = ipv6_addrs_internal(mut ip6[..], WSYS_IP6_MAX)
+    let p = wh_psram_push_bytes(buf, cap, pos, b",\"ipv6\":[")
+    let i: u32 = 0u32
+    while i < n6 && i < WSYS_IP6_MAX {
+        if i > 0u32 {
+            p = wh_psram_push_bytes(buf, cap, p, b",")
+        }
+        let off = i.to_u64() * WSYS_IP6_STRIDE
+        p = wh_psram_push_json_str(buf, cap, p, ip6[off..(off + WSYS_IP6_STRIDE)])
+        i += 1u32
+    }
+    wh_psram_push_bytes(buf, cap, p, b"]")
+}
+
+priv fn wsys_info_push_name_taken(buf: u64, cap: u64, pos: u64) -> u64 needs { Rt } {
+    let lan: [u8; 64] = [0u8; 64]
+    let ts: [u8; 64] = [0u8; 64]
+    Rt.net_name_taken(mut lan[..], mut ts[..])
+    let p = wh_psram_push_bytes(buf, cap, pos, b",\"nameTaken\":{\"lan\":")
+    p = wh_psram_push_json_str(buf, cap, p, lan[..])
+    wh_psram_push_bytes(buf, cap, p, b"}}")
+}
+
+priv fn wsys_info_push_net(buf: u64, cap: u64, pos: u64) -> u64 needs { Rt, SysDeps } {
+    let link: [i32; 2] = [0i32; 2]
+    Rt.eth_link_info(mut link[..])
+
+    let host: [u8; 64] = [0u8; 64]
+    let hptr = SysDeps.setting_str(c"net_hostname")
+    let hlen = Rt.cstr_read(hptr.raw(), mut host[..])
+    if hlen == 0u32 {
+        let _ = Rt.default_hostname(mut host[..])
+    }
+
+    let ip4: [u8; 20] = [0u8; 20]
+    let mac: [u8; 20] = [0u8; 20]
+    Rt.netif_ip4_mac(mut ip4[..], mut mac[..])
+
+    let p = wh_psram_push_bytes(buf, cap, pos, b",\"net\":{\"up\":")
+    p = wh_psram_push_bool(buf, cap, p, link[0] != 0i32)
+    p = wh_psram_push_bytes(buf, cap, p, b",\"mbps\":")
+    p = wh_psram_push_i64(buf, cap, p, link[1].to_i64())
+    p = wh_psram_push_bytes(
+        buf,
+        cap,
+        p,
+        b",\"mode\":\"ethernet\",\"active\":\"ethernet\",\"hasEth\":true,\"hostname\":",
+    )
+    p = wh_psram_push_json_str(buf, cap, p, host[..])
+    p = wh_psram_push_bytes(buf, cap, p, b",\"ip4\":")
+    p = wh_psram_push_json_str(buf, cap, p, ip4[..])
+    p = wh_psram_push_bytes(buf, cap, p, b",\"mac\":")
+    p = wh_psram_push_json_str(buf, cap, p, mac[..])
+    p = wsys_info_push_ipv6(buf, cap, p)
+    wsys_info_push_name_taken(buf, cap, p)
+}
+
+priv fn wsys_info_push_tail(buf: u64, cap: u64, pos: u64) -> u64 needs { Rt, SysDeps } {
+    let mq: [u8; 2] = [0u8; 2]
+    mqtt_svc_status(mut mq[..])
+    let p = wh_psram_push_bytes(buf, cap, pos, b",\"mqtt\":{\"enabled\":")
+    p = wh_psram_push_bool(buf, cap, p, mq[0] != 0u8)
+    p = wh_psram_push_bytes(buf, cap, p, b",\"connected\":")
+    p = wh_psram_push_bool(buf, cap, p, mq[1] != 0u8)
+
+    p = wh_psram_push_bytes(buf, cap, p, b"},\"jiggler\":{\"everyS\":")
+    p = wh_psram_push_i64(buf, cap, p, SysDeps.setting_int(c"jiggle_s").to_i64())
+    p = wh_psram_push_bytes(buf, cap, p, b",\"nudges\":")
+    p = wh_psram_push_u64(buf, cap, p, jiggler_nudges_internal().to_u64())
+
+    let pad: [u8; 16] = [0u8; 16]
+    let _ = Rt.usb_pad_kind(mut pad[..])
+    p = wh_psram_push_bytes(buf, cap, p, b"},\"usbPad\":")
+    p = wh_psram_push_json_str(buf, cap, p, pad[..])
+
+    p = wh_psram_push_bytes(buf, cap, p, b",\"rtc\":")
+    p = wh_psram_push_bool(buf, cap, p, rtc_present())
+    p = wh_psram_push_bytes(buf, cap, p, b",\"rtcChip\":\"")
+    p = wh_psram_push_bytes(buf, cap, p, wsys_rtc_chip_name(rtc_svc_chip_id()))
+    p = wh_psram_push_bytes(buf, cap, p, b"\",\"boardTempC\":")
+
+    let tq: [i32; 1] = [0i32; 1]
+    if rtc_temp_q_internal(mut tq[..]) {
+        p = wsys_push_quarter_c(buf, cap, p, tq[0])
+    } else {
+        p = wh_psram_push_bytes(buf, cap, p, b"null")
+    }
+
+    p = wh_psram_push_bytes(buf, cap, p, b",\"crashDumpBytes\":")
+    p = wh_psram_push_u64(buf, cap, p, wsys_crash_dump_bytes().to_u64())
+
+    let iid: [u8; 40] = [0u8; 40]
+    let _ = Rt.install_id(mut iid[..])
+    p = wh_psram_push_bytes(buf, cap, p, b",\"installId\":")
+    p = wh_psram_push_json_str(buf, cap, p, iid[..])
+
+    p = wh_psram_push_bytes(buf, cap, p, b",\"chipRev\":")
+    p = wh_psram_push_u64(buf, cap, p, Rt.chip_rev().to_u64())
+
+    let nvs: [u32; 3] = [0u32; 3]
+    Rt.nvs_stats(mut nvs[..])
+    p = wh_psram_push_bytes(buf, cap, p, b",\"nvs\":{\"used\":")
+    p = wh_psram_push_u64(buf, cap, p, nvs[0].to_u64())
+    p = wh_psram_push_bytes(buf, cap, p, b",\"free\":")
+    p = wh_psram_push_u64(buf, cap, p, nvs[1].to_u64())
+    p = wh_psram_push_bytes(buf, cap, p, b",\"total\":")
+    p = wh_psram_push_u64(buf, cap, p, nvs[2].to_u64())
+    wh_psram_push_bytes(buf, cap, p, b"}}")
+}
+
+priv fn wsys_system_info_get(req: u64) -> i32 needs { Rt, SysDeps } {
+    if !Rt.http_auth_check(req) {
+        return Rt.http_auth_challenge(req)
+    }
+    let buf = Rt.psram_calloc(WSYS_INFO_JSON_CAP)
+    if buf == 0u64 {
+        return wh_send_json_err(req, b"500 Internal Server Error", b"out of memory")
+    }
+    let p = wsys_info_push_app(buf, WSYS_INFO_JSON_CAP, 0u64)
+    p = wsys_info_push_stats(buf, WSYS_INFO_JSON_CAP, p)
+    p = wsys_info_push_net(buf, WSYS_INFO_JSON_CAP, p)
+    p = wsys_info_push_tail(buf, WSYS_INFO_JSON_CAP, p)
+
+    let rc = Rt.http_send_resp_raw(
+        req,
+        b"200 OK",
+        b"application/json",
+        HTTP_HDR_NO_STORE,
+        buf,
+        p,
+    )
+    Rt.free_mem(buf)
+    rc
+}
+
+// ---- Action 9: GET /api/v1/system/usbprobe --------------------------------
+
+priv fn wsys_usbprobe_get(req: u64) -> i32 needs { Rt, SysDeps } {
+    if !Rt.http_auth_check(req) {
+        return Rt.http_auth_challenge(req)
+    }
+    let buf = Rt.psram_calloc(WSYS_USBPROBE_JSON_CAP)
+    if buf == 0u64 {
+        return wh_send_json_err(req, b"500 Internal Server Error", b"out of memory")
+    }
+    let os: [u8; 32] = [0u8; 32]
+    let _ = Rt.usb_target_os(mut os[..])
+
+    let trace_buf = std.bytes.Bytes.zeroed(512u64)
+    let tlen: u64 = 0u64
+    {
+        let dst = trace_buf.slice_mut(0u64, 500u64)
+        tlen = Rt.usb_probe_trace(mut dst).to_u64()
+    }
+
+    let p = wh_psram_push_bytes(buf, WSYS_USBPROBE_JSON_CAP, 0u64, b"{\"os\":")
+    p = wh_psram_push_json_str(buf, WSYS_USBPROBE_JSON_CAP, p, os[..])
+    p = wh_psram_push_bytes(buf, WSYS_USBPROBE_JSON_CAP, p, b",\"trace\":")
+    p = wh_psram_push_json_str(
+        buf,
+        WSYS_USBPROBE_JSON_CAP,
+        p,
+        trace_buf.view_range(0u64, tlen),
+    )
+    p = wh_psram_push_bytes(buf, WSYS_USBPROBE_JSON_CAP, p, b",\"bus\":")
+    p = wh_psram_push_bool(buf, WSYS_USBPROBE_JSON_CAP, p, SysDeps.hid_bus_alive())
+    p = wh_psram_push_bytes(buf, WSYS_USBPROBE_JSON_CAP, p, b",\"mounted\":")
+    p = wh_psram_push_bool(buf, WSYS_USBPROBE_JSON_CAP, p, SysDeps.hid_ready())
+    p = wh_psram_push_bytes(buf, WSYS_USBPROBE_JSON_CAP, p, b"}")
+
+    let rc = Rt.http_send_resp_raw(
+        req,
+        b"200 OK",
+        b"application/json",
+        HTTP_HDR_NO_STORE,
+        buf,
+        p,
+    )
+    Rt.free_mem(buf)
+    rc
+}
+
+// ---- Action 10: GET /api/v1/system/log ------------------------------------
+
+priv fn wsys_log_get(req: u64) -> i32 needs { Rt } {
+    if !Rt.http_auth_check(req) {
+        return Rt.http_auth_challenge(req)
+    }
+    let sval: [u8; 24] = [0u8; 24]
+    let slen = Rt.http_query_param(req, b"since", mut sval[..])
+    let live = slen >= 0i32
+    let start_pos: u64 = if live {
+        wsys_parse_u64(sval[0u64..slen.to_u64()])
+    } else {
+        0u64
+    }
+
+    let tail_cap = Rt.log_tail_cap()
+    if tail_cap > 0u32 {
+        let tail = Rt.psram_calloc(tail_cap.to_u64())
+        if tail != 0u64 {
+            let io_ph: [u64; 2] = [start_pos, 0u64]
+            let n = Rt.log_tail_raw(mut io_ph[..], tail, tail_cap)
+            if io_ph[1] > 0u64 || live {
+                let hdr: [u8; 24] = [0u8; 24]
+                let hlen = wh_push_u64(mut hdr[..], 0u64, io_ph[0])
+                let rc = if !live {
+                    Rt.http_send_resp_ex_raw(
+                        req,
+                        b"200 OK",
+                        b"text/plain; charset=utf-8",
+                        HTTP_HDR_NO_STORE,
+                        b"X-Log-Pos",
+                        hdr[0u64..hlen],
+                        b"Content-Disposition",
+                        b"attachment; filename=\"espkvm-log.txt\"",
+                        tail,
+                        n.to_u64(),
+                    )
+                } else {
+                    Rt.http_send_resp_ex_raw(
+                        req,
+                        b"200 OK",
+                        b"text/plain; charset=utf-8",
+                        HTTP_HDR_NO_STORE,
+                        b"X-Log-Pos",
+                        hdr[0u64..hlen],
+                        b"",
+                        b"",
+                        tail,
+                        n.to_u64(),
+                    )
+                }
+                Rt.free_mem(tail)
+                return rc
+            }
+            Rt.free_mem(tail)
+        }
+    }
+
+    let cap = Rt.log_cap() + 1u32
+    let buf = Rt.psram_calloc(cap.to_u64())
+    if buf == 0u64 {
+        return wh_send_json_err(req, b"503 Service Unavailable", b"no memory for the log")
+    }
+    let _ = Rt.log_read_raw(buf, cap)
+    let len = Rt.cstr_len(buf)
+    let rc = Rt.http_send_resp_ex_raw(
+        req,
+        b"200 OK",
+        b"text/plain",
+        0u32,
+        b"Content-Disposition",
+        b"attachment; filename=\"espkvm-log.txt\"",
+        b"",
+        b"",
+        buf,
+        len,
+    )
+    Rt.free_mem(buf)
+    rc
+}
+
+// ---- Action 11: GET /api/v1/video/timing ----------------------------------
+
+priv fn wsys_video_timing_get(req: u64) -> i32 needs { Rt } {
+    if !Rt.http_auth_check(req) {
+        return Rt.http_auth_challenge(req)
+    }
+    let v: [u8; 16] = [0u8; 16]
+    let vlen = Rt.http_query_param(req, b"do", mut v[..])
+    if vlen < 0i32 {
+        return wh_send_json_err(req, b"400 Bad Request", b"do=start, read or stop")
+    }
+    let vs = v[0u64..vlen.to_u64()]
+    if wsys_bytes_eq(vs, b"start") {
+        if timing_start() != ESP_OK {
+            return wh_send_json_err(req, b"503 Service Unavailable", b"no memory for the log")
+        }
+    } else if wsys_bytes_eq(vs, b"stop") {
+        timing_stop()
+    } else if !wsys_bytes_eq(vs, b"read") {
+        return wh_send_json_err(req, b"400 Bad Request", b"do=start, read or stop")
+    }
+
+    let jptr = timing_json()
+    if jptr == 0u64 {
+        return wh_send_json_err(
+            req,
+            b"503 Service Unavailable",
+            b"no memory for the answer",
+        )
+    }
+    let jlen = Rt.cstr_len(jptr)
+    let rc = Rt.http_send_resp_raw(req, b"200 OK", b"application/json", 0u32, jptr, jlen)
+    Rt.free_mem(jptr)
+    rc
+}
+
+// ---- Action 12: GET /api/v1/system/coredump -------------------------------
+
+priv fn wsys_coredump_get(req: u64) -> i32 needs { Rt } {
+    if !Rt.http_auth_check(req) {
+        return Rt.http_auth_challenge(req)
+    }
+    let ps: [u64; 2] = [0u64; 2]
+    if !Rt.coredump_find(mut ps[..]) {
+        return wh_send_json_err(req, b"404 Not Found", b"no crash dump kept")
+    }
+    let part = ps[0]
+    let size = ps[1]
+
+    let ver: [u8; 36] = [0u8; 36]
+    let _ = Rt.app_version(mut ver[..])
+    let bname: [u8; 48] = [0u8; 48]
+    let bid: [u8; 48] = [0u8; 48]
+    let _ = Rt.board_info(mut bname[..], mut bid[..])
+
+    let disp: [u8; 112] = [0u8; 112]
+    let dp = wh_push_bytes(mut disp[..], 0u64, b"attachment; filename=\"espkvm-")
+    dp = wh_push_cstr(mut disp[..], dp, ver[..])
+    dp = wh_push_bytes(mut disp[..], dp, b"-")
+    dp = wh_push_cstr(mut disp[..], dp, bid[..])
+    dp = wh_push_bytes(mut disp[..], dp, b".dump\"")
+
+    let chunk_buf = std.bytes.Bytes.zeroed(WSYS_DUMP_CHUNK)
+    let off: u64 = 0u64
+    let first = true
+    while off < size {
+        let rem = size - off
+        let n = if rem < WSYS_DUMP_CHUNK { rem } else { WSYS_DUMP_CHUNK }
+        let rd_err: i32 = ESP_OK
+        {
+            let dst = chunk_buf.slice_mut(0u64, n)
+            rd_err = Rt.part_read(part, off.to_u32(), mut dst)
+        }
+        if rd_err != ESP_OK {
+            let msg: [u8; 48] = [0u8; 48]
+            let mp = wh_push_bytes(mut msg[..], 0u64, b"crash dump: read failed at ")
+            mp = wh_push_u64(mut msg[..], mp, off)
+            Rt.log(RT_LOG_ERR, b"web", msg[0u64..mp])
+            return ESP_FAIL
+        }
+        let data = chunk_buf.view_range(0u64, n)
+        let send_err = if first {
+            Rt.http_send_chunk_first(
+                req,
+                b"application/octet-stream",
+                disp[0u64..dp],
+                data,
+            )
+        } else {
+            Rt.http_send_chunk_next(req, data)
+        }
+        if send_err != ESP_OK {
+            return ESP_FAIL
+        }
+        first = false
+        off += n
+    }
+    Rt.http_send_chunk_end(req)
+}
+
+// ---- Action 13: DELETE /api/v1/system/coredump ----------------------------
+
+priv fn wsys_coredump_delete(req: u64) -> i32 needs { Rt } {
+    if !Rt.http_auth_check(req) {
+        return Rt.http_auth_challenge(req)
+    }
+    if Rt.coredump_erase() != ESP_OK {
+        return wh_send_json_err(
+            req,
+            b"500 Internal Server Error",
+            b"could not erase the dump",
+        )
+    }
+    wsys_mark_dump_erased()
+    Rt.log(RT_LOG_WARN, b"web", b"crash dump erased")
+    wh_send_json(req, b"{\"status\":\"erased\"}", 0u32)
+}
+
+// ---- Action 14: POST /api/v1/system/restart -------------------------------
+
+priv fn wsys_restart_post(req: u64) -> i32 needs { Rt, SysDeps } {
+    if !Rt.http_auth_check(req) {
+        return Rt.http_auth_challenge(req)
+    }
+    Rt.log(RT_LOG_WARN, b"web", b"restart requested")
+    let sent = wh_send_json(req, b"{\"status\":\"restarting\"}", 0u32)
+    Rt.sleep_ms(300u32)
+    SysDeps.restart()
+    sent
+}
+
+// ---- Action 15: POST /api/v1/power/wake -----------------------------------
+
+priv fn wsys_power_wake_post(req: u64) -> i32 needs { Rt, SysDeps } {
+    if !Rt.http_auth_check(req) {
+        return Rt.http_auth_challenge(req)
+    }
+    let mac_ptr = SysDeps.setting_str(c"pwr_wol_mac")
+    let mac: [u8; 32] = [0u8; 32]
+    let mlen = Rt.cstr_read(mac_ptr.raw(), mut mac[..])
+    if mlen == 0u32 {
+        return wh_send_json_err(
+            req,
+            b"409 Conflict",
+            b"no target MAC set (Settings -> Power)",
+        )
+    }
+    let err = SysDeps.wol_send(mac_ptr)
+    if err == ESP_ERR_INVALID_ARG {
+        return wh_send_json_err(
+            req,
+            b"400 Bad Request",
+            b"the target MAC is not a valid address",
+        )
+    }
+    if err != ESP_OK {
+        return wh_send_json_err(
+            req,
+            b"500 Internal Server Error",
+            b"could not send the packet",
+        )
+    }
+    let msg: [u8; 64] = [0u8; 64]
+    let mp = wh_push_bytes(mut msg[..], 0u64, b"Wake-on-LAN sent to ")
+    mp = wh_push_bytes(mut msg[..], mp, mac[0u64..mlen.to_u64()])
+    Rt.log(RT_LOG_WARN, b"web", msg[0u64..mp])
+    wh_send_json(req, b"{\"status\":\"sent\"}", 0u32)
+}
+
+// ---- Action 16: POST /api/v1/power/usb ------------------------------------
+
+priv fn wsys_power_usb_post(req: u64) -> i32 needs { Rt, SysDeps } {
+    if !Rt.http_auth_check(req) {
+        return Rt.http_auth_challenge(req)
+    }
+    let r = SysDeps.hid_power_on()
+    if r == 0i32 {
+        return wh_send_json(req, b"{\"status\":\"awake\"}", 0u32)
+    }
+    if r == 1i32 {
+        return wh_send_json(req, b"{\"status\":\"woke\"}", 0u32)
+    }
+    wh_send_json(req, b"{\"status\":\"no answer\"}", 0u32)
+}
+
+// ---- Action 17: POST /api/v1/settings/reset -------------------------------
+
+priv fn wsys_settings_reset_post(req: u64) -> i32 needs { Rt } {
+    if !Rt.http_auth_check(req) {
+        return Rt.http_auth_challenge(req)
+    }
+    let _ = Rt.settings_reset()
+    net_guard_forget_ffi()
+    wh_send_owned_json(req, Rt.settings_values_json_alloc(false))
+}
+
+// ---- Exported dispatcher --------------------------------------------------
+
+/// Dispatch all 18 system, settings, video, log, coredump, and power REST routes.
+@export("kvm_blood_web_system_route")
+pub fn web_system_route(action: u32, req: u64) -> i32 needs { Rt, SysDeps } {
+    if action == 0u32 {
+        return wsys_capabilities_get(req)
+    }
+    if action == 1u32 {
+        return wsys_settings_schema_get(req)
+    }
+    if action == 2u32 {
+        return wsys_pins_get(req)
+    }
+    if action == 3u32 {
+        return wsys_token_post(req)
+    }
+    if action == 4u32 {
+        return wsys_token_delete(req)
+    }
+    if action == 5u32 {
+        return wsys_settings_get(req)
+    }
+    if action == 6u32 {
+        return wsys_settings_put(req)
+    }
+    if action == 7u32 {
+        return wsys_video_status_get(req)
+    }
+    if action == 8u32 {
+        return wsys_system_info_get(req)
+    }
+    if action == 9u32 {
+        return wsys_usbprobe_get(req)
+    }
+    if action == 10u32 {
+        return wsys_log_get(req)
+    }
+    if action == 11u32 {
+        return wsys_video_timing_get(req)
+    }
+    if action == 12u32 {
+        return wsys_coredump_get(req)
+    }
+    if action == 13u32 {
+        return wsys_coredump_delete(req)
+    }
+    if action == 14u32 {
+        return wsys_restart_post(req)
+    }
+    if action == 15u32 {
+        return wsys_power_wake_post(req)
+    }
+    if action == 16u32 {
+        return wsys_power_usb_post(req)
+    }
+    if action == 17u32 {
+        return wsys_settings_reset_post(req)
+    }
+    wh_send_json_err(req, b"404 Not Found", b"not found")
+}

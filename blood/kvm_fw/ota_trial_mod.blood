@@ -167,14 +167,14 @@ priv fn ot_rollback_impl() needs { Rt } {
 // ---- esp_timer callback (8 KiB stack: keep locals tiny) -------------------
 
 @c_fn("kvm_blood_ota_trial_timeout")
-pub fn ota_trial_timeout_cb(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
+pub fn ota_trial_timeout_cb(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps, TaskSyms } {
     Rt.log(
         RT_LOG_ERR,
         b"ota_trial",
         b"nobody confirmed the update; going back to the previous image",
     )
     ot_rollback_impl()
-    Rt.web_restart_soon(OT_RESTART_DELAY_MS)
+    web_restart_soon_internal(OT_RESTART_DELAY_MS)
 }
 
 // ---- C FFI exports --------------------------------------------------------

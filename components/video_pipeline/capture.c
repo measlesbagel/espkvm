@@ -429,6 +429,44 @@ void capture_status_get_flat(uint32_t *out, size_t len)
     out[4] = v.kbps;
     out[5] = v.flat_ms;
     out[6] = v.skipped_fps_x100;
+    if (len >= 24) {
+        out[7] = v.interlaced ? 1u : 0u;
+        out[8] = v.input_hz;
+        out[9] = v.too_fast ? 1u : 0u;
+        out[10] = v.audio_hz;
+        out[11] = v.encode_us;
+        out[12] = v.ppa_us;
+        out[13] = v.encoder_busy_pct;
+        out[14] = v.mode_changes;
+        out[15] = v.sys_status;
+        out[16] = v.frames;
+        out[17] = v.frame_age_ms;
+        out[18] = v.h264_cpu ? 1u : 0u;
+        out[19] = v.lag_wait_ms;
+        out[20] = v.lag_send_ms;
+        out[21] = v.lag_total_ms;
+        out[22] = v.lag_total_max_ms;
+        out[23] = v.link_pct;
+    }
+}
+
+bool capture_csi_link_last_flat(uint32_t *out, size_t len)
+{
+    if (!out || len < 6) {
+        return false;
+    }
+    capture_csi_link_t link;
+    uint32_t age_ms = 0;
+    if (!capture_csi_link_last(&link, &age_ms)) {
+        return false;
+    }
+    out[0] = (uint32_t)link.clk_hs;
+    out[1] = (uint32_t)link.stop_d0;
+    out[2] = (uint32_t)link.stop_d1;
+    out[3] = (uint32_t)link.stop_clk;
+    out[4] = link.phy_err;
+    out[5] = age_ms;
+    return true;
 }
 
 uint64_t capture_snapshot_jpeg_alloc(uint32_t max_bytes, uint32_t *out_len)

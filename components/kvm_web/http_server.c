@@ -175,6 +175,23 @@ static esp_err_t blood_serial_route(httpd_req_t *req)
                                                  (uint64_t)(uintptr_t)req);
 }
 
+static esp_err_t blood_system_route(httpd_req_t *req)
+{
+    return (esp_err_t)kvm_blood_web_system_route((uint32_t)(uintptr_t)req->user_ctx,
+                                                 (uint64_t)(uintptr_t)req);
+}
+
+static esp_err_t blood_update_route(httpd_req_t *req)
+{
+    return (esp_err_t)kvm_blood_web_update_route((uint32_t)(uintptr_t)req->user_ctx,
+                                                 (uint64_t)(uintptr_t)req);
+}
+
+static esp_err_t blood_media_ws_handler(httpd_req_t *req)
+{
+    return (esp_err_t)kvm_blood_media_ws_handler((uint64_t)(uintptr_t)req);
+}
+
 void kvm_web_clock_from_browser(long long t)
 {
     if (!kvm_blood_http_clock_accept((int64_t)time(NULL), (int64_t)t)) {
@@ -741,32 +758,30 @@ httpd_handle_t http_server_start(void)
     httpd_uri_t u_stream = {.uri = "/stream", .method = HTTP_GET, .handler = stream_get};
     register_route(h, &u_stream);
     static const httpd_uri_t api_uris[] = {
-        {.uri = "/api/capabilities", .method = HTTP_GET, .handler = api_capabilities_get},
-        {.uri = "/api/v1/settings/schema", .method = HTTP_GET, .handler = api_settings_schema_get},
-        {.uri = "/api/v1/pins", .method = HTTP_GET, .handler = api_pins_get},
-        {.uri = "/api/v1/video/status", .method = HTTP_GET, .handler = api_video_status_get},
+        {.uri = "/api/capabilities", .method = HTTP_GET, .handler = blood_system_route, .user_ctx = (void *)0},
+        {.uri = "/api/v1/settings/schema", .method = HTTP_GET, .handler = blood_system_route, .user_ctx = (void *)1},
+        {.uri = "/api/v1/pins", .method = HTTP_GET, .handler = blood_system_route, .user_ctx = (void *)2},
+        {.uri = "/api/v1/video/status", .method = HTTP_GET, .handler = blood_system_route, .user_ctx = (void *)7},
         {.uri = "/api/v1/viewers", .method = HTTP_GET, .handler = api_viewers_get},
-        {.uri = "/api/v1/system/info", .method = HTTP_GET, .handler = api_system_info_get},
-        {.uri = "/api/v1/system/usbprobe", .method = HTTP_GET, .handler = api_system_usbprobe_get},
-        {.uri = "/api/v1/system/update", .method = HTTP_POST, .handler = api_system_update_post},
-        {.uri = "/api/v1/system/update/keep", .method = HTTP_POST, .handler = api_system_update_keep_post},
-        {.uri = "/api/v1/system/update/rollback", .method = HTTP_POST, .handler = api_system_update_rollback_post},
-        {.uri = "/api/v1/system/log", .method = HTTP_GET, .handler = api_system_log_get},
-        {.uri = "/api/v1/video/timing", .method = HTTP_GET, .handler = api_video_timing_get},
+        {.uri = "/api/v1/system/info", .method = HTTP_GET, .handler = blood_system_route, .user_ctx = (void *)8},
+        {.uri = "/api/v1/system/usbprobe", .method = HTTP_GET, .handler = blood_system_route, .user_ctx = (void *)9},
+        {.uri = "/api/v1/system/update", .method = HTTP_POST, .handler = blood_update_route, .user_ctx = (void *)0},
+        {.uri = "/api/v1/system/update/keep", .method = HTTP_POST, .handler = blood_update_route, .user_ctx = (void *)3},
+        {.uri = "/api/v1/system/update/rollback", .method = HTTP_POST, .handler = blood_update_route, .user_ctx = (void *)4},
+        {.uri = "/api/v1/system/log", .method = HTTP_GET, .handler = blood_system_route, .user_ctx = (void *)10},
+        {.uri = "/api/v1/video/timing", .method = HTTP_GET, .handler = blood_system_route, .user_ctx = (void *)11},
 #if CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH
-        {.uri = "/api/v1/system/coredump", .method = HTTP_GET, .handler = api_system_coredump_get},
-        {.uri = "/api/v1/system/coredump",
-         .method = HTTP_DELETE,
-         .handler = api_system_coredump_delete},
+        {.uri = "/api/v1/system/coredump", .method = HTTP_GET, .handler = blood_system_route, .user_ctx = (void *)12},
+        {.uri = "/api/v1/system/coredump", .method = HTTP_DELETE, .handler = blood_system_route, .user_ctx = (void *)13},
 #endif
-        {.uri = "/api/v1/settings/reset", .method = HTTP_POST, .handler = api_settings_reset_post},
-        {.uri = "/api/v1/system/restart", .method = HTTP_POST, .handler = api_system_restart_post},
-        {.uri = "/api/v1/system/boot-slot", .method = HTTP_POST, .handler = api_system_boot_slot_post},
-        {.uri = "/api/v1/system/install", .method = HTTP_POST, .handler = api_system_install_post},
-        {.uri = "/api/v1/system/install", .method = HTTP_GET, .handler = api_system_install_get},
+        {.uri = "/api/v1/settings/reset", .method = HTTP_POST, .handler = blood_system_route, .user_ctx = (void *)17},
+        {.uri = "/api/v1/system/restart", .method = HTTP_POST, .handler = blood_system_route, .user_ctx = (void *)14},
+        {.uri = "/api/v1/system/boot-slot", .method = HTTP_POST, .handler = blood_update_route, .user_ctx = (void *)5},
+        {.uri = "/api/v1/system/install", .method = HTTP_POST, .handler = blood_update_route, .user_ctx = (void *)1},
+        {.uri = "/api/v1/system/install", .method = HTTP_GET, .handler = blood_update_route, .user_ctx = (void *)2},
         {.uri = "/api/v1/tls", .method = HTTP_GET, .handler = blood_tls_route, .user_ctx = (void *)0},
-        {.uri = "/api/v1/auth/token", .method = HTTP_POST, .handler = api_token_post},
-        {.uri = "/api/v1/auth/token", .method = HTTP_DELETE, .handler = api_token_delete},
+        {.uri = "/api/v1/auth/token", .method = HTTP_POST, .handler = blood_system_route, .user_ctx = (void *)3},
+        {.uri = "/api/v1/auth/token", .method = HTTP_DELETE, .handler = blood_system_route, .user_ctx = (void *)4},
         {.uri = "/api/v1/auth/agent-token", .method = HTTP_GET, .handler = api_agent_token_get},
         {.uri = "/api/v1/auth/agent-token", .method = HTTP_POST, .handler = api_agent_token_post},
         {.uri = "/api/v1/auth/agent-token", .method = HTTP_DELETE, .handler = api_agent_token_delete},
@@ -775,10 +790,10 @@ httpd_handle_t http_server_start(void)
         {.uri = "/mcp", .method = HTTP_DELETE, .handler = api_mcp_other},
         {.uri = "/api/v1/tls/cert", .method = HTTP_PUT, .handler = blood_tls_route, .user_ctx = (void *)1},
         {.uri = "/api/v1/tls/cert", .method = HTTP_DELETE, .handler = blood_tls_route, .user_ctx = (void *)2},
-        {.uri = "/api/v1/power/wake", .method = HTTP_POST, .handler = api_power_wake_post},
-        {.uri = "/api/v1/power/usb", .method = HTTP_POST, .handler = api_power_usb_post},
-        {.uri = "/api/v1/settings", .method = HTTP_GET, .handler = api_settings_get},
-        {.uri = "/api/v1/settings", .method = HTTP_PUT, .handler = api_settings_put},
+        {.uri = "/api/v1/power/wake", .method = HTTP_POST, .handler = blood_system_route, .user_ctx = (void *)15},
+        {.uri = "/api/v1/power/usb", .method = HTTP_POST, .handler = blood_system_route, .user_ctx = (void *)16},
+        {.uri = "/api/v1/settings", .method = HTTP_GET, .handler = blood_system_route, .user_ctx = (void *)5},
+        {.uri = "/api/v1/settings", .method = HTTP_PUT, .handler = blood_system_route, .user_ctx = (void *)6},
         {.uri = "/api/v1/storage/images", .method = HTTP_GET, .handler = blood_storage_images_get},
         /* Agent / CUA surface: a still frame and HID primitives over plain REST. */
         {.uri = "/api/v1/video/frame.jpg", .method = HTTP_GET, .handler = blood_hid_route, .user_ctx = (void *)0},
@@ -823,11 +838,14 @@ httpd_handle_t http_server_start(void)
     if (media_ws_init() != ESP_OK) {
         ESP_LOGW(TAG, "media socket: no memory");
     }
-    size_t n_media = 0;
-    const httpd_uri_t *media_uris = media_ws_routes(&n_media);
-    for (size_t i = 0; i < n_media; i++) {
-        register_route(h, &media_uris[i]);
-    }
+    httpd_uri_t u_media_ws = {
+        .uri = "/ws/media",
+        .method = HTTP_GET,
+        .handler = blood_media_ws_handler,
+        .is_websocket = true,
+        .ws_pre_handshake_cb = kvm_web_ws_pre_handshake,
+    };
+    register_route(h, &u_media_ws);
 
     /* Before anything else is registered: a request that arrives while the
      * password store is still loading must not be served. */

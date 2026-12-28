@@ -1,6 +1,5 @@
 idf_component_register(
     SRCS "ethernet.c"
-         "ipv6.c"
          "ecc_wait.c"
     INCLUDE_DIRS "include"
     REQUIRES esp_netif kvm_blood

@@ -429,6 +429,55 @@ pub fn json_obj_int(obj: [u8], key: [u8], mut out: [i32]) -> bool {
     js_parse_i32_span(obj, span[0].to_u64(), span[1].to_u64(), mut out)
 }
 
+/// Strictly parse an optional OTA `"trial"` numeric field in `obj`:
+/// - absent or non-number (`null`, string, bool): returns `0` (matching `cJSON_IsNumber ? d : 0`)
+/// - exact `0` (or `0.0`): returns `0`
+/// - integer in `1..=3600` (with optional `.0*`): returns that integer
+/// - any negative, out-of-range (`> 3600`), scientific notation, or non-zero fraction (e.g. `0.5`):
+///   returns `-1` so callers reject with 400 instead of silently disabling trial rollback.
+@budget(max_heap_allocs: 0)
+pub fn json_obj_trial_secs(obj: [u8], key: [u8]) -> i32 {
+    let span: [u32; 2] = [0u32; 2]
+    if !js_find_member(obj, key, mut span[..]) { return 0i32 }
+    let vs = span[0].to_u64()
+    let ve = span[1].to_u64()
+    if ve <= vs { return 0i32 }
+    let first = obj[vs]
+    if first != 45u8 && (first < 48u8 || first > 57u8) {
+        return 0i32
+    }
+    if first == 45u8 {
+        return -1i32
+    }
+    let i = vs
+    let acc: i32 = 0i32
+    while i < ve && obj[i] >= 48u8 && obj[i] <= 57u8 {
+        let d = (obj[i] - 48u8).to_i32()
+        if acc > 3600i32 {
+            return -1i32
+        }
+        acc = acc * 10i32 + d
+        i += 1u64
+    }
+    if i < ve {
+        if obj[i] != 46u8 {
+            return -1i32
+        }
+        i += 1u64
+        if i >= ve || obj[i] < 48u8 || obj[i] > 57u8 {
+            return -1i32
+        }
+        while i < ve {
+            if obj[i] != 48u8 {
+                return -1i32
+            }
+            i += 1u64
+        }
+    }
+    if acc > 3600i32 { return -1i32 }
+    acc
+}
+
 /// Parse a top-level JSON array of integers `"key": [n0, n1, ...]` into `out`.
 /// Returns count of parsed integer items (capped at `out.len`), or `-1` if
 /// absent or not an array. Non-numeric elements are skipped (matching `hid_api.c`).

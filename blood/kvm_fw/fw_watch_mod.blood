@@ -115,7 +115,7 @@ pub fn fw_watch_check_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysD
         return
     }
     let latest: [u8; 32] = [0u8; 32]
-    let err = SysDeps.fw_latest_version(mut latest[..])
+    let err = fw_latest_version_internal(mut latest[..])
     if err != ESP_OK {
         let ename: [u8; 32] = [0u8; 32]
         let elen = Rt.err_name(err, mut ename[..]).to_u64()

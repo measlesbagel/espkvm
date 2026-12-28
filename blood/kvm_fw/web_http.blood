@@ -144,6 +144,68 @@ pub fn wh_psram_push_json_str(base: u64, cap: u64, pos: u64, src: [u8]) -> u64 n
     wh_psram_push_bytes(base, cap, w, b"\"")
 }
 
+/// Append `"true"` or `"false"` directly into a PSRAM buffer.
+pub fn wh_psram_push_bool(base: u64, cap: u64, pos: u64, v: bool) -> u64 needs { Rt } {
+    if v {
+        wh_psram_push_bytes(base, cap, pos, b"true")
+    } else {
+        wh_psram_push_bytes(base, cap, pos, b"false")
+    }
+}
+
+/// Append unsigned decimal `u64` directly into a PSRAM buffer.
+pub fn wh_psram_push_u64(base: u64, cap: u64, pos: u64, v: u64) -> u64 needs { Rt } {
+    let num: [u8; 24] = [0u8; 24]
+    let nlen = wh_push_u64(mut num[..], 0u64, v)
+    wh_psram_push_bytes(base, cap, pos, num[0u64..nlen])
+}
+
+/// Append signed decimal `i64` directly into a PSRAM buffer.
+pub fn wh_psram_push_i64(base: u64, cap: u64, pos: u64, v: i64) -> u64 needs { Rt } {
+    let num: [u8; 24] = [0u8; 24]
+    let nlen = wh_push_i64(mut num[..], 0u64, v)
+    wh_psram_push_bytes(base, cap, pos, num[0u64..nlen])
+}
+
+/// Append a NUL-terminated byte slice directly into a PSRAM buffer.
+pub fn wh_psram_push_cstr(base: u64, cap: u64, pos: u64, src: [u8]) -> u64 needs { Rt } {
+    let n: u64 = 0u64
+    while n < src.len && src[n] != 0u8 {
+        n += 1u64
+    }
+    wh_psram_push_bytes(base, cap, pos, src[0u64..n])
+}
+
+/// Send a heap-allocated NUL-terminated JSON string and free it (`NULL` => 500).
+pub fn wh_send_owned_json(req: u64, json_ptr: u64) -> i32 needs { Rt } {
+    if json_ptr == 0u64 {
+        return wh_send_json_err(req, b"500 Internal Server Error", b"out of memory")
+    }
+    let len = Rt.cstr_len(json_ptr)
+    let rc = Rt.http_send_resp_raw(
+        req,
+        b"200 OK",
+        b"application/json",
+        HTTP_HDR_NO_STORE,
+        json_ptr,
+        len,
+    )
+    Rt.free_mem(json_ptr)
+    rc
+}
+
+/// Gate for read-only viewing endpoints: valid session OR valid viewing token.
+pub fn wh_viewing_allowed(req: u64, mut out_err: [i32]) -> bool needs { Rt } {
+    if Rt.http_auth_check(req) || Rt.http_auth_token_ok(req) {
+        return true
+    }
+    let rc = Rt.http_auth_challenge(req)
+    if out_err.len > 0u64 {
+        out_err[0] = rc
+    }
+    false
+}
+
 /// Send `200 OK` with `{"ok":true}` and `Cache-Control: no-store`.
 pub fn wh_send_ok(req: u64) -> i32 needs { Rt } {
     Rt.http_send_resp(req, b"200 OK", b"application/json", HTTP_HDR_NO_STORE, b"{\"ok\":true}")

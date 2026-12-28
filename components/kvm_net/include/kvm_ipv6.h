@@ -16,8 +16,10 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "esp_netif.h"
+#include "kvm_blood.h"
 #include "sdkconfig.h"
 
 #ifdef __cplusplus
@@ -45,7 +47,10 @@ extern "C" {
  */
 typedef bool (*kvm_ipv6_identity_cb_t)(const char *global, const char *ula);
 
-void kvm_ipv6_set_identity_cb(kvm_ipv6_identity_cb_t cb);
+static inline void kvm_ipv6_set_identity_cb(kvm_ipv6_identity_cb_t cb)
+{
+    kvm_blood_ipv6_set_identity_cb((uint64_t)(uintptr_t)cb);
+}
 
 /**
  * Start IPv6 on @p netif: form its link-local address and watch for the ones
@@ -53,21 +58,40 @@ void kvm_ipv6_set_identity_cb(kvm_ipv6_identity_cb_t cb);
  * address cannot be formed before that) - Ethernet does it on link-up, WiFi on
  * association. A no-op when the operator has turned IPv6 off.
  */
-void kvm_ipv6_start(esp_netif_t *netif);
+static inline void kvm_ipv6_start(esp_netif_t *netif)
+{
+    kvm_blood_ipv6_start((uint64_t)(uintptr_t)netif);
+}
 
 /**
  * The interface's current IPv6 addresses as text, most routable first (global,
  * then unique-local, then link-local). Writes at most @p max of them and returns
  * how many were written - 0 when IPv6 is off or nothing has been configured yet.
  */
-int kvm_ipv6_addrs(char out[][KVM_IP6_STRLEN], int max);
+static inline int kvm_ipv6_addrs(char out[][KVM_IP6_STRLEN], int max)
+{
+    if (!out || max <= 0) {
+        return 0;
+    }
+    if (max > KVM_IP6_MAX_ADDRS) {
+        max = KVM_IP6_MAX_ADDRS;
+    }
+    return (int)kvm_blood_ipv6_addrs((uint8_t *)out, (size_t)max * KVM_IP6_STRLEN, (uint32_t)max);
+}
 
 /**
  * The device's best routable IPv6 address, or false when it has none. A
  * link-local address is not one: it cannot be reached from another subnet and
  * needs a zone index to be used at all.
  */
-bool kvm_ipv6_routable(char *out, size_t len);
+static inline bool kvm_ipv6_routable(char *out, size_t len)
+{
+    if (!out || len == 0) {
+        uint8_t dummy[1] = {0};
+        return kvm_blood_ipv6_routable(dummy, 0);
+    }
+    return kvm_blood_ipv6_routable((uint8_t *)out, len);
+}
 
 #ifdef __cplusplus
 }

@@ -253,7 +253,7 @@ priv fn ng_psram_append(base: u64, cap: u64, pos: u64, data: [u8]) -> u64 needs 
 
 // ---- Network reachability & trial primitives ------------------------------
 
-priv fn ng_net_ok() -> bool needs { Rt } {
+priv fn ng_net_ok() -> bool needs { Rt, SysDeps } {
     let plan = kvm_core.net_health_probe_plan(0u8)
     if plan == 0u8 {
         return false
@@ -261,10 +261,11 @@ priv fn ng_net_ok() -> bool needs { Rt } {
     if plan == 1u8 {
         return true
     }
+    let dummy: [u8; 1] = [0u8; 1]
     if plan == 2u8 {
-        return Rt.ipv6_routable()
+        return ipv6_routable_internal(mut dummy[0u64..0u64])
     }
-    Rt.gw_arp_ok() || Rt.ipv6_routable()
+    Rt.gw_arp_ok() || ipv6_routable_internal(mut dummy[0u64..0u64])
 }
 
 priv fn ng_trial_arm(hdr: u64) needs { Rt } {
@@ -316,7 +317,7 @@ priv fn ng_trial_keep(hdr: u64, why: str) needs { Rt } {
     Rt.log(RT_LOG_WARN, b"net_guard", msg[0u64..p])
 }
 
-priv fn ng_trial_revert(hdr: u64, snap: [u8]) needs { Rt } {
+priv fn ng_trial_revert(hdr: u64, snap: [u8]) needs { Rt, SysDeps, TaskSyms } {
     ng_nvs_erase_trial()
     ng_trial_clear(hdr)
 
@@ -339,10 +340,10 @@ priv fn ng_trial_revert(hdr: u64, snap: [u8]) needs { Rt } {
     p = ng_put_i64(mut msg[..], p, put_back.to_i64())
     p = ng_put_bytes(mut msg[..], p, b" values); restarting")
     Rt.log(RT_LOG_ERR, b"net_guard", msg[0u64..p])
-    Rt.web_restart_soon(1000u32)
+    web_restart_soon_internal(1000u32)
 }
 
-priv fn ng_trial_tick(hdr: u64) needs { Rt } {
+priv fn ng_trial_tick(hdr: u64) needs { Rt, SysDeps, TaskSyms } {
     Rt.crit_enter(RT_CRIT_NET)
     let effect = ng_rd_i64(hdr + NG_OFF_EFFECT_US)
     let deadline = ng_rd_i64(hdr + NG_OFF_DEADLINE_US)
@@ -433,7 +434,7 @@ priv fn ng_wd_applies() -> bool needs { Rt, SysDeps } {
     SysDeps.setting_bool(c"net_watchdog") && Rt.eth_link_up()
 }
 
-priv fn ng_wd_healthy(hdr: u64) -> bool needs { Rt } {
+priv fn ng_wd_healthy(hdr: u64) -> bool needs { Rt, SysDeps } {
     let now = Rt.time_us()
     Rt.crit_enter(RT_CRIT_NET)
     let seen = ng_rd_i64(hdr + NG_OFF_SEEN_US)
@@ -444,12 +445,12 @@ priv fn ng_wd_healthy(hdr: u64) -> bool needs { Rt } {
     ng_net_ok()
 }
 
-priv fn ng_wd_must_wait() -> bool needs { Rt, SysDeps } {
-    SysDeps.fw_install_busy() || (net_guard_trial_left_ffi() > 0u32)
+priv fn ng_wd_must_wait() -> bool needs { Rt } {
+    fw_install_busy_internal() || (net_guard_trial_left_ffi() > 0u32)
 }
 
 @c_fn("kvm_blood_net_guard_task")
-pub fn net_guard_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps } {
+pub fn net_guard_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps, TaskSyms } {
     let hdr = Rt.slot_get(RT_SLOT_NET_GUARD)
     if hdr == 0u64 {
         return
@@ -500,7 +501,7 @@ pub fn net_guard_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps }
             p = ng_put_u64(mut msg[..], p, wd_st[2].to_u64())
             p = ng_put_bytes(mut msg[..], p, b" in a row)")
             Rt.log(RT_LOG_ERR, b"net_guard", msg[0u64..p])
-            Rt.web_restart_soon(1000u32)
+            web_restart_soon_internal(1000u32)
             next_wd = now + NG_WD_POST_RESTART_US
         }
     }

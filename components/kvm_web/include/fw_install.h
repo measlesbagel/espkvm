@@ -22,6 +22,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 /** Longest version string accepted, including the terminator. */
 #define FW_INSTALL_VERSION_MAX 32
@@ -64,14 +65,23 @@ typedef struct {
  * @return ESP_OK, ESP_ERR_NOT_ALLOWED when the device may not ask
  *         (fw_may_check), or a failure from the request.
  */
-esp_err_t fw_latest_version(char *out, size_t out_len);
+static inline esp_err_t fw_latest_version(char *out, size_t out_len)
+{
+    if (!out || out_len == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return (esp_err_t)kvm_blood_fw_svc_latest_version((uint8_t *)out, out_len);
+}
 
 /**
  * Whether the device may ask the manifest itself: "Let the device fetch
  * releases itself" is on, or the update check is on and a notification
  * channel takes "New firmware". Otherwise it never reaches out.
  */
-bool fw_may_check(void);
+static inline bool fw_may_check(void)
+{
+    return kvm_blood_fw_svc_may_check();
+}
 
 /**
  * Check once a day whether a newer release is out, while fw_may_check() and a
@@ -83,10 +93,31 @@ static inline void fw_watch_start(void)
     kvm_blood_fw_watch_start();
 }
 
-esp_err_t fw_install_start(const char *version, uint32_t trial_s);
+static inline esp_err_t fw_install_start(const char *version, uint32_t trial_s)
+{
+    if (!version) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return (esp_err_t)kvm_blood_fw_svc_install_start((const uint8_t *)version, strlen(version),
+                                                     trial_s);
+}
 
 /** Where it has got to. Safe to call at any time. */
-void fw_install_get_status(fw_install_status_t *out);
+static inline void fw_install_get_status(fw_install_status_t *out)
+{
+    if (!out) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    int32_t st_pct[2] = {0, 0};
+    kvm_blood_fw_svc_get_status(st_pct, 2, (uint8_t *)out->version, sizeof(out->version),
+                                (uint8_t *)out->message, sizeof(out->message));
+    out->state = (fw_install_state_t)st_pct[0];
+    out->percent = (int)st_pct[1];
+}
 
 /** Whether a fetch is running, so callers can refuse to start a second one. */
-bool fw_install_busy(void);
+static inline bool fw_install_busy(void)
+{
+    return kvm_blood_fw_svc_busy();
+}

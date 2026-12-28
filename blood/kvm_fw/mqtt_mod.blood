@@ -916,7 +916,9 @@ priv fn mq_publish_update_json(hdr: u64) needs { Rt, SysDeps } {
     let lat_off = kvm_core.mqtt_ha_version_offset(lat_slice).to_u64()
 
     let st_pct: [i32; 2] = [0i32; 2]
-    SysDeps.fw_install_status_flat(mut st_pct[..])
+    let ver_tmp: [u8; 1] = [0u8; 1]
+    let msg_tmp: [u8; 1] = [0u8; 1]
+    fw_install_get_status_internal(mut st_pct[..], mut ver_tmp[0u64..0u64], mut msg_tmp[0u64..0u64])
     let busy = st_pct[0] == 1i32 || st_pct[0] == 2i32
 
     let j = std.bytes.Bytes.with_capacity(384u64)
@@ -1007,7 +1009,7 @@ priv fn mq_publish_update_state_periodic(hdr: u64) needs { Rt, SysDeps, TaskSyms
 }
 
 @c_fn("kvm_blood_mqtt_fw_task")
-pub fn mqtt_fw_task(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps } {
+pub fn mqtt_fw_task(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps, TaskSyms } {
     let hdr = mq_hdr()
     if hdr == 0u64 {
         return
@@ -1016,7 +1018,7 @@ pub fn mqtt_fw_task(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps } {
     let keep_going = true
     while keep_going {
         let latest: [u8; 32] = [0u8; 32]
-        let got_ver = SysDeps.fw_latest_version(mut latest[..]) == ESP_OK
+        let got_ver = fw_latest_version_internal(mut latest[..]) == ESP_OK
         let lat_len = if got_ver { mq_cstr_len(latest[..]) } else { 0u64 }
         if got_ver {
             Rt.mutex_lock(smtx)
@@ -1031,7 +1033,7 @@ pub fn mqtt_fw_task(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps } {
         Rt.mutex_unlock(smtx)
         if want {
             if lat_len > 0u64 {
-                let err = SysDeps.fw_install_start(latest[0u64..lat_len], 0u32)
+                let err = fw_install_start_internal(latest[0u64..lat_len], 0u32)
                 let ename: [u8; 40] = [0u8; 40]
                 let elen = Rt.err_name(err, mut ename[..]).to_u64()
                 let lmsg: [u8; 112] = [0u8; 112]
@@ -1190,7 +1192,7 @@ priv fn mq_alert_work(hdr: u64) needs { Rt, SysDeps, TaskSyms } {
     let seq = seq_arr[0]
     let rb_seq = runbook_seq_ffi()
 
-    let fw_busy = SysDeps.fw_install_busy()
+    let fw_busy = fw_install_busy_internal()
     let fw_was_busy = mq_rd_u32(hdr + MQ_OFF_FW_WAS_BUSY) != 0u32
     if fw_busy || fw_was_busy {
         mq_wr_u32(hdr + MQ_OFF_FW_WAS_BUSY, if fw_busy { 1u32 } else { 0u32 })
