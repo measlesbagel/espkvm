@@ -13,18 +13,16 @@ BLOOD_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$BLOOD_DIR/.." && pwd)"
 ASSETS_DIR="$REPO_ROOT/components/kvm_web/assets"
 
-BLOOD_BIN="${BLOOD:-/home/measles/Projects/blood-esp-lab/out/alvroble/blood-esp}"
-STD_STORE="${BLOOD_STD_STORE:-/home/measles/Projects/blood-esp-lab/out/alvroble/std-esp}"
+BLOOD_BIN="${BLOOD_CONSOLE_BIN:-$HOME/.blood/bin/blood}"
 WASM_LD="${BLOOD_WASM_LD:-/usr/bin/wasm-ld}"
 
 TMP_WASM="$(mktemp --suffix=.wasm)"
 trap 'rm -f "$TMP_WASM"' EXIT
 
 (
-    cd "$BLOOD_DIR"
-    env -u BLOOD_CC \
+    cd "$REPO_ROOT"
+    env -u BLOOD_CC -u BLOOD_STD_STORE \
         PATH="/usr/bin:/bin:$PATH" \
-        BLOOD_STD_STORE="$STD_STORE" \
         BLOOD_WASM_LD="$WASM_LD" \
         "$BLOOD_BIN" build kvm_console \
             --emit=cdylib \

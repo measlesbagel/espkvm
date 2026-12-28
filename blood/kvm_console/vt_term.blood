@@ -1,0 +1,387 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Persistent VT500/xterm serial terminal emulator exports (`kvm_ui_vt_*`)
+/// backed by upstream Blood `pkg/vt` and `std.hot` generation-checked handles.
+/// Zero `unsafe`, zero host imports, compiled directly to `wasm32-unknown-unknown`.
+namespace kvm_console;
+
+priv const VT_MIN_ROWS: u32 = 1u32
+priv const VT_MAX_ROWS: u32 = 200u32
+priv const VT_MIN_COLS: u32 = 1u32
+priv const VT_MAX_COLS: u32 = 300u32
+priv const VT_SCROLLBACK_LINES: u64 = 500u64
+
+pub const VT_KEY_CHAR: u32 = 0u32
+pub const VT_KEY_ENTER: u32 = 1u32
+pub const VT_KEY_TAB: u32 = 2u32
+pub const VT_KEY_BACKSPACE: u32 = 3u32
+pub const VT_KEY_ESCAPE: u32 = 4u32
+pub const VT_KEY_INSERT: u32 = 5u32
+pub const VT_KEY_DELETE: u32 = 6u32
+pub const VT_KEY_LEFT: u32 = 7u32
+pub const VT_KEY_RIGHT: u32 = 8u32
+pub const VT_KEY_UP: u32 = 9u32
+pub const VT_KEY_DOWN: u32 = 10u32
+pub const VT_KEY_HOME: u32 = 11u32
+pub const VT_KEY_END: u32 = 12u32
+pub const VT_KEY_PAGE_UP: u32 = 13u32
+pub const VT_KEY_PAGE_DOWN: u32 = 14u32
+pub const VT_KEY_FN: u32 = 15u32
+
+priv fn vt_clamp_u32(v: u32, lo: u32, hi: u32) -> u64 {
+    let clamped = if v < lo { lo } else if v > hi { hi } else { v }
+    clamped.to_u64()
+}
+
+priv fn vt_copy_out(src: [u8], mut out: [u8]) -> u32 {
+    let n = if src.len() < out.len() { src.len() } else { out.len() }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = src[i]
+        i += 1u64
+    }
+    src.len().to_u32()
+}
+
+priv fn vt_key_from_code(kind: u32, codepoint: u32) -> Option<vt.Key> {
+    if kind == VT_KEY_CHAR {
+        if codepoint == 0u32 || codepoint > 0x10FFFFu32 || (codepoint >= 0xD800u32 && codepoint <= 0xDFFFu32) {
+            return .None
+        }
+        return .Some(.Char(codepoint))
+    }
+    if kind == VT_KEY_ENTER { return .Some(.Enter) }
+    if kind == VT_KEY_TAB { return .Some(.Tab) }
+    if kind == VT_KEY_BACKSPACE { return .Some(.Backspace) }
+    if kind == VT_KEY_ESCAPE { return .Some(.Escape) }
+    if kind == VT_KEY_INSERT { return .Some(.Insert) }
+    if kind == VT_KEY_DELETE { return .Some(.Delete) }
+    if kind == VT_KEY_LEFT { return .Some(.Left) }
+    if kind == VT_KEY_RIGHT { return .Some(.Right) }
+    if kind == VT_KEY_UP { return .Some(.Up) }
+    if kind == VT_KEY_DOWN { return .Some(.Down) }
+    if kind == VT_KEY_HOME { return .Some(.Home) }
+    if kind == VT_KEY_END { return .Some(.End) }
+    if kind == VT_KEY_PAGE_UP { return .Some(.PageUp) }
+    if kind == VT_KEY_PAGE_DOWN { return .Some(.PageDown) }
+    if kind == VT_KEY_FN {
+        if codepoint >= 1u32 && codepoint <= 35u32 {
+            return .Some(.F(codepoint.to_u8()))
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn vt_mods_from_bits(bits: u8) -> vt.KeyMods {
+    vt.KeyMods {
+        shift: (bits & 1u8) != 0u8,
+        alt: (bits & 2u8) != 0u8,
+        ctrl: (bits & 4u8) != 0u8,
+        super_key: (bits & 8u8) != 0u8,
+        caps_lock: false,
+        num_lock: false,
+        alt_side: .Either,
+    }
+}
+
+priv fn vt_scalar_to_str(cp: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    let _ = b.push_scalar(cp)
+    match try b.to_str() {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+priv fn vt_bytes_to_str_lossy(data: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(data.len())
+    let i: u64 = 0u64
+    while i < data.len() {
+        let ch = data[i]
+        if ch < 0x80u8 {
+            b.push_byte(ch)
+            i += 1u64
+        } else if (ch & 0xE0u8) == 0xC0u8 && i + 1u64 < data.len() {
+            b.push_byte(ch)
+            b.push_byte(data[i + 1u64])
+            i += 2u64
+        } else if (ch & 0xF0u8) == 0xE0u8 && i + 2u64 < data.len() {
+            b.push_byte(ch)
+            b.push_byte(data[i + 1u64])
+            b.push_byte(data[i + 2u64])
+            i += 3u64
+        } else if (ch & 0xF8u8) == 0xF0u8 && i + 3u64 < data.len() {
+            b.push_byte(ch)
+            b.push_byte(data[i + 1u64])
+            b.push_byte(data[i + 2u64])
+            b.push_byte(data[i + 3u64])
+            i += 4u64
+        } else {
+            let _ = b.push_scalar(0xFFFDu32)
+            i += 1u64
+        }
+    }
+    match try b.to_str() {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+/// Allocate a persistent `vt.Terminal` instance and return its generation-tagged handle (0 on error).
+@export("kvm_ui_vt_new")
+pub fn kvm_ui_vt_new(rows: u32, cols: u32) -> u64 {
+    let r = vt_clamp_u32(rows, VT_MIN_ROWS, VT_MAX_ROWS)
+    let c = vt_clamp_u32(cols, VT_MIN_COLS, VT_MAX_COLS)
+    let cfg = vt.Config {
+        size: vt.GridSize { rows: r, cols: c },
+        scrollback: .Lines(VT_SCROLLBACK_LINES),
+        color_scheme: .Dark,
+    }
+    let term = vt.Terminal.with_config(cfg)
+    match std.hot.try_box_new<vt.Terminal>(move term) {
+        .Ok(h) => h,
+        .Err(_) => 0u64,
+    }
+}
+
+/// Destroy a `vt.Terminal` handle and reclaim its backing storage.
+@export("kvm_ui_vt_free")
+pub fn kvm_ui_vt_free(handle: u64) -> bool {
+    if handle == 0u64 {
+        return false
+    }
+    std.hot.try_box_drop<vt.Terminal>(handle)
+}
+
+/// Feed raw terminal output bytes (chunk-invariant UTF-8 / VT500 / xterm sequences).
+@export("kvm_ui_vt_feed")
+pub fn kvm_ui_vt_feed(handle: u64, data: [u8]) -> bool {
+    if handle == 0u64 {
+        return false
+    }
+    let ok = std.hot.try_with_box_mut<vt.Terminal, bool>(handle, |mut t| {
+        t.feed(data)
+        true
+    })
+    ok is .Some(_)
+}
+
+/// Drain any queued terminal protocol replies (DSR, CPR, DA) concatenated into `out`.
+/// Returns total reply bytes; if larger than `out.len`, truncated to `out.len`.
+@export("kvm_ui_vt_drain_reply")
+pub fn kvm_ui_vt_drain_reply(handle: u64, mut out: [u8]) -> u32 {
+    if handle == 0u64 {
+        return 0u32
+    }
+    let collected = std.hot.try_with_box_mut<vt.Terminal, std.bytes.Bytes>(handle, |mut t| {
+        let evs = Vec.new<vt.Event>()
+        t.drain_events(mut evs)
+        let acc = std.bytes.Bytes.new()
+        let i: u64 = 0u64
+        while i < evs.len() {
+            if evs[i] is .Reply(rb) {
+                let v = rb.view_of()
+                let j: u64 = 0u64
+                while j < v.len() {
+                    acc.push_byte(v[j])
+                    j += 1u64
+                }
+            }
+            i += 1u64
+        }
+        acc
+    })
+    match collected {
+        .Some(acc) => vt_copy_out(acc.view_of(), mut out),
+        .None => 0u32,
+    }
+}
+
+/// Resize viewport (reflowing primary buffer lines).
+@export("kvm_ui_vt_resize")
+pub fn kvm_ui_vt_resize(handle: u64, rows: u32, cols: u32) -> bool {
+    if handle == 0u64 {
+        return false
+    }
+    let r = vt_clamp_u32(rows, VT_MIN_ROWS, VT_MAX_ROWS)
+    let c = vt_clamp_u32(cols, VT_MIN_COLS, VT_MAX_COLS)
+    let ok = std.hot.try_with_box_mut<vt.Terminal, bool>(handle, |mut t| {
+        t.resize(r, c)
+        true
+    })
+    ok is .Some(_)
+}
+
+/// Hard-reset (RIS) the terminal state and screen.
+@export("kvm_ui_vt_reset")
+pub fn kvm_ui_vt_reset(handle: u64) -> bool {
+    if handle == 0u64 {
+        return false
+    }
+    let ok = std.hot.try_with_box_mut<vt.Terminal, bool>(handle, |mut t| {
+        t.reset()
+        true
+    })
+    ok is .Some(_)
+}
+
+/// Clear scrollback history without resetting modes.
+@export("kvm_ui_vt_clear_scrollback")
+pub fn kvm_ui_vt_clear_scrollback(handle: u64) -> bool {
+    if handle == 0u64 {
+        return false
+    }
+    let ok = std.hot.try_with_box_mut<vt.Terminal, bool>(handle, |mut t| {
+        t.clear_scrollback()
+        true
+    })
+    ok is .Some(_)
+}
+
+/// Render viewport + up to `max_scrollback` history rows as sanitized inline-styled HTML.
+/// Copies up to `out.len` bytes and returns the full HTML byte length (so caller can grow `out`).
+@export("kvm_ui_vt_render_html")
+pub fn kvm_ui_vt_render_html(handle: u64, max_scrollback: u32, mut out: [u8]) -> u32 {
+    if handle == 0u64 {
+        return 0u32
+    }
+    let sb = max_scrollback.to_u64()
+    let rendered = std.hot.try_with_box<vt.Terminal, str>(handle, |t| {
+        let opts = vt.HtmlFormatOptions {
+            max_scrollback: sb,
+            include_palette_css: false,
+            inline_styles: true,
+            wrap_screen: true,
+            trim_trailing_spaces: true,
+            reverse_video: false,
+        }
+        t.format_html_with(opts)
+    })
+    match rendered {
+        .Some(html) => vt_copy_out(html[0u64..html.len()], mut out),
+        .None => 0u32,
+    }
+}
+
+/// Render plain UTF-8 text (viewport + up to `max_scrollback` history rows).
+@export("kvm_ui_vt_render_plain")
+pub fn kvm_ui_vt_render_plain(handle: u64, max_scrollback: u32, mut out: [u8]) -> u32 {
+    if handle == 0u64 {
+        return 0u32
+    }
+    let sb = max_scrollback.to_u64()
+    let rendered = std.hot.try_with_box<vt.Terminal, str>(handle, |t| {
+        t.format_plain(sb)
+    })
+    match rendered {
+        .Some(plain) => vt_copy_out(plain[0u64..plain.len()], mut out),
+        .None => 0u32,
+    }
+}
+
+/// Read live terminal metadata into `out_meta[0..8]`:
+/// `[rows, cols, cursor_row, cursor_col, cursor_visible, is_alt_screen, scrollback_len, bracketed_paste]`.
+@export("kvm_ui_vt_meta")
+pub fn kvm_ui_vt_meta(handle: u64, mut out_meta: [u32]) -> bool {
+    if handle == 0u64 || out_meta.len() < 8u64 {
+        return false
+    }
+    let res = std.hot.try_with_box<vt.Terminal, [u32; 8]>(handle, |t| {
+        let cur = t.cursor()
+        let m = t.modes()
+        [
+            t.rows().to_u32(),
+            t.cols().to_u32(),
+            cur.row.to_u32(),
+            cur.col.to_u32(),
+            if cur.visible { 1u32 } else { 0u32 },
+            if t.is_alt_screen() { 1u32 } else { 0u32 },
+            t.scrollback_len().to_u32(),
+            if m.bracketed_paste { 1u32 } else { 0u32 },
+        ]
+    })
+    match res {
+        .Some(vals) => {
+            let i: u64 = 0u64
+            while i < 8u64 {
+                out_meta[i] = vals[i]
+                i += 1u64
+            }
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Encode a host keyboard event using the terminal's live modes (DECCKM, Kitty, etc.).
+/// `mods`: bit 0 Shift, bit 1 Alt, bit 2 Ctrl, bit 3 Meta/Super.
+@export("kvm_ui_vt_encode_key")
+pub fn kvm_ui_vt_encode_key(
+    handle: u64,
+    key_kind: u32,
+    codepoint: u32,
+    mods: u8,
+    mut out: [u8],
+) -> u32 {
+    let .Some(key) = vt_key_from_code(key_kind, codepoint) else {
+        return 0u32
+    }
+    let km = vt_mods_from_bits(mods)
+    let txt: str = if key_kind == VT_KEY_CHAR && !km.ctrl && !km.alt && !km.super_key {
+        vt_scalar_to_str(codepoint)
+    } else {
+        ""
+    }
+    let ev = vt.KeyEvent {
+        key,
+        mods: km,
+        action: .Press,
+        text: txt,
+        shifted_key: .None,
+        base_layout_key: .None,
+    }
+    let cfg = if handle != 0u64 {
+        match std.hot.try_with_box<vt.Terminal, vt.KeyEncodeConfig>(handle, |t| {
+            vt.KeyEncodeConfig {
+                modes: t.modes(),
+                kitty: t.kitty_flags(),
+                option_as_alt: .Both,
+            }
+        }) {
+            .Some(c) => c,
+            .None => vt.KeyEncodeConfig {
+                modes: vt.Modes.default(),
+                kitty: vt.KittyFlags.empty(),
+                option_as_alt: .Both,
+            },
+        }
+    } else {
+        vt.KeyEncodeConfig {
+            modes: vt.Modes.default(),
+            kitty: vt.KittyFlags.empty(),
+            option_as_alt: .Both,
+        }
+    }
+    let encoded = std.bytes.Bytes.new()
+    vt.encode_key_into(ev, cfg, mut encoded)
+    vt_copy_out(encoded.view_of(), mut out)
+}
+
+/// Encode pasted UTF-8 text respecting the terminal's live bracketed-paste mode (`?2004h`).
+@export("kvm_ui_vt_encode_paste")
+pub fn kvm_ui_vt_encode_paste(handle: u64, text: [u8], mut out: [u8]) -> u32 {
+    let bracketed = if handle != 0u64 {
+        match std.hot.try_with_box<vt.Terminal, bool>(handle, |t| t.modes().bracketed_paste) {
+            .Some(b) => b,
+            .None => false,
+        }
+    } else {
+        false
+    }
+    let s = vt_bytes_to_str_lossy(text)
+    let encoded = std.bytes.Bytes.new()
+    vt.encode_paste_into(s, bracketed, mut encoded)
+    vt_copy_out(encoded.view_of(), mut out)
+}

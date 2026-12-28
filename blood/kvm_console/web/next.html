@@ -152,12 +152,15 @@
     font: 11.5px/1.4 var(--mono); max-height: 280px; overflow: auto;
     white-space: pre-wrap; word-break: break-word;
   }
-  pre.termbox {
+  .termbox {
     margin: 0; padding: 10px; border-radius: 7px; background: #05080d;
-    border: 1px solid var(--border); color: #b8f3d1;
-    font: 12px/1.38 var(--mono); height: 300px; overflow: auto;
-    white-space: pre-wrap; word-break: break-all;
+    border: 1px solid var(--border); color: #d6e4f0;
+    font: 12px/1.38 var(--mono); height: 340px; overflow: auto;
+    outline: none; cursor: text;
   }
+  .termbox:focus { border-color: var(--accent); box-shadow: 0 0 0 1px rgba(76, 194, 255, 0.35); }
+  .termbox .vt-screen { display: block; white-space: pre; min-width: max-content; }
+  .termbox .vt-line { min-height: 1.38em; white-space: pre; }
   .list { display: flex; flex-direction: column; gap: 6px; }
   .list-item {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -307,20 +310,28 @@
       <div class="note" id="action-note">Actions use authenticated POST with X-ESP-KVM CSRF header.</div>
     </div>
 
-    <!-- Tab 2: USB Serial Terminal (/serial) -->
+    <!-- Tab 2: USB Serial Terminal (/serial + Blood pkg/vt WASM) -->
     <div class="tab-pane" id="tab-serial">
       <div class="sub-hd">
-        <span>Target Serial Console (/serial)</span>
+        <span>Target Serial Console (/serial | Blood pkg/vt)</span>
         <div class="row">
           <span class="pill" id="ser-pill">Disconnected</span>
+          <span class="pill ok" id="ser-vt-pill">VT 80x24</span>
+          <select id="ser-size" title="Terminal viewport size">
+            <option value="24x80" selected>80x24</option>
+            <option value="30x100">100x30</option>
+            <option value="36x120">120x36</option>
+            <option value="43x132">132x43</option>
+          </select>
           <button id="btn-ser-connect" type="button">Connect</button>
           <button id="btn-ser-clear" type="button">Clear</button>
+          <button id="btn-ser-reset" type="button">Reset</button>
         </div>
       </div>
-      <div class="note" id="ser-meta">Open tab to inspect /api/v1/serial status.</div>
-      <pre class="termbox" id="ser-term"></pre>
+      <div class="note" id="ser-meta">Click inside the terminal box to type interactively (arrows, Ctrl+C, vim/htop, ANSI colors), or use the quick-send bar below.</div>
+      <div class="termbox" id="ser-term" tabindex="0" role="region" aria-label="VT100 Serial Terminal"></div>
       <div class="row">
-        <input id="ser-input" type="text" placeholder="Type command and press Enter..." style="flex:1;">
+        <input id="ser-input" type="text" placeholder="Quick-send line + Enter..." style="flex:1;">
         <button id="btn-ser-send" type="button" class="active">Send + CR</button>
       </div>
       <div class="row">
@@ -661,7 +672,12 @@ GUI r</textarea>
   let lastFrameSeq = 0;
 
   let serWs = null;
-  let serBuf = '';
+  let vtHandle = 0n;
+  let vtHtmlPtr = 0;
+  let vtHtmlCap = 0;
+  let vtMetaPtr = 0;
+  let vtKeyOutPtr = 0;
+  let vtRenderQueued = false;
 
   let bmediaWs = null;
   let bmediaFile = null;
@@ -1215,24 +1231,125 @@ GUI r</textarea>
     $('btn-rel-mouse').classList.toggle('active', document.pointerLockElement === stage);
   });
 
-  // --- USB Serial Console (/serial) ---
+  // --- USB Serial Console (/serial + Blood pkg/vt WASM) ---
   async function refreshSerialStatus() {
     try {
       const st = await fetchJson('/api/v1/serial');
       if (st._auth) return;
       const mode = st.usb ? 'USB CDC-ACM (/dev/ttyACM0)' : `UART (TX=${st.tx}, RX=${st.rx}, ${st.baud} baud)`;
-      setNote($('ser-meta'), `${st.running ? 'Running' : 'Stopped'} | ${mode} | RX ${st.rxBytes || 0} B / TX ${st.txBytes || 0} B`, st.running ? 'ok' : 'warn');
+      setNote($('ser-meta'), `${st.running ? 'Running' : 'Stopped'} | ${mode} | RX ${st.rxBytes || 0} B / TX ${st.txBytes || 0} B | Click terminal to type interactively`, st.running ? 'ok' : 'warn');
     } catch (e) {
       setNote($('ser-meta'), 'Serial status unavailable: ' + e.message, 'warn');
     }
   }
 
-  function appendSerialText(txt) {
-    serBuf += txt;
-    if (serBuf.length > 65536) serBuf = serBuf.slice(-49152);
+  function vtEnsureInit() {
+    if (!wasm || !wasm.kvm_ui_vt_new || vtHandle !== 0n) return vtHandle !== 0n;
+    const [rows, cols] = ($('ser-size').value || '24x80').split('x').map(Number);
+    vtHandle = wasm.kvm_ui_vt_new(rows || 24, cols || 80);
+    if (vtHandle === 0n) return false;
+    vtHtmlCap = 16384;
+    vtHtmlPtr = wasm.blood_alloc(vtHtmlCap, 8) >>> 0;
+    vtMetaPtr = wasm.blood_alloc(32, 4) >>> 0;
+    vtKeyOutPtr = wasm.blood_alloc(64, 8) >>> 0;
+    vtRenderNow();
+    return true;
+  }
+
+  function vtReadMeta() {
+    if (!wasm || vtHandle === 0n || !vtMetaPtr) return null;
+    if (wasm.kvm_ui_vt_meta(vtHandle, vtMetaPtr, 8) === 0) return null;
+    const m = new Uint32Array(wasm.memory.buffer, vtMetaPtr, 8);
+    return {
+      rows: m[0], cols: m[1], curRow: m[2], curCol: m[3],
+      curVis: m[4] !== 0, alt: m[5] !== 0, scrollback: m[6], bracketedPaste: m[7] !== 0,
+    };
+  }
+
+  function vtRenderNow() {
+    vtRenderQueued = false;
+    if (!wasm || vtHandle === 0n || !vtHtmlPtr) return;
     const el = $('ser-term');
-    el.textContent = serBuf;
-    el.scrollTop = el.scrollHeight;
+    const atBottom = (el.scrollHeight - el.scrollTop - el.clientHeight) < 32;
+    let needed = wasm.kvm_ui_vt_render_html(vtHandle, 300, vtHtmlPtr, vtHtmlCap) >>> 0;
+    if (needed > vtHtmlCap) {
+      const nextCap = Math.min(Math.max(needed + 4096, vtHtmlCap * 2), 1048576);
+      wasm.blood_free(vtHtmlPtr, vtHtmlCap);
+      vtHtmlCap = nextCap;
+      vtHtmlPtr = wasm.blood_alloc(vtHtmlCap, 8) >>> 0;
+      needed = wasm.kvm_ui_vt_render_html(vtHandle, 300, vtHtmlPtr, vtHtmlCap) >>> 0;
+    }
+    const len = Math.min(needed, vtHtmlCap);
+    // Output is sanitized HTML generated by Blood pkg/vt (HTML entities + safe inline SGR styles only).
+    el.innerHTML = dec.decode(memU8().subarray(vtHtmlPtr, vtHtmlPtr + len));
+    if (atBottom) el.scrollTop = el.scrollHeight;
+    const meta = vtReadMeta();
+    if (meta) {
+      const altTag = meta.alt ? ' | ALT' : '';
+      setPill($('ser-vt-pill'), `VT ${meta.cols}x${meta.rows} | ${meta.curRow + 1},${meta.curCol + 1}${altTag}`, meta.alt ? 'warn' : 'ok');
+    }
+  }
+
+  function vtScheduleRender() {
+    if (vtRenderQueued) return;
+    vtRenderQueued = true;
+    requestAnimationFrame(vtRenderNow);
+  }
+
+  function vtFeedBytes(bytes) {
+    if (!bytes || !bytes.length) return;
+    if (!vtEnsureInit()) return;
+    const inPtr = wasm.blood_alloc(bytes.length, 1) >>> 0;
+    memU8().set(bytes, inPtr);
+    wasm.kvm_ui_vt_feed(vtHandle, inPtr, bytes.length);
+    wasm.blood_free(inPtr, bytes.length);
+    const replyN = wasm.kvm_ui_vt_drain_reply(vtHandle, vtKeyOutPtr, 64) >>> 0;
+    if (replyN > 0) {
+      sendSerialBytes(memU8().slice(vtKeyOutPtr, vtKeyOutPtr + Math.min(replyN, 64)));
+    }
+    vtScheduleRender();
+  }
+
+  const VT_SPECIAL_KEYS = {
+    Enter: 1, Tab: 2, Backspace: 3, Escape: 4, Insert: 5, Delete: 6,
+    ArrowLeft: 7, ArrowRight: 8, ArrowUp: 9, ArrowDown: 10,
+    Home: 11, End: 12, PageUp: 13, PageDown: 14,
+  };
+
+  function vtEncodeDomKey(ev) {
+    if (!vtEnsureInit()) return null;
+    let kind = -1, cp = 0;
+    if (Object.prototype.hasOwnProperty.call(VT_SPECIAL_KEYS, ev.key)) {
+      kind = VT_SPECIAL_KEYS[ev.key];
+    } else if (/^F([1-9]|[12][0-9]|3[0-5])$/.test(ev.key)) {
+      kind = 15;
+      cp = Number(ev.key.slice(1));
+    } else if (ev.key && ev.key.length === 1) {
+      kind = 0;
+      cp = ev.key.codePointAt(0) >>> 0;
+    } else if (ev.key && [...ev.key].length === 1) {
+      kind = 0;
+      cp = ev.key.codePointAt(0) >>> 0;
+    } else {
+      return null;
+    }
+    const mods = (ev.shiftKey ? 1 : 0) | (ev.altKey ? 2 : 0) | (ev.ctrlKey ? 4 : 0) | (ev.metaKey ? 8 : 0);
+    const n = wasm.kvm_ui_vt_encode_key(vtHandle, kind, cp, mods, vtKeyOutPtr, 64) >>> 0;
+    return n > 0 ? memU8().slice(vtKeyOutPtr, vtKeyOutPtr + Math.min(n, 64)) : null;
+  }
+
+  function vtEncodePaste(text) {
+    if (!text || !vtEnsureInit()) return null;
+    const raw = enc.encode(text);
+    const inPtr = wasm.blood_alloc(raw.length, 1) >>> 0;
+    const outCap = raw.length + 32;
+    const outPtr = wasm.blood_alloc(outCap, 1) >>> 0;
+    memU8().set(raw, inPtr);
+    const n = wasm.kvm_ui_vt_encode_paste(vtHandle, inPtr, raw.length, outPtr, outCap) >>> 0;
+    const res = n > 0 ? memU8().slice(outPtr, outPtr + Math.min(n, outCap)) : null;
+    wasm.blood_free(inPtr, raw.length);
+    wasm.blood_free(outPtr, outCap);
+    return res;
   }
 
   function connectSerialWs() {
@@ -1240,6 +1357,7 @@ GUI r</textarea>
       serWs.close();
       return;
     }
+    vtEnsureInit();
     setPill($('ser-pill'), 'Connecting...', 'warn');
     serWs = new WebSocket(wsUrl('/serial'));
     serWs.binaryType = 'arraybuffer';
@@ -1249,7 +1367,7 @@ GUI r</textarea>
       $('btn-ser-connect').textContent = 'Disconnect';
     });
     serWs.addEventListener('message', ev => {
-      if (ev.data instanceof ArrayBuffer) appendSerialText(dec.decode(ev.data, { stream: true }));
+      if (ev.data instanceof ArrayBuffer) vtFeedBytes(new Uint8Array(ev.data));
     });
     serWs.addEventListener('close', () => {
       setPill($('ser-pill'), 'Disconnected', '');
@@ -1260,7 +1378,7 @@ GUI r</textarea>
   }
 
   function sendSerialBytes(bytes) {
-    if (!serWs || serWs.readyState !== WebSocket.OPEN) return;
+    if (!bytes || !bytes.length || !serWs || serWs.readyState !== WebSocket.OPEN) return;
     const msg = new Uint8Array(1 + bytes.length);
     msg[0] = 0x02;
     msg.set(bytes, 1);
@@ -1496,6 +1614,15 @@ GUI r</textarea>
 
       const abi = wasm.kvm_ui_abi_version() >>> 0;
       setPill(wasmPill, `Blood WASM v${abi} (${(bytes.byteLength / 1024).toFixed(1)} KiB)`, 'ok');
+      vtEnsureInit();
+      window.__kvmVt = {
+        abi,
+        feed: s => { vtFeedBytes(typeof s === 'string' ? enc.encode(s) : s); vtRenderNow(); },
+        meta: vtReadMeta,
+        encodeKey: (key, opts) => Array.from(vtEncodeDomKey(Object.assign({ key, shiftKey: false, altKey: false, ctrlKey: false, metaKey: false }, opts || {})) || []),
+        reset: () => { if (vtHandle !== 0n) { wasm.kvm_ui_vt_reset(vtHandle); vtRenderNow(); } },
+        resize: (r, c) => { if (vtHandle !== 0n) { wasm.kvm_ui_vt_resize(vtHandle, r, c); vtRenderNow(); } },
+      };
       renderPlanner();
       verifyFirmwareParity();
       updateKbdPill();
@@ -2082,7 +2209,41 @@ GUI r</textarea>
   $('btn-hdmi-reconnect').addEventListener('click', doHdmiReconnect);
 
   $('btn-ser-connect').addEventListener('click', connectSerialWs);
-  $('btn-ser-clear').addEventListener('click', () => { serBuf = ''; $('ser-term').textContent = ''; });
+  $('btn-ser-clear').addEventListener('click', () => {
+    if (vtEnsureInit()) {
+      wasm.kvm_ui_vt_clear_scrollback(vtHandle);
+      vtFeedBytes(enc.encode('\x1b[2J\x1b[H'));
+      vtRenderNow();
+    }
+  });
+  $('btn-ser-reset').addEventListener('click', () => {
+    if (vtEnsureInit()) {
+      wasm.kvm_ui_vt_reset(vtHandle);
+      vtRenderNow();
+    }
+  });
+  $('ser-size').addEventListener('change', () => {
+    if (!vtEnsureInit()) return;
+    const [rows, cols] = ($('ser-size').value || '24x80').split('x').map(Number);
+    wasm.kvm_ui_vt_resize(vtHandle, rows || 24, cols || 80);
+    vtRenderNow();
+  });
+  $('ser-term').addEventListener('keydown', ev => {
+    if (ev.key === 'Shift' || ev.key === 'Control' || ev.key === 'Alt' || ev.key === 'Meta' || ev.key === 'CapsLock') return;
+    if ((ev.ctrlKey && ev.shiftKey && (ev.key === 'C' || ev.key === 'V')) || (ev.metaKey && (ev.key === 'c' || ev.key === 'v'))) return;
+    const seq = vtEncodeDomKey(ev);
+    if (seq) {
+      ev.preventDefault();
+      sendSerialBytes(seq);
+    }
+  });
+  $('ser-term').addEventListener('paste', ev => {
+    const text = ev.clipboardData && ev.clipboardData.getData('text');
+    if (!text) return;
+    ev.preventDefault();
+    const seq = vtEncodePaste(text);
+    if (seq) sendSerialBytes(seq);
+  });
   const sendSerLine = () => {
     const v = $('ser-input').value;
     sendSerialBytes(enc.encode(v + '\r'));

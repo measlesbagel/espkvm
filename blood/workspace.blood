@@ -1,12 +1,13 @@
 // SPDX-FileCopyrightText: 2026 ESP-KVM contributors
 // SPDX-License-Identifier: Apache-2.0
 
-/// Multi-package Blood workspace for ESP-KVM:
+/// Multi-package Blood workspace for ESP-KVM firmware (`alvroble/blood-esp` 0.0.21 + host 0.0.25):
 /// - `kvm_shared`:  pure types, constants, and schemas shared by firmware and WASM console
 /// - `kvm_core`:    zero-heap device logic, validators, and state machines (host-testable)
 /// - `kvm_drivers`: pure-Blood peripheral chip drivers over `service` bus traits + `SimI2c`
-/// - `kvm_fw`:      thin C FFI facade exporting `kvm_blood_*` into `libkvm_blood.a` + `kvm_blood.h`
-/// - `kvm_console`: browser WASM console module sharing `kvm_shared` + `kvm_core`
+/// - `kvm_fw`:      pure-Blood firmware subsystems + `app_main` exporting `libkvm_blood.a` + `kvm_blood.h`
+/// Note: `kvm_console` is a standalone Blood 0.0.25 WASM package in `blood/kvm_console/`
+/// so it can depend on upstream `pkg/vt` without affecting the ESP32-P4 0.0.21 build.
 Workspace {
-    members: ["kvm_shared", "kvm_core", "kvm_drivers", "kvm_fw", "kvm_console"]
+    members: ["kvm_shared", "kvm_core", "kvm_drivers", "kvm_fw"]
 }

@@ -31,7 +31,7 @@ const inst = await WebAssembly.instantiate(mod, {});
 const e = inst.exports;
 if (typeof e.__wasm_call_ctors === 'function') e.__wasm_call_ctors();
 
-assert((e.kvm_ui_abi_version() >>> 0) === 5, 'abi_version');
+assert((e.kvm_ui_abi_version() >>> 0) === 6, 'abi_version');
 assert((e.kvm_ui_usb_fn_count() >>> 0) === 9, 'fn_count');
 assert(e.kvm_ui_usb_in_max() === 7, 'in_max');
 assert(e.kvm_ui_usb_fifo_max_bytes() === 4096, 'fifo_max_bytes');
@@ -193,8 +193,58 @@ assert(memI32()[vfields >> 2] === 1 && memI32()[(vfields >> 2) + 1] === 0, 'pin 
 e.blood_free(gpiosPtr, 16);
 e.blood_free(flagsPtr, 8);
 
+// v6 VT500/xterm terminal emulator (upstream Blood pkg/vt + std.hot handle)
+const vtH = e.kvm_ui_vt_new(24, 80);
+assert(vtH !== 0n, 'vt_new handle');
+const vtIn = e.blood_alloc(256, 8) >>> 0;
+const vtOut = e.blood_alloc(8192, 8) >>> 0;
+const vtMeta = e.blood_alloc(32, 4) >>> 0;
+
+const feedStr = (s) => {
+  const b = enc.encode(s);
+  memU8().set(b, vtIn);
+  return e.kvm_ui_vt_feed(vtH, vtIn, b.length) === 1;
+};
+
+assert(feedStr('\x1b[32;1mREADY\x1b[0m <a&b>\r\nnext'), 'vt feed ansi');
+assert(e.kvm_ui_vt_meta(vtH, vtMeta, 8) === 1, 'vt meta');
+const m0 = () => new Uint32Array(e.memory.buffer, vtMeta, 8);
+assert(m0()[0] === 24 && m0()[1] === 80 && m0()[2] === 1 && m0()[3] === 4 && m0()[4] === 1 && m0()[5] === 0, 'vt cursor/size');
+
+const htmlLen = e.kvm_ui_vt_render_html(vtH, 100, vtOut, 8192) >>> 0;
+assert(htmlLen > 40 && htmlLen <= 8192, `vt html len=${htmlLen}`);
+const htmlStr = new TextDecoder().decode(memU8().subarray(vtOut, vtOut + htmlLen));
+assert(htmlStr.includes('vt-screen') && htmlStr.includes('READY') && htmlStr.includes('&lt;a&amp;b&gt;') && htmlStr.includes('next'), 'vt html content');
+
+// Key encoding: Up arrow in normal mode vs DECCKM app-cursor mode, Ctrl+C, bracketed paste, DSR reply
+let kn = e.kvm_ui_vt_encode_key(vtH, 9, 0, 0, vtOut, 64) >>> 0;
+assert(kn === 3 && memU8()[vtOut] === 27 && memU8()[vtOut + 1] === 91 && memU8()[vtOut + 2] === 65, 'vt up normal');
+kn = e.kvm_ui_vt_encode_key(vtH, 0, 99, 4, vtOut, 64) >>> 0;
+assert(kn === 1 && memU8()[vtOut] === 3, 'vt ctrl+c');
+
+assert(feedStr('\x1b[?1h\x1b[?1049h\x1b[?2004h\x1b[6n'), 'vt modes+cpr');
+assert(e.kvm_ui_vt_meta(vtH, vtMeta, 8) === 1, 'vt meta alt');
+assert(m0()[5] === 1 && m0()[7] === 1, 'vt alt+bracketed');
+kn = e.kvm_ui_vt_encode_key(vtH, 9, 0, 0, vtOut, 64) >>> 0;
+assert(kn === 3 && memU8()[vtOut] === 27 && memU8()[vtOut + 1] === 79 && memU8()[vtOut + 2] === 65, 'vt up app_cursor');
+
+const pn = e.kvm_ui_vt_encode_paste(vtH, vtIn, writeStr('abc', vtIn), vtOut, 64) >>> 0;
+assert(new TextDecoder().decode(memU8().subarray(vtOut, vtOut + pn)) === '\x1b[200~abc\x1b[201~', 'vt bracketed paste');
+
+const rn = e.kvm_ui_vt_drain_reply(vtH, vtOut, 64) >>> 0;
+const cpr = new TextDecoder().decode(memU8().subarray(vtOut, vtOut + rn));
+assert(cpr.startsWith('\x1b[') && cpr.endsWith('R'), `vt cpr reply got ${JSON.stringify(cpr)}`);
+
+assert(e.kvm_ui_vt_resize(vtH, 30, 100) === 1 && e.kvm_ui_vt_meta(vtH, vtMeta, 8) === 1 && m0()[0] === 30 && m0()[1] === 100, 'vt resize');
+assert(e.kvm_ui_vt_reset(vtH) === 1 && e.kvm_ui_vt_meta(vtH, vtMeta, 8) === 1 && m0()[5] === 0, 'vt reset');
+assert(e.kvm_ui_vt_free(vtH) === 1 && e.kvm_ui_vt_free(vtH) === 0, 'vt free once');
+
+e.blood_free(vtIn, 256);
+e.blood_free(vtOut, 8192);
+e.blood_free(vtMeta, 32);
+
 e.blood_free(vbuf, 64);
 
 e.blood_free(scratch, 64);
 
-console.log(`PASS kvm_console.wasm (${bytes.byteLength} B raw, 1024 USB + /ws HID + /video H.264 + v5 validators)`);
+console.log(`PASS kvm_console.wasm (${bytes.byteLength} B raw, 1024 USB + /ws HID + /video H.264 + v6 VT100)`);
