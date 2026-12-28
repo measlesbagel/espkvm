@@ -518,19 +518,6 @@ priv fn rb_parse_impl(
     rb_parse_native_all(view, mut out_meta, mut out_args, mut out_count, mut err)
 }
 
-/// Exported full runbook parser (DuckyScript + native) writing flat step arrays
-/// so C headers stay ABI-independent across x86_64 and RV32.
-@export("kvm_blood_rb_parse_full")
-pub fn rb_parse_full(
-    src: [u8],
-    mut out_meta: [u32],
-    mut out_args: [u8],
-    mut out_count: [u16],
-    mut err: [u8],
-) -> bool {
-    rb_parse_impl(src, mut out_meta, mut out_args, mut out_count, mut err)
-}
-
 // --- Runbook Engine Internals ----------------------------------------------
 
 priv fn rb_hdr_ptr() -> u64 needs { Rt } {
@@ -919,7 +906,6 @@ priv fn rb_init_internal() needs { Rt } {
     cap_report_ok_internal(CAP_RUNBOOK)
 }
 
-@export("kvm_blood_runbook_init")
 pub fn runbook_init_ffi() needs { Rt } {
     rb_init_internal()
 }
@@ -1053,16 +1039,6 @@ pub fn rb_start_internal(
     ESP_OK
 }
 
-@export("kvm_blood_runbook_start")
-pub fn runbook_start_ffi(
-    name: [u8],
-    source: [u8],
-    mut err_out: [u8],
-) -> i32 needs { Rt, SysDeps, TaskSyms } {
-    rb_start_internal(name, source, mut err_out)
-}
-
-@export("kvm_blood_runbook_stop")
 pub fn runbook_stop_ffi() -> i32 needs { Rt } {
     let hdr = rb_hdr_ptr()
     if hdr == 0u64 || rb_rd_u8(hdr + RB_OFF_RUNNING) == 0u8 {
@@ -1072,16 +1048,6 @@ pub fn runbook_stop_ffi() -> i32 needs { Rt } {
     ESP_OK
 }
 
-@export("kvm_blood_runbook_busy")
-pub fn runbook_busy_ffi() -> bool needs { Rt } {
-    let hdr = rb_hdr_ptr()
-    if hdr == 0u64 {
-        return false
-    }
-    rb_rd_u8(hdr + RB_OFF_RUNNING) != 0u8
-}
-
-@export("kvm_blood_runbook_get_status")
 pub fn runbook_get_status_ffi(
     mut out_u32: [u32],
     mut out_name: [u8],
@@ -1130,42 +1096,6 @@ pub fn runbook_get_status_ffi(
     Rt.mutex_unlock(lock)
 }
 
-@export("kvm_blood_runbook_keys")
-pub fn runbook_keys_ffi(chords: [u8]) -> bool needs { Rt, SysDeps } {
-    let mods: [u8; 16] = [0u8; 16]
-    let codes: [u8; 16] = [0u8; 16]
-    let n = kvm_core.rb_parse_hotkeys(chords, mut mods[..], mut codes[..])
-    let hdr = rb_hdr_ptr()
-    if n <= 0i32 || hdr == 0u64 {
-        return false
-    }
-    let lock = rb_rd_u64(hdr + RB_OFF_LOCK)
-    if lock == 0u64 || !SysDeps.hid_ready() {
-        return false
-    }
-    Rt.mutex_lock(lock)
-    let busy = rb_rd_u8(hdr + RB_OFF_RUNNING) != 0u8
-    if !busy {
-        rb_wr_u8(hdr + RB_OFF_RUNNING, 1u8)
-    }
-    Rt.mutex_unlock(lock)
-    if busy {
-        return false
-    }
-
-    let up: [u8; 6] = [0u8; 6]
-    for i in 0u64..n.to_u64() {
-        let down: [u8; 6] = [codes[i], 0u8, 0u8, 0u8, 0u8, 0u8]
-        SysDeps.hid_keyboard(mods[i], down[..])
-        Rt.sleep_ms(RB_HOTKEY_MS)
-        SysDeps.hid_keyboard(0u8, up[..])
-        Rt.sleep_ms(RB_HOTKEY_MS)
-    }
-    rb_clear_running(hdr, lock)
-    true
-}
-
-@export("kvm_blood_runbook_seq")
 pub fn runbook_seq_ffi() -> u32 needs { Rt } {
     let hdr = rb_hdr_ptr()
     if hdr == 0u64 {

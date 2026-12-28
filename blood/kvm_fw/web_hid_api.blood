@@ -339,7 +339,6 @@ priv fn whid_with_body(action: u32, req: u64, empty_err: [u8]) -> i32 needs { Rt
     whid_dispatch_body(action, req, body)
 }
 
-@export("kvm_blood_web_hid_route")
 pub fn web_hid_route(action: u32, req: u64) -> i32 needs { Rt, SysDeps } {
     if action == 0u32 {
         return whid_video_frame(req)

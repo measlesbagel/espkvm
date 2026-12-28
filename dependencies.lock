@@ -67,6 +67,6 @@ direct_dependencies:
 - espressif/qrcode
 - espressif/tinyusb
 - idf
-manifest_hash: b3b6c4f5f373f3191c24323a8525bce84c39171bab35cc3effc34d5e4d27099b
+manifest_hash: 600335369910c15f959af64472ba36760f990a137fea3191a4931c3fc5e9998c
 target: esp32p4
 version: 3.0.0

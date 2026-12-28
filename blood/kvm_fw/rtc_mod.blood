@@ -286,7 +286,6 @@ pub fn rtc_temp_q_internal(mut out_q: [i32]) -> bool needs { Rt } {
 
 /// Probe and attach the configured RTC chip, restore system time if valid and
 /// the system clock is unset, and start the periodic sync task.
-@export("kvm_blood_rtc_svc_init")
 pub fn rtc_svc_init(capture_bus: u64) needs { Rt, SysDeps, TaskSyms } {
     let existing = Rt.slot_get(RT_SLOT_RTC)
     if existing != 0u64 && rtc_rd_u64(existing + RTC_OFF_DEV) != 0u64 {
@@ -399,23 +398,12 @@ pub fn rtc_svc_init(capture_bus: u64) needs { Rt, SysDeps, TaskSyms } {
     let _ = Rt.spawn_task(fn_addr, 0u64, b"rtc", RTC_TASK_STACK, RTC_TASK_PRIO, false)
 }
 
-@export("kvm_blood_rtc_svc_present")
-pub fn rtc_svc_present() -> bool needs { Rt } {
-    rtc_present()
-}
-
-@export("kvm_blood_rtc_svc_chip_id")
 pub fn rtc_svc_chip_id() -> u8 needs { Rt } {
     let hdr = Rt.slot_get(RT_SLOT_RTC)
     if hdr == 0u64 || rtc_rd_u64(hdr + RTC_OFF_DEV) == 0u64 {
         return 0u8
     }
     rtc_rd_u8(hdr + RTC_OFF_CHIP_ID)
-}
-
-@export("kvm_blood_rtc_svc_temp_q")
-pub fn rtc_svc_temp_q(mut out_q: [i32]) -> bool needs { Rt } {
-    rtc_temp_q_internal(mut out_q)
 }
 
 // ---- Background sync task entry -------------------------------------------

@@ -204,7 +204,6 @@ pub fn fw_watch_tick_cb(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps, Task
 
 // ---- C FFI export ---------------------------------------------------------
 
-@export("kvm_blood_fw_watch_start")
 pub fn fw_watch_start_ffi() needs { Rt, TaskSyms } {
     if Rt.slot_get(RT_SLOT_FW_WATCH) != 0u64 {
         return

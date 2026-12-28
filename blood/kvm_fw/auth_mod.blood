@@ -2752,7 +2752,6 @@ pub fn auth_close_dead_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
     }
 }
 
-@export("kvm_blood_auth_init")
 pub fn auth_init_ffi() -> i32 needs { Rt, TaskSyms } {
     let st = au_state()
     if st == 0u64 {
@@ -2844,7 +2843,6 @@ pub fn auth_init_ffi() -> i32 needs { Rt, TaskSyms } {
     ESP_OK
 }
 
-@export("kvm_blood_auth_check_reset_button")
 pub fn auth_check_reset_button_ffi(ui_cb: u64) needs { Rt } {
     let gpio = Rt.board_button_gpio()
     if gpio < 0i32 {
@@ -2935,7 +2933,6 @@ pub fn auth_check_reset_button_ffi(ui_cb: u64) needs { Rt } {
     Rt.gpio_reset(gpio)
 }
 
-@export("kvm_blood_auth_route")
 pub fn auth_route_ffi(action: u32, req: u64) -> i32 needs { Rt, SysDeps } {
     if req == 0u64 {
         return ESP_ERR_INVALID_ARG
@@ -2978,26 +2975,6 @@ pub fn auth_route_ffi(action: u32, req: u64) -> i32 needs { Rt, SysDeps } {
         return au_route_2fa_change(st, req, false)
     }
     ESP_ERR_INVALID_ARG
-}
-
-@export("kvm_blood_auth_check")
-pub fn auth_check_ffi(req: u64) -> bool needs { Rt } {
-    auth_check_internal(req)
-}
-
-@export("kvm_blood_auth_challenge")
-pub fn auth_challenge_ffi(req: u64) -> i32 needs { Rt } {
-    auth_challenge_internal(req)
-}
-
-@export("kvm_blood_auth_required")
-pub fn auth_required_ffi() -> bool needs { Rt } {
-    auth_required_internal()
-}
-
-@export("kvm_blood_auth_password_set")
-pub fn auth_password_set_ffi() -> bool needs { Rt } {
-    auth_password_set_internal()
 }
 
 @export("kvm_blood_auth_sweep")

@@ -1369,7 +1369,6 @@ pub fn mqtt_on_event(ev_id: i32, topic: [u8], data: [u8], flags: u32) needs { Rt
 
 // ---- Public C FFI service entry points (zero heap allocs) -----------------
 
-@export("kvm_blood_mqtt_svc_init")
 pub fn mqtt_svc_init() -> i32 needs { Rt, TaskSyms } {
     let hdr = mq_hdr()
     if hdr == 0u64 {
@@ -1479,7 +1478,6 @@ priv fn mq_apply_write_topics(hdr: u64, mut avail_out: [u8]) -> u64 needs { Rt, 
     alen
 }
 
-@export("kvm_blood_mqtt_svc_apply")
 pub fn mqtt_svc_apply() -> i32 needs { Rt, SysDeps } {
     let hdr = mq_hdr()
     if hdr == 0u64 || mq_rd_u32(hdr + MQ_OFF_WORKER_STARTED) == 0u32 {
@@ -1611,7 +1609,6 @@ pub fn mqtt_svc_apply() -> i32 needs { Rt, SysDeps } {
     ESP_OK
 }
 
-@export("kvm_blood_mqtt_svc_notify")
 pub fn mqtt_svc_notify() needs { Rt } {
     let hdr = mq_hdr()
     if hdr == 0u64 {
@@ -1629,7 +1626,6 @@ pub fn mqtt_svc_notify() needs { Rt } {
     Rt.mutex_unlock(smtx)
 }
 
-@export("kvm_blood_mqtt_svc_status")
 pub fn mqtt_svc_status(mut out_flags: [u8]) needs { Rt } {
     let en: u8 = 0u8
     let conn: u8 = 0u8

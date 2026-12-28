@@ -834,31 +834,3 @@ pub fn fw_install_start_internal(version: [u8], trial_s: u32) -> i32 needs { Rt,
 
 // ---- C FFI exports --------------------------------------------------------
 
-@export("kvm_blood_fw_svc_may_check")
-pub fn fw_svc_may_check() -> bool needs { Rt, SysDeps } {
-    fw_may_check_internal()
-}
-
-@export("kvm_blood_fw_svc_latest_version")
-pub fn fw_svc_latest_version(mut out: [u8]) -> i32 needs { Rt, SysDeps } {
-    fw_latest_version_internal(mut out)
-}
-
-@export("kvm_blood_fw_svc_install_start")
-pub fn fw_svc_install_start(version: [u8], trial_s: u32) -> i32 needs { Rt, SysDeps, TaskSyms } {
-    fw_install_start_internal(version, trial_s)
-}
-
-@export("kvm_blood_fw_svc_get_status")
-pub fn fw_svc_get_status(
-    mut out_st_pct: [i32],
-    mut out_ver: [u8],
-    mut out_msg: [u8],
-) needs { Rt } {
-    fw_install_get_status_internal(mut out_st_pct, mut out_ver, mut out_msg)
-}
-
-@export("kvm_blood_fw_svc_busy")
-pub fn fw_svc_busy() -> bool needs { Rt } {
-    fw_install_busy_internal()
-}

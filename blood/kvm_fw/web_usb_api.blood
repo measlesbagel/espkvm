@@ -9,7 +9,6 @@ priv const USB_JSON_CAP: u64 = 8192u64
 priv const USB_CHUNK_FLUSH_AT: u64 = 96u64
 
 /// Report target USB functions, endpoint/FIFO budgets for every mask, and USB-net status.
-@export("kvm_blood_web_usb_get")
 pub fn web_usb_get(req: u64, enable_usb_net: bool) -> i32 needs { Rt } {
     if !auth_check_internal(req) {
         return auth_challenge_internal(req)

@@ -210,7 +210,6 @@ priv fn tls_cert_delete(req: u64) -> i32 needs { Rt, SysDeps } {
 
 /// Dispatch TLS REST handlers (`0`: GET `/api/v1/tls`, `1`: PUT `/api/v1/tls/cert`,
 /// `2`: DELETE `/api/v1/tls/cert`).
-@export("kvm_blood_web_tls_route")
 pub fn web_tls_route(action: u32, req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
     if action == 0u32 {
         return tls_get(req)

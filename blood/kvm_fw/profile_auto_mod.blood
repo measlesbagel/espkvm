@@ -189,7 +189,6 @@ pub fn prof_auto_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps }
     }
 }
 
-@export("kvm_blood_profile_auto_start")
 pub fn profile_auto_start_ffi() needs { Rt, SysDeps, TaskSyms } {
     let hdr = Rt.slot_get(RT_SLOT_PROF_AUTO)
     if hdr == 0u64 {

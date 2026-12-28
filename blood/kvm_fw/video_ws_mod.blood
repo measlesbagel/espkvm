@@ -431,11 +431,6 @@ pub fn video_remove_client_internal(fd: i32) needs { Rt } {
     Rt.mutex_unlock(mu)
 }
 
-@export("kvm_blood_video_remove_client")
-pub fn video_remove_client_ffi(fd: i32) needs { Rt } {
-    video_remove_client_internal(fd)
-}
-
 pub fn video_client_counts_internal(mut out3: [i32]) needs { Rt } {
     if out3.len < 3u64 {
         return
@@ -452,11 +447,6 @@ pub fn video_client_counts_internal(mut out3: [i32]) needs { Rt } {
     Rt.crit_enter(RT_CRIT_VIDEO_WS)
     out3[2] = vws_rd_i32(hdr + VWS_OFF_STREAM_WORKERS)
     Rt.crit_exit(RT_CRIT_VIDEO_WS)
-}
-
-@export("kvm_blood_video_client_counts")
-pub fn video_client_counts_ffi(mut out3: [i32]) needs { Rt } {
-    video_client_counts_internal(mut out3)
 }
 
 priv fn vws_client_acked(hdr: u64, fd: i32) needs { Rt } {
@@ -1596,7 +1586,6 @@ pub fn ws_pre_handshake_ffi(req: u64) -> i32 needs { Rt } {
     ESP_OK
 }
 
-@export("kvm_blood_video_ws_handler")
 pub fn video_ws_handler_ffi(req: u64) -> i32 needs { Rt } {
     let fd = Rt.http_sockfd(req)
     if !auth_socket_ok_internal(fd) {
@@ -1651,7 +1640,6 @@ pub fn video_ws_handler_ffi(req: u64) -> i32 needs { Rt } {
     ESP_FAIL
 }
 
-@export("kvm_blood_video_stream_get")
 pub fn video_stream_get_ffi(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
     let gate: [i32; 1] = [0i32; 1]
     if !wh_viewing_allowed(req, mut gate[..]) {
@@ -1706,7 +1694,6 @@ pub fn video_stream_get_ffi(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
     ESP_OK
 }
 
-@export("kvm_blood_video_ws_init")
 pub fn video_ws_init_ffi(hd: u64) needs { Rt, TaskSyms } {
     let hdr = vws_hdr()
     if hdr != 0u64 {

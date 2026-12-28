@@ -264,7 +264,6 @@ priv fn wpa_dismiss(req: u64) -> i32 needs { Rt } {
 /// 3 = POST /api/v1/profiles/delete
 /// 4 = POST /api/v1/profiles/select
 /// 5 = POST /api/v1/profiles/dismiss
-@export("kvm_blood_web_profiles_route")
 pub fn web_profiles_route(action: u32, req: u64) -> i32 needs { Rt } {
     if !auth_check_internal(req) {
         return auth_challenge_internal(req)

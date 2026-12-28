@@ -979,7 +979,6 @@ pub fn media_ws_init_ffi() -> i32 needs { Rt, TaskSyms } {
     ESP_OK
 }
 
-@export("kvm_blood_media_ws_handler")
 pub fn media_ws_handler_ffi(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
     let fd = Rt.http_sockfd(req)
     if !auth_socket_ok_internal(fd) {
@@ -1066,16 +1065,3 @@ pub fn media_ws_drop_ffi(fd: i32) needs { Rt } {
     }
 }
 
-@export("kvm_blood_browser_media_inserted")
-pub fn browser_media_inserted_ffi() -> bool needs { Rt } {
-    browser_media_inserted_internal()
-}
-
-@export("kvm_blood_browser_media_status")
-pub fn browser_media_status_ffi(
-    mut out_state: [u8],
-    mut out_name: [u8],
-    mut out_size: [u64],
-) needs { Rt } {
-    browser_media_status_internal(mut out_state, mut out_name, mut out_size)
-}

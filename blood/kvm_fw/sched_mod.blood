@@ -272,66 +272,6 @@ priv fn sched_fmt_localtime(epoch: i64, mut out: [u8]) needs { Rt } {
 
 // --- Cron parser with formatted error message (matches test_sched_cron.c) --
 
-@export("kvm_blood_sched_cron_parse_fmt")
-pub fn sched_cron_parse_fmt(spec: [u8], mut out_fields: [u32], mut err: [u8]) -> bool {
-    if err.len > 0u64 { err[0] = 0u8 }
-    if out_fields.len >= 7u64 {
-        for i in 0u64..7u64 { out_fields[i] = 0u32 }
-    }
-    let r = kvm_core.cron_parse(spec)
-    if r.err_code == kvm_core.CRON_ERR_TOO_LONG {
-        if err.len > 0u64 {
-            let _ = sched_copy_str(mut err, "the schedule is too long")
-        }
-        return false
-    }
-    if r.err_code == kvm_core.CRON_ERR_FIELD_COUNT {
-        if err.len > 0u64 {
-            let _ = sched_copy_str(
-                mut err,
-                "a schedule is five fields: minute hour day month weekday",
-            )
-        }
-        return false
-    }
-    if r.err_code >= kvm_core.CRON_ERR_FIELD_BASE && r.err_code <= 7i32 {
-        if err.len > 0u64 {
-            let fname = if r.err_code == 3i32 { "minute" }
-                else if r.err_code == 4i32 { "hour" }
-                else if r.err_code == 5i32 { "day-of-month" }
-                else if r.err_code == 6i32 { "month" }
-                else { "weekday" }
-            let p: u64 = 0u64
-            p = sched_buf_put_str(mut err, p, "the ")
-            p = sched_buf_put_str(mut err, p, fname)
-            p = sched_buf_put_str(mut err, p, " field \"")
-            let bs = r.bad_start.to_u64()
-            let bl = r.bad_len.to_u64()
-            let show = if bl > 20u64 { 20u64 } else { bl }
-            if bs < spec.len && show > 0u64 {
-                let be = if bs + show <= spec.len { bs + show } else { spec.len }
-                p = sched_buf_put_bytes(mut err, p, spec[bs..be], show)
-            }
-            let _ = sched_buf_put_str(mut err, p, "\" is not valid")
-        }
-        return false
-    }
-    if r.err_code != kvm_core.CRON_ERR_OK {
-        return false
-    }
-    if out_fields.len >= 7u64 {
-        out_fields[0] = (r.spec.minute & 0xffffffffu64).to_u32()
-        out_fields[1] = (r.spec.minute >> 32u64).to_u32()
-        out_fields[2] = r.spec.hour
-        out_fields[3] = r.spec.dom
-        out_fields[4] = r.spec.month.to_u32()
-        out_fields[5] = r.spec.dow.to_u32()
-        out_fields[6] = (if r.spec.dom_any { 1u32 } else { 0u32 })
-            | (if r.spec.dow_any { 2u32 } else { 0u32 })
-    }
-    true
-}
-
 // --- Scheduler status update & action dispatch -----------------------------
 
 priv fn sched_status_last(name: [u8], action: [u8]) needs { Rt } {
@@ -780,7 +720,6 @@ pub fn button_task(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps, TaskSyms 
 
 // --- Public C FFI exports (`kvm_blood_sched_*`) ----------------------------
 
-@export("kvm_blood_sched_init")
 pub fn sched_init() needs { Rt, SysDeps, TaskSyms } {
     let base = Rt.slot_get(RT_SLOT_SCHED)
     if base == 0u64 {
@@ -806,7 +745,6 @@ pub fn sched_init() needs { Rt, SysDeps, TaskSyms } {
     cap_report_ok_internal(CAP_SCHED)
 }
 
-@export("kvm_blood_sched_button_init")
 pub fn sched_button_init() needs { Rt, TaskSyms } {
     // Internal stack: button actions may write settings to flash.
     let tname: [u8] = "button"
@@ -816,23 +754,6 @@ pub fn sched_button_init() needs { Rt, TaskSyms } {
     }
 }
 
-@export("kvm_blood_sched_action_run")
-pub fn sched_action_run(
-    name: [u8],
-    action: [u8],
-    arg: [u8],
-    source: [u8],
-    mut why: [u8],
-) -> bool needs { Rt, SysDeps, TaskSyms } {
-    if why.len > 0u64 { why[0] = 0u8 }
-    if sched_cstr_len(action) == 0u64 {
-        return true
-    }
-    let label = if sched_cstr_len(name) > 0u64 { name } else { source }
-    sched_dispatch(label, action, arg, source, mut why)
-}
-
-@export("kvm_blood_sched_status")
 pub fn sched_status(
     mut out_flags_cnt: [u32],
     mut out_now: [u8],
@@ -869,7 +790,6 @@ pub fn sched_status(
     Rt.mutex_unlock(mtx)
 }
 
-@export("kvm_blood_sched_run")
 pub fn sched_run(name: [u8]) -> i32 needs { Rt, SysDeps, TaskSyms } {
     let target_len = sched_cstr_len(name)
     if target_len == 0u64 {

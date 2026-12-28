@@ -588,12 +588,3 @@ pub fn http_server_start_internal() -> u64 needs { Rt, SysDeps, TaskSyms } {
     h
 }
 
-@export("kvm_blood_http_server_start")
-pub fn http_server_start_ffi() -> u64 needs { Rt, SysDeps, TaskSyms } {
-    http_server_start_internal()
-}
-
-@export("kvm_blood_http_set_sec_headers")
-pub fn http_set_sec_headers_ffi(req: u64) needs { Rt } {
-    Rt.http_set_sec_headers(req)
-}

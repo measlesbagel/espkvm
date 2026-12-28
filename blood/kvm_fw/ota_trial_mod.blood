@@ -179,7 +179,6 @@ pub fn ota_trial_timeout_cb(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps, 
 
 // ---- C FFI exports --------------------------------------------------------
 
-@export("kvm_blood_ota_trial_svc_arm")
 pub fn ota_trial_arm_ffi(target_addr: u64, seconds: u32) -> i32 needs { Rt } {
     if seconds == 0u32 {
         let _ = Rt.nvs_erase_all(b"ota_trial")
@@ -211,7 +210,6 @@ pub fn ota_trial_arm_ffi(target_addr: u64, seconds: u32) -> i32 needs { Rt } {
     err
 }
 
-@export("kvm_blood_ota_trial_svc_begin")
 pub fn ota_trial_begin_ffi() -> bool needs { Rt, TaskSyms } {
     let pending = Rt.ota_is_pending_verify()
     let secs = ot_take_request()
@@ -260,7 +258,6 @@ pub fn ota_trial_begin_ffi() -> bool needs { Rt, TaskSyms } {
     true
 }
 
-@export("kvm_blood_ota_trial_svc_left")
 pub fn ota_trial_left_ffi() -> u32 needs { Rt } {
     let hdr = Rt.slot_get(RT_SLOT_OTA_TRIAL)
     if hdr == 0u64 {
@@ -272,7 +269,6 @@ pub fn ota_trial_left_ffi() -> u32 needs { Rt } {
     kvm_core.ota_trial_left_secs(deadline, Rt.time_us())
 }
 
-@export("kvm_blood_ota_trial_svc_keep")
 pub fn ota_trial_keep_ffi() -> i32 needs { Rt } {
     let hdr = Rt.slot_get(RT_SLOT_OTA_TRIAL)
     if hdr == 0u64 {
@@ -302,7 +298,6 @@ pub fn ota_trial_keep_ffi() -> i32 needs { Rt } {
     ESP_OK
 }
 
-@export("kvm_blood_ota_trial_svc_rollback")
 pub fn ota_trial_rollback_ffi() needs { Rt } {
     ot_rollback_impl()
 }

@@ -975,7 +975,6 @@ pub fn tls_byo_clear_internal() -> i32 needs { Rt } {
 
 // ---- Exported C FFI entrypoints -------------------------------------------
 
-@export("kvm_blood_tls_identity_get")
 pub fn tls_identity_get_ffi(
     allow_byo: bool,
     mut out_ptrs: [u64],
@@ -1168,7 +1167,6 @@ pub fn tls_identity_get_ffi(
     ESP_OK
 }
 
-@export("kvm_blood_tls_identity_free")
 pub fn tls_identity_free_ffi(cert_addr: u64, key_addr: u64, ca_addr: u64) needs { Rt } {
     if cert_addr != 0u64 {
         Rt.free_mem(cert_addr)
@@ -1183,45 +1181,6 @@ pub fn tls_identity_free_ffi(cert_addr: u64, key_addr: u64, ca_addr: u64) needs 
     if ca_addr != 0u64 {
         Rt.free_mem(ca_addr)
     }
-}
-
-@export("kvm_blood_tls_identity_reset")
-pub fn tls_identity_reset_ffi() -> i32 needs { Rt } {
-    Rt.nvs_erase_all(b"kvm_tls")
-}
-
-@export("kvm_blood_tls_set_tailnet")
-pub fn tls_set_tailnet_ffi(ip: [u8], fqdn: [u8]) -> bool needs { Rt } {
-    let cur_ip: [u8; 24] = [0u8; 24]
-    let cur_fqdn: [u8; 128] = [0u8; 128]
-    let cur_ip_len = tc_nvs_load_str_opt(b"ts_ip", mut cur_ip[..])
-    let cur_fqdn_len = tc_nvs_load_str_opt(b"ts_fqdn", mut cur_fqdn[..])
-    if tc_cstr_eq(cur_ip[0u64..cur_ip_len], ip) && tc_cstr_eq(cur_fqdn[0u64..cur_fqdn_len], fqdn) {
-        return false
-    }
-    let ip_n = tc_cstr_slice_len(ip)
-    let fqdn_n = tc_cstr_slice_len(fqdn)
-    if Rt.nvs_set_str(b"kvm_tls", b"ts_ip", ip[0u64..ip_n]) != ESP_OK {
-        return false
-    }
-    if Rt.nvs_set_str(b"kvm_tls", b"ts_fqdn", fqdn[0u64..fqdn_n]) != ESP_OK {
-        return false
-    }
-    let msg: [u8; 224] = [0u8; 224]
-    let p = tc_put_bytes(mut msg[..], 0u64, b"tailnet identity recorded for the certificate: ip=")
-    if ip_n > 0u64 {
-        p = tc_put_bytes(mut msg[..], p, ip[0u64..ip_n])
-    } else {
-        p = tc_put_bytes(mut msg[..], p, b"(none)")
-    }
-    p = tc_put_bytes(mut msg[..], p, b" name=")
-    if fqdn_n > 0u64 {
-        p = tc_put_bytes(mut msg[..], p, fqdn[0u64..fqdn_n])
-    } else {
-        p = tc_put_bytes(mut msg[..], p, b"(none)")
-    }
-    Rt.log(RT_LOG_INFO, b"tls", msg[0u64..p])
-    true
 }
 
 @export("kvm_blood_tls_set_ip4")
@@ -1270,7 +1229,6 @@ pub fn tls_set_ip4_ffi(ip: [u8], link: i32) -> bool needs { Rt } {
     true
 }
 
-@export("kvm_blood_tls_set_ip6")
 pub fn tls_set_ip6_ffi(global: [u8], ula: [u8]) -> bool needs { Rt } {
     let cur_global: [u8; 46] = [0u8; 46]
     let cur_ula: [u8; 46] = [0u8; 46]
@@ -1305,21 +1263,3 @@ pub fn tls_set_ip6_ffi(global: [u8], ula: [u8]) -> bool needs { Rt } {
     true
 }
 
-@export("kvm_blood_tls_byo_set")
-pub fn tls_byo_set_ffi(
-    cert_addr: u64,
-    key_addr: u64,
-    mut out_err: [u8],
-) -> i32 needs { Rt, TaskSyms } {
-    tls_byo_set_internal(cert_addr, key_addr, mut out_err)
-}
-
-@export("kvm_blood_tls_byo_clear")
-pub fn tls_byo_clear_ffi() -> i32 needs { Rt } {
-    tls_byo_clear_internal()
-}
-
-@export("kvm_blood_tls_byo_present")
-pub fn tls_byo_present_ffi() -> bool needs { Rt } {
-    tls_byo_present_internal()
-}

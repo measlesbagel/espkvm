@@ -272,7 +272,6 @@ pub fn thermal_svc_mc() -> i32 needs { Rt } {
     therm_rd_i32(hdr + THERM_OFF_TEMP_MC)
 }
 
-@export("kvm_blood_thermal_svc_dc")
 pub fn thermal_svc_dc() -> i32 needs { Rt } {
     let hdr = therm_hdr()
     if hdr == 0u64 {

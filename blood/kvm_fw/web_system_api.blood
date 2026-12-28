@@ -1272,7 +1272,6 @@ priv fn wsys_settings_reset_post(req: u64) -> i32 needs { Rt } {
 // ---- Exported dispatcher --------------------------------------------------
 
 /// Dispatch all 18 system, settings, video, log, coredump, and power REST routes.
-@export("kvm_blood_web_system_route")
 pub fn web_system_route(action: u32, req: u64) -> i32 needs { Rt, SysDeps } {
     if action == 0u32 {
         return wsys_capabilities_get(req)

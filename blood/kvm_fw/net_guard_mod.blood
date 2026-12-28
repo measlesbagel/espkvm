@@ -509,7 +509,6 @@ pub fn net_guard_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps, 
 
 // ---- Exported FFI entry points --------------------------------------------
 
-@export("kvm_blood_net_svc_start")
 pub fn net_guard_start_ffi() needs { Rt, SysDeps, TaskSyms } {
     let hdr = ng_ensure()
     if hdr == 0u64 {
@@ -569,7 +568,6 @@ pub fn net_guard_start_ffi() needs { Rt, SysDeps, TaskSyms } {
     }
 }
 
-@export("kvm_blood_net_svc_before_put")
 pub fn net_guard_before_put_ffi(json: [u8]) needs { Rt, SysDeps } {
     let hdr = ng_ensure()
     if hdr == 0u64 {
@@ -623,7 +621,6 @@ pub fn net_guard_before_put_ffi(json: [u8]) needs { Rt, SysDeps } {
     }
 }
 
-@export("kvm_blood_net_svc_after_put")
 pub fn net_guard_after_put_ffi(applied: bool) needs { Rt } {
     let hdr = Rt.slot_get(RT_SLOT_NET_GUARD)
     if hdr == 0u64 {
@@ -684,7 +681,6 @@ pub fn net_guard_after_put_ffi(applied: bool) needs { Rt } {
     ng_wr_u8(hdr + NG_OFF_PUT_SNAP, 0u8)
 }
 
-@export("kvm_blood_net_svc_seen")
 pub fn net_guard_seen_ffi() needs { Rt } {
     let hdr = Rt.slot_get(RT_SLOT_NET_GUARD)
     if hdr == 0u64 {
@@ -696,7 +692,6 @@ pub fn net_guard_seen_ffi() needs { Rt } {
     Rt.crit_exit(RT_CRIT_NET)
 }
 
-@export("kvm_blood_net_svc_forget")
 pub fn net_guard_forget_ffi() needs { Rt } {
     let hdr = Rt.slot_get(RT_SLOT_NET_GUARD)
     if hdr != 0u64 {
@@ -710,7 +705,6 @@ pub fn net_guard_forget_ffi() needs { Rt } {
     ng_nvs_erase_trial()
 }
 
-@export("kvm_blood_net_svc_trial_left")
 pub fn net_guard_trial_left_ffi() -> u32 needs { Rt } {
     let hdr = Rt.slot_get(RT_SLOT_NET_GUARD)
     if hdr == 0u64 {
@@ -723,7 +717,6 @@ pub fn net_guard_trial_left_ffi() -> u32 needs { Rt } {
     kvm_core.ota_trial_left_secs(deadline, Rt.time_us())
 }
 
-@export("kvm_blood_net_svc_last_revert_ptr")
 pub fn net_guard_last_revert_ptr_ffi() -> u64 needs { Rt } {
     let hdr = Rt.slot_get(RT_SLOT_NET_GUARD)
     if hdr == 0u64 {

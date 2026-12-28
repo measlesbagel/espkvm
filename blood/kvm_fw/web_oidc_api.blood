@@ -1854,7 +1854,6 @@ pub fn oidc_mcp_verify_async_internal(
 
 // ---- Public C FFI exports -------------------------------------------------
 
-@export("kvm_blood_web_oidc_init")
 pub fn web_oidc_init_ffi(tls: bool) needs { Rt } {
     let hdr = wo_ensure_hdr()
     cap_report_msg_internal(CAP_OIDC, tls, b"OpenID Connect requires HTTPS")
@@ -1865,7 +1864,6 @@ pub fn web_oidc_init_ffi(tls: bool) needs { Rt } {
     }
 }
 
-@export("kvm_blood_web_oidc_route")
 pub fn web_oidc_route(action: u32, req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
     if action == 0u32 {
         return wo_config_get(req)
@@ -1888,7 +1886,6 @@ pub fn web_oidc_route(action: u32, req: u64) -> i32 needs { Rt, SysDeps, TaskSym
     ESP_ERR_INVALID_ARG
 }
 
-@export("kvm_blood_oidc_provider_ptr")
 pub fn oidc_provider_ptr_ffi(req: u64) -> u64 needs { Rt, SysDeps } {
     let hdr = wo_hdr()
     if hdr == 0u64 {
@@ -1908,7 +1905,6 @@ pub fn oidc_provider_ptr_ffi(req: u64) -> u64 needs { Rt, SysDeps } {
     hdr + WO_OFF_CFG + kvm_core.OIDC_CFG_OFF_LABEL
 }
 
-@export("kvm_blood_oidc_cancel_pending")
 pub fn oidc_cancel_pending_ffi() needs { Rt } {
     let hdr = wo_hdr()
     if hdr == 0u64 {

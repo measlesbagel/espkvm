@@ -471,7 +471,6 @@ priv fn wss_cleanup_init(hdr: u64, ws_mu: u64, tls_turn: u64) needs { Rt } {
 
 // ---- Exported C FFI entrypoints -------------------------------------------
 
-@export("kvm_blood_ws_server_init")
 pub fn ws_server_init_ffi() -> bool needs { Rt } {
     if wss_hdr() != 0u64 {
         return true
@@ -522,7 +521,6 @@ pub fn ws_server_init_ffi() -> bool needs { Rt } {
     true
 }
 
-@export("kvm_blood_ws_set_httpd")
 pub fn ws_set_httpd_ffi(hd: u64) needs { Rt } {
     let hdr = wss_hdr()
     if hdr != 0u64 {
@@ -543,11 +541,6 @@ pub fn ws_tx_unlock_ffi(slot: i32) needs { Rt } {
 @export("kvm_blood_ws_send_binary")
 pub fn ws_send_binary_ffi(fd: i32, data: [u8]) -> i32 needs { Rt } {
     ws_send_binary_internal(fd, data)
-}
-
-@export("kvm_blood_ws_broadcast_update")
-pub fn ws_broadcast_update_ffi(phase: u8, percent: u8) needs { Rt } {
-    ws_broadcast_update_internal(phase, percent)
 }
 
 @export("kvm_blood_ws_on_hid_leds")
@@ -647,7 +640,6 @@ pub fn ws_sess_close_ffi(_hd: u64, fd: i32) needs { Rt } {
     auth_forget_socket_internal(fd)
 }
 
-@export("kvm_blood_ws_input_handler")
 pub fn ws_input_handler_ffi(req: u64) -> i32 needs { Rt, SysDeps } {
     let my_fd = Rt.http_sockfd(req)
     if !auth_socket_ok_internal(my_fd) {
@@ -739,7 +731,6 @@ pub fn ws_input_handler_ffi(req: u64) -> i32 needs { Rt, SysDeps } {
     ESP_OK
 }
 
-@export("kvm_blood_ws_viewers_get")
 pub fn ws_viewers_get_ffi(req: u64) -> i32 needs { Rt } {
     if !auth_check_internal(req) {
         return auth_challenge_internal(req)

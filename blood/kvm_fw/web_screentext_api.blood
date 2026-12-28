@@ -106,7 +106,6 @@ priv fn st_api_psram_push_json_escaped(
 
 /// Extract inverted/highlighted cell runs as `[row, start_col, run_len]` triples
 /// from a `screentext_grid_t` pointer. Zero heap allocations; reads marks row by row.
-@export("kvm_blood_st_highlight_runs")
 pub fn st_highlight_runs_ffi(grid_ptr: u64, mut out_runs: [u16]) -> i32 needs { Rt } {
     if grid_ptr == 0u64 || out_runs.len < 3u64 {
         return 0i32
@@ -289,7 +288,6 @@ priv fn st_api_append_alert(json_ptr: u64, json_cap: u64, pos: u64) -> u64 needs
     wh_psram_push_json_str(json_ptr, json_cap, w, alert[..])
 }
 
-@export("kvm_blood_web_screentext_get")
 pub fn web_screentext_get(req: u64) -> i32 needs { Rt, SysDeps } {
     if !auth_check_internal(req) {
         return auth_challenge_internal(req)

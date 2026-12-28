@@ -496,7 +496,6 @@ priv fn wu_boot_slot_post(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
 /// - `3`: POST `/api/v1/system/update/keep`
 /// - `4`: POST `/api/v1/system/update/rollback`
 /// - `5`: POST `/api/v1/system/boot-slot`
-@export("kvm_blood_web_update_route")
 pub fn web_update_route(action: u32, req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
     if action == 0u32 {
         return wu_update_post(req)

@@ -424,7 +424,6 @@ priv fn sa_send_post(req: u64) -> i32 needs { Rt, SysDeps } {
     wh_send_ok(req)
 }
 
-@export("kvm_blood_web_serial_route")
 pub fn web_serial_route(action: u32, req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
     if action == 0u32 {
         return sa_ws_handler(req)

@@ -1215,22 +1215,18 @@ pub fn notify_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps } {
 
 // ---- C FFI exports --------------------------------------------------------
 
-@export("kvm_blood_notify_svc_init")
 pub fn notify_svc_init() needs { Rt, SysDeps, TaskSyms } {
     nt_init_impl()
 }
 
-@export("kvm_blood_notify_svc_send")
 pub fn notify_svc_send(kind: u32, title: [u8], body: [u8], want_photo: bool) needs { Rt } {
     nt_send_impl(kind, title, body, want_photo)
 }
 
-@export("kvm_blood_notify_svc_send_test")
 pub fn notify_svc_send_test(route_key: [u8]) -> i32 needs { Rt } {
     nt_send_test_impl(route_key)
 }
 
-@export("kvm_blood_notify_svc_status")
 pub fn notify_svc_status(
     mut out_en_pend: [i32],
     mut out_result: [u8],
@@ -1239,21 +1235,10 @@ pub fn notify_svc_status(
     nt_status_impl(mut out_en_pend, mut out_result, mut out_at)
 }
 
-@export("kvm_blood_notify_svc_last")
-pub fn notify_svc_last(
-    mut out_kind: [u32],
-    mut out_title: [u8],
-    mut out_body: [u8],
-) -> u32 needs { Rt } {
-    nt_last_impl(mut out_kind, mut out_title, mut out_body)
-}
-
-@export("kvm_blood_notify_svc_ready_json")
 pub fn notify_svc_ready_json(mut out: [u8]) -> u32 needs { Rt, SysDeps } {
     nt_ready_json_impl(mut out)
 }
 
-@export("kvm_blood_notify_svc_routes")
 pub fn notify_svc_routes(kind: u32) -> bool needs { Rt, SysDeps } {
     nt_routes_impl(kind)
 }
