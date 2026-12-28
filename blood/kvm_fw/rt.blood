@@ -47,6 +47,7 @@ pub const RT_SLOT_BOOT_TIMER: u32 = 36u32
 pub const RT_SLOT_HTTP_SERVER: u32 = 37u32
 pub const RT_SLOT_VIDEO_FRAME: u32 = 38u32
 pub const RT_SLOT_VF_SEQ: u32 = 39u32
+pub const RT_SLOT_ETHERNET: u32 = 40u32
 
 // Spinlock IDs in `kvm_rt_crit_enter/exit` (0..15).
 pub const RT_CRIT_TIMING: u32 = 0u32
@@ -325,7 +326,24 @@ shareable extern service Rt {
     fn httpd_close_fd(hd: u64, fd: i32) -> bool = "kvm_rt_httpd_close_fd";
     fn gw_arp_ok() -> bool = "kvm_rt_gw_arp_ok";
 
-    fn eth_link_up() -> bool = "kvm_rt_eth_link_up";
+    fn eth_hw_install(
+        host: [u8],
+        ev_cb: u64,
+        ip_cb: u64,
+        mut out2: [u64],
+    ) -> i32 = "kvm_rt_eth_hw_install";
+    fn eth_hw_start(eth_h: u64) -> i32 = "kvm_rt_eth_hw_start";
+    fn eth_hw_speed_mbps(eth_h: u64) -> i32 = "kvm_rt_eth_hw_speed_mbps";
+    fn eth_hw_set_static_ip(
+        netif_h: u64,
+        ip: [u8],
+        mask: [u8],
+        gw: [u8],
+        dns: [u8],
+    ) -> i32 = "kvm_rt_eth_hw_set_static_ip";
+    fn eth_hw_wol_bcast(pkt: [u8]) -> i32 = "kvm_rt_eth_hw_wol_bcast";
+    fn eth_hw_mdns_advertise(host: [u8], board_id: [u8], flags: u32) -> i32 = "kvm_rt_eth_hw_mdns_advertise";
+    fn eth_hw_mdns_hostname_get(mut out: [u8]) -> i32 = "kvm_rt_eth_hw_mdns_hostname_get";
     fn usb_target_os(mut out: [u8]) -> u32 = "kvm_rt_usb_target_os";
 
     fn http_content_len(req: u64) -> u32 = "kvm_rt_http_content_len";
@@ -461,8 +479,6 @@ shareable extern service Rt {
     ) -> i32 = "kvm_rt_ip6_get_all";
     fn ip6_call_identity_cb(cb_addr: u64, global: [u8], ula: [u8]) -> bool = "kvm_rt_ip6_call_identity_cb";
     fn netif_ip4_mac(mut out_ip4: [u8], mut out_mac: [u8]) = "kvm_rt_netif_ip4_mac";
-    fn eth_link_info(mut out2: [i32]) = "kvm_rt_eth_link_info";
-    fn net_name_taken(mut out_lan: [u8], mut out_ts: [u8]) = "kvm_rt_net_name_taken";
     fn default_hostname(mut out: [u8]) -> u32 = "kvm_rt_default_hostname";
 
     fn board_reserved_count() -> u32 = "kvm_rt_board_reserved_count";
@@ -494,7 +510,6 @@ shareable extern service Rt {
     fn boot_capture_i2c_init() -> u64 = "kvm_rt_boot_capture_i2c_init";
     fn boot_capture_reserve_early() = "kvm_rt_boot_capture_reserve_early";
     fn boot_capture_start() = "kvm_rt_boot_capture_start";
-    fn boot_ethernet_start() -> i32 = "kvm_rt_boot_ethernet_start";
     fn boot_usb_hid_start() -> i32 = "kvm_rt_boot_usb_hid_start";
 
     // HTTP/HTTPS server lifecycle & static asset primitives (backing `http_server_mod.blood`).
@@ -737,7 +752,6 @@ shareable extern service SysDeps {
     fn hid_release_all() = "usb_hid_release_all";
     fn hid_power_on() -> i32 = "usb_hid_power_on";
 
-    fn wol_send(mac: std.ffi.Ptr<u8>) -> i32 = "kvm_wol_send";
     fn restart() = "esp_restart";
 
     fn capture_is_flat_over(ms: u32) -> bool = "capture_is_flat_over";
@@ -840,4 +854,12 @@ shareable extern service TaskSyms {
     fn boot_healthy_cb() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
     @c_symbol("kvm_blood_boot_on_setting")
     fn boot_on_setting() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_eth_on_event")
+    fn eth_on_event() -> std.ffi.CFn<fn(u32) -> ()>;
+    @c_symbol("kvm_blood_eth_on_got_ip")
+    fn eth_on_got_ip() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, u32) -> ()>;
+    @c_symbol("kvm_blood_eth_ip4_ident_task")
+    fn eth_ip4_ident_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_eth_start_task")
+    fn eth_start_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
 }

@@ -22,7 +22,7 @@ priv const TC_KEY_PEM_MAX: u32 = 512u32
 priv const TC_CERT_PEM_MAX: u32 = 1536u32
 priv const TC_BYO_KEY_PEM_MAX: u32 = 4096u32
 
-// Matches `components/kvm_net/include/ethernet.h` enum { KVM_IP4_MAIN, BACKUP, USB }.
+// Matches `ethernet_mod.blood` IPv4 link indices (MAIN=0, BACKUP=1, USB=2).
 priv const TC_IP4_MAIN: i32 = 0i32
 priv const TC_IP4_BACKUP: i32 = 1i32
 priv const TC_IP4_USB: i32 = 2i32
@@ -1120,7 +1120,6 @@ pub fn tls_identity_free_ffi(cert_addr: u64, key_addr: u64, ca_addr: u64) needs 
     }
 }
 
-@export("kvm_blood_tls_set_ip4")
 pub fn tls_set_ip4_ffi(ip: [u8], link: i32) -> bool needs { Rt } {
     if link == TC_IP4_MAIN && !cfg_bool_internal(b"net_dhcp") {
         return false

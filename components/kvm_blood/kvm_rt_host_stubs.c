@@ -29,7 +29,6 @@ __attribute__((weak)) void usb_hid_keyboard(uint8_t mod, const uint8_t *keys)
 }
 __attribute__((weak)) void usb_hid_release_all(void) {}
 __attribute__((weak)) int32_t usb_hid_power_on(void) { return 0; }
-__attribute__((weak)) int32_t kvm_wol_send(const char *mac) { (void)mac; return -1; }
 __attribute__((weak)) void esp_restart(void) {}
 __attribute__((weak)) size_t kvm_log_read(char *out, size_t cap)
 {
@@ -52,15 +51,6 @@ __attribute__((weak)) uint64_t capture_snapshot_jpeg_alloc(uint32_t max_bytes, u
         *out_len = 0;
     }
     return 0;
-}
-__attribute__((weak)) void kvm_eth_link(bool *up, int *mbps)
-{
-    if (up) {
-        *up = false;
-    }
-    if (mbps) {
-        *mbps = 0;
-    }
 }
 __attribute__((weak)) const char *usb_hid_target_os(void) { return "unknown"; }
 __attribute__((weak)) void usb_hid_functions(uint32_t *on, uint32_t *left_out)
@@ -129,15 +119,62 @@ __attribute__((weak)) int32_t capture_snapshot_jpeg(uint8_t **out_buf, size_t *o
     }
     return -1;
 }
-__attribute__((weak)) void kvm_net_name_taken(char *lan, size_t lan_len, char *tailnet,
-                                              size_t tailnet_len)
+__attribute__((weak)) int32_t kvm_rt_eth_hw_install(const uint8_t *host, size_t host_len,
+                                                    uint64_t ev_cb, uint64_t ip_cb,
+                                                    uint64_t *out2, size_t out_len)
 {
-    if (lan && lan_len) {
-        lan[0] = '\0';
+    (void)host;
+    (void)host_len;
+    (void)ev_cb;
+    (void)ip_cb;
+    if (out2 && out_len >= 2) {
+        out2[0] = 0;
+        out2[1] = 0;
     }
-    if (tailnet && tailnet_len) {
-        tailnet[0] = '\0';
+    return 0;
+}
+__attribute__((weak)) int32_t kvm_rt_eth_hw_start(uint64_t eth_h) { (void)eth_h; return 0; }
+__attribute__((weak)) int32_t kvm_rt_eth_hw_speed_mbps(uint64_t eth_h) { (void)eth_h; return 0; }
+__attribute__((weak)) int32_t kvm_rt_eth_hw_set_static_ip(uint64_t netif_h, const uint8_t *ip_s,
+                                                          size_t ip_len, const uint8_t *mask_s,
+                                                          size_t mask_len, const uint8_t *gw_s,
+                                                          size_t gw_len, const uint8_t *dns_s,
+                                                          size_t dns_len)
+{
+    (void)netif_h;
+    (void)ip_s;
+    (void)ip_len;
+    (void)mask_s;
+    (void)mask_len;
+    (void)gw_s;
+    (void)gw_len;
+    (void)dns_s;
+    (void)dns_len;
+    return 1;
+}
+__attribute__((weak)) int32_t kvm_rt_eth_hw_wol_bcast(const uint8_t *pkt, size_t len)
+{
+    (void)pkt;
+    (void)len;
+    return -1;
+}
+__attribute__((weak)) int32_t kvm_rt_eth_hw_mdns_advertise(const uint8_t *host, size_t host_len,
+                                                           const uint8_t *board_id,
+                                                           size_t board_len, uint32_t flags)
+{
+    (void)host;
+    (void)host_len;
+    (void)board_id;
+    (void)board_len;
+    (void)flags;
+    return 0;
+}
+__attribute__((weak)) int32_t kvm_rt_eth_hw_mdns_hostname_get(uint8_t *out, size_t cap)
+{
+    if (out && cap) {
+        out[0] = 0;
     }
+    return -1;
 }
 __attribute__((weak)) bool capture_csi_link_last_flat(uint32_t *out, size_t len)
 {

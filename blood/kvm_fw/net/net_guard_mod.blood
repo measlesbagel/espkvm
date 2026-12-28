@@ -358,7 +358,7 @@ priv fn ng_before_put_key(
 // ---- Watchdog helpers & background task -----------------------------------
 
 priv fn ng_wd_applies() -> bool needs { Rt } {
-    cfg_bool_internal(b"net_watchdog") && Rt.eth_link_up()
+    cfg_bool_internal(b"net_watchdog") && eth_link_up_internal()
 }
 
 priv fn ng_wd_healthy(hdr: u64) -> bool needs { Rt, SysDeps } {

@@ -1,14 +1,10 @@
 idf_component_register(
     SRCS "ethernet.c"
          "ecc_wait.c"
-    INCLUDE_DIRS "include"
-    REQUIRES esp_netif kvm_blood
+    REQUIRES esp_netif
     PRIV_REQUIRES
-        kvm_board
-        kvm_config
         esp_eth
         esp_event
-        esp_app_format
         espressif__mdns
         mbedtls
         esp_security

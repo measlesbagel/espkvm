@@ -275,7 +275,6 @@ pub fn ipv6_set_identity_cb_ffi(cb_addr: u64) needs { Rt } {
     mem_wr_u64(hdr + IP6_OFF_IDENTITY_CB, cb_addr)
 }
 
-@export("kvm_blood_ipv6_start")
 pub fn ipv6_start_ffi(netif: u64) needs { Rt, SysDeps, TaskSyms } {
     if !Rt.ip6_compiled() {
         Rt.log(RT_LOG_WARN, b"net6", b"IPv6 is not compiled in (CONFIG_LWIP_IPV6)")

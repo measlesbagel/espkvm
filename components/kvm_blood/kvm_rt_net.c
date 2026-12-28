@@ -1234,7 +1234,6 @@ void kvm_rt_netif_ip4_mac(uint8_t *out_ip4, size_t ip4_cap, uint8_t *out_mac, si
 }
 
 /* Thin adapters to remaining C components for Wave 3B. */
-extern void kvm_net_name_taken(char *lan, size_t lan_len, char *tailnet, size_t tailnet_len);
 extern bool capture_csi_link_last_flat(uint32_t *out, size_t len);
 extern bool capture_source_power_known(void);
 extern size_t kvm_log_tail_capacity(void);
@@ -1244,28 +1243,6 @@ extern size_t kvm_log_read(char *out, size_t cap);
 extern size_t usb_hid_probe_trace(char *out, size_t cap);
 extern const char *usb_hid_pad_kind(void);
 extern void usb_hid_msc_set_type(bool cdrom);
-
-void kvm_rt_eth_link_info(int32_t *out2, size_t len)
-{
-    bool up = false;
-    int mbps = 0;
-    kvm_eth_link(&up, &mbps);
-    if (out2 && len >= 2) {
-        out2[0] = up ? 1 : 0;
-        out2[1] = (int32_t)mbps;
-    }
-}
-
-void kvm_rt_net_name_taken(uint8_t *out_lan, size_t lan_cap, uint8_t *out_ts, size_t ts_cap)
-{
-    if (out_lan && lan_cap > 0) {
-        out_lan[0] = 0;
-    }
-    if (out_ts && ts_cap > 0) {
-        out_ts[0] = 0;
-    }
-    kvm_net_name_taken((char *)out_lan, lan_cap, (char *)out_ts, ts_cap);
-}
 
 uint32_t kvm_rt_default_hostname(uint8_t *out, size_t cap)
 {

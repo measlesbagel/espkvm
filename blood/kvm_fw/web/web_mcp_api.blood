@@ -976,7 +976,7 @@ priv fn mcp_tool_power(req: u64, id_raw: [u8], args: [u8]) -> i32 needs { Rt, Sy
             true,
         )
     }
-    if SysDeps.wol_send(mac_ptr) != ESP_OK {
+    if eth_wol_send_internal(mac_buf[0u64..mlen.to_u64()]) != ESP_OK {
         return mcp_send_text(req, id_raw, b"The Wake-on-LAN packet could not be sent.", true)
     }
     Rt.log(RT_LOG_WARN, b"mcp", b"power wake over MCP")

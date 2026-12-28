@@ -300,7 +300,9 @@ priv fn sched_dispatch(
 
     let ok = true
     if sched_eq_lit(act, "wol") {
-        if SysDeps.wol_send(SysDeps.setting_str(c"pwr_wol_mac")) != ESP_OK {
+        let mac: [u8; 32] = [0u8; 32]
+        let mlen = cfg_str_read_internal(b"pwr_wol_mac", mut mac[..]).to_u64()
+        if eth_wol_send_internal(mac[0u64..mlen]) != ESP_OK {
             if why.len > 0u64 {
                 let _ = sched_copy_str(mut why, "no target MAC")
             }

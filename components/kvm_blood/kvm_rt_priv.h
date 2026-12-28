@@ -146,7 +146,6 @@ void kvm_rt_set_httpd_handle(httpd_handle_t h);
 #endif
 
 void kvm_rt_sleep_ms(uint32_t ms);
-extern void kvm_eth_link(bool *up, int *mbps);
 int32_t kvm_rt_nvs_get_str(const uint8_t *ns, size_t ns_len, const uint8_t *key, size_t key_len,
                            uint8_t *out, size_t out_cap, uint32_t *out_len, size_t len_cap);
 int32_t kvm_rt_nvs_set_str(const uint8_t *ns, size_t ns_len, const uint8_t *key, size_t key_len,

@@ -1043,7 +1043,9 @@ priv fn mq_drain_work(hdr: u64) needs { Rt, SysDeps, TaskSyms } {
         mq_publish_state(hdr)
     }
     if (bits & MQ_WORK_CMD_WOL) != 0u32 {
-        let _ = SysDeps.wol_send(SysDeps.setting_str(c"pwr_wol_mac"))
+        let mac: [u8; 32] = [0u8; 32]
+        let mlen = cfg_str_read_internal(b"pwr_wol_mac", mut mac[..]).to_u64()
+        let _ = eth_wol_send_internal(mac[0u64..mlen])
     }
     if (bits & MQ_WORK_CMD_USBWAKE) != 0u32 {
         let _ = SysDeps.hid_power_on()

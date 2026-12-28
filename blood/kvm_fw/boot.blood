@@ -302,7 +302,7 @@ pub fn app_main_orchestrate() needs { Rt, SysDeps, TaskSyms } {
     ipv6_set_identity_cb_ffi(1u64)
 
     Rt.log(RT_LOG_INFO, b"espkvm", b"boot: ethernet")
-    if Rt.boot_ethernet_start() != ESP_OK {
+    if eth_init_internal() != ESP_OK {
         Rt.log(RT_LOG_ERR, b"espkvm", b"Ethernet did not start")
     }
 

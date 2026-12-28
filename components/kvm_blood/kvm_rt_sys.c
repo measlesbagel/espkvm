@@ -929,16 +929,7 @@ bool kvm_rt_gw_arp_ok(void)
 }
 
 /* Thin adapters to remaining C subsystems (removed as those move to Blood). */
-extern void kvm_eth_link(bool *up, int *mbps);
 extern const char *usb_hid_target_os(void);
-
-bool kvm_rt_eth_link_up(void)
-{
-    bool up = false;
-    int mbps = 0;
-    kvm_eth_link(&up, &mbps);
-    return up;
-}
 
 uint32_t kvm_rt_usb_target_os(uint8_t *out, size_t cap)
 {

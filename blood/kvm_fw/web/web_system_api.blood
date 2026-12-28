@@ -766,8 +766,7 @@ priv fn wsys_info_push_ipv6(buf: u64, cap: u64, pos: u64) -> u64 needs { Rt, Sys
 
 priv fn wsys_info_push_name_taken(buf: u64, cap: u64, pos: u64) -> u64 needs { Rt } {
     let lan: [u8; 64] = [0u8; 64]
-    let ts: [u8; 64] = [0u8; 64]
-    Rt.net_name_taken(mut lan[..], mut ts[..])
+    eth_name_taken_internal(mut lan[..])
     let p = wh_psram_push_bytes(buf, cap, pos, b",\"nameTaken\":{\"lan\":")
     p = wh_psram_push_json_str(buf, cap, p, lan[..])
     wh_psram_push_bytes(buf, cap, p, b"}}")
@@ -775,7 +774,7 @@ priv fn wsys_info_push_name_taken(buf: u64, cap: u64, pos: u64) -> u64 needs { R
 
 priv fn wsys_info_push_net(buf: u64, cap: u64, pos: u64) -> u64 needs { Rt, SysDeps } {
     let link: [i32; 2] = [0i32; 2]
-    Rt.eth_link_info(mut link[..])
+    eth_link_info_internal(mut link[..])
 
     let host: [u8; 64] = [0u8; 64]
     let hptr = SysDeps.setting_str(c"net_hostname")
@@ -1160,7 +1159,7 @@ priv fn wsys_power_wake_post(req: u64) -> i32 needs { Rt, SysDeps } {
             b"no target MAC set (Settings -> Power)",
         )
     }
-    let err = SysDeps.wol_send(mac_ptr)
+    let err = eth_wol_send_internal(mac[0u64..mlen.to_u64()])
     if err == ESP_ERR_INVALID_ARG {
         return wh_send_json_err(
             req,

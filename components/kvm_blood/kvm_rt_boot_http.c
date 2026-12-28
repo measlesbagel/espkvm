@@ -37,9 +37,6 @@ extern void *capture_i2c_bus(void);
 extern void capture_reserve_early(void);
 extern void capture_start(void);
 extern void capture_status_get_flat(uint32_t *out, size_t len);
-typedef bool (*rt_ip4_id_cb_t)(const char *ip, int link);
-extern void kvm_net_set_ip4_identity_cb(rt_ip4_id_cb_t cb);
-extern esp_err_t ethernet_init(void);
 typedef void (*rt_hid_screen_fn_t)(uint16_t *w, uint16_t *h);
 extern void usb_hid_set_screen_fn(rt_hid_screen_fn_t fn);
 typedef void (*rt_hid_led_cb_t)(uint8_t leds, void *user);
@@ -112,12 +109,6 @@ static void rt_httpd_on_hid_leds(uint8_t leds, void *user)
 {
     (void)user;
     kvm_blood_ws_on_hid_leds(leds);
-}
-
-static bool rt_boot_ip4_identity_cb(const char *ip, int link)
-{
-    const char *s = ip ? ip : "";
-    return kvm_blood_tls_set_ip4((const uint8_t *)s, strlen(s), (int32_t)link);
 }
 
 static void rt_boot_hid_screen_size(uint16_t *w, uint16_t *h)
@@ -435,16 +426,6 @@ void kvm_rt_boot_capture_start(void)
 {
 #ifdef ESP_PLATFORM
     capture_start();
-#endif
-}
-
-int32_t kvm_rt_boot_ethernet_start(void)
-{
-#ifdef ESP_PLATFORM
-    kvm_net_set_ip4_identity_cb(rt_boot_ip4_identity_cb);
-    return (int32_t)ethernet_init();
-#else
-    return 0;
 #endif
 }
 
