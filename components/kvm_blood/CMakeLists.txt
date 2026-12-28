@@ -10,7 +10,13 @@
 #   BLOOD_CC         path to Espressif's clang (`esp-clang/bin/clang`)
 
 idf_component_register(
-    SRCS "kvm_blood_rt.c"
+    SRCS
+        "kvm_rt_core.c"
+        "kvm_rt_sys.c"
+        "kvm_rt_net.c"
+        "kvm_rt_tls_ws.c"
+        "kvm_rt_boot_http.c"
+        "kvm_rt_host_stubs.c"
     PRIV_REQUIRES
         esp_timer
         esp_http_client
