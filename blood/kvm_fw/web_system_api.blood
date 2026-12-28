@@ -294,7 +294,7 @@ priv fn wsys_pins_push_col(
     let emitted: u32 = 0u32
     let r: u32 = 0u32
     while r < rows {
-        if Rt.board_header_pin(h_idx, col, r, mut meta[..], mut label[..], mut note[..]) {
+        if board_header_pin_internal(h_idx, col, r, mut meta[..], mut label[..], mut note[..]) {
             if emitted > 0u32 {
                 p = wh_psram_push_bytes(buf, cap, p, b",")
             }
@@ -333,7 +333,7 @@ priv fn wsys_pins_push_headers(
     let emitted: u32 = 0u32
     let hi: u32 = 0u32
     while hi < hcount {
-        if Rt.board_header_info(hi, mut meta[..], mut hname[..]) {
+        if board_header_info_internal(hi, mut meta[..], mut hname[..]) {
             if emitted > 0u32 {
                 p = wh_psram_push_bytes(buf, cap, p, b",")
             }
@@ -384,13 +384,13 @@ priv fn wsys_pins_get(req: u64) -> i32 needs { Rt } {
 
     let bname: [u8; 64] = [0u8; 64]
     let bid: [u8; 48] = [0u8; 48]
-    let verified = Rt.board_info(mut bname[..], mut bid[..])
+    let verified = board_info_internal(mut bname[..], mut bid[..])
     p = wh_psram_push_bytes(buf, WSYS_PINS_JSON_CAP, p, b"],\"board\":")
     p = wh_psram_push_json_str(buf, WSYS_PINS_JSON_CAP, p, bname[..])
     p = wh_psram_push_bytes(buf, WSYS_PINS_JSON_CAP, p, b",\"boardId\":")
     p = wh_psram_push_json_str(buf, WSYS_PINS_JSON_CAP, p, bid[..])
 
-    let hcount = Rt.board_header_count()
+    let hcount = board_header_count_internal()
     if hcount > 0u32 {
         p = wsys_pins_push_headers(buf, WSYS_PINS_JSON_CAP, p, verified, hcount)
     }
@@ -749,7 +749,7 @@ priv fn wsys_info_push_app(buf: u64, cap: u64, pos: u64) -> u64 needs { Rt } {
 
     let bname: [u8; 48] = [0u8; 48]
     let bid: [u8; 48] = [0u8; 48]
-    let _ = Rt.board_info(mut bname[..], mut bid[..])
+    let _ = board_info_internal(mut bname[..], mut bid[..])
     p = wh_psram_push_bytes(buf, cap, p, b",\"boardId\":")
     p = wh_psram_push_json_str(buf, cap, p, bid[..])
     p = wh_psram_push_bytes(buf, cap, p, b",\"idf\":")
@@ -1126,7 +1126,7 @@ priv fn wsys_coredump_get(req: u64) -> i32 needs { Rt } {
     let _ = Rt.app_version(mut ver[..])
     let bname: [u8; 48] = [0u8; 48]
     let bid: [u8; 48] = [0u8; 48]
-    let _ = Rt.board_info(mut bname[..], mut bid[..])
+    let _ = board_info_internal(mut bname[..], mut bid[..])
 
     let disp: [u8; 112] = [0u8; 112]
     let dp = wh_push_bytes(mut disp[..], 0u64, b"attachment; filename=\"espkvm-")

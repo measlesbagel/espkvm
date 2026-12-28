@@ -438,7 +438,7 @@ priv fn fwi_fail_broke_off(
 priv fn fwi_build_release_url(ver: [u8], mut url_buf: [u8]) -> u64 needs { Rt } {
     let bname: [u8; 64] = [0u8; 64]
     let bid_buf: [u8; 64] = [0u8; 64]
-    let _ = Rt.board_info(mut bname[..], mut bid_buf[..])
+    let _ = board_info_internal(mut bname[..], mut bid_buf[..])
     let bid_len = fwi_cstr_len(bid_buf[..])
     let bid = bid_buf[0u64..bid_len]
     let up: u64 = 0u64

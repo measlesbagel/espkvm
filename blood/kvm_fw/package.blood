@@ -15,8 +15,8 @@ Package {
     ]
     ffi: Ffi {
         symbols: [
+            "app_main",
             "kvm_blood_*",
-            "kvm_pal_*",
             "kvm_rt_*",
             "kvm_setting_*",
             "kvm_usb_*",

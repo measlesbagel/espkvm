@@ -1,43 +1,129 @@
 // SPDX-FileCopyrightText: 2026 ESP-KVM contributors
 // SPDX-License-Identifier: Apache-2.0
 
-/// Blood-owned ESP-KVM boot orchestrator and lifecycle controller.
-/// C's `app_main()` is a one-line trampoline calling `kvm_blood_app_main()`;
-/// all boot sequencing, crash-loop boot-guard policy, OTA confirmation timing,
-/// and setting-change dispatch live here over a thin `BootPal` C HAL.
+/// Blood-owned ESP-KVM `app_main` boot orchestrator and lifecycle controller.
+/// Directly orchestrates all Blood-native subsystems and calls only minimal
+/// ESP-IDF / silicon bringup primitives in `Rt` (zero `main/main.c` PAL).
 namespace kvm_fw;
 
-extern service BootPal {
-    fn init_logging() = "kvm_pal_init_logging";
-    fn get_reset_reason() -> i32 = "kvm_pal_get_reset_reason";
-    fn boot_guard_read(mut state: [u32]) = "kvm_pal_boot_guard_read";
-    fn boot_guard_write(magic: u32, tries: u8, swapped: u8) = "kvm_pal_boot_guard_write";
-    fn boot_guard_try_swap_and_restart() -> bool = "kvm_pal_boot_guard_try_swap_and_restart";
-    fn boot_guard_arm_healthy_timer(ms: u32) = "kvm_pal_boot_guard_arm_healthy_timer";
-    fn set_boot_stage(stage: u32) = "kvm_pal_set_boot_stage";
-    fn init_storage_and_settings() -> bool = "kvm_pal_init_storage_and_settings";
-    fn log_level_setting() -> i32 = "kvm_pal_log_level_setting";
-    fn apply_log_level(level: i32) = "kvm_pal_apply_log_level";
-    fn init_platform_hw() -> bool = "kvm_pal_init_platform_hw";
-    fn start_network() -> bool = "kvm_pal_start_network";
-    fn start_web_server() -> bool = "kvm_pal_start_web_server";
-    fn confirm_ota_or_trial() = "kvm_pal_confirm_ota_or_trial";
-    fn start_services() = "kvm_pal_start_services";
-    fn start_usb_hid() -> bool = "kvm_pal_start_usb_hid";
-    fn start_automation_and_capture(usb_ok: bool) = "kvm_pal_start_automation_and_capture";
-    fn apply_media_selection() = "kvm_pal_apply_media_selection";
-    fn apply_serial() = "kvm_pal_apply_serial";
-    fn apply_mqtt() = "kvm_pal_apply_mqtt";
-    fn notify_mqtt() = "kvm_pal_notify_mqtt";
-    fn report_ota_cap() = "kvm_pal_report_ota_cap";
-    fn finish_boot() = "kvm_pal_finish_boot";
+priv fn boot_stage_name(stage: u32) -> [u8] {
+    match stage {
+        1u32 => b"app_main, before its first line",
+        2u32 => b"the web server, image confirmed",
+        3u32 => b"a full minute up",
+        _ => b"nowhere anyone recorded",
+    }
 }
 
-priv fn run_boot_guard() needs { BootPal } {
-    let raw: [u32; 3] = [0u32, 0u32, 0u32]
-    let next: [u32; 3] = [0u32, 0u32, 0u32]
-    BootPal.boot_guard_read(mut raw[..])
-    let rst = BootPal.get_reset_reason()
+priv fn boot_reset_why(rst: i32) -> [u8] {
+    match rst {
+        1i32 => b"power on",
+        2i32 => b"reset pin",
+        3i32 => b"software restart",
+        4i32 => b"PANIC in the previous run",
+        5i32 => b"interrupt watchdog",
+        6i32 => b"task watchdog",
+        7i32 => b"another watchdog",
+        8i32 => b"deep sleep",
+        9i32 => b"BROWNOUT - the supply dipped",
+        10i32 => b"SDIO",
+        _ => b"unknown",
+    }
+}
+
+priv fn boot_ota_state_name(state: i32) -> [u8] {
+    match state {
+        0i32 => b"new",
+        1i32 => b"awaiting confirmation",
+        2i32 => b"confirmed",
+        3i32 => b"marked bad",
+        4i32 => b"aborted",
+        _ => b"unknown",
+    }
+}
+
+priv fn boot_push_hex2(mut dst: [u8], pos: u64, val: u8) -> u64 {
+    let hex = b"0123456789abcdef"
+    let p = pos
+    if p + 2u64 < dst.len {
+        dst[p] = hex[((val >> 4u8) & 0x0fu8).to_u64()]
+        dst[p + 1u64] = hex[(val & 0x0fu8).to_u64()]
+        dst[p + 2u64] = 0u8
+        p += 2u64
+    }
+    p
+}
+
+priv fn boot_init_logging() -> i32 needs { Rt } {
+    let info: [i32; 5] = [0i32; 5]
+    let part: [u8; 24] = [0u8; 24]
+    let reason: [u8; 64] = [0u8; 64]
+    Rt.boot_log_init(mut info[..], mut part[..], mut reason[..])
+
+    let rst = info[0]
+    let rom_rst = (info[1] & 0xffi32).to_u8()
+    let ota_state = info[2]
+    let dump_ok = info[3] != 0i32
+    let dump_size = info[4]
+
+    let msg: [u8; 160] = [0u8; 160]
+    let p = wh_push_bytes(mut msg[..], 0u64, b"boot: after ")
+    p = wh_push_bytes(mut msg[..], p, boot_reset_why(rst))
+    p = wh_push_bytes(mut msg[..], p, b" (rst 0x")
+    p = boot_push_hex2(mut msg[..], p, rom_rst)
+    p = wh_push_bytes(mut msg[..], p, b"); running ")
+    if part[0] != 0u8 {
+        p = wh_push_cstr(mut msg[..], p, part[..])
+    } else {
+        p = wh_push_bytes(mut msg[..], p, b"?")
+    }
+    p = wh_push_bytes(mut msg[..], p, b" (")
+    p = wh_push_bytes(mut msg[..], p, boot_ota_state_name(ota_state))
+    p = wh_push_bytes(mut msg[..], p, b")")
+    Rt.log(RT_LOG_WARN, b"espkvm", msg[0u64..p])
+
+    if kvm_core.boot_is_crash_reset(rst) {
+        let prev_stage = Rt.boot_stage_get()
+        let p2 = wh_push_bytes(mut msg[..], 0u64, b"boot: the previous run got as far as ")
+        p2 = wh_push_bytes(mut msg[..], p2, boot_stage_name(prev_stage))
+        Rt.log(RT_LOG_WARN, b"espkvm", msg[0u64..p2])
+    }
+    Rt.boot_stage_set(1u32)
+
+    if dump_ok {
+        let p3 = wh_push_bytes(mut msg[..], 0u64, b"crash dump kept, ")
+        p3 = wh_push_u64(mut msg[..], p3, dump_size.to_u64())
+        p3 = wh_push_bytes(mut msg[..], p3, b" bytes: ")
+        if reason[0] != 0u8 {
+            p3 = wh_push_cstr(mut msg[..], p3, reason[..])
+        } else {
+            p3 = wh_push_bytes(mut msg[..], p3, b"no reason recorded")
+        }
+        Rt.log(RT_LOG_ERR, b"espkvm", msg[0u64..p3])
+        Rt.log(
+            RT_LOG_ERR,
+            b"espkvm",
+            b"crash dump: GET /api/v1/system/coredump, or the button in Diagnostics",
+        )
+    }
+    rst
+}
+
+@c_fn("kvm_blood_boot_healthy_cb")
+pub fn boot_healthy_cb(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
+    let raw: [u32; 3] = [0u32; 3]
+    Rt.boot_guard_read(mut raw[..])
+    if raw[1] != 0u32 || raw[2] != 0u32 {
+        Rt.log(RT_LOG_INFO, b"espkvm", b"boot guard: this image is up and staying up")
+    }
+    Rt.boot_guard_write(kvm_core.BOOT_GUARD_MAGIC, 0u8, 0u8)
+    Rt.boot_stage_set(kvm_core.BOOT_STAGE_UP)
+}
+
+priv fn boot_run_guard(rst: i32) needs { Rt, SysDeps, TaskSyms } {
+    let raw: [u32; 3] = [0u32; 3]
+    let next: [u32; 3] = [0u32; 3]
+    Rt.boot_guard_read(mut raw[..])
     let act = kvm_core.boot_guard_step(
         raw[0],
         raw[1].to_u8(),
@@ -45,93 +131,255 @@ priv fn run_boot_guard() needs { BootPal } {
         rst,
         mut next[..],
     )
-    BootPal.boot_guard_write(next[0], next[1].to_u8(), next[2].to_u8())
+    Rt.boot_guard_write(next[0], next[1].to_u8(), next[2].to_u8())
     if act == kvm_core.BOOT_GUARD_SWAP {
-        BootPal.boot_guard_write(kvm_core.BOOT_GUARD_MAGIC, 0u8, 1u8)
-        if !BootPal.boot_guard_try_swap_and_restart() {
-            // Restore tries count when no alternate partition exists.
-            BootPal.boot_guard_write(next[0], next[1].to_u8(), 0u8)
+        Rt.boot_guard_write(kvm_core.BOOT_GUARD_MAGIC, 0u8, 1u8)
+        let label: [u8; 24] = [0u8; 24]
+        if Rt.boot_ota_select_other(mut label[..]) {
+            let msg: [u8; 96] = [0u8; 96]
+            let p = wh_push_bytes(mut msg[..], 0u64, b"boot guard: 4 boots got nowhere - starting ")
+            p = wh_push_cstr(mut msg[..], p, label[..])
+            p = wh_push_bytes(mut msg[..], p, b" instead")
+            Rt.log(RT_LOG_ERR, b"espkvm", msg[0u64..p])
+            SysDeps.restart()
+        } else {
+            Rt.log(
+                RT_LOG_ERR,
+                b"espkvm",
+                b"boot guard: 4 boots got nowhere and there is no other image to try",
+            )
+            Rt.boot_guard_write(next[0], next[1].to_u8(), 0u8)
         }
     }
-    BootPal.boot_guard_arm_healthy_timer(kvm_core.BOOT_GUARD_HEALTHY_MS)
+    let timer = Rt.timer_new(TaskSyms.boot_healthy_cb().raw(), 0u64, b"boot_guard")
+    if timer != 0u64 {
+        Rt.slot_set(RT_SLOT_BOOT_TIMER, timer)
+        let _ = Rt.timer_start_once(timer, kvm_core.BOOT_GUARD_HEALTHY_MS.to_u64() * 1000u64)
+    }
 }
 
-/// Primary firmware entry point invoked by C's `app_main()`.
-@export("kvm_blood_app_main")
-pub fn app_main_orchestrate() needs { BootPal } {
-    BootPal.init_logging()
-    run_boot_guard()
+priv fn boot_apply_media_selection() needs { Rt, TaskSyms } {
+    let img: [u8; 128] = [0u8; 128]
+    let img_len = cfg_str_read_internal(b"msc_image", mut img[..]).to_u64()
+    let flags: u32 = (if cfg_bool_internal(b"msc_enable") { 1u32 } else { 0u32 }) |
+        (if browser_media_inserted_internal() { 2u32 } else { 0u32 })
+    let act = kvm_core.boot_media_action(flags, img[0u64..img_len])
 
-    if !BootPal.init_storage_and_settings() {
+    cap_report_ok_internal(CAP_MSC)
+
+    if act == 1i32 {
+        let url: [u8; 256] = [0u8; 256]
+        let ulen = cfg_str_read_internal(b"msc_url", mut url[..]).to_u64()
+        let cdrom = kvm_core.boot_url_is_cdrom(cfg_int_internal(b"msc_mode"), url[0u64..ulen])
+        media_eject()
+        url_media_select_ffi(url[0u64..ulen], cdrom)
+        Rt.usb_msc_set_type(cdrom)
         return
     }
-    BootPal.apply_log_level(kvm_core.boot_log_level_clamp(BootPal.log_level_setting()))
-
-    if !BootPal.init_platform_hw() {
+    url_media_select_ffi(b"", false)
+    if act == 2i32 {
         return
     }
-
-    let _net_ok = BootPal.start_network()
-    if BootPal.start_web_server() {
-        BootPal.confirm_ota_or_trial()
-        BootPal.set_boot_stage(kvm_core.BOOT_STAGE_CONFIRMED)
-    }
-
-    BootPal.start_services()
-    let usb_ok = BootPal.start_usb_hid()
-    BootPal.start_automation_and_capture(usb_ok)
-
-    BootPal.apply_media_selection()
-    BootPal.apply_serial()
-    BootPal.report_ota_cap()
-    BootPal.apply_mqtt()
-    BootPal.finish_boot()
+    media_eject()
+    Rt.usb_msc_set_type(false)
 }
 
-/// Called by the 60 s healthy timer to clear the crash-loop boot guard.
-@export("kvm_blood_on_boot_healthy")
-@budget(max_heap_allocs: 0)
-pub fn on_boot_healthy() needs { BootPal } {
-    BootPal.boot_guard_write(kvm_core.BOOT_GUARD_MAGIC, 0u8, 0u8)
-    BootPal.set_boot_stage(kvm_core.BOOT_STAGE_UP)
-}
-
-/// Setting-change subscriber owned by Blood.
-@export("kvm_blood_on_setting_changed")
-pub fn on_setting_changed(key: [u8]) needs { BootPal } {
+priv fn boot_on_setting_changed_internal(key: [u8]) needs { Rt, SysDeps, TaskSyms } {
     let mask = kvm_core.boot_setting_change_mask(key)
     if (mask & kvm_core.SETTING_ACT_LOG_LEVEL) != 0u32 {
-        BootPal.apply_log_level(kvm_core.boot_log_level_clamp(BootPal.log_level_setting()))
+        Rt.boot_apply_log_level(kvm_core.boot_log_level_clamp(cfg_int_internal(b"log_level")))
     }
     if (mask & kvm_core.SETTING_ACT_MEDIA) != 0u32 {
-        BootPal.apply_media_selection()
+        boot_apply_media_selection()
     }
     if (mask & kvm_core.SETTING_ACT_SERIAL) != 0u32 {
-        BootPal.apply_serial()
+        serial_apply()
     }
     if (mask & kvm_core.SETTING_ACT_MQTT_APPLY) != 0u32 {
-        BootPal.apply_mqtt()
+        let _ = mqtt_svc_apply()
     }
     if (mask & kvm_core.SETTING_ACT_MQTT_NOTIFY) != 0u32 {
-        BootPal.notify_mqtt()
+        mqtt_svc_notify()
     }
 }
 
-/// Expose URL CD-ROM detection and media reconciliation policy to C PAL.
-@export("kvm_blood_url_is_cdrom")
-@budget(max_heap_allocs: 0)
-pub fn url_is_cdrom(msc_mode: i32, url: [u8]) -> bool {
-    kvm_core.boot_url_is_cdrom(msc_mode, url)
+@c_fn("kvm_blood_boot_on_setting")
+pub fn boot_on_setting_cb(
+    key_p: Option<std.ffi.Ptr<u8>>,
+    _user: Option<std.ffi.Ptr<u8>>,
+) needs { Rt, SysDeps, TaskSyms } {
+    let addr = match key_p {
+        Option.Some(p) => p.raw(),
+        Option.None => 0u64,
+    }
+    if addr == 0u64 {
+        return
+    }
+    let kbuf: [u8; 32] = [0u8; 32]
+    let klen = Rt.cstr_read(addr, mut kbuf[..]).to_u64()
+    if klen > 0u64 {
+        boot_on_setting_changed_internal(kbuf[0u64..klen])
+    }
 }
 
-@export("kvm_blood_media_action")
-@budget(max_heap_allocs: 0)
-pub fn media_action(flags: u32, image: [u8]) -> i32 {
-    kvm_core.boot_media_action(flags, image)
+priv fn boot_init_storage_and_settings() -> bool needs { Rt, TaskSyms } {
+    if Rt.boot_nvs_init() != ESP_OK {
+        Rt.log(RT_LOG_ERR, b"espkvm", b"nvs_flash_init failed")
+        return false
+    }
+    let kcfg_ints: [i32; 11] = [0i32; 11]
+    let host: [u8; 48] = [0u8; 48]
+    let upd: [u8; 128] = [0u8; 128]
+    let btn1: [u8; 32] = [0u8; 32]
+    let btn2: [u8; 32] = [0u8; 32]
+    Rt.boot_kcfg_defaults(
+        mut kcfg_ints[..],
+        mut host[..],
+        mut upd[..],
+        mut btn1[..],
+        mut btn2[..],
+    )
+    let hlen = boot_cstr_len(host[..])
+    let ulen = boot_cstr_len(upd[..])
+    let b1len = boot_cstr_len(btn1[..])
+    let b2len = boot_cstr_len(btn2[..])
+    if cfg_svc_init_ffi(
+        kcfg_ints[..],
+        host[0u64..hlen],
+        upd[0u64..ulen],
+        btn1[0u64..b1len],
+        btn2[0u64..b2len],
+    ) != ESP_OK {
+        Rt.log(RT_LOG_ERR, b"espkvm", b"kvm_settings_init failed")
+        return false
+    }
+    let _ = cfg_subscribe_ffi(TaskSyms.boot_on_setting().raw(), 0u64)
+    true
 }
 
-@export("kvm_blood_is_crash_reset")
-@budget(max_heap_allocs: 0)
-pub fn is_crash_reset(rst_reason: i32) -> bool {
-    kvm_core.boot_is_crash_reset(rst_reason)
+priv fn boot_cstr_len(buf: [u8]) -> u64 {
+    let i: u64 = 0u64
+    while i < buf.len && buf[i] != 0u8 {
+        i += 1u64
+    }
+    i
+}
+
+priv fn boot_confirm_ota_or_trial() needs { Rt, TaskSyms } {
+    if ota_trial_begin_ffi() {
+        return
+    }
+    let label: [u8; 24] = [0u8; 24]
+    let err = Rt.boot_ota_confirm_running(mut label[..])
+    if err != ESP_OK {
+        let ename: [u8; 40] = [0u8; 40]
+        let elen = Rt.err_name(err, mut ename[..]).to_u64()
+        let msg: [u8; 96] = [0u8; 96]
+        let p = wh_push_bytes(mut msg[..], 0u64, b"esp_ota_mark_app_valid_cancel_rollback: ")
+        p = wh_push_bytes(mut msg[..], p, ename[0u64..elen])
+        Rt.log(RT_LOG_ERR, b"espkvm", msg[0u64..p])
+        return
+    }
+    if label[0] != 0u8 {
+        let msg: [u8; 96] = [0u8; 96]
+        let p = wh_push_bytes(mut msg[..], 0u64, b"OTA image on ")
+        p = wh_push_cstr(mut msg[..], p, label[..])
+        p = wh_push_bytes(mut msg[..], p, b" confirmed; rollback cancelled")
+        Rt.log(RT_LOG_WARN, b"espkvm", msg[0u64..p])
+    }
+}
+
+/// Primary ESP-IDF firmware entry point exported directly from Blood.
+@export("app_main")
+pub fn app_main_orchestrate() needs { Rt, SysDeps, TaskSyms } {
+    let rst = boot_init_logging()
+    boot_run_guard(rst)
+
+    if !boot_init_storage_and_settings() {
+        return
+    }
+    Rt.boot_apply_log_level(kvm_core.boot_log_level_clamp(cfg_int_internal(b"log_level")))
+
+    caps_init_ffi(Rt.boot_caps_compiled_mask())
+    cap_report_ok_internal(CAP_GPIO)
+    thermal_svc_init()
+
+    if serial_init() != ESP_OK {
+        Rt.log(RT_LOG_WARN, b"espkvm", b"serial console: no memory for its buffer")
+    }
+
+    let i2c_bus = Rt.boot_capture_i2c_init()
+    rtc_svc_init(i2c_bus)
+    Rt.boot_capture_reserve_early()
+
+    auth_check_reset_button_ffi(0u64)
+    if media_init() != ESP_OK {
+        Rt.log(RT_LOG_ERR, b"espkvm", b"media_init failed")
+        return
+    }
+
+    // Wire IPv6 identity updates directly into Blood's TLS cert module.
+    ipv6_set_identity_cb_ffi(1u64)
+
+    Rt.log(RT_LOG_INFO, b"espkvm", b"boot: ethernet")
+    if Rt.boot_ethernet_start() != ESP_OK {
+        Rt.log(RT_LOG_ERR, b"espkvm", b"Ethernet did not start")
+    }
+
+    Rt.log(RT_LOG_INFO, b"espkvm", b"boot: web server")
+    if Rt.boot_web_server_start() != 0u64 {
+        boot_confirm_ota_or_trial()
+        Rt.boot_stage_set(kvm_core.BOOT_STAGE_CONFIRMED)
+    } else {
+        Rt.log(
+            RT_LOG_ERR,
+            b"espkvm",
+            b"web server did not start; leaving the image unconfirmed for rollback",
+        )
+    }
+
+    let _ = mqtt_svc_init()
+    net_guard_start_ffi()
+
+    Rt.log(RT_LOG_INFO, b"espkvm", b"boot: usb")
+    let hid_err = Rt.boot_usb_hid_start()
+    let usb_ok = hid_err == ESP_OK
+    if usb_ok {
+        jiggler_start_ffi()
+    } else {
+        let ename: [u8; 40] = [0u8; 40]
+        let elen = Rt.err_name(hid_err, mut ename[..]).to_u64()
+        let msg: [u8; 96] = [0u8; 96]
+        let p = wh_push_bytes(mut msg[..], 0u64, b"usb_hid_init: ")
+        p = wh_push_bytes(mut msg[..], p, ename[0u64..elen])
+        p = wh_push_bytes(mut msg[..], p, b" (continuing without HID)")
+        Rt.log(RT_LOG_ERR, b"espkvm", msg[0u64..p])
+    }
+
+    runbook_init_ffi()
+    if !usb_ok {
+        cap_report_msg_internal(CAP_RUNBOOK, false, b"no USB stack")
+    }
+    sched_init()
+    sched_button_init()
+    notify_svc_init()
+    fw_watch_start_ffi()
+
+    Rt.log(RT_LOG_INFO, b"espkvm", b"boot: capture")
+    Rt.boot_capture_start()
+    profile_auto_start_ffi()
+
+    boot_apply_media_selection()
+    serial_apply()
+
+    cap_report_ok_internal(CAP_WOL)
+    cap_report_ok_internal(CAP_NET_STATIC)
+    let slot_meta: [u64; 2] = [0u64; 2]
+    let slot_lbl: [u8; 24] = [0u8; 24]
+    let has_ota = Rt.ota_next_part(mut slot_meta[..], mut slot_lbl[..]) != 0u64
+    cap_report_msg_internal(CAP_OTA, has_ota, b"partition table has no second app slot")
+
+    let _ = mqtt_svc_apply()
+    caps_log_ffi()
+    Rt.log(RT_LOG_INFO, b"espkvm", b"ready")
 }

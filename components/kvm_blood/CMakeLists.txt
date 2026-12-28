@@ -27,7 +27,6 @@ idf_component_register(
         esp_http_server
         espcoredump
         tcp_transport
-        kvm_board
         nvs_flash
         esp-tls
         mbedtls

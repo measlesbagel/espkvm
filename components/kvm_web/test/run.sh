@@ -42,6 +42,9 @@ if [ -n "${CJSON_DIR+set}" ]; then
     fi
 else
     cjson=$here/../../../managed_components/espressif__cjson/cJSON
+    if [ ! -f "$cjson/cJSON.c" ]; then
+        cjson=$here/../../../.cjson
+    fi
 fi
 if [ -f "$cjson/cJSON.c" ] && [ -f "$cjson/cJSON.h" ]; then
     cc -std=gnu11 -pthread -Wall -Wextra -O2 -I "$cfg/test/stub" -I "$here/.." -I "$cfg" \

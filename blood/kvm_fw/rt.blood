@@ -42,6 +42,8 @@ pub const RT_SLOT_NET_SNAP: u32 = 31u32
 pub const RT_SLOT_WS_SERVER: u32 = 32u32
 pub const RT_SLOT_VIDEO_WS: u32 = 33u32
 pub const RT_SLOT_AUTH: u32 = 34u32
+pub const RT_SLOT_BOARD: u32 = 35u32
+pub const RT_SLOT_BOOT_TIMER: u32 = 36u32
 
 // Spinlock IDs in `kvm_rt_crit_enter/exit` (0..15).
 pub const RT_CRIT_TIMING: u32 = 0u32
@@ -56,6 +58,7 @@ pub const RT_CRIT_URL_MEDIA: u32 = 8u32
 pub const RT_CRIT_MCP: u32 = 9u32
 pub const RT_CRIT_OIDC: u32 = 10u32
 pub const RT_CRIT_VIDEO_WS: u32 = 11u32
+pub const RT_CRIT_BOARD: u32 = 12u32
 
 // Log levels matching `kvm_rt_log`.
 pub const RT_LOG_ERR: i32 = 1i32
@@ -63,11 +66,15 @@ pub const RT_LOG_WARN: i32 = 2i32
 pub const RT_LOG_INFO: i32 = 3i32
 
 // Capability IDs matching `components/kvm_config/include/kvm_caps.h`.
+pub const CAP_MSC: u32 = 4u32
 pub const CAP_WOL: u32 = 6u32
+pub const CAP_OTA: u32 = 9u32
+pub const CAP_NET_STATIC: u32 = 10u32
 pub const CAP_RUNBOOK: u32 = 15u32
 pub const CAP_SCHED: u32 = 16u32
 pub const CAP_NOTIFY: u32 = 17u32
 pub const CAP_SERIAL: u32 = 19u32
+pub const CAP_GPIO: u32 = 23u32
 pub const CAP_OIDC: u32 = 27u32
 
 // Common ESP-IDF error codes (`esp_err.h`).
@@ -447,23 +454,38 @@ shareable extern service Rt {
     fn net_name_taken(mut out_lan: [u8], mut out_ts: [u8]) = "kvm_rt_net_name_taken";
     fn default_hostname(mut out: [u8]) -> u32 = "kvm_rt_default_hostname";
 
-    fn board_info(mut out_name: [u8], mut out_id: [u8]) -> bool = "kvm_rt_board_info";
     fn board_reserved_count() -> u32 = "kvm_rt_board_reserved_count";
     fn board_reserved_get(idx: u32, mut out_use: [u8]) -> i32 = "kvm_rt_board_reserved_get";
-    fn board_header_count() -> u32 = "kvm_rt_board_header_count";
-    fn board_header_info(
-        idx: u32,
-        mut out_meta: [u32],
-        mut out_name: [u8],
-    ) -> bool = "kvm_rt_board_header_info";
-    fn board_header_pin(
-        h_idx: u32,
-        col: u32,
-        row: u32,
-        mut out_meta: [i32],
-        mut out_label: [u8],
-        mut out_note: [u8],
-    ) -> bool = "kvm_rt_board_header_pin";
+    fn gpio_install_isr_service() -> i32 = "kvm_rt_gpio_install_isr_service";
+
+    // Boot / RTC_NOINIT / IDF hardware bringup primitives (backing `boot.blood`).
+    fn boot_stage_get() -> u32 = "kvm_rt_boot_stage_get";
+    fn boot_stage_set(stage: u32) = "kvm_rt_boot_stage_set";
+    fn boot_guard_read(mut state: [u32]) = "kvm_rt_boot_guard_read";
+    fn boot_guard_write(magic: u32, tries: u8, swapped: u8) = "kvm_rt_boot_guard_write";
+    fn boot_log_init(
+        mut out_info: [i32],
+        mut out_part: [u8],
+        mut out_reason: [u8],
+    ) = "kvm_rt_boot_log_init";
+    fn boot_nvs_init() -> i32 = "kvm_rt_boot_nvs_init";
+    fn boot_kcfg_defaults(
+        mut out_ints: [i32],
+        mut out_host: [u8],
+        mut out_upd: [u8],
+        mut out_btn1: [u8],
+        mut out_btn2: [u8],
+    ) = "kvm_rt_boot_kcfg_defaults";
+    fn boot_caps_compiled_mask() -> u32 = "kvm_rt_boot_caps_compiled_mask";
+    fn boot_apply_log_level(choice: i32) = "kvm_rt_boot_apply_log_level";
+    fn boot_ota_select_other(mut out_label: [u8]) -> bool = "kvm_rt_boot_ota_select_other";
+    fn boot_ota_confirm_running(mut out_label: [u8]) -> i32 = "kvm_rt_boot_ota_confirm_running";
+    fn boot_capture_i2c_init() -> u64 = "kvm_rt_boot_capture_i2c_init";
+    fn boot_capture_reserve_early() = "kvm_rt_boot_capture_reserve_early";
+    fn boot_capture_start() = "kvm_rt_boot_capture_start";
+    fn boot_ethernet_start() -> i32 = "kvm_rt_boot_ethernet_start";
+    fn boot_web_server_start() -> u64 = "kvm_rt_boot_web_server_start";
+    fn boot_usb_hid_start() -> i32 = "kvm_rt_boot_usb_hid_start";
     fn capture_csi_link(mut out6: [u32]) -> bool = "kvm_rt_capture_csi_link";
     fn capture_source_power_known() -> bool = "kvm_rt_capture_source_power_known";
     fn video_upload_begin() = "kvm_rt_video_upload_begin";
@@ -792,4 +814,8 @@ shareable extern service TaskSyms {
     fn tls_worker_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
     @c_symbol("kvm_blood_auth_close_dead")
     fn auth_close_dead() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_boot_healthy_cb")
+    fn boot_healthy_cb() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_boot_on_setting")
+    fn boot_on_setting() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>) -> ()>;
 }

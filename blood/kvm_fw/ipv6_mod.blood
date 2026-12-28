@@ -240,7 +240,12 @@ pub fn ip6_identity_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDep
             }
             let glen = ip6_cstr_len(global[..])
             let ulen = ip6_cstr_len(ula[..])
-            if Rt.ip6_call_identity_cb(cb, global[0u64..glen], ula[0u64..ulen]) {
+            let updated = if cb == 1u64 {
+                tls_set_ip6_ffi(global[0u64..glen], ula[0u64..ulen])
+            } else {
+                Rt.ip6_call_identity_cb(cb, global[0u64..glen], ula[0u64..ulen])
+            }
+            if updated {
                 Rt.log(
                     RT_LOG_INFO,
                     b"net6",

@@ -13,6 +13,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "kvm_blood.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -28,8 +30,23 @@ extern "C" {
  * @param dark    if not NULL, set when the colour is black or nearly: a blanked
  *                output rather than a stop screen
  */
-bool capture_flat_is_flat(const uint8_t *px, size_t pixels, uint8_t bytes_per_px,
-                          uint8_t luma_off, bool *dark);
+static inline bool capture_flat_is_flat(const uint8_t *px, size_t pixels, uint8_t bytes_per_px,
+                                        uint8_t luma_off, bool *dark)
+{
+    if (dark) {
+        *dark = false;
+    }
+    if (!px || (bytes_per_px != 2 && bytes_per_px != 3)) {
+        return false;
+    }
+    const size_t nbytes = pixels * bytes_per_px;
+    const uint8_t res = kvm_blood_video_flat_is_flat(px, nbytes, (uint64_t)pixels,
+                                                     bytes_per_px, luma_off);
+    if (dark) {
+        *dark = (res == 2);
+    }
+    return res != 0;
+}
 
 #ifdef __cplusplus
 }

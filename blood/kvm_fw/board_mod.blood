@@ -1,0 +1,190 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood board pin header metadata and shared GPIO ISR service guard
+/// (replaces `components/kvm_board/{board_header.c,board_reserved.c,board_gpio.c}`).
+namespace kvm_fw;
+
+priv const BM_HEADER_ROWS: u32 = 20u32
+
+priv fn bm_copy_cstr(mut dst: [u8], src: [u8]) {
+    if dst.len == 0u64 {
+        return
+    }
+    let take = if src.len < dst.len - 1u64 { src.len } else { dst.len - 1u64 }
+    let i: u64 = 0u64
+    while i < take {
+        dst[i] = src[i]
+        i += 1u64
+    }
+    dst[take] = 0u8
+}
+
+/// Write board human name and stable ID into `out_name` and `out_id`; returns
+/// whether the header pinout is verified on hardware.
+pub fn board_info_internal(mut out_name: [u8], mut out_id: [u8]) -> bool {
+    bm_copy_cstr(mut out_name, b"Waveshare ESP32-P4-ETH")
+    bm_copy_cstr(mut out_id, b"p4-eth-rev3")
+    false
+}
+
+/// Number of expansion headers on this board.
+pub fn board_header_count_internal() -> u32 {
+    1u32
+}
+
+/// Fill `[rows, numbered, has_left, has_right]` and `out_name` for header `idx`.
+pub fn board_header_info_internal(
+    idx: u32,
+    mut out_meta: [u32],
+    mut out_name: [u8],
+) -> bool {
+    if out_name.len > 0u64 {
+        out_name[0] = 0u8
+    }
+    if idx != 0u32 {
+        return false
+    }
+    if out_meta.len >= 4u64 {
+        out_meta[0] = BM_HEADER_ROWS
+        out_meta[1] = 0u32
+        out_meta[2] = 1u32
+        out_meta[3] = 1u32
+    }
+    true
+}
+
+priv fn bm_set_io(
+    gpio: i32,
+    note: [u8],
+    has_note: bool,
+    mut out_meta: [i32],
+    mut out_label: [u8],
+    mut out_note: [u8],
+) -> bool {
+    if out_meta.len >= 2u64 {
+        out_meta[0] = gpio
+        out_meta[1] = if has_note { 1i32 } else { 0i32 }
+    }
+    if out_label.len > 0u64 {
+        out_label[0] = 0u8
+    }
+    if has_note {
+        bm_copy_cstr(mut out_note, note)
+    } else if out_note.len > 0u64 {
+        out_note[0] = 0u8
+    }
+    true
+}
+
+priv fn bm_set_pwr(
+    label: [u8],
+    mut out_meta: [i32],
+    mut out_label: [u8],
+    mut out_note: [u8],
+) -> bool {
+    if out_meta.len >= 2u64 {
+        out_meta[0] = -1i32
+        out_meta[1] = 0i32
+    }
+    bm_copy_cstr(mut out_label, label)
+    if out_note.len > 0u64 {
+        out_note[0] = 0u8
+    }
+    true
+}
+
+/// Waveshare ESP32-P4-ETH rev 3.x expansion header pin lookup.
+pub fn board_header_pin_internal(
+    h_idx: u32,
+    col: u32,
+    row: u32,
+    mut out_meta: [i32],
+    mut out_label: [u8],
+    mut out_note: [u8],
+) -> bool {
+    if out_label.len > 0u64 {
+        out_label[0] = 0u8
+    }
+    if out_note.len > 0u64 {
+        out_note[0] = 0u8
+    }
+    if out_meta.len >= 2u64 {
+        out_meta[0] = -1i32
+        out_meta[1] = 0i32
+    }
+    if h_idx != 0u32 || row >= BM_HEADER_ROWS {
+        return false
+    }
+    if col == 0u32 {
+        match row {
+            0u32 => bm_set_io(54i32, b"", false, mut out_meta, mut out_label, mut out_note),
+            1u32 => bm_set_io(19i32, b"", false, mut out_meta, mut out_label, mut out_note),
+            2u32 => bm_set_pwr(b"GND", mut out_meta, mut out_label, mut out_note),
+            3u32 => bm_set_io(18i32, b"", false, mut out_meta, mut out_label, mut out_note),
+            4u32 => bm_set_io(17i32, b"", false, mut out_meta, mut out_label, mut out_note),
+            5u32 => bm_set_io(16i32, b"", false, mut out_meta, mut out_label, mut out_note),
+            6u32 => bm_set_io(15i32, b"", false, mut out_meta, mut out_label, mut out_note),
+            7u32 => bm_set_pwr(b"GND", mut out_meta, mut out_label, mut out_note),
+            8u32 => bm_set_io(14i32, b"", false, mut out_meta, mut out_label, mut out_note),
+            9u32 => bm_set_io(6i32, b"", false, mut out_meta, mut out_label, mut out_note),
+            10u32 => bm_set_io(5i32, b"", false, mut out_meta, mut out_label, mut out_note),
+            11u32 => bm_set_io(4i32, b"", false, mut out_meta, mut out_label, mut out_note),
+            12u32 => bm_set_pwr(b"GND", mut out_meta, mut out_label, mut out_note),
+            13u32 => bm_set_io(3i32, b"", false, mut out_meta, mut out_label, mut out_note),
+            14u32 => bm_set_io(2i32, b"", false, mut out_meta, mut out_label, mut out_note),
+            15u32 => bm_set_io(8i32, b"", false, mut out_meta, mut out_label, mut out_note),
+            16u32 => bm_set_io(7i32, b"", false, mut out_meta, mut out_label, mut out_note),
+            17u32 => bm_set_pwr(b"GND", mut out_meta, mut out_label, mut out_note),
+            18u32 => bm_set_io(24i32, b"USB DM", true, mut out_meta, mut out_label, mut out_note),
+            19u32 => bm_set_io(25i32, b"USB DP", true, mut out_meta, mut out_label, mut out_note),
+            _ => false,
+        }
+    } else if col == 1u32 {
+        match row {
+            0u32 => bm_set_pwr(b"VBUS", mut out_meta, mut out_label, mut out_note),
+            1u32 => bm_set_pwr(b"VSYS", mut out_meta, mut out_label, mut out_note),
+            2u32 => bm_set_pwr(b"GND", mut out_meta, mut out_label, mut out_note),
+            3u32 => bm_set_pwr(b"EN", mut out_meta, mut out_label, mut out_note),
+            4u32 => bm_set_pwr(b"3V3", mut out_meta, mut out_label, mut out_note),
+            5u32 => bm_set_io(20i32, b"", false, mut out_meta, mut out_label, mut out_note),
+            6u32 => bm_set_io(21i32, b"", false, mut out_meta, mut out_label, mut out_note),
+            7u32 => bm_set_pwr(b"GND", mut out_meta, mut out_label, mut out_note),
+            8u32 => bm_set_io(22i32, b"", false, mut out_meta, mut out_label, mut out_note),
+            9u32 => bm_set_io(23i32, b"", false, mut out_meta, mut out_label, mut out_note),
+            10u32 => bm_set_pwr(b"RUN", mut out_meta, mut out_label, mut out_note),
+            11u32 => bm_set_io(26i32, b"", false, mut out_meta, mut out_label, mut out_note),
+            12u32 => bm_set_pwr(b"GND", mut out_meta, mut out_label, mut out_note),
+            13u32 => bm_set_io(27i32, b"", false, mut out_meta, mut out_label, mut out_note),
+            14u32 => bm_set_io(32i32, b"", false, mut out_meta, mut out_label, mut out_note),
+            15u32 => bm_set_io(33i32, b"", false, mut out_meta, mut out_label, mut out_note),
+            16u32 => bm_set_io(46i32, b"", false, mut out_meta, mut out_label, mut out_note),
+            17u32 => bm_set_pwr(b"GND", mut out_meta, mut out_label, mut out_note),
+            18u32 => bm_set_io(47i32, b"", false, mut out_meta, mut out_label, mut out_note),
+            19u32 => bm_set_io(48i32, b"", false, mut out_meta, mut out_label, mut out_note),
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+/// Install the chip's single GPIO ISR service once across all drivers.
+@export("kvm_blood_board_gpio_isr_service")
+pub fn board_gpio_isr_service_ffi() -> i32 needs { Rt } {
+    Rt.crit_enter(RT_CRIT_BOARD)
+    let done = Rt.slot_get(RT_SLOT_BOARD) != 0u64
+    Rt.slot_set(RT_SLOT_BOARD, 1u64)
+    Rt.crit_exit(RT_CRIT_BOARD)
+    if done {
+        return ESP_OK
+    }
+    let err = Rt.gpio_install_isr_service()
+    let norm = if err == ESP_ERR_INVALID_STATE { ESP_OK } else { err }
+    if norm != ESP_OK {
+        Rt.crit_enter(RT_CRIT_BOARD)
+        Rt.slot_set(RT_SLOT_BOARD, 0u64)
+        Rt.crit_exit(RT_CRIT_BOARD)
+    }
+    norm
+}

@@ -87,13 +87,11 @@ cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../video_pipeline" \
 
 cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../video_pipeline" \
    "$here/../../video_pipeline/test/test_capture_flat.c" \
-   "$here/../../video_pipeline/capture_flat_scan.c" \
    "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_capture_flat"
 "$out/test_capture_flat"
 
 cc -std=c11 -Wall -Wextra -O2 -I "$out/blood" -I "$here/../../video_pipeline" \
    "$here/../../video_pipeline/test/test_h264_sps.c" \
-   "$here/../../video_pipeline/h264_sps.c" \
    "$rt_c" "$out/blood/libkvm_blood.a" -lpthread -lm -o "$out/test_h264_sps"
 "$out/test_h264_sps"
 
@@ -120,6 +118,9 @@ if [ -n "${CJSON_DIR+set}" ]; then
     fi
 else
     cjson=$here/../../../managed_components/espressif__cjson/cJSON
+    if [ ! -f "$cjson/cJSON.c" ]; then
+        cjson=$here/../../../.cjson
+    fi
 fi
 if [ -f "$cjson/cJSON.c" ] && [ -f "$cjson/cJSON.h" ]; then
     cc -std=gnu11 -pthread -Wall -Wextra -O2 -I "$here/stub" -I "$here/.." -I "$here/../include" \

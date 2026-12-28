@@ -8,6 +8,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "kvm_blood.h"
+
 /**
  * Fix two things in the SPS of an Annex-B access unit.
  *
@@ -25,4 +27,10 @@
  * restriction, it is a layout not handled (High profiles, HRD), or there is
  * no room.
  */
-size_t h264_sps_patch(uint8_t *buf, size_t len, size_t cap, bool full_range);
+static inline size_t h264_sps_patch(uint8_t *buf, size_t len, size_t cap, bool full_range)
+{
+    if (!buf) {
+        return len;
+    }
+    return (size_t)kvm_blood_video_h264_sps_patch(buf, cap, (uint64_t)len, full_range);
+}
