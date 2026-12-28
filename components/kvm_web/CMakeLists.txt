@@ -1,48 +1,14 @@
+# SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Header-only web component: HTTP/HTTPS server, WebSockets, REST APIs, auth,
+# OIDC, MCP, TLS certs, and virtual media all live in pure Blood (`blood/kvm_fw/`).
+
 idf_component_register(
-    SRCS
-        "http_server.c"
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "."
     REQUIRES
         esp_http_server
         esp_https_server
         kvm_blood
-    PRIV_REQUIRES
-        kvm_proto
-        kvm_timing
-        tcp_transport
-        esp_driver_gpio
-        video_pipeline
-        kvm_screentext
-        kvm_hid
-        kvm_media
-        kvm_config
-        kvm_net
-        kvm_log
-        kvm_mqtt
-        kvm_runbook
-        kvm_sched
-        kvm_notify
-        kvm_serial
-        kvm_rtc
-        app_update
-        esp_app_format
-        espcoredump
-        esp_timer
-        esp_driver_tsens
-        mbedtls
-        nvs_flash
-        esp_hw_support
-        esp_hal_wdt
-        kvm_board
-        esp_http_client
-        esp-tls
-    EMBED_FILES
-        "assets/next.html.gz"
-        "assets/next.wasm.gz"
-        "assets/favicon.ico"
-        "assets/manifest.webmanifest"
-        "assets/sw.js"
-        "assets/icon-192.png"
-        "assets/icon-512.png"
 )

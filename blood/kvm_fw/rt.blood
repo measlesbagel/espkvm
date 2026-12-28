@@ -44,6 +44,7 @@ pub const RT_SLOT_VIDEO_WS: u32 = 33u32
 pub const RT_SLOT_AUTH: u32 = 34u32
 pub const RT_SLOT_BOARD: u32 = 35u32
 pub const RT_SLOT_BOOT_TIMER: u32 = 36u32
+pub const RT_SLOT_HTTP_SERVER: u32 = 37u32
 
 // Spinlock IDs in `kvm_rt_crit_enter/exit` (0..15).
 pub const RT_CRIT_TIMING: u32 = 0u32
@@ -68,6 +69,7 @@ pub const RT_LOG_INFO: i32 = 3i32
 // Capability IDs matching `components/kvm_config/include/kvm_caps.h`.
 pub const CAP_MSC: u32 = 4u32
 pub const CAP_WOL: u32 = 6u32
+pub const CAP_HTTPS: u32 = 8u32
 pub const CAP_OTA: u32 = 9u32
 pub const CAP_NET_STATIC: u32 = 10u32
 pub const CAP_RUNBOOK: u32 = 15u32
@@ -484,8 +486,33 @@ shareable extern service Rt {
     fn boot_capture_reserve_early() = "kvm_rt_boot_capture_reserve_early";
     fn boot_capture_start() = "kvm_rt_boot_capture_start";
     fn boot_ethernet_start() -> i32 = "kvm_rt_boot_ethernet_start";
-    fn boot_web_server_start() -> u64 = "kvm_rt_boot_web_server_start";
+    fn boot_video_frame_store_init() = "kvm_rt_boot_video_frame_store_init";
     fn boot_usb_hid_start() -> i32 = "kvm_rt_boot_usb_hid_start";
+
+    // HTTP/HTTPS server lifecycle & static asset primitives (backing `http_server_mod.blood`).
+    fn http_set_sec_headers(req: u64) = "kvm_rt_http_set_sec_headers";
+    fn http_send_err_code(req: u64, err_code: i32) -> i32 = "kvm_rt_http_send_err_code";
+    fn http_asset_span(asset_id: u32, mut out_span: [u64]) = "kvm_rt_http_asset_span";
+    fn http_oidc_compiled() -> bool = "kvm_rt_http_oidc_compiled";
+    fn http_usb_net_compiled() -> bool = "kvm_rt_http_usb_net_compiled";
+    fn http_wire_hid_leds() = "kvm_rt_http_wire_hid_leds";
+    fn httpd_start_server(
+        use_ssl: bool,
+        cert_addr: u64,
+        cert_len: u64,
+        key_addr: u64,
+        key_len: u64,
+        mut out_err: [i32],
+    ) -> u64 = "kvm_rt_httpd_start_server";
+    fn httpd_start_redirect() -> u64 = "kvm_rt_httpd_start_redirect";
+    fn httpd_register_err_handlers(hd: u64) = "kvm_rt_httpd_register_err_handlers";
+    fn httpd_register_route(
+        hd: u64,
+        method: i32,
+        uri: [u8],
+        route_id: u32,
+        is_ws: bool,
+    ) -> i32 = "kvm_rt_httpd_register_route";
     fn capture_csi_link(mut out6: [u32]) -> bool = "kvm_rt_capture_csi_link";
     fn capture_source_power_known() -> bool = "kvm_rt_capture_source_power_known";
     fn video_upload_begin() = "kvm_rt_video_upload_begin";

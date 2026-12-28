@@ -327,7 +327,8 @@ pub fn app_main_orchestrate() needs { Rt, SysDeps, TaskSyms } {
     }
 
     Rt.log(RT_LOG_INFO, b"espkvm", b"boot: web server")
-    if Rt.boot_web_server_start() != 0u64 {
+    Rt.boot_video_frame_store_init()
+    if http_server_start_internal() != 0u64 {
         boot_confirm_ota_or_trial()
         Rt.boot_stage_set(kvm_core.BOOT_STAGE_CONFIRMED)
     } else {

@@ -25,6 +25,7 @@ idf_component_register(
         esp_netif
         esp_event
         esp_http_server
+        esp_https_server
         espcoredump
         tcp_transport
         nvs_flash
@@ -33,6 +34,14 @@ idf_component_register(
         lwip
         mqtt
         espressif__qrcode
+    EMBED_FILES
+        "../kvm_web/assets/next.html.gz"
+        "../kvm_web/assets/next.wasm.gz"
+        "../kvm_web/assets/favicon.ico"
+        "../kvm_web/assets/manifest.webmanifest"
+        "../kvm_web/assets/sw.js"
+        "../kvm_web/assets/icon-192.png"
+        "../kvm_web/assets/icon-512.png"
 )
 
 set(blood_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../blood")

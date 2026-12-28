@@ -47,6 +47,7 @@
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_http_server.h"
+#include "esp_https_server.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
@@ -61,6 +62,7 @@
 #include "esp_tls.h"
 #include "esp_tls_errors.h"
 #include "esp_transport.h"
+#include "esp_transport_ssl.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
 #include "freertos/queue.h"
@@ -2396,13 +2398,13 @@ int32_t kvm_rt_lwip_max_sockets(void)
 }
 
 #ifdef ESP_PLATFORM
-extern httpd_handle_t s_httpd __attribute__((weak));
+static httpd_handle_t s_rt_httpd;
 #endif
 
 uint64_t kvm_rt_web_httpd(void)
 {
 #ifdef ESP_PLATFORM
-    return (&s_httpd != NULL) ? (uint64_t)(uintptr_t)s_httpd : 0u;
+    return (uint64_t)(uintptr_t)s_rt_httpd;
 #else
     return 0u;
 #endif
@@ -2672,6 +2674,11 @@ int32_t kvm_rt_http_send_resp(uint64_t req, const uint8_t *status, size_t st_len
     }
     if ((flags & 1u) != 0u) {
         httpd_resp_set_hdr(r, "Cache-Control", "no-store");
+    } else if ((flags & 2u) != 0u) {
+        httpd_resp_set_hdr(r, "Cache-Control", "no-cache");
+    }
+    if ((flags & 4u) != 0u) {
+        httpd_resp_set_hdr(r, "Content-Encoding", "gzip");
     }
     const char *p = (body && body_len > 0) ? (const char *)body : NULL;
     return (int32_t)httpd_resp_send(r, p, (ssize_t)body_len);
@@ -2883,6 +2890,11 @@ int32_t kvm_rt_http_send_resp_ex_raw(uint64_t req, const uint8_t *status, size_t
     }
     if ((flags & 1u) != 0u) {
         httpd_resp_set_hdr(r, "Cache-Control", "no-store");
+    } else if ((flags & 2u) != 0u) {
+        httpd_resp_set_hdr(r, "Cache-Control", "no-cache");
+    }
+    if ((flags & 4u) != 0u) {
+        httpd_resp_set_hdr(r, "Content-Encoding", "gzip");
     }
     if (h1k && h1k_len > 0 && h1v) {
         rt_copy_key(k1, sizeof(k1), h1k, h1k_len);
@@ -3405,9 +3417,46 @@ void kvm_rt_heap_stats(uint32_t *out7, size_t len)
 #endif
 }
 
-/* Streaming HTTPS client wrapper (for fw_install now, url_media in Wave 3C). */
+/* Streaming HTTPS client wrapper (for fw_install and url_media). */
 #ifdef ESP_PLATFORM
-extern esp_transport_handle_t kvm_web_chacha_transport(void);
+static const int *rt_chacha_suites(void)
+{
+    static int list[4];
+    static bool built;
+    if (!built) {
+        built = true;
+        static const int want[] = {0xCCA9, 0xCCA8, 0xCCAA};
+        const int *have = esp_tls_get_ciphersuites_list();
+        size_t n = 0;
+        for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+            for (const int *h = have; h && *h; h++) {
+                if (*h == want[i]) {
+                    list[n++] = want[i];
+                    break;
+                }
+            }
+        }
+        list[n] = 0;
+    }
+    return list[0] ? list : NULL;
+}
+
+esp_transport_handle_t kvm_web_chacha_transport(void)
+{
+    const int *suites = rt_chacha_suites();
+    if (!suites) {
+        return NULL;
+    }
+    esp_transport_handle_t ssl = esp_transport_ssl_init();
+    if (!ssl) {
+        return NULL;
+    }
+    esp_transport_set_default_port(ssl, 443);
+    esp_transport_ssl_crt_bundle_attach(ssl, esp_crt_bundle_attach);
+    esp_transport_ssl_set_ciphersuites_list(ssl, suites);
+    return ssl;
+}
+
 typedef struct {
     esp_http_client_handle_t client;
     esp_transport_handle_t tls;
@@ -4446,6 +4495,11 @@ int32_t kvm_rt_http_send_chunk_json_first(uint64_t req, uint32_t flags, const ui
     httpd_resp_set_type(r, "application/json");
     if ((flags & 1u) != 0u) {
         httpd_resp_set_hdr(r, "Cache-Control", "no-store");
+    } else if ((flags & 2u) != 0u) {
+        httpd_resp_set_hdr(r, "Cache-Control", "no-cache");
+    }
+    if ((flags & 4u) != 0u) {
+        httpd_resp_set_hdr(r, "Content-Encoding", "gzip");
     }
     return (int32_t)httpd_resp_send_chunk(r, (const char *)data, (ssize_t)data_len);
 #else
@@ -5654,7 +5708,18 @@ uint32_t kvm_rt_http_req_uri(uint64_t req, uint8_t *out, size_t cap)
 }
 
 #ifdef ESP_PLATFORM
-extern void kvm_web_security_headers(httpd_req_t *req);
+static void rt_http_set_sec_headers(httpd_req_t *req)
+{
+    httpd_resp_set_hdr(req, "Content-Security-Policy",
+                       "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; "
+                       "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+                       "media-src 'self' blob:; connect-src 'self' https: ws: wss:; "
+                       "font-src 'self' data:; object-src 'none'; base-uri 'none'; "
+                       "form-action 'self'; frame-ancestors 'none'");
+    httpd_resp_set_hdr(req, "X-Content-Type-Options", "nosniff");
+    httpd_resp_set_hdr(req, "Referrer-Policy", "no-referrer");
+    httpd_resp_set_hdr(req, "X-Frame-Options", "DENY");
+}
 #endif
 
 int32_t kvm_rt_http_send_sec_resp_raw(uint64_t req, const uint8_t *status, size_t st_len,
@@ -5674,7 +5739,7 @@ int32_t kvm_rt_http_send_sec_resp_raw(uint64_t req, const uint8_t *status, size_
         httpd_resp_set_status(r, stbuf);
     }
     esp_err_t herr = httpd_resp_set_hdr(r, "Cache-Control", "no-store");
-    kvm_web_security_headers(r);
+    rt_http_set_sec_headers(r);
     if (herr == ESP_OK && h1k && h1k_len > 0 && h1v && h1v_len > 0) {
         rt_copy_key(k1, sizeof(k1), h1k, h1k_len);
         rt_copy_key(v1, sizeof(v1), h1v, h1v_len);
@@ -5881,10 +5946,79 @@ typedef bool (*rt_ip4_id_cb_t)(const char *ip, int link);
 extern void kvm_net_set_ip4_identity_cb(rt_ip4_id_cb_t cb);
 extern esp_err_t ethernet_init(void);
 extern void video_frame_store_init(void);
-extern httpd_handle_t http_server_start(void);
 typedef void (*rt_hid_screen_fn_t)(uint16_t *w, uint16_t *h);
 extern void usb_hid_set_screen_fn(rt_hid_screen_fn_t fn);
+typedef void (*rt_hid_led_cb_t)(uint8_t leds, void *user);
+extern void usb_hid_set_led_callback(rt_hid_led_cb_t cb, void *user);
 extern esp_err_t usb_hid_init(void);
+
+extern const char next_html_gz_start[] asm("_binary_next_html_gz_start");
+extern const char next_html_gz_end[] asm("_binary_next_html_gz_end");
+extern const char next_wasm_gz_start[] asm("_binary_next_wasm_gz_start");
+extern const char next_wasm_gz_end[] asm("_binary_next_wasm_gz_end");
+extern const char favicon_ico_start[] asm("_binary_favicon_ico_start");
+extern const char favicon_ico_end[] asm("_binary_favicon_ico_end");
+extern const char manifest_start[] asm("_binary_manifest_webmanifest_start");
+extern const char manifest_end[] asm("_binary_manifest_webmanifest_end");
+extern const char sw_js_start[] asm("_binary_sw_js_start");
+extern const char sw_js_end[] asm("_binary_sw_js_end");
+extern const char icon_192_start[] asm("_binary_icon_192_png_start");
+extern const char icon_192_end[] asm("_binary_icon_192_png_end");
+extern const char icon_512_start[] asm("_binary_icon_512_png_start");
+extern const char icon_512_end[] asm("_binary_icon_512_png_end");
+
+static esp_err_t rt_httpd_blood_handler(httpd_req_t *req)
+{
+    return (esp_err_t)kvm_blood_http_dispatch((uint32_t)(uintptr_t)req->user_ctx,
+                                              (uint64_t)(uintptr_t)req);
+}
+
+static esp_err_t rt_httpd_blood_pre_handshake(httpd_req_t *req)
+{
+    return (esp_err_t)kvm_blood_ws_pre_handshake((uint64_t)(uintptr_t)req);
+}
+
+static esp_err_t rt_httpd_blood_err_handler(httpd_req_t *req, httpd_err_code_t err)
+{
+    return (esp_err_t)kvm_blood_http_err_handler((uint64_t)(uintptr_t)req, (int32_t)err);
+}
+
+static esp_err_t rt_httpd_blood_redirect_handler(httpd_req_t *req, httpd_err_code_t err)
+{
+    (void)err;
+    return (esp_err_t)kvm_blood_http_redirect_handler((uint64_t)(uintptr_t)req);
+}
+
+static esp_err_t rt_httpd_blood_sess_open(httpd_handle_t hd, int sockfd)
+{
+    return (esp_err_t)kvm_blood_ws_sess_open((uint64_t)(uintptr_t)hd, (int32_t)sockfd);
+}
+
+static void rt_httpd_blood_sess_close(httpd_handle_t hd, int sockfd)
+{
+    kvm_blood_ws_sess_close((uint64_t)(uintptr_t)hd, (int32_t)sockfd);
+}
+
+static int rt_httpd_tls_hello_cb(mbedtls_ssl_context *ssl)
+{
+    (void)ssl;
+    return kvm_blood_tls_svc_hello() ? 0 : MBEDTLS_ERR_SSL_HANDSHAKE_FAILURE;
+}
+
+static void rt_httpd_tls_session_cb(esp_https_server_user_cb_arg_t *arg)
+{
+    if (!arg || (arg->user_cb_state != HTTPD_SSL_USER_CB_SESS_CREATE &&
+                 arg->user_cb_state != HTTPD_SSL_USER_CB_SESS_ERROR)) {
+        return;
+    }
+    kvm_blood_tls_svc_session();
+}
+
+static void rt_httpd_on_hid_leds(uint8_t leds, void *user)
+{
+    (void)user;
+    kvm_blood_ws_on_hid_leds(leds);
+}
 
 static bool rt_boot_ip4_identity_cb(const char *ip, int link)
 {
@@ -6220,13 +6354,10 @@ int32_t kvm_rt_boot_ethernet_start(void)
 #endif
 }
 
-uint64_t kvm_rt_boot_web_server_start(void)
+void kvm_rt_boot_video_frame_store_init(void)
 {
 #ifdef ESP_PLATFORM
     video_frame_store_init();
-    return (uint64_t)(uintptr_t)http_server_start();
-#else
-    return 0;
 #endif
 }
 
@@ -6236,6 +6367,234 @@ int32_t kvm_rt_boot_usb_hid_start(void)
     usb_hid_set_screen_fn(rt_boot_hid_screen_size);
     return (int32_t)usb_hid_init();
 #else
+    return 0;
+#endif
+}
+
+/* ---- HTTP/HTTPS server lifecycle & static asset primitives --------------- */
+
+void kvm_rt_http_set_sec_headers(uint64_t req)
+{
+#ifdef ESP_PLATFORM
+    if (req) {
+        rt_http_set_sec_headers((httpd_req_t *)(uintptr_t)req);
+    }
+#else
+    (void)req;
+#endif
+}
+
+int32_t kvm_rt_http_send_err_code(uint64_t req, int32_t err_code)
+{
+#ifdef ESP_PLATFORM
+    if (!req) {
+        return (int32_t)ESP_FAIL;
+    }
+    return (int32_t)httpd_resp_send_err((httpd_req_t *)(uintptr_t)req,
+                                        (httpd_err_code_t)err_code, NULL);
+#else
+    (void)req;
+    (void)err_code;
+    return -1;
+#endif
+}
+
+void kvm_rt_http_asset_span(uint32_t asset_id, uint64_t *out_span, size_t len)
+{
+    if (!out_span || len < 2) {
+        return;
+    }
+    out_span[0] = 0;
+    out_span[1] = 0;
+#ifdef ESP_PLATFORM
+    const char *start = NULL;
+    const char *end = NULL;
+    switch (asset_id) {
+    case 0: start = next_html_gz_start; end = next_html_gz_end; break;
+    case 1: start = next_wasm_gz_start; end = next_wasm_gz_end; break;
+    case 2: start = favicon_ico_start; end = favicon_ico_end; break;
+    case 3: start = manifest_start; end = manifest_end; break;
+    case 4: start = sw_js_start; end = sw_js_end; break;
+    case 5: start = icon_192_start; end = icon_192_end; break;
+    case 6: start = icon_512_start; end = icon_512_end; break;
+    default: break;
+    }
+    if (start && end && end >= start) {
+        out_span[0] = (uint64_t)(uintptr_t)start;
+        out_span[1] = (uint64_t)(size_t)(end - start);
+    }
+#else
+    (void)asset_id;
+#endif
+}
+
+bool kvm_rt_http_oidc_compiled(void)
+{
+#if defined(ESP_PLATFORM) && CONFIG_KVM_ENABLE_OIDC
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool kvm_rt_http_usb_net_compiled(void)
+{
+#if defined(ESP_PLATFORM) && CONFIG_KVM_ENABLE_USB_NET
+    return true;
+#else
+    return false;
+#endif
+}
+
+void kvm_rt_http_wire_hid_leds(void)
+{
+#ifdef ESP_PLATFORM
+    usb_hid_set_led_callback(rt_httpd_on_hid_leds, NULL);
+#endif
+}
+
+uint64_t kvm_rt_httpd_start_server(bool use_ssl, uint64_t cert_addr, uint64_t cert_len,
+                                   uint64_t key_addr, uint64_t key_len, int32_t *out_err,
+                                   size_t err_len)
+{
+    if (out_err && err_len > 0) {
+        out_err[0] = 0;
+    }
+#ifdef ESP_PLATFORM
+    httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
+    cfg.max_req_hdr_len = 8192;
+    cfg.max_resp_headers = 12;
+    cfg.server_port = 80;
+    cfg.stack_size = 12 * 1024;
+    cfg.task_priority = tskIDLE_PRIORITY + 6;
+    cfg.send_wait_timeout = 10;
+    cfg.recv_wait_timeout = 5;
+    cfg.keep_alive_enable = true;
+    cfg.uri_match_fn = httpd_uri_match_wildcard;
+    cfg.open_fn = rt_httpd_blood_sess_open;
+    cfg.close_fn = rt_httpd_blood_sess_close;
+    cfg.lru_purge_enable = true;
+    cfg.max_open_sockets = 12;
+    cfg.max_uri_handlers = 160;
+
+    httpd_handle_t h = NULL;
+    esp_err_t err;
+    if (use_ssl) {
+        httpd_ssl_config_t ssl = HTTPD_SSL_CONFIG_DEFAULT();
+        ssl.httpd = cfg;
+        ssl.port_secure = 443;
+        ssl.httpd.max_open_sockets = 7;
+        ssl.servercert = (const unsigned char *)(uintptr_t)cert_addr;
+        ssl.servercert_len = (size_t)cert_len;
+        ssl.prvtkey_pem = (const unsigned char *)(uintptr_t)key_addr;
+        ssl.prvtkey_len = (size_t)key_len;
+        ssl.transport_mode = HTTPD_SSL_TRANSPORT_SECURE;
+        ssl.session_tickets = true;
+        ssl.cert_select_cb = rt_httpd_tls_hello_cb;
+        ssl.user_cb = rt_httpd_tls_session_cb;
+        err = httpd_ssl_start(&h, &ssl);
+    } else {
+        err = httpd_start(&h, &cfg);
+    }
+    if (out_err && err_len > 0) {
+        out_err[0] = (int32_t)err;
+    }
+    if (err != ESP_OK) {
+        return 0;
+    }
+    s_rt_httpd = h;
+    return (uint64_t)(uintptr_t)h;
+#else
+    (void)use_ssl;
+    (void)cert_addr;
+    (void)cert_len;
+    (void)key_addr;
+    (void)key_len;
+    return 0;
+#endif
+}
+
+uint64_t kvm_rt_httpd_start_redirect(void)
+{
+#ifdef ESP_PLATFORM
+    httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
+    cfg.server_port = 80;
+    cfg.ctrl_port = 32769;
+    cfg.max_uri_handlers = 2;
+    cfg.max_open_sockets = 6;
+    cfg.lru_purge_enable = true;
+    cfg.stack_size = 4096;
+    cfg.max_req_hdr_len = 1024;
+    httpd_handle_t h = NULL;
+    if (httpd_start(&h, &cfg) != ESP_OK) {
+        return 0;
+    }
+    const httpd_uri_t u_cert = {
+        .uri = "/cert.pem",
+        .method = HTTP_GET,
+        .handler = rt_httpd_blood_handler,
+        .user_ctx = (void *)(uintptr_t)3u,
+    };
+    (void)httpd_register_uri_handler(h, &u_cert);
+    (void)httpd_register_err_handler(h, HTTPD_404_NOT_FOUND, rt_httpd_blood_redirect_handler);
+    return (uint64_t)(uintptr_t)h;
+#else
+    return 0;
+#endif
+}
+
+void kvm_rt_httpd_register_err_handlers(uint64_t hd)
+{
+#ifdef ESP_PLATFORM
+    if (!hd) {
+        return;
+    }
+    httpd_handle_t h = (httpd_handle_t)(uintptr_t)hd;
+    for (int code = 0; code < HTTPD_ERR_CODE_MAX; code++) {
+        const esp_err_t err =
+            httpd_register_err_handler(h, (httpd_err_code_t)code, rt_httpd_blood_err_handler);
+        if (err != ESP_OK) {
+            ESP_LOGW("web", "error handler %d not registered: %s", code, esp_err_to_name(err));
+        }
+    }
+#else
+    (void)hd;
+#endif
+}
+
+int32_t kvm_rt_httpd_register_route(uint64_t hd, int32_t method, const uint8_t *uri,
+                                    size_t uri_len, uint32_t route_id, bool is_ws)
+{
+#ifdef ESP_PLATFORM
+    if (!hd || !uri || uri_len == 0) {
+        return (int32_t)ESP_ERR_INVALID_ARG;
+    }
+    char ubuf[96];
+    rt_copy_key(ubuf, sizeof(ubuf), uri, uri_len);
+    httpd_method_t m = HTTP_GET;
+    switch (method) {
+    case 0: m = HTTP_GET; break;
+    case 1: m = HTTP_POST; break;
+    case 2: m = HTTP_PUT; break;
+    case 3: m = HTTP_DELETE; break;
+    default: return (int32_t)ESP_ERR_INVALID_ARG;
+    }
+    httpd_uri_t u = {
+        .uri = ubuf,
+        .method = m,
+        .handler = rt_httpd_blood_handler,
+        .user_ctx = (void *)(uintptr_t)route_id,
+        .is_websocket = is_ws,
+        .ws_pre_handshake_cb = is_ws ? rt_httpd_blood_pre_handshake : NULL,
+    };
+    return (int32_t)httpd_register_uri_handler((httpd_handle_t)(uintptr_t)hd, &u);
+#else
+    (void)hd;
+    (void)method;
+    (void)uri;
+    (void)uri_len;
+    (void)route_id;
+    (void)is_ws;
     return 0;
 #endif
 }

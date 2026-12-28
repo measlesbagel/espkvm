@@ -32,5 +32,4 @@ target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_startup_start_a
                                                  "-u kvm_log_init"
                                                  "-u capture_start"
                                                  "-u ethernet_init"
-                                                 "-u http_server_start"
                                                  "-u usb_hid_init")

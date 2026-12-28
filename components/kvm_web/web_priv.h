@@ -15,9 +15,6 @@
 #include "esp_transport.h"
 #include "kvm_blood.h"
 
-/** {"error": message} with @p status, e.g. "409 Conflict". */
-esp_err_t send_json_error(httpd_req_t *req, const char *status, const char *message);
-
 #ifdef ESP_PLATFORM
 static inline esp_err_t web_async_begin(httpd_req_t *req, httpd_req_t **out)
 {
