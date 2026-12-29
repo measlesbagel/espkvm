@@ -1,0 +1,452 @@
+<!doctype html>
+<!--
+  SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+  SPDX-License-Identifier: Apache-2.0
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#0c0f14">
+<link rel="icon" href="/favicon.ico">
+<link rel="manifest" href="/manifest.webmanifest">
+<title>ESP-KVM (Blood WASM)</title>
+<style>
+/*__INLINE_CSS__*/
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>ESP-KVM</span>
+    <span class="pill ok" id="wasm-pill">WASM: loading...</span>
+  </div>
+  <span class="pill" id="ws-pill">/ws: connecting...</span>
+  <span class="pill" id="ctrl-pill">Control: --</span>
+  <span class="pill" id="usb-pill">USB: --</span>
+  <span class="pill" id="vid-pill">Video: --</span>
+  <span class="pill" id="sys-pill">Device: --</span>
+  <span class="spacer"></span>
+  <span class="pill" id="auth-pill" hidden>User: --</span>
+  <button id="btn-auth-action" type="button" hidden>Sign Out</button>
+  <span class="pill" id="parity-pill">Parity: pending</span>
+</header>
+
+<div class="modal-bg" id="auth-modal" hidden>
+  <div class="modal-card">
+    <div class="card-hd">
+      <span>ESP-KVM Sign In</span>
+      <button id="btn-auth-close" type="button">Close</button>
+    </div>
+    <form class="card-bd" id="auth-form">
+      <div class="set-help">Pure-Blood PBKDF2-HMAC-SHA256 authentication on ESP32-P4.</div>
+      <label class="set-row">
+        <span class="set-hd">Username</span>
+        <input id="auth-user" type="text" autocomplete="username" value="admin" required>
+      </label>
+      <label class="set-row">
+        <span class="set-hd">Password</span>
+        <input id="auth-pass" type="password" autocomplete="current-password" required>
+      </label>
+      <label class="set-row" id="auth-code-wrap" hidden>
+        <span class="set-hd">2FA TOTP / Recovery Code</span>
+        <input id="auth-code" type="text" autocomplete="one-time-code" placeholder="6-digit code or XXXX-XXXX">
+      </label>
+      <div class="note bad" id="auth-err" hidden></div>
+      <div class="row">
+        <button id="btn-auth-submit" type="submit" class="active" style="flex:1;justify-content:center;">Sign In</button>
+        <button id="btn-auth-oidc" type="button" hidden>Sign in with SSO</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div class="modal-bg" id="dialog-modal" role="dialog" aria-modal="true" aria-labelledby="dialog-title" hidden>
+  <div class="modal-card">
+    <div class="card-hd">
+      <span id="dialog-title">Confirm</span>
+      <button id="dialog-close" type="button">Close</button>
+    </div>
+    <form class="card-bd" id="dialog-form">
+      <div class="set-help" id="dialog-message"></div>
+      <div class="list" id="dialog-fields" hidden></div>
+      <div class="note bad" id="dialog-err" hidden></div>
+      <div class="row" style="justify-content:flex-end;">
+        <button id="dialog-cancel" type="button">Cancel</button>
+        <button id="dialog-ok" type="submit" class="active">Confirm</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<main>
+  <section class="card">
+    <div class="card-hd">
+      <span>Live Viewport (/video + Blood WASM /ws HID)</span>
+      <div class="row">
+        <button id="btn-takeover" type="button">Take Control</button>
+        <button id="btn-cad" type="button">Ctrl+Alt+Del</button>
+        <button id="btn-release" type="button">Release All</button>
+        <button id="btn-rel-mouse" type="button">Relative Mouse</button>
+        <button id="btn-toggle-stream" type="button">Pause</button>
+        <button id="btn-keyframe" type="button">Keyframe</button>
+        <a class="btn" href="/api/v1/video/frame.jpg" target="_blank" rel="noopener">Snapshot</a>
+        <button id="btn-fullscreen" type="button">Fullscreen</button>
+      </div>
+    </div>
+    <div class="stage" id="stage" tabindex="0" title="Click to focus keyboard &amp; pointer control">
+      <canvas id="video-canvas" width="1280" height="720"></canvas>
+      <div class="stage-msg" id="stage-msg">Connecting to /video...</div>
+    </div>
+    <div class="stage-bar">
+      <span class="pill" id="kbd-pill">Keys: click viewport to focus</span>
+      <span class="pill" id="dec-pill">Decoder: waiting</span>
+      <span class="pill" id="led-num">NUM</span>
+      <span class="pill" id="led-caps">CAPS</span>
+      <span class="pill" id="led-scroll">SCRL</span>
+      <span class="spacer"></span>
+      <button id="btn-bar-wol" type="button">Wake-on-LAN</button>
+      <button id="btn-bar-usbwake" type="button">USB Wake</button>
+      <button id="btn-bar-hdmi" type="button">Reconnect HDMI</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="tabs" id="sidebar-tabs">
+      <button type="button" class="active" data-tab="control">Control</button>
+      <button type="button" data-tab="serial">Serial</button>
+      <button type="button" data-tab="usb">USB &amp; Media</button>
+      <button type="button" data-tab="auto">Automation</button>
+      <button type="button" data-tab="security">Security &amp; MCP</button>
+      <button type="button" data-tab="settings">Settings</button>
+      <button type="button" data-tab="logs">System</button>
+    </div>
+
+    <!-- Tab 1: Control -->
+    <div class="tab-pane active" id="tab-control">
+      <div class="sub-hd">
+        <span>Quick Paste (Blood ASCII Validator)</span>
+        <span class="pill" id="paste-pill">Ready</span>
+      </div>
+      <textarea id="paste-input" placeholder="Type or paste ASCII text to send to target..."></textarea>
+      <div class="row">
+        <button id="btn-paste-send" type="button">Type on Target</button>
+        <button id="btn-paste-clear" type="button">Clear</button>
+      </div>
+
+      <div class="sub-hd">
+        <span>Key Chord Sender (Blood Chord Parser)</span>
+        <span class="pill" id="chord-pill">ctrl+alt+del</span>
+      </div>
+      <div class="row">
+        <input id="chord-input" type="text" value="ctrl+alt+f2" style="flex:1;min-width:160px;">
+        <button id="btn-chord-send" type="button">Send Chord</button>
+      </div>
+      <div class="row">
+        <button type="button" data-quick-chord="ctrl+alt+del">Ctrl+Alt+Del</button>
+        <button type="button" data-quick-chord="alt+tab">Alt+Tab</button>
+        <button type="button" data-quick-chord="gui">Win/Super</button>
+        <button type="button" data-quick-chord="ctrl+alt+f1">TTY1</button>
+        <button type="button" data-quick-chord="ctrl+alt+f2">TTY2</button>
+        <button type="button" data-quick-chord="f2">F2</button>
+        <button type="button" data-quick-chord="f12">F12</button>
+        <button type="button" data-quick-chord="esc">Esc</button>
+      </div>
+
+      <div class="sub-hd"><span>Target Wake, USB &amp; HDMI</span></div>
+      <div class="row">
+        <button id="btn-wol" type="button">Wake-on-LAN</button>
+        <button id="btn-usb-wake" type="button">USB Wake</button>
+        <button id="btn-usb-reattach" type="button">USB Reattach</button>
+        <button id="btn-hdmi-reconnect" type="button">Reconnect HDMI</button>
+      </div>
+      <div class="note" id="action-note">Actions use authenticated POST with X-ESP-KVM CSRF header.</div>
+    </div>
+
+    <!-- Tab 2: USB Serial Terminal (/serial + Blood pkg/vt WASM) -->
+    <div class="tab-pane" id="tab-serial">
+      <div class="sub-hd">
+        <span>Target Serial Console (/serial | Blood pkg/vt)</span>
+        <div class="row">
+          <span class="pill" id="ser-pill">Disconnected</span>
+          <span class="pill ok" id="ser-vt-pill">VT 80x24</span>
+          <select id="ser-size" title="Terminal viewport size">
+            <option value="24x80" selected>80x24</option>
+            <option value="30x100">100x30</option>
+            <option value="36x120">120x36</option>
+            <option value="43x132">132x43</option>
+          </select>
+          <button id="btn-ser-connect" type="button">Connect</button>
+          <button id="btn-ser-clear" type="button">Clear</button>
+          <button id="btn-ser-reset" type="button">Reset</button>
+        </div>
+      </div>
+      <div class="note" id="ser-meta">Click inside the terminal box to type interactively (arrows, Ctrl+C, vim/htop, ANSI colors), or use the quick-send bar below.</div>
+      <div class="termbox" id="ser-term" tabindex="0" role="region" aria-label="VT100 Serial Terminal"></div>
+      <div class="row">
+        <input id="ser-input" type="text" placeholder="Quick-send line + Enter..." style="flex:1;">
+        <button id="btn-ser-send" type="button" class="active">Send + CR</button>
+      </div>
+      <div class="row">
+        <button id="btn-ser-ctrlc" type="button">Ctrl+C</button>
+        <button id="btn-ser-ctrld" type="button">Ctrl+D</button>
+        <button id="btn-ser-ctrlz" type="button">Ctrl+Z</button>
+        <button id="btn-ser-esc" type="button">Esc</button>
+        <button id="btn-ser-nl" type="button">Enter</button>
+      </div>
+    </div>
+
+    <!-- Tab 3: USB Budget Planner & Network Virtual Media -->
+    <div class="tab-pane" id="tab-usb">
+      <div class="sub-hd"><span>USB DWC2 Budget Planner (Blood WASM)</span></div>
+      <div class="row">
+        <button id="btn-hs" type="button" class="active">High-Speed (480M)</button>
+        <button id="btn-fs" type="button">Full-Speed (12M)</button>
+        <span class="spacer"></span>
+        <button id="btn-preset-live" type="button">Live</button>
+        <button id="btn-preset-hid" type="button">HID</button>
+        <button id="btn-preset-all" type="button">All</button>
+      </div>
+      <div class="fn-grid" id="fn-grid"></div>
+      <div class="meter">
+        <div class="meter-hd"><span>IN Endpoints</span><span id="in-txt">--</span></div>
+        <div class="bar"><i id="in-bar"></i></div>
+      </div>
+      <div class="meter">
+        <div class="meter-hd"><span>DWC2 FIFO RAM</span><span id="fifo-txt">--</span></div>
+        <div class="bar"><i id="fifo-bar"></i></div>
+      </div>
+      <div class="note" id="trim-note">Loading /app.wasm...</div>
+
+      <div class="sub-hd">
+        <span>Network Virtual Media (@url / @browser)</span>
+        <div class="row">
+          <button id="btn-media-eject" type="button" class="danger">Eject</button>
+          <button id="btn-media-refresh" type="button">Refresh</button>
+        </div>
+      </div>
+      <div class="row">
+        <input id="media-url-input" type="text" placeholder="https://host/image.iso (HTTP Range URL)" style="flex:1;min-width:150px;">
+        <button id="btn-media-url" type="button">Mount URL</button>
+      </div>
+      <div class="set-row">
+        <div class="set-hd">
+          <span>Serve Local Image From This Browser (/ws/media)</span>
+          <span class="pill" id="bmedia-pill">Idle</span>
+        </div>
+        <div class="row">
+          <input id="bmedia-file" type="file" accept=".iso,.img,.raw,.bin" style="flex:1;min-width:150px;font-size:12px;">
+          <label class="chk-row"><input id="bmedia-cdrom" type="checkbox" checked> CD-ROM</label>
+        </div>
+        <div class="row">
+          <button id="btn-bmedia-serve" type="button" class="active">Serve File</button>
+          <button id="btn-bmedia-stop" type="button" class="danger" disabled>Stop Serving</button>
+        </div>
+      </div>
+      <div class="note" id="media-note">Open tab or click Refresh to inspect virtual media.</div>
+    </div>
+
+    <!-- Tab 4: Automation (Runbooks, Schedules, Notify/ntfy, MQTT) -->
+    <div class="tab-pane" id="tab-auto">
+      <div class="sub-hd">
+        <span>Notifications (Webhook &amp; ntfy) &amp; MQTT</span>
+        <button id="btn-auto-refresh" type="button">Refresh</button>
+      </div>
+      <div class="row">
+        <span class="pill" id="notify-pill">Notify: --</span>
+        <span class="pill" id="hook-pill">Webhook: --</span>
+        <span class="pill" id="ntfy-pill">ntfy: --</span>
+        <span class="pill" id="mqtt-pill">MQTT: --</span>
+      </div>
+      <div class="row">
+        <button id="btn-notify-test-all" type="button">Test All</button>
+        <button id="btn-notify-test-hook" type="button">Test Webhook</button>
+        <button id="btn-notify-test-ntfy" type="button">Test ntfy</button>
+      </div>
+      <div class="note" id="notify-note">Click Refresh to inspect notification status.</div>
+
+      <div class="sub-hd">
+        <span>Runbooks &amp; Cron Schedules</span>
+        <button id="btn-rb-stop" type="button" class="danger">Stop Runbook</button>
+      </div>
+      <div class="row">
+        <select id="rb-select" style="flex:1;"></select>
+        <button id="btn-rb-run" type="button">Run</button>
+      </div>
+      <div class="row">
+        <select id="sc-select" style="flex:1;"></select>
+        <button id="btn-sc-run" type="button">Trigger</button>
+      </div>
+      <pre class="logbox" id="auto-status">Click Refresh to inspect runbooks and schedules.</pre>
+
+      <div class="sub-hd">
+        <span>Cron Expression Validator (Blood WASM)</span>
+        <span class="pill ok" id="cron-pill">Valid</span>
+      </div>
+      <input id="cron-input" type="text" value="*/15 9-17 * * 1-5" placeholder="min hour dom month dow">
+      <div class="note ok" id="cron-note">Matches firmware Blood cron parser (`kvm_sched`).</div>
+
+      <div class="sub-hd">
+        <span>Runbook / DuckyScript Inspector (Blood WASM)</span>
+        <span class="pill" id="rb-lang-pill">Native</span>
+      </div>
+      <textarea id="rb-input" placeholder="Paste native runbook or DuckyScript...">REM Quick wake &amp; terminal
+DELAY 300
+GUI r</textarea>
+    </div>
+
+    <!-- Tab 5: Security, 2FA, OIDC & MCP Agent Tokens -->
+    <div class="tab-pane" id="tab-security">
+      <div class="sub-hd">
+        <span>MCP Agent Token (/mcp)</span>
+        <button id="btn-sec-refresh" type="button">Refresh</button>
+      </div>
+      <div class="row">
+        <span class="pill" id="mcp-tok-pill">Token: --</span>
+        <label class="chk-row"><input id="mcp-scope-input" type="checkbox" checked> input</label>
+        <label class="chk-row"><input id="mcp-scope-power" type="checkbox"> power</label>
+      </div>
+      <div class="row">
+        <button id="btn-mcp-create" type="button" class="active">Create / Rotate Agent Token</button>
+        <button id="btn-mcp-revoke" type="button" class="danger">Revoke</button>
+      </div>
+      <div class="note" id="mcp-tok-note" hidden></div>
+
+      <div class="sub-hd"><span>Read-Only Viewing Token</span></div>
+      <div class="row">
+        <span class="pill" id="view-tok-pill">View Token: --</span>
+        <button id="btn-vtok-create" type="button">Create</button>
+        <button id="btn-vtok-revoke" type="button" class="danger">Revoke</button>
+      </div>
+      <div class="note" id="vtok-note" hidden></div>
+
+      <div class="sub-hd"><span>Two-Factor Auth (TOTP)</span></div>
+      <div class="row">
+        <span class="pill" id="tfa-pill">2FA: --</span>
+        <button id="btn-tfa-begin" type="button">Enroll 2FA</button>
+        <button id="btn-tfa-disable" type="button" class="danger">Disable 2FA</button>
+      </div>
+      <div class="set-row" id="tfa-enroll-box" hidden>
+        <div class="qr-wrap">
+          <canvas id="tfa-qr" width="140" height="140"></canvas>
+          <div style="flex:1;min-width:150px;">
+            <div class="set-hd">Scan with Authenticator</div>
+            <div class="set-help" id="tfa-secret-txt"></div>
+          </div>
+        </div>
+        <div class="row">
+          <input id="tfa-pass" type="password" placeholder="Current password" style="flex:1;">
+          <input id="tfa-code" type="text" placeholder="6-digit code" style="width:120px;">
+          <button id="btn-tfa-enable" type="button" class="active">Confirm</button>
+        </div>
+      </div>
+      <div class="note" id="tfa-note" hidden></div>
+
+      <div class="sub-hd">
+        <span>OIDC / SSO &amp; MCP OAuth (/api/v1/auth/oidc)</span>
+        <span class="pill" id="oidc-clock-pill">Clock: --</span>
+      </div>
+      <textarea id="oidc-json" placeholder="OIDC JSON config (issuer, clientId, origin, ...)" style="min-height:92px;"></textarea>
+      <div class="row">
+        <input id="oidc-pass" type="password" placeholder="Current password to save/clear OIDC" style="flex:1;">
+        <button id="btn-oidc-save" type="button">Save OIDC</button>
+        <button id="btn-oidc-clear" type="button" class="danger">Clear</button>
+      </div>
+      <div class="note" id="oidc-note" hidden></div>
+
+      <div class="sub-hd"><span>Change Owner Password &amp; TLS</span></div>
+      <div class="row">
+        <input id="pw-cur" type="password" placeholder="Current password" style="flex:1;">
+        <input id="pw-next" type="password" placeholder="New password (8+ chars)" style="flex:1;">
+        <button id="btn-pw-save" type="button">Change</button>
+      </div>
+      <div class="row">
+        <span class="pill" id="tls-pill">TLS: --</span>
+        <a class="btn" href="/cert.pem">Download Device CA (.crt)</a>
+      </div>
+      <div class="note" id="sec-note" hidden></div>
+    </div>
+
+    <!-- Tab 6: Schema-Driven Settings -->
+    <div class="tab-pane" id="tab-settings">
+      <div class="sub-hd">
+        <span>Device Profile</span>
+        <button id="btn-prof-refresh" type="button">Refresh</button>
+      </div>
+      <div class="row">
+        <select id="prof-select" style="flex:1;"></select>
+        <button id="btn-prof-select" type="button">Activate</button>
+      </div>
+      <div class="sub-hd">
+        <span>Device Settings (Schema-Driven + Blood WASM)</span>
+        <div class="row">
+          <span class="pill" id="set-dirty-pill">0 unsaved</span>
+          <button id="btn-set-reload" type="button">Reload</button>
+          <button id="btn-set-save" type="button" class="active" disabled>Save</button>
+        </div>
+      </div>
+      <input id="set-search" type="text" placeholder="Filter settings (e.g. oidc, mqtt, ntfy, video, usb, ser)...">
+      <div class="sec-pills" id="set-sections"></div>
+      <div class="note" id="pin-conflict-note" hidden></div>
+      <div class="note" id="set-note">Open tab to load /api/v1/settings/schema and current values.</div>
+      <div class="set-list" id="set-list"></div>
+    </div>
+
+    <!-- Tab 7: System, OTA, Logs & Screen Text OCR -->
+    <div class="tab-pane" id="tab-logs">
+      <div class="sub-hd">
+        <span>Hardware, OTA Slots &amp; Runtime</span>
+        <div class="row">
+          <button id="btn-refresh" type="button">Refresh</button>
+          <button id="btn-sys-restart" type="button" class="danger">Restart</button>
+        </div>
+      </div>
+      <dl class="kv" id="sys-kv">
+        <dt>Status</dt><dd>Fetching /api/v1/system/info...</dd>
+      </dl>
+      <div class="row" id="ota-slots-row"></div>
+      <div class="row" id="trial-bar" hidden>
+        <span class="pill warn" id="trial-pill">Trial OTA active</span>
+        <button id="btn-ota-keep" type="button" class="active">Keep Firmware</button>
+        <button id="btn-ota-rollback" type="button" class="danger">Rollback</button>
+      </div>
+      <div class="row" id="dump-bar" hidden>
+        <span class="pill bad" id="dump-pill">Crash dump present</span>
+        <a class="btn" href="/api/v1/system/coredump">Download Dump</a>
+        <button id="btn-dump-erase" type="button" class="danger">Erase</button>
+      </div>
+
+      <div class="sub-hd">
+        <span>Firmware OTA Upload</span>
+        <label class="chk-row" style="text-transform:none;letter-spacing:0;font-weight:400;">
+          <input id="ota-trial-chk" type="checkbox" checked> Trial (180s rollback guard)
+        </label>
+      </div>
+      <div class="row">
+        <input id="ota-file" type="file" accept=".bin" style="flex:1;min-width:160px;font-size:12px;">
+        <button id="btn-ota-upload" type="button">Upload &amp; Flash</button>
+      </div>
+      <div class="meter" id="ota-prog-wrap" hidden>
+        <div class="meter-hd"><span id="ota-prog-label">Uploading...</span><span id="ota-prog-pct">0%</span></div>
+        <div class="bar"><i id="ota-prog-bar"></i></div>
+      </div>
+      <div class="note" id="ota-note" hidden></div>
+
+      <div class="sub-hd">
+        <span>System Log &amp; Screen Text OCR</span>
+        <div class="row">
+          <button id="btn-log-refresh" type="button">Fetch Log</button>
+          <button id="btn-ocr-refresh" type="button">Screen Text OCR</button>
+        </div>
+      </div>
+      <input id="log-filter" type="text" placeholder="Filter log lines (e.g. blood, usb, tc358743, h264)...">
+      <pre class="logbox" id="log-box">Click Fetch Log to load device boot/runtime logs.</pre>
+    </div>
+  </section>
+</main>
+
+<script>
+/*__INLINE_JS__*/
+</script>
+</body>
+</html>

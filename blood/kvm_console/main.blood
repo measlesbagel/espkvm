@@ -5,7 +5,7 @@
 /// Every computation delegates directly to `kvm_shared` and `kvm_core` - zero JS duplication.
 namespace kvm_console;
 
-pub const ABI_VERSION: u32 = 6u32
+pub const ABI_VERSION: u32 = 7u32
 
 @export("kvm_ui_abi_version")
 @budget(max_heap_allocs: 0)

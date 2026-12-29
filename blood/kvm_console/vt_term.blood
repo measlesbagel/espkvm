@@ -385,3 +385,110 @@ pub fn kvm_ui_vt_encode_paste(handle: u64, text: [u8], mut out: [u8]) -> u32 {
     vt.encode_paste_into(s, bracketed, mut encoded)
     vt_copy_out(encoded.view_of(), mut out)
 }
+
+priv fn vt_eq_str(bytes: [u8], lit: str) -> bool {
+    if bytes.len != lit.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < bytes.len {
+        if bytes[i] != lit.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn vt_parse_single_utf8_scalar(bytes: [u8]) -> u32 {
+    if bytes.len == 1u64 && bytes[0] < 0x80u8 {
+        return bytes[0].to_u32()
+    }
+    if bytes.len == 2u64
+        && (bytes[0] & 0xe0u8) == 0xc0u8
+        && (bytes[1] & 0xc0u8) == 0x80u8
+    {
+        let cp = ((bytes[0] & 0x1fu8).to_u32() << 6u32) | (bytes[1] & 0x3fu8).to_u32()
+        return if cp >= 0x80u32 { cp } else { 0u32 }
+    }
+    if bytes.len == 3u64
+        && (bytes[0] & 0xf0u8) == 0xe0u8
+        && (bytes[1] & 0xc0u8) == 0x80u8
+        && (bytes[2] & 0xc0u8) == 0x80u8
+    {
+        let cp = ((bytes[0] & 0x0fu8).to_u32() << 12u32)
+            | ((bytes[1] & 0x3fu8).to_u32() << 6u32)
+            | (bytes[2] & 0x3fu8).to_u32()
+        if cp >= 0x800u32 && (cp < 0xd800u32 || cp > 0xdfffu32) {
+            return cp
+        }
+        return 0u32
+    }
+    if bytes.len == 4u64
+        && (bytes[0] & 0xf8u8) == 0xf0u8
+        && (bytes[1] & 0xc0u8) == 0x80u8
+        && (bytes[2] & 0xc0u8) == 0x80u8
+        && (bytes[3] & 0xc0u8) == 0x80u8
+    {
+        let cp = ((bytes[0] & 0x07u8).to_u32() << 18u32)
+            | ((bytes[1] & 0x3fu8).to_u32() << 12u32)
+            | ((bytes[2] & 0x3fu8).to_u32() << 6u32)
+            | (bytes[3] & 0x3fu8).to_u32()
+        if cp >= 0x10000u32 && cp <= 0x10ffffu32 {
+            return cp
+        }
+        return 0u32
+    }
+    0u32
+}
+
+/// Encode a DOM `KeyboardEvent.key` UTF-8 string directly (`Enter`, `ArrowUp`, `F1`..`F35`,
+/// or any single Unicode scalar) using the terminal's live modes.
+@export("kvm_ui_vt_encode_dom_key")
+pub fn kvm_ui_vt_encode_dom_key(
+    handle: u64,
+    key_utf8: [u8],
+    mods: u8,
+    mut out: [u8],
+) -> u32 {
+    if key_utf8.len == 0u64 {
+        return 0u32
+    }
+    if vt_eq_str(key_utf8, "Enter") { return kvm_ui_vt_encode_key(handle, VT_KEY_ENTER, 0u32, mods, mut out) }
+    if vt_eq_str(key_utf8, "Tab") { return kvm_ui_vt_encode_key(handle, VT_KEY_TAB, 0u32, mods, mut out) }
+    if vt_eq_str(key_utf8, "Backspace") { return kvm_ui_vt_encode_key(handle, VT_KEY_BACKSPACE, 0u32, mods, mut out) }
+    if vt_eq_str(key_utf8, "Escape") { return kvm_ui_vt_encode_key(handle, VT_KEY_ESCAPE, 0u32, mods, mut out) }
+    if vt_eq_str(key_utf8, "Insert") { return kvm_ui_vt_encode_key(handle, VT_KEY_INSERT, 0u32, mods, mut out) }
+    if vt_eq_str(key_utf8, "Delete") { return kvm_ui_vt_encode_key(handle, VT_KEY_DELETE, 0u32, mods, mut out) }
+    if vt_eq_str(key_utf8, "ArrowLeft") { return kvm_ui_vt_encode_key(handle, VT_KEY_LEFT, 0u32, mods, mut out) }
+    if vt_eq_str(key_utf8, "ArrowRight") { return kvm_ui_vt_encode_key(handle, VT_KEY_RIGHT, 0u32, mods, mut out) }
+    if vt_eq_str(key_utf8, "ArrowUp") { return kvm_ui_vt_encode_key(handle, VT_KEY_UP, 0u32, mods, mut out) }
+    if vt_eq_str(key_utf8, "ArrowDown") { return kvm_ui_vt_encode_key(handle, VT_KEY_DOWN, 0u32, mods, mut out) }
+    if vt_eq_str(key_utf8, "Home") { return kvm_ui_vt_encode_key(handle, VT_KEY_HOME, 0u32, mods, mut out) }
+    if vt_eq_str(key_utf8, "End") { return kvm_ui_vt_encode_key(handle, VT_KEY_END, 0u32, mods, mut out) }
+    if vt_eq_str(key_utf8, "PageUp") { return kvm_ui_vt_encode_key(handle, VT_KEY_PAGE_UP, 0u32, mods, mut out) }
+    if vt_eq_str(key_utf8, "PageDown") { return kvm_ui_vt_encode_key(handle, VT_KEY_PAGE_DOWN, 0u32, mods, mut out) }
+
+    // Function keys F1..F35
+    if key_utf8[0] == 70u8 && (key_utf8.len == 2u64 || key_utf8.len == 3u64) {
+        let d1 = key_utf8[1]
+        if d1 >= 49u8 && d1 <= 57u8 {
+            if key_utf8.len == 2u64 {
+                return kvm_ui_vt_encode_key(handle, VT_KEY_FN, (d1 - 48u8).to_u32(), mods, mut out)
+            }
+            let d2 = key_utf8[2]
+            if d2 >= 48u8 && d2 <= 57u8 {
+                let n = (d1 - 48u8).to_u32() * 10u32 + (d2 - 48u8).to_u32()
+                if n >= 10u32 && n <= 35u32 {
+                    return kvm_ui_vt_encode_key(handle, VT_KEY_FN, n, mods, mut out)
+                }
+            }
+        }
+    }
+
+    let cp = vt_parse_single_utf8_scalar(key_utf8)
+    if cp != 0u32 {
+        return kvm_ui_vt_encode_key(handle, VT_KEY_CHAR, cp, mods, mut out)
+    }
+    0u32
+}

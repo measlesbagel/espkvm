@@ -18,7 +18,8 @@ STD_STORE="${BLOOD_STD_STORE:-/home/measles/Projects/blood-esp-lab/out/blood-esp
 WASM_LD="${BLOOD_WASM_LD:-/usr/bin/wasm-ld}"
 
 TMP_WASM="$(mktemp --suffix=.wasm)"
-trap 'rm -f "$TMP_WASM"' EXIT
+TMP_HTML="$(mktemp --suffix=.html)"
+trap 'rm -f "$TMP_WASM" "$TMP_HTML"' EXIT
 
 (
     cd "$BLOOD_DIR"
@@ -33,11 +34,14 @@ trap 'rm -f "$TMP_WASM"' EXIT
             -o "$TMP_WASM"
 )
 
+node "$SCRIPT_DIR/web/assemble.mjs" "$TMP_HTML"
+
 gzip -9 -n -c "$TMP_WASM" > "$ASSETS_DIR/next.wasm.gz"
-gzip -9 -n -c "$SCRIPT_DIR/web/next.html" > "$ASSETS_DIR/next.html.gz"
+gzip -9 -n -c "$TMP_HTML" > "$ASSETS_DIR/next.html.gz"
 
 if command -v node >/dev/null 2>&1; then
     node "$SCRIPT_DIR/test_wasm.mjs" "$ASSETS_DIR/next.wasm.gz"
+    node "$SCRIPT_DIR/web/test_web.mjs" "$ASSETS_DIR/next.wasm.gz"
 fi
 
 ls -lh "$ASSETS_DIR/next.html.gz" "$ASSETS_DIR/next.wasm.gz"

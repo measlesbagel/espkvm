@@ -31,7 +31,7 @@ const inst = await WebAssembly.instantiate(mod, {});
 const e = inst.exports;
 if (typeof e.__wasm_call_ctors === 'function') e.__wasm_call_ctors();
 
-assert((e.kvm_ui_abi_version() >>> 0) === 6, 'abi_version');
+assert((e.kvm_ui_abi_version() >>> 0) === 7, 'abi_version');
 assert((e.kvm_ui_usb_fn_count() >>> 0) === 9, 'fn_count');
 assert(e.kvm_ui_usb_in_max() === 7, 'in_max');
 assert(e.kvm_ui_usb_fifo_max_bytes() === 4096, 'fifo_max_bytes');
@@ -222,6 +222,13 @@ assert(kn === 3 && memU8()[vtOut] === 27 && memU8()[vtOut + 1] === 91 && memU8()
 kn = e.kvm_ui_vt_encode_key(vtH, 0, 99, 4, vtOut, 64) >>> 0;
 assert(kn === 1 && memU8()[vtOut] === 3, 'vt ctrl+c');
 
+// v7 DOM key encoding directly via UTF-8 key string
+kn = e.kvm_ui_vt_encode_dom_key(vtH, vtIn, writeStr('ArrowUp', vtIn), 0, vtOut, 64) >>> 0;
+assert(kn === 3 && memU8()[vtOut] === 27 && memU8()[vtOut + 1] === 91 && memU8()[vtOut + 2] === 65, 'vt dom ArrowUp');
+kn = e.kvm_ui_vt_encode_dom_key(vtH, vtIn, writeStr('F12', vtIn), 0, vtOut, 64) >>> 0;
+assert(kn > 0 && memU8()[vtOut] === 27, 'vt dom F12');
+assert((e.kvm_ui_vt_encode_dom_key(vtH, vtIn, writeStr('Shift', vtIn), 0, vtOut, 64) >>> 0) === 0, 'vt dom Shift ignored');
+
 assert(feedStr('\x1b[?1h\x1b[?1049h\x1b[?2004h\x1b[6n'), 'vt modes+cpr');
 assert(e.kvm_ui_vt_meta(vtH, vtMeta, 8) === 1, 'vt meta alt');
 assert(m0()[5] === 1 && m0()[7] === 1, 'vt alt+bracketed');
@@ -239,6 +246,45 @@ assert(e.kvm_ui_vt_resize(vtH, 30, 100) === 1 && e.kvm_ui_vt_meta(vtH, vtMeta, 8
 assert(e.kvm_ui_vt_reset(vtH) === 1 && e.kvm_ui_vt_meta(vtH, vtMeta, 8) === 1 && m0()[5] === 0, 'vt reset');
 assert(e.kvm_ui_vt_free(vtH) === 1 && e.kvm_ui_vt_free(vtH) === 0, 'vt free once');
 
+// v7 /ws/media, /serial, /video seq/avc1, paste UTF-8, formatters, settings policy
+const dec = new TextDecoder();
+const readStr = (ptr, n) => dec.decode(memU8().subarray(ptr, ptr + n));
+const tokPtr = e.blood_alloc(16, 1) >>> 0;
+memU8().set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], tokPtr);
+const an = e.kvm_ui_media_encode_attach(1, 734003200n, tokPtr, 16, vtIn, writeStr('debian.iso', vtIn), vtOut, 128) >>> 0;
+assert(an === 36 && memU8()[vtOut] === 0x01 && memU8()[vtOut + 1] === 1 && readStr(vtOut + 26, 10) === 'debian.iso', 'media attach');
+e.blood_free(tokPtr, 16);
+
+assert((e.kvm_ui_media_encode_data_hdr(42, vtOut, 16) >>> 0) === 5 && memU8()[vtOut] === 0x02 && memU8()[vtOut + 1] === 42, 'media data hdr');
+assert((e.kvm_ui_media_encode_failed(9, vtOut, 16) >>> 0) === 5 && memU8()[vtOut] === 0x03 && memU8()[vtOut + 1] === 9, 'media failed');
+assert((e.kvm_ui_media_encode_detach(vtOut, 16) >>> 0) === 1 && memU8()[vtOut] === 0x04, 'media detach');
+
+const mOut64 = e.blood_alloc(24, 8) >>> 0;
+memU8().set([0x81, 7, 0, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0], vtIn);
+assert((e.kvm_ui_media_decode(vtIn, 17, mOut64, 3) & 0xff) === 0x81, 'media decode read');
+const u64v = new BigUint64Array(e.memory.buffer, mOut64, 3);
+assert(u64v[0] === 7n && u64v[1] === 4096n && u64v[2] === 65536n, 'media read fields');
+assert(e.kvm_ui_media_read_valid(100000n, 4096n, 65536) === 1, 'media read valid');
+assert(e.kvm_ui_media_read_valid(100000n, 50000n, 65536) === 0, 'media read oob');
+e.blood_free(mOut64, 24);
+
+assert(readStr(vtOut, e.kvm_ui_media_state_label(4, vtOut, 64) >>> 0) === 'Ejected', 'media state label');
+assert((e.kvm_ui_serial_encode_sub(vtOut, 16) >>> 0) === 1 && memU8()[vtOut] === 0x01, 'serial sub');
+assert((e.kvm_ui_serial_encode_tx(vtIn, writeStr('ok', vtIn), vtOut, 16) >>> 0) === 3 && memU8()[vtOut] === 0x02, 'serial tx');
+assert((e.kvm_ui_video_encode_sub_picture(vtOut, 16) >>> 0) === 1 && memU8()[vtOut] === 0x01, 'video sub pic');
+assert((e.kvm_ui_video_step_seq(1, 0xffffffff, 0) & 0xff) === 0, 'video seq wrap ok');
+assert((e.kvm_ui_video_step_seq(1, 0, 2) & 0xff) === 1, 'video seq gap from 0');
+assert(readStr(vtOut, e.kvm_ui_h264_fmt_avc1(0x42e028, vtOut, 16) >>> 0) === 'avc1.42e028', 'avc1 fmt');
+assert(readStr(vtOut, e.kvm_ui_h264_fmt_avc1(0, vtOut, 16) >>> 0) === 'avc1.42e01f', 'avc1 fallback');
+assert(readStr(vtOut, e.kvm_ui_update_phase_label(1, vtOut, 32) >>> 0) === 'Verifying', 'update phase label');
+assert(readStr(vtOut, e.kvm_ui_control_label(1, vtOut, 32) >>> 0) === 'Control: you', 'control label');
+assert(readStr(vtOut, e.kvm_ui_usb_fn_label(4, vtOut, 32) >>> 0) === 'Mass Storage', 'usb fn label');
+assert((e.kvm_ui_hid_validate_ascii_text(vtIn, writeStr('a\u{1F680}b', vtIn)) >>> 0) === 1, 'paste emoji counts 1');
+assert(readStr(vtOut, e.kvm_ui_fmt_bytes(1536n, vtOut, 32) >>> 0) === '1.5 KiB', 'fmt bytes');
+assert(readStr(vtOut, e.kvm_ui_fmt_duration(3660, vtOut, 32) >>> 0) === '1h 1m', 'fmt duration');
+assert(e.kvm_ui_cfg_show_if_matches(2, 2, 0) === 1 && e.kvm_ui_cfg_show_if_matches(2, 2, 2) === 0, 'cfg showIf');
+assert(e.kvm_ui_cfg_int_in_range(50, 0, 10, 100) === 1, 'cfg int range');
+
 e.blood_free(vtIn, 256);
 e.blood_free(vtOut, 8192);
 e.blood_free(vtMeta, 32);
@@ -247,4 +293,4 @@ e.blood_free(vbuf, 64);
 
 e.blood_free(scratch, 64);
 
-console.log(`PASS kvm_console.wasm (${bytes.byteLength} B raw, 1024 USB + /ws HID + /video H.264 + v6 VT100)`);
+console.log(`PASS kvm_console.wasm (${bytes.byteLength} B raw, ABI v7: 1024 USB + /ws HID + /video H.264 + /ws/media + /serial + VT100)`);

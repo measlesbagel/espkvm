@@ -1,0 +1,484 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood protocol codecs, validators, and UI formatters for `kvm_console` (ABI v7).
+/// Zero heap allocations (`@budget(max_heap_allocs: 0)`), shared identically across
+/// native host tests and `wasm32-unknown-unknown`.
+namespace kvm_console;
+
+// ---- Internal zero-heap byte formatting helpers ---------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn ui_hex_digit(n: u32) -> u8 {
+    let d = n & 0xfu32
+    if d < 10u32 { (48u32 + d).to_u8() } else { (87u32 + d).to_u8() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ui_put_byte(mut out: [u8], pos: u64, b: u8) -> u64 {
+    if pos < out.len {
+        out[pos] = b
+        return pos + 1u64
+    }
+    pos
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ui_put_str(mut out: [u8], pos: u64, lit: str) -> u64 {
+    let w = pos
+    let i: u64 = 0u64
+    while i < lit.len && w < out.len {
+        out[w] = lit.byte(i)
+        w += 1u64
+        i += 1u64
+    }
+    w
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ui_copy_str(lit: str, mut out: [u8]) -> u32 {
+    ui_put_str(mut out, 0u64, lit).to_u32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ui_put_u64(mut out: [u8], pos: u64, val: u64) -> u64 {
+    if val == 0u64 {
+        return ui_put_byte(mut out, pos, 48u8)
+    }
+    let tmp: [u8; 24] = [0u8; 24]
+    let cur = val
+    let k: u64 = 0u64
+    while cur > 0u64 && k < 24u64 {
+        tmp[k] = (48u64 + (cur % 10u64)).to_u8()
+        cur = cur / 10u64
+        k += 1u64
+    }
+    let w = pos
+    while k > 0u64 {
+        k -= 1u64
+        w = ui_put_byte(mut out, w, tmp[k])
+    }
+    w
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ui_wr_u32_le(mut out: [u8], off: u64, v: u32) {
+    out[off] = (v & 0xffu32).to_u8()
+    out[off + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    out[off + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    out[off + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ui_wr_u64_le(mut out: [u8], off: u64, v: u64) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        out[off + i] = ((v >> (i * 8u64)) & 0xffu64).to_u8()
+        i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ui_rd_u32_le(src: [u8], off: u64) -> u32 {
+    src[off].to_u32()
+        | (src[off + 1u64].to_u32() << 8u32)
+        | (src[off + 2u64].to_u32() << 16u32)
+        | (src[off + 3u64].to_u32() << 24u32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ui_rd_u64_le(src: [u8], off: u64) -> u64 {
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        v = v | (src[off + i].to_u64() << (i * 8u64))
+        i += 1u64
+    }
+    v
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn ui_inc_u32(v: u32) -> u32 {
+    v + 1u32
+}
+
+// ---- /ws/media browser virtual media protocol -----------------------------
+
+/// Encode `/ws/media` `MWS_OP_ATTACH` frame:
+/// `[0x01, cdrom(u8), size(u64 LE), token[16], name[..<=63]]`.
+/// Returns written bytes (0 if `out` is too small or `token.len != 16`).
+@export("kvm_ui_media_encode_attach")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_media_encode_attach(
+    cdrom: u8,
+    size: u64,
+    token: [u8],
+    name: [u8],
+    mut out: [u8],
+) -> u32 {
+    if token.len != kvm_shared.MWS_TOKEN_LEN {
+        return 0u32
+    }
+    let max_name = kvm_shared.MWS_NAME_CAP - 1u64
+    let nlen = if name.len < max_name { name.len } else { max_name }
+    let total = kvm_shared.MWS_ATTACH_HDR + nlen
+    if out.len < total {
+        return 0u32
+    }
+    out[0] = kvm_shared.MWS_OP_ATTACH
+    out[1] = if cdrom != 0u8 { 1u8 } else { 0u8 }
+    ui_wr_u64_le(mut out, 2u64, size)
+    let i: u64 = 0u64
+    while i < kvm_shared.MWS_TOKEN_LEN {
+        out[10u64 + i] = token[i]
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < nlen {
+        out[kvm_shared.MWS_ATTACH_HDR + j] = name[j]
+        j += 1u64
+    }
+    total.to_u32()
+}
+
+/// Encode 5-byte `/ws/media` `MWS_OP_DATA` header `[0x02, id(u32 LE)]`.
+@export("kvm_ui_media_encode_data_hdr")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_media_encode_data_hdr(id: u32, mut out: [u8]) -> u32 {
+    if out.len < 5u64 {
+        return 0u32
+    }
+    out[0] = kvm_shared.MWS_OP_DATA
+    ui_wr_u32_le(mut out, 1u64, id)
+    5u32
+}
+
+/// Encode 5-byte `/ws/media` `MWS_OP_FAILED` frame `[0x03, id(u32 LE)]`.
+@export("kvm_ui_media_encode_failed")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_media_encode_failed(id: u32, mut out: [u8]) -> u32 {
+    if out.len < 5u64 {
+        return 0u32
+    }
+    out[0] = kvm_shared.MWS_OP_FAILED
+    ui_wr_u32_le(mut out, 1u64, id)
+    5u32
+}
+
+/// Encode 1-byte `/ws/media` `MWS_OP_DETACH` frame `[0x04]`.
+@export("kvm_ui_media_encode_detach")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_media_encode_detach(mut out: [u8]) -> u32 {
+    if out.len < 1u64 {
+        return 0u32
+    }
+    out[0] = kvm_shared.MWS_OP_DETACH
+    1u32
+}
+
+/// Decode device->tab `/ws/media` message.
+/// Returns opcode (`0x81` READ, `0x82` STATE, or `0` on invalid/short frame):
+/// - `MWS_OP_READ`: writes `[id, offset, length]` into `out_u64[0..3]`
+/// - `MWS_OP_STATE`: writes `[state]` into `out_u64[0]`
+@export("kvm_ui_media_decode")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_media_decode(buf: [u8], mut out_u64: [u64]) -> u8 {
+    if buf.len == 0u64 {
+        return 0u8
+    }
+    let op = buf[0]
+    if op == kvm_shared.MWS_OP_READ {
+        if buf.len < kvm_shared.MWS_READ_MSG_LEN || out_u64.len < 3u64 {
+            return 0u8
+        }
+        out_u64[0] = ui_rd_u32_le(buf, 1u64).to_u64()
+        out_u64[1] = ui_rd_u64_le(buf, 5u64)
+        out_u64[2] = ui_rd_u32_le(buf, 13u64).to_u64()
+        return kvm_shared.MWS_OP_READ
+    }
+    if op == kvm_shared.MWS_OP_STATE {
+        if buf.len < 2u64 || out_u64.len < 1u64 {
+            return 0u8
+        }
+        out_u64[0] = buf[1].to_u64()
+        return kvm_shared.MWS_OP_STATE
+    }
+    0u8
+}
+
+/// Validate a `/ws/media` `READ` request against `file_size` and `MWS_PART_MAX` without overflow.
+@export("kvm_ui_media_read_valid")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_media_read_valid(file_size: u64, offset: u64, length: u32) -> bool {
+    if length == 0u32 || length > kvm_shared.MWS_PART_MAX {
+        return false
+    }
+    if offset > file_size {
+        return false
+    }
+    length.to_u64() <= (file_size - offset)
+}
+
+/// Human-readable label for a `/ws/media` `MWS_OP_STATE` code.
+@export("kvm_ui_media_state_label")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_media_state_label(st: u8, mut out: [u8]) -> u32 {
+    if st == kvm_shared.MWS_ST_SERVING { return ui_copy_str("Serving", mut out) }
+    if st == kvm_shared.MWS_ST_REPLACED { return ui_copy_str("Replaced by another tab", mut out) }
+    if st == kvm_shared.MWS_ST_MEDIA_OFF { return ui_copy_str("Mass Storage disabled", mut out) }
+    if st == kvm_shared.MWS_ST_VIEW_ONLY { return ui_copy_str("View-only session", mut out) }
+    if st == kvm_shared.MWS_ST_EJECTED { return ui_copy_str("Ejected", mut out) }
+    ui_copy_str("Unknown state", mut out)
+}
+
+// ---- /serial binary protocol encoders -------------------------------------
+
+/// Encode 1-byte `/serial` subscribe message `[0x01]`.
+@export("kvm_ui_serial_encode_sub")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_serial_encode_sub(mut out: [u8]) -> u32 {
+    if out.len < 1u64 {
+        return 0u32
+    }
+    out[0] = kvm_shared.SER_OP_SUB
+    1u32
+}
+
+/// Encode `/serial` TX frame `[0x02, payload...]`. Returns written bytes (0 on short `out` or empty payload).
+@export("kvm_ui_serial_encode_tx")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_serial_encode_tx(payload: [u8], mut out: [u8]) -> u32 {
+    if payload.len == 0u64 || out.len < payload.len + 1u64 {
+        return 0u32
+    }
+    out[0] = kvm_shared.SER_OP_TX
+    let i: u64 = 0u64
+    while i < payload.len {
+        out[1u64 + i] = payload[i]
+        i += 1u64
+    }
+    (payload.len + 1u64).to_u32()
+}
+
+// ---- /video receiver helpers & H.264 codec string -------------------------
+
+/// Encode 1-byte `/video` keyframe / picture-subscribe request `[0x01]`.
+@export("kvm_ui_video_encode_sub_picture")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_video_encode_sub_picture(mut out: [u8]) -> u32 {
+    if out.len < 1u64 {
+        return 0u32
+    }
+    out[0] = kvm_shared.WS_SUBSCRIBE_PICTURE
+    1u32
+}
+
+/// Wrap-safe `/video` sequence continuity check (fixes `seq == 0` sentinel bug).
+/// Returns: `0` = contiguous / first frame, `1` = gap (request keyframe), `2` = duplicate.
+@export("kvm_ui_video_step_seq")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_video_step_seq(has_last: u8, last_seq: u32, cur_seq: u32) -> u8 {
+    if has_last == 0u8 {
+        return 0u8
+    }
+    if cur_seq == last_seq {
+        return 2u8
+    }
+    if cur_seq == ui_inc_u32(last_seq) {
+        return 0u8
+    }
+    1u8
+}
+
+/// Format an H.264 WebCodecs codec string `"avc1.XXXXXX"` from `kvm_ui_h264_sps_avc1()`.
+/// Falls back to `"avc1.42e01f"` when `avc1 == 0`.
+@export("kvm_ui_h264_fmt_avc1")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_h264_fmt_avc1(avc1: u32, mut out: [u8]) -> u32 {
+    if out.len < 11u64 {
+        return 0u32
+    }
+    let v = if avc1 != 0u32 { avc1 } else { 0x42e01fu32 }
+    let w = ui_put_str(mut out, 0u64, "avc1.")
+    w = ui_put_byte(mut out, w, ui_hex_digit(v >> 20u32))
+    w = ui_put_byte(mut out, w, ui_hex_digit(v >> 16u32))
+    w = ui_put_byte(mut out, w, ui_hex_digit(v >> 12u32))
+    w = ui_put_byte(mut out, w, ui_hex_digit(v >> 8u32))
+    w = ui_put_byte(mut out, w, ui_hex_digit(v >> 4u32))
+    w = ui_put_byte(mut out, w, ui_hex_digit(v))
+    w.to_u32()
+}
+
+// ---- Labels, validators, and formatters -----------------------------------
+
+/// Human-readable label for a `WS_D2C_UPDATE` phase code.
+@export("kvm_ui_update_phase_label")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_update_phase_label(phase: u8, mut out: [u8]) -> u32 {
+    if phase == kvm_shared.UPDATE_PHASE_RECEIVING { return ui_copy_str("Receiving", mut out) }
+    if phase == kvm_shared.UPDATE_PHASE_VERIFYING { return ui_copy_str("Verifying", mut out) }
+    if phase == kvm_shared.UPDATE_PHASE_RESTARTING { return ui_copy_str("Restarting", mut out) }
+    if phase == kvm_shared.UPDATE_PHASE_FAILED { return ui_copy_str("Failed", mut out) }
+    ui_copy_str("Updating", mut out)
+}
+
+/// Human-readable label for a `WS_D2C_CONTROL` state code.
+@export("kvm_ui_control_label")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_control_label(state: u8, mut out: [u8]) -> u32 {
+    if state == kvm_shared.CTRL_HELD_OTHER { return ui_copy_str("Control: held by another", mut out) }
+    if state == kvm_shared.CTRL_YOU { return ui_copy_str("Control: you", mut out) }
+    if state == kvm_shared.CTRL_FREE { return ui_copy_str("Control: free", mut out) }
+    if state == kvm_shared.CTRL_VIEW_ONLY { return ui_copy_str("Control: view-only", mut out) }
+    ui_copy_str("Control: unknown", mut out)
+}
+
+/// Human-readable USB function label matching firmware `USB_FN_*` ordinals `0..8`.
+@export("kvm_ui_usb_fn_label")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_usb_fn_label(fn_id: u32, mut out: [u8]) -> u32 {
+    if fn_id == kvm_shared.USB_FN_KEYBOARD { return ui_copy_str("Keyboard", mut out) }
+    if fn_id == kvm_shared.USB_FN_POINTER { return ui_copy_str("Pointer", mut out) }
+    if fn_id == kvm_shared.USB_FN_REL_MOUSE { return ui_copy_str("Rel Mouse", mut out) }
+    if fn_id == kvm_shared.USB_FN_PAD { return ui_copy_str("Gamepad", mut out) }
+    if fn_id == kvm_shared.USB_FN_MSC { return ui_copy_str("Mass Storage", mut out) }
+    if fn_id == kvm_shared.USB_FN_SERIAL { return ui_copy_str("Serial", mut out) }
+    if fn_id == kvm_shared.USB_FN_SPEAKER { return ui_copy_str("Speaker", mut out) }
+    if fn_id == kvm_shared.USB_FN_VIDEO { return ui_copy_str("USB Video", mut out) }
+    if fn_id == kvm_shared.USB_FN_NET { return ui_copy_str("USB Net", mut out) }
+    0u32
+}
+
+/// Count UTF-8 scalars in `text` that cannot be typed via US-ASCII HID (`\r` is normalized/ignored
+/// on line endings; `\n`, `\t`, and printable `0x20..=0x7e` are validated by `hid_usage_from_ascii`).
+/// Correctly counts multi-byte UTF-8 sequences (including 4-byte astral emoji) as 1 scalar each.
+@export("kvm_ui_hid_validate_ascii_text")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_hid_validate_ascii_text(text: [u8]) -> u32 {
+    let bad: u32 = 0u32
+    let i: u64 = 0u64
+    while i < text.len {
+        let b = text[i]
+        if b < 0x80u8 {
+            if b != 13u8 {
+                let (u, _) = kvm_core.hid_usage_from_ascii(b)
+                if u == 0u8 {
+                    bad += 1u32
+                }
+            }
+            i += 1u64
+        } else {
+            bad += 1u32
+            if (b & 0xe0u8) == 0xc0u8 && i + 1u64 < text.len {
+                i += 2u64
+            } else if (b & 0xf0u8) == 0xe0u8 && i + 2u64 < text.len {
+                i += 3u64
+            } else if (b & 0xf8u8) == 0xf0u8 && i + 3u64 < text.len {
+                i += 4u64
+            } else {
+                i += 1u64
+            }
+        }
+    }
+    bad
+}
+
+/// Human-readable cron parser diagnostic matching `kvm_core.cron_parse` error codes `0..7`.
+@export("kvm_ui_cron_err_msg")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_cron_err_msg(rc: i32, mut out: [u8]) -> u32 {
+    if rc == 0i32 { return ui_copy_str("Valid 5-field cron expression (exact match with firmware kvm_sched).", mut out) }
+    if rc == 1i32 { return ui_copy_str("Schedule is too long (>= 128 bytes).", mut out) }
+    if rc == 2i32 { return ui_copy_str("Must have exactly 5 fields: minute hour day month weekday.", mut out) }
+    if rc == 3i32 { return ui_copy_str("Invalid minute field (0-59).", mut out) }
+    if rc == 4i32 { return ui_copy_str("Invalid hour field (0-23).", mut out) }
+    if rc == 5i32 { return ui_copy_str("Invalid day-of-month field (1-31).", mut out) }
+    if rc == 6i32 { return ui_copy_str("Invalid month field (1-12).", mut out) }
+    if rc == 7i32 { return ui_copy_str("Invalid weekday field (0-7).", mut out) }
+    ui_copy_str("Invalid cron expression.", mut out)
+}
+
+/// Format a byte count into `B`, `KiB`, `MiB`, or `GiB` (1 decimal place for >= 1 KiB).
+@export("kvm_ui_fmt_bytes")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_fmt_bytes(bytes: u64, mut out: [u8]) -> u32 {
+    if bytes < 1024u64 {
+        let w = ui_put_u64(mut out, 0u64, bytes)
+        return ui_put_str(mut out, w, " B").to_u32()
+    }
+    let unit_div: u64 = 1024u64
+    let suffix = " KiB"
+    if bytes >= 1073741824u64 {
+        unit_div = 1073741824u64
+        suffix = " GiB"
+    } else if bytes >= 1048576u64 {
+        unit_div = 1048576u64
+        suffix = " MiB"
+    }
+    let whole = bytes / unit_div
+    let tenths = ((bytes % unit_div) * 10u64) / unit_div
+    let w = ui_put_u64(mut out, 0u64, whole)
+    w = ui_put_byte(mut out, w, 46u8)
+    w = ui_put_byte(mut out, w, (48u64 + tenths).to_u8())
+    ui_put_str(mut out, w, suffix).to_u32()
+}
+
+/// Format a duration in seconds as `Ns`, `Nm Ns`, `Nh Nm`, or `Nd Nh`.
+@export("kvm_ui_fmt_duration")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_fmt_duration(secs: u32, mut out: [u8]) -> u32 {
+    let s = secs.to_u64()
+    if s < 60u64 {
+        let w = ui_put_u64(mut out, 0u64, s)
+        return ui_put_byte(mut out, w, 115u8).to_u32()
+    }
+    if s < 3600u64 {
+        let m = s / 60u64
+        let rem = s % 60u64
+        let w = ui_put_u64(mut out, 0u64, m)
+        w = ui_put_str(mut out, w, "m ")
+        w = ui_put_u64(mut out, w, rem)
+        return ui_put_byte(mut out, w, 115u8).to_u32()
+    }
+    if s < 86400u64 {
+        let h = s / 3600u64
+        let m = (s % 3600u64) / 60u64
+        let w = ui_put_u64(mut out, 0u64, h)
+        w = ui_put_str(mut out, w, "h ")
+        w = ui_put_u64(mut out, w, m)
+        return ui_put_byte(mut out, w, 109u8).to_u32()
+    }
+    let d = s / 86400u64
+    let h = (s % 86400u64) / 3600u64
+    let w = ui_put_u64(mut out, 0u64, d)
+    w = ui_put_str(mut out, w, "d ")
+    w = ui_put_u64(mut out, w, h)
+    ui_put_byte(mut out, w, 104u8).to_u32()
+}
+
+// ---- Settings policy exports (delegating directly to `kvm_core`) ----------
+
+@export("kvm_ui_cfg_show_if_matches")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_cfg_show_if_matches(val: i32, visible_val: i32, flags: u32) -> bool {
+    kvm_core.cfg_show_if_matches(val, visible_val, flags)
+}
+
+@export("kvm_ui_cfg_int_in_range")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_cfg_int_in_range(val: i32, is_bool: u8, min_v: i32, max_v: i32) -> bool {
+    kvm_core.cfg_int_in_range(val, is_bool != 0u8, min_v, max_v)
+}
+
+@export("kvm_ui_cfg_usb_net_verdict")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_cfg_usb_net_verdict(flags: u32, legacy: i32, pad: i32) -> u32 {
+    kvm_core.cfg_usb_net_verdict(flags, legacy, pad)
+}
+
+@export("kvm_ui_cfg_usb_net_auth_ok")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_cfg_usb_net_auth_ok(flags: u32) -> bool {
+    kvm_core.cfg_usb_net_auth_ok(flags)
+}

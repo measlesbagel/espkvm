@@ -34,17 +34,54 @@ pub const CTRL_VIEW_ONLY: u8 = 3u8
 
 // WS_D2C_STATUS flag bits
 pub const STATUS_FLAG_ATTACHED: u8 = 0x01u8
+pub const STATUS_FLAG_BUS_ALIVE: u8 = 0x02u8
+
+// USB HID keyboard LED bits (WS_D2C_STATUS payload byte 2)
+pub const LED_NUM: u8 = 0x01u8
+pub const LED_CAPS: u8 = 0x02u8
+pub const LED_SCROLL: u8 = 0x04u8
+
+// WS_D2C_UPDATE phase codes (matching firmware web_update_api)
+pub const UPDATE_PHASE_RECEIVING: u8 = 0u8
+pub const UPDATE_PHASE_VERIFYING: u8 = 1u8
+pub const UPDATE_PHASE_RESTARTING: u8 = 2u8
+pub const UPDATE_PHASE_FAILED: u8 = 3u8
 
 // Absolute pointer coordinate range (0..=32767)
 pub const KVM_ABS_MAX: u16 = 32767u16
 
-// /video 12-byte binary frame header
+// /video 12-byte binary frame header & hello/repair commands
 pub const VIDEO_HDR_LEN: u64 = 12u64
 pub const VIDEO_MAGIC: u8 = 0x4bu8
 pub const VIDEO_TYPE_JPEG: u8 = 1u8
 pub const VIDEO_TYPE_H264: u8 = 2u8
+pub const WS_SUBSCRIBE_PICTURE: u8 = 1u8
 pub const WS_SUBSCRIBE_TEXT: u8 = 2u8
 pub const VIDEO_ACK_WINDOW: u32 = 2u32
+
+// /serial binary WebSocket opcodes
+pub const SER_OP_SUB: u8 = 0x01u8
+pub const SER_OP_TX: u8 = 0x02u8
+
+// /ws/media browser virtual media binary protocol
+pub const MWS_OP_ATTACH: u8 = 0x01u8
+pub const MWS_OP_DATA: u8 = 0x02u8
+pub const MWS_OP_FAILED: u8 = 0x03u8
+pub const MWS_OP_DETACH: u8 = 0x04u8
+pub const MWS_OP_READ: u8 = 0x81u8
+pub const MWS_OP_STATE: u8 = 0x82u8
+
+pub const MWS_ST_SERVING: u8 = 0u8
+pub const MWS_ST_REPLACED: u8 = 1u8
+pub const MWS_ST_MEDIA_OFF: u8 = 2u8
+pub const MWS_ST_VIEW_ONLY: u8 = 3u8
+pub const MWS_ST_EJECTED: u8 = 4u8
+
+pub const MWS_PART_MAX: u32 = 65536u32
+pub const MWS_ATTACH_HDR: u64 = 26u64
+pub const MWS_READ_MSG_LEN: u64 = 17u64
+pub const MWS_TOKEN_LEN: u64 = 16u64
+pub const MWS_NAME_CAP: u64 = 64u64
 
 // USB HID modifier usage range (Left Ctrl 0xE0 .. Right Meta 0xE7)
 pub const HID_MOD_MIN: u8 = 0xe0u8
