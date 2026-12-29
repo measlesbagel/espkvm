@@ -232,3 +232,160 @@ pub fn fw_install_status_json(
     out[o] = 0u8
     o.to_u32()
 }
+
+@budget(max_heap_allocs: 0)
+priv fn fwp_starts_with_https(s: [u8]) -> bool {
+    s.len >= 8u64
+        && s[0] == 104u8 // 'h'
+        && s[1] == 116u8 // 't'
+        && s[2] == 116u8 // 't'
+        && s[3] == 112u8 // 'p'
+        && s[4] == 115u8 // 's'
+        && s[5] == 58u8  // ':'
+        && s[6] == 47u8  // '/'
+        && s[7] == 47u8  // '/'
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fwp_all_url_chars(s: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < s.len {
+        let c = s[i]
+        if c < 0x21u8 || c > 0x7eu8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fwp_safe_rel_filename(name: [u8]) -> bool {
+    if name.len == 0u64 {
+        return false
+    }
+    if name.len == 1u64 && name[0] == 46u8 {
+        return false
+    }
+    let prev: u8 = 0u8
+    let i: u64 = 0u64
+    while i < name.len {
+        let c = name[i]
+        if c < 0x21u8 || c > 0x7eu8 || c == 47u8 || c == 92u8 {
+            return false
+        }
+        if prev == 46u8 && c == 46u8 {
+            return false
+        }
+        prev = c
+        i += 1u64
+    }
+    true
+}
+
+/// Resolve a firmware binary reference (`file_or_url`) against `manifest_url`
+/// into NUL-terminated `out`. Returns the length excluding NUL, or `0` on
+/// invalid/unsupported input or overflow (caller falls back to GitHub URL).
+@budget(max_heap_allocs: 0)
+pub fn fw_resolve_bin_url(manifest_url: [u8], file_or_url: [u8], mut out: [u8]) -> u32 {
+    if out.len == 0u64 {
+        return 0u32
+    }
+    out[0] = 0u8
+    if fwp_starts_with_https(file_or_url) {
+        if file_or_url.len <= 8u64
+            || !fwp_all_url_chars(file_or_url)
+            || file_or_url.len + 1u64 > out.len
+        {
+            return 0u32
+        }
+        let i: u64 = 0u64
+        while i < file_or_url.len {
+            out[i] = file_or_url[i]
+            i += 1u64
+        }
+        out[file_or_url.len] = 0u8
+        return file_or_url.len.to_u32()
+    }
+    if !fwp_safe_rel_filename(file_or_url)
+        || !fwp_starts_with_https(manifest_url)
+        || !fwp_all_url_chars(manifest_url)
+    {
+        return 0u32
+    }
+    let last_slash: u64 = 0u64
+    let i: u64 = 8u64
+    while i < manifest_url.len {
+        if manifest_url[i] == 47u8 {
+            last_slash = i
+        }
+        i += 1u64
+    }
+    if last_slash < 8u64 {
+        return 0u32
+    }
+    let prefix_len = last_slash + 1u64
+    let total_len = prefix_len + file_or_url.len
+    if total_len + 1u64 > out.len {
+        return 0u32
+    }
+    let p: u64 = 0u64
+    while p < prefix_len {
+        out[p] = manifest_url[p]
+        p += 1u64
+    }
+    let j: u64 = 0u64
+    while j < file_or_url.len {
+        out[prefix_len + j] = file_or_url[j]
+        j += 1u64
+    }
+    out[total_len] = 0u8
+    total_len.to_u32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fwp_hex_nibble(c: u8) -> i32 {
+    if c >= 48u8 && c <= 57u8 {
+        (c - 48u8).to_i32()
+    } else if c >= 97u8 && c <= 102u8 {
+        (c - 87u8).to_i32()
+    } else if c >= 65u8 && c <= 70u8 {
+        (c - 55u8).to_i32()
+    } else {
+        -1i32
+    }
+}
+
+/// True iff `hex` is exactly 64 ASCII hex characters (`0-9`, `a-f`, `A-F`).
+@budget(max_heap_allocs: 0)
+pub fn fw_sha256_hex_valid(hex: [u8]) -> bool {
+    if hex.len != 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        if fwp_hex_nibble(hex[i]) < 0i32 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Compare 32 raw SHA-256 digest bytes against 64 ASCII hex chars (case-insensitive).
+@budget(max_heap_allocs: 0)
+pub fn fw_sha256_matches_hex(digest32: [u8], hex: [u8]) -> bool {
+    if digest32.len < 32u64 || !fw_sha256_hex_valid(hex) {
+        return false
+    }
+    let diff: u8 = 0u8
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let hi = fwp_hex_nibble(hex[i * 2u64]).to_u8()
+        let lo = fwp_hex_nibble(hex[i * 2u64 + 1u64]).to_u8()
+        let expected = (hi << 4u8) | lo
+        diff = diff | (digest32[i] ^ expected)
+        i += 1u64
+    }
+    diff == 0u8
+}
