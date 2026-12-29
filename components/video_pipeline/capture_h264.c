@@ -1059,7 +1059,8 @@ static void h264_encode_job(const h264_job_t *job)
     s_h264_active_out = NULL;
     s_h264_active_out_cap = 0;
     if (herr == ESP_H264_ERR_OK && s_h264_out_invalidated_partial && out.length > 256u) {
-        __real_esp_h264_cache_check_and_invalidate(dst + 256u, out.length - 256u);
+        const uint32_t inv_end = out.length < (uint32_t)cap ? out.length : (uint32_t)cap;
+        __real_esp_h264_cache_check_and_invalidate(dst + 256u, inv_end - 256u);
     }
     capture_status_add_encode_time((uint32_t)(esp_timer_get_time() - enc_started_us));
     if (herr != ESP_H264_ERR_OK) {
@@ -1179,7 +1180,8 @@ static esp_err_t h264_encode(capture_ctx_t *c, const void *src, bool force_publi
     s_h264_active_out = NULL;
     s_h264_active_out_cap = 0;
     if (herr == ESP_H264_ERR_OK && s_h264_out_invalidated_partial && out.length > 256u) {
-        __real_esp_h264_cache_check_and_invalidate(dst + 256u, out.length - 256u);
+        const uint32_t inv_end = out.length < (uint32_t)cap ? out.length : (uint32_t)cap;
+        __real_esp_h264_cache_check_and_invalidate(dst + 256u, inv_end - 256u);
     }
     capture_status_add_encode_time((uint32_t)(esp_timer_get_time() - enc_started_us));
     if (herr != ESP_H264_ERR_OK) {

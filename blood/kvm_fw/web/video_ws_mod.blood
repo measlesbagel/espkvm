@@ -42,6 +42,7 @@ const VWS_HIGHLIGHT_MAX: u64 = 128u64
 // 32..36:    stream_workers: i32 (guarded by `RT_CRIT_VIDEO_WS`)
 // 36..37:    video_client_count: u8 (guarded by `video_mu`)
 // 37..38:    text_client_count: u8 (guarded by `video_mu`)
+// 38..39:    headroom_mask: u8 (bit i = slot i headroom in use, guarded by `video_mu`)
 // 40..48:    refusal_last_us: i64 (guarded by `RT_CRIT_VIDEO_WS`)
 // 48..56:    refusal_skipped: i64 (guarded by `RT_CRIT_VIDEO_WS`)
 // 64..256:   slots[4], stride 48 bytes
@@ -65,6 +66,7 @@ const VWS_OFF_SENDER_FN: u64 = 24u64
 const VWS_OFF_STREAM_WORKERS: u64 = 32u64
 const VWS_OFF_VIDEO_COUNT: u64 = 36u64
 const VWS_OFF_TEXT_COUNT: u64 = 37u64
+const VWS_OFF_HEADROOM_MASK: u64 = 38u64
 const VWS_OFF_REFUSAL_LAST_US: u64 = 40u64
 const VWS_OFF_REFUSAL_SKIPPED: u64 = 48u64
 
@@ -1240,7 +1242,6 @@ pub fn vws_sender_task_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps }
             vf_release_internal(slot)
             break
         }
-        let solo_viewer = mem_rd_u8(hdr + VWS_OFF_VIDEO_COUNT) == 1u8
         let is_h264 = f_payload == VWS_PAYLOAD_H264
         let window: i64 = if is_h264 {
             kvm_core.VWS_ACK_WINDOW_H264
@@ -1272,6 +1273,19 @@ pub fn vws_sender_task_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps }
         Rt.write_bytes(sb, slot_raw[..])
         let do_send = (act & kvm_core.VWS_ACT_SEND) != 0u32
         let do_repair = (act & kvm_core.VWS_ACT_REPAIR) != 0u32
+        let hbit: u8 = if slot >= 0i32 && slot < 8i32 { (1u32 << slot.to_u32()).to_u8() } else { 0u8 }
+        // Claim per-slot headroom exclusively under video_mu only when this WS
+        // client is the sole active frame viewer (no other /video or /stream)
+        // and the ring has >= 3 slots so the encoder never stalls.
+        let can_zerocopy = do_send
+            && hbit != 0u8
+            && mem_rd_u8(hdr + VWS_OFF_VIDEO_COUNT) == 1u8
+            && vf_viewer_count_internal() <= 1i32
+            && vf_slot_count_internal() >= 3i32
+            && (mem_rd_u8(hdr + VWS_OFF_HEADROOM_MASK) & hbit) == 0u8
+        if can_zerocopy {
+            mem_wr_u8(hdr + VWS_OFF_HEADROOM_MASK, mem_rd_u8(hdr + VWS_OFF_HEADROOM_MASK) | hbit)
+        }
         Rt.mutex_unlock(mu)
 
         if do_repair {
@@ -1307,21 +1321,26 @@ pub fn vws_sender_task_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps }
         hdr_bytes[10] = (pts_ms & 0xffu16).to_u8()
         hdr_bytes[11] = (pts_ms >> 8u16).to_u8()
 
-        // Zero-copy path: with 1 viewer and >= 3 frame slots, send directly
-        // from the pinned slot using its 128 B headroom (slots 1 & 2 ping-pong
-        // freely for the encoder even if this viewer stalls). Multi-viewer or
-        // 2-slot fallback copies into a private PSRAM buffer with 32 B headroom
-        // so both paths emit a single coalesced RFC6455 write.
+        // Zero-copy path: headroom bit is held exclusively under video_mu for
+        // this slot, using the 128 B cache-line-disjoint headroom ahead of
+        // data_addr. Multi-viewer or 2-slot fallback copies into a private
+        // PSRAM buffer with 32 B headroom so both paths emit one WS write.
         let send_r: i32 = ESP_FAIL
-        if solo_viewer && vf_slot_count_internal() >= 3i32 {
+        if can_zerocopy {
             send_r = ws_send_video_raw_internal(
                 server,
                 fd,
                 hdr_bytes[..],
                 data_addr,
                 data_len,
-                true,
+                128u32,
             )
+            Rt.mutex_lock(mu)
+            mem_wr_u8(
+                hdr + VWS_OFF_HEADROOM_MASK,
+                mem_rd_u8(hdr + VWS_OFF_HEADROOM_MASK) & (0xffu8 ^ hbit),
+            )
+            Rt.mutex_unlock(mu)
             vf_release_internal(slot)
         } else {
             let need_cap = 32u64 + data_len
@@ -1346,7 +1365,7 @@ pub fn vws_sender_task_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps }
                 hdr_bytes[..],
                 payload_dst,
                 data_len,
-                true,
+                32u32,
             )
         }
 

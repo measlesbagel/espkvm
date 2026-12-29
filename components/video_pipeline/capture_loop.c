@@ -657,9 +657,10 @@ void capture_loop_run(capture_ctx_t *c)
          * will actually inspect pixels this turn (screentext, 4 Hz flat check,
          * snapshot crop, or CPU YUV swap on pre-3.0 H.264). Hardware encoders
          * read PSRAM directly via DMA. */
+        bool need_snap = false;
         if (!early) {
             const bool need_st = capture_screentext_needs_frame(c);
-            const bool need_snap = capture_snapshot_wanted();
+            need_snap = capture_snapshot_wanted();
             const int64_t now_rd = esp_timer_get_time();
             const bool need_flat = (now_rd - last_flat_us) >= FLAT_TICK_INTERVAL_US;
 #if CAPTURE_YUV_SWAP
@@ -701,19 +702,21 @@ void capture_loop_run(capture_ctx_t *c)
 #endif
 
 #if CAPTURE_YUV_CODE
-        if (swapping && h264_running && capture_snapshot_wanted()) {
-            void *ordered = capture_yuv_swap(c, src);
-            if (ordered) {
-                capture_snapshot_tick(c, ordered);
+        if (need_snap) {
+            if (swapping && h264_running) {
+                void *ordered = capture_yuv_swap(c, src);
+                if (ordered) {
+                    capture_snapshot_tick(c, ordered);
+                }
+                /* Only for this picture: kept, its 4 MB is what MJPEG can no
+                 * longer find in one piece when the operator switches back. */
+                capture_yuv_swap_release();
+            } else {
+                capture_snapshot_tick(c, src);
             }
-            /* Only for this picture: kept, its 4 MB is what MJPEG can no
-             * longer find in one piece when the operator switches back. */
-            capture_yuv_swap_release();
-        } else {
-            capture_snapshot_tick(c, src);
         }
 #else
-        if (!early) {
+        if (!early && need_snap) {
             capture_snapshot_tick(c, src);
         }
 #endif

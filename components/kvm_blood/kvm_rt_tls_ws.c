@@ -146,8 +146,9 @@ static SemaphoreHandle_t s_rt_tls_write_turn;
 static __thread bool t_rt_stream_sender;
 /* Set around httpd_socket_send() when Blood's ws_send_*_internal already holds
  * the exclusive per-socket binary semaphore for this fd, avoiding redundant
- * recursive C -> Blood -> C wss_tx_lock/unlock round-trips. */
-static __thread int32_t t_rt_ws_locked_fd = -1;
+ * recursive C -> Blood -> C wss_tx_lock/unlock round-trips. Stored as (fd + 1)
+ * so 0 = unlocked lives in zero-initialized .tbss instead of .tdata. */
+static __thread int32_t t_rt_ws_locked_fd_p1;
 
 /* Debounce C -> Blood mem_guard io_note calls to <= 4 Hz per socket (mem_guard
  * only sheds sockets idle for many seconds). Cuts ~3,850 FFI calls/s to ~4/s. */
@@ -216,7 +217,7 @@ static int rt_locked_ssl_send(httpd_handle_t hd, int sockfd, const char *buf, si
     if (!ctx || !ctx->tls) {
         return HTTPD_SOCK_ERR_FAIL;
     }
-    const bool already_locked = (t_rt_ws_locked_fd == (int32_t)sockfd);
+    const bool already_locked = (t_rt_ws_locked_fd_p1 == (int32_t)sockfd + 1);
     const int32_t slot = already_locked ? -1 : kvm_blood_ws_tx_lock((int32_t)sockfd);
     int64_t deadline = esp_timer_get_time() + RT_SEND_STALL_US;
     size_t done = 0;
@@ -299,7 +300,7 @@ static int rt_locked_http_send(httpd_handle_t hd, int sockfd, const char *buf, s
                                int flags)
 {
     (void)hd;
-    const bool already_locked = (t_rt_ws_locked_fd == (int32_t)sockfd);
+    const bool already_locked = (t_rt_ws_locked_fd_p1 == (int32_t)sockfd + 1);
     const int32_t slot = already_locked ? -1 : kvm_blood_ws_tx_lock((int32_t)sockfd);
     int64_t deadline = 0;
     size_t done = 0;
@@ -446,20 +447,23 @@ int32_t kvm_rt_httpd_ws_send_frame_raw(uint64_t hd, int32_t fd, uint32_t ws_type
     if (!hd || fd < 0) {
         return (int32_t)ESP_FAIL;
     }
+    if (data_len > 0u && data_addr == 0u) {
+        return (int32_t)ESP_ERR_INVALID_ARG;
+    }
     httpd_handle_t h = (httpd_handle_t)(uintptr_t)hd;
     const size_t plen = (size_t)data_len;
     const uint8_t *payload = (const uint8_t *)(uintptr_t)data_addr;
     uint8_t ws_hdr[10];
     const size_t hlen = rt_ws_encode_hdr(ws_hdr, ws_type, plen);
 
-    const int32_t prev_fd = t_rt_ws_locked_fd;
-    t_rt_ws_locked_fd = fd;
+    const int32_t prev_p1 = t_rt_ws_locked_fd_p1;
+    t_rt_ws_locked_fd_p1 = fd + 1;
     esp_err_t res = ESP_OK;
 
     if (plen <= 240u) {
         uint8_t flat[256];
         memcpy(flat, ws_hdr, hlen);
-        if (plen > 0u && payload) {
+        if (plen > 0u) {
             memcpy(flat + hlen, payload, plen);
         }
         const size_t total = hlen + plen;
@@ -469,13 +473,13 @@ int32_t kvm_rt_httpd_ws_send_frame_raw(uint64_t hd, int32_t fd, uint32_t ws_type
     } else {
         if (httpd_socket_send(h, (int)fd, (const char *)ws_hdr, hlen, 0) != (int)hlen) {
             res = ESP_FAIL;
-        } else if (plen > 0u && payload &&
+        } else if (plen > 0u &&
                    httpd_socket_send(h, (int)fd, (const char *)payload, plen, 0) != (int)plen) {
             res = ESP_FAIL;
         }
     }
 
-    t_rt_ws_locked_fd = prev_fd;
+    t_rt_ws_locked_fd_p1 = prev_p1;
     return (int32_t)res;
 #else
     (void)hd;
@@ -489,11 +493,14 @@ int32_t kvm_rt_httpd_ws_send_frame_raw(uint64_t hd, int32_t fd, uint32_t ws_type
 
 int32_t kvm_rt_httpd_ws_send_video_raw(uint64_t hd, int32_t fd, const uint8_t *hdr,
                                        size_t hdr_len, uint64_t data_addr, uint64_t data_len,
-                                       bool use_headroom)
+                                       uint32_t headroom_bytes)
 {
 #ifdef ESP_PLATFORM
     if (!hd || fd < 0 || !hdr || hdr_len == 0u) {
         return (int32_t)ESP_FAIL;
+    }
+    if (data_len > 0u && data_addr == 0u) {
+        return (int32_t)ESP_ERR_INVALID_ARG;
     }
     httpd_handle_t h = (httpd_handle_t)(uintptr_t)hd;
     const size_t plen = (size_t)data_len;
@@ -501,13 +508,13 @@ int32_t kvm_rt_httpd_ws_send_video_raw(uint64_t hd, int32_t fd, const uint8_t *h
     uint8_t ws_hdr[10];
     const size_t ws_len = rt_ws_encode_hdr(ws_hdr, 2u, body_len);
 
-    const int32_t prev_fd = t_rt_ws_locked_fd;
-    t_rt_ws_locked_fd = fd;
+    const int32_t prev_p1 = t_rt_ws_locked_fd_p1;
+    t_rt_ws_locked_fd_p1 = fd + 1;
     esp_err_t res = ESP_OK;
 
-    if (use_headroom && data_addr != 0u && (ws_len + hdr_len) <= 128u) {
+    if (data_addr != 0u && (ws_len + hdr_len) <= (size_t)headroom_bytes) {
         /* Zero-copy single-write: prepend [ws_hdr | kvm_video_hdr_t] directly
-         * into the 128 B cache-line-disjoint headroom ahead of data_addr. */
+         * into the caller-guaranteed headroom ahead of data_addr. */
         uint8_t *base = (uint8_t *)(uintptr_t)data_addr - (ws_len + hdr_len);
         memcpy(base, ws_hdr, ws_len);
         memcpy(base + ws_len, hdr, hdr_len);
@@ -519,7 +526,7 @@ int32_t kvm_rt_httpd_ws_send_video_raw(uint64_t hd, int32_t fd, const uint8_t *h
         uint8_t flat[256];
         memcpy(flat, ws_hdr, ws_len);
         memcpy(flat + ws_len, hdr, hdr_len);
-        if (plen > 0u && data_addr != 0u) {
+        if (plen > 0u) {
             memcpy(flat + ws_len + hdr_len, (const void *)(uintptr_t)data_addr, plen);
         }
         const size_t total = ws_len + body_len;
@@ -536,7 +543,7 @@ int32_t kvm_rt_httpd_ws_send_video_raw(uint64_t hd, int32_t fd, const uint8_t *h
             memcpy(prefix + ws_len, hdr, hdr_len);
             if (httpd_socket_send(h, (int)fd, (const char *)prefix, pfx_len, 0) != (int)pfx_len) {
                 res = ESP_FAIL;
-            } else if (plen > 0u && data_addr != 0u &&
+            } else if (plen > 0u &&
                        httpd_socket_send(h, (int)fd, (const char *)(uintptr_t)data_addr, plen, 0) !=
                            (int)plen) {
                 res = ESP_FAIL;
@@ -544,7 +551,7 @@ int32_t kvm_rt_httpd_ws_send_video_raw(uint64_t hd, int32_t fd, const uint8_t *h
         }
     }
 
-    t_rt_ws_locked_fd = prev_fd;
+    t_rt_ws_locked_fd_p1 = prev_p1;
     return (int32_t)res;
 #else
     (void)hd;
@@ -553,7 +560,7 @@ int32_t kvm_rt_httpd_ws_send_video_raw(uint64_t hd, int32_t fd, const uint8_t *h
     (void)hdr_len;
     (void)data_addr;
     (void)data_len;
-    (void)use_headroom;
+    (void)headroom_bytes;
     return -1;
 #endif
 }

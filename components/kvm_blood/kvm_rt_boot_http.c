@@ -591,7 +591,8 @@ uint64_t kvm_rt_httpd_start_redirect(void)
     cfg.max_uri_handlers = 2;
     cfg.max_open_sockets = 6;
     cfg.lru_purge_enable = true;
-    cfg.stack_size = 4096;
+    /* Room for stack header buffers in kvm_rt_http_send_resp_ex_raw across lwIP send. */
+    cfg.stack_size = 6144;
     cfg.max_req_hdr_len = 1024;
     httpd_handle_t h = NULL;
     if (httpd_start(&h, &cfg) != ESP_OK) {

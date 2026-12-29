@@ -216,14 +216,14 @@ pub fn ws_send_frame_raw_internal(
 }
 
 /// Send a binary video WebSocket frame (`[ws_hdr | hdr12 | payload]`) under the
-/// session's write lock as one contiguous write when `use_headroom` is true.
+/// session's write lock as one contiguous write when `headroom_bytes` fits.
 pub fn ws_send_video_raw_internal(
     server: u64,
     fd: i32,
     hdr12: [u8],
     data_addr: u64,
     data_len: u64,
-    use_headroom: bool,
+    headroom_bytes: u32,
 ) -> i32 needs { Rt } {
     if server == 0u64 || fd < 0i32 {
         return ESP_FAIL
@@ -236,7 +236,7 @@ pub fn ws_send_video_raw_internal(
     if slot < 0i32 {
         return ESP_ERR_INVALID_STATE
     }
-    let err = Rt.httpd_ws_send_video_raw(server, fd, hdr12, data_addr, data_len, use_headroom)
+    let err = Rt.httpd_ws_send_video_raw(server, fd, hdr12, data_addr, data_len, headroom_bytes)
     wss_tx_unlock(slot)
     err
 }

@@ -650,7 +650,7 @@ shareable extern service Rt {
         hdr: [u8],
         data_addr: u64,
         data_len: u64,
-        use_headroom: bool,
+        headroom_bytes: u32,
     ) -> i32 = "kvm_rt_httpd_ws_send_video_raw";
 
     fn usb_mouse_rel(btn: u8, dx: i16, dy: i16, wheel: i8, hwheel: i8) = "kvm_rt_usb_mouse_rel";
