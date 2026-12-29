@@ -4,7 +4,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     blood-esp = {
-      url = "git+file:///home/measles/Projects/blood-esp-lab/blood-esp?ref=esp-v0.0.25&shallow=1";
+      url = "github:measlesbagel/blood-esp/esp-v0.0.25";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     esp-idf = {

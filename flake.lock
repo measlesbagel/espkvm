@@ -7,19 +7,18 @@
         ]
       },
       "locked": {
-        "lastModified": 1798481965,
-        "narHash": "sha256-ho1nocRPF3HYCObP1Cscye6fcb2ISV63NGXtutlGrYQ=",
-        "ref": "esp-v0.0.25",
-        "rev": "a26c5593de9a7c0e06255b2775908172311f19d9",
-        "shallow": true,
-        "type": "git",
-        "url": "file:///home/measles/Projects/blood-esp-lab/blood-esp"
+        "lastModified": 1798517478,
+        "narHash": "sha256-GinDqzURngEfAbr2q01Dm6+SF6W0n55QngFBy32bUpE=",
+        "owner": "measlesbagel",
+        "repo": "blood-esp",
+        "rev": "c869e0eb2b94dd6eb1f6c56bd680ba1c73b92f63",
+        "type": "github"
       },
       "original": {
+        "owner": "measlesbagel",
         "ref": "esp-v0.0.25",
-        "shallow": true,
-        "type": "git",
-        "url": "file:///home/measles/Projects/blood-esp-lab/blood-esp"
+        "repo": "blood-esp",
+        "type": "github"
       }
     },
     "esp-idf": {

@@ -65,6 +65,24 @@ else()
     set(blood_opt "z")
 endif()
 
+# Enable esp32p4 rev-3.x ISA extensions (zba/zbb/zbs) only when minimum silicon
+# revision is >= 3.00 so rev-1.3 builds remain strictly rv32imafc-safe.
+if(DEFINED ENV{BLOOD_CPU} AND NOT "$ENV{BLOOD_CPU}" STREQUAL "")
+    set(blood_cpu "$ENV{BLOOD_CPU}")
+elseif(IDF_TARGET STREQUAL "esp32p4" AND DEFINED CONFIG_ESP32P4_REV_MIN_FULL AND CONFIG_ESP32P4_REV_MIN_FULL GREATER_EQUAL 300)
+    set(blood_cpu "esp32p4")
+else()
+    set(blood_cpu "")
+endif()
+
+if(NOT blood_cpu STREQUAL "")
+    set(blood_env_cmd "${CMAKE_COMMAND}" -E env "BLOOD_CPU=${blood_cpu}")
+    set(blood_cpu_desc ", cpu=${blood_cpu}")
+else()
+    set(blood_env_cmd)
+    set(blood_cpu_desc "")
+endif()
+
 file(GLOB_RECURSE blood_sources CONFIGURE_DEPENDS
     "${blood_dir}/workspace.blood"
     "${blood_dir}/kvm_shared/*.blood"
@@ -76,12 +94,12 @@ file(MAKE_DIRECTORY "${blood_out}")
 
 add_custom_command(
     OUTPUT "${blood_out}/libkvm_blood.a" "${blood_out}/kvm_blood.h"
-    COMMAND "${blood_exe}" build kvm_fw --emit staticlib --target ${IDF_TARGET}
+    COMMAND ${blood_env_cmd} "${blood_exe}" build kvm_fw --emit staticlib --target ${IDF_TARGET}
             --release --opt=${blood_opt}
             -o "${blood_out}/libkvm_blood.a" --emit-header "${blood_out}/kvm_blood.h"
     WORKING_DIRECTORY "${blood_dir}"
     DEPENDS ${blood_sources} "${blood_exe}"
-    COMMENT "Building Blood staticlib (kvm_fw) for ${IDF_TARGET} (--opt=${blood_opt})"
+    COMMENT "Building Blood staticlib (kvm_fw) for ${IDF_TARGET} (--opt=${blood_opt}${blood_cpu_desc})"
     VERBATIM
 )
 
