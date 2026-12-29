@@ -1,0 +1,91 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+namespace kvm_core;
+
+test "tls handshake token bucket rate limits bursts and recovers" {
+    let st: [i64; 7] = [TLS_BURST_US, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64]
+    // 5 heavy 1 s handshakes drain the 3 s burst budget even with 300 ms/s refill
+    for k in 0i64..5i64 {
+        let t0 = 1000000i64 + k * 1000000i64
+        assert((tls_guard_hello(t0, mut st[..]) & TLS_ACT_ALLOW) != 0u32)
+        tls_guard_finish(t0 + 1000000i64, mut st[..])
+    }
+    // Budget exhausted -> refuse and enable log quiet
+    let a1 = tls_guard_hello(6000000i64, mut st[..])
+    assert((a1 & TLS_ACT_ALLOW) == 0u32)
+    assert((a1 & TLS_ACT_QUIET_ON) != 0u32)
+    // Second refusal does not re-trigger QUIET_ON
+    let a2 = tls_guard_hello(6100000i64, mut st[..])
+    assert(a2 == 0u32)
+    assert(st[4] == 2i64)
+    // 11 seconds later -> refilled past RESUME_US and past QUIET_US -> recovers
+    let a3 = tls_guard_hello(18000000i64, mut st[..])
+    assert((a3 & TLS_ACT_ALLOW) != 0u32)
+    assert((a3 & TLS_ACT_RECOVERED) != 0u32)
+    assert(st[6] == 2i64)
+    // Very long idle interval (> 355 days) must saturate cleanly without i64 mul overflow.
+    let long_st: [i64; 7] = [0i64, 1000000i64, 0i64, 0i64, 0i64, 0i64, 0i64]
+    let a4 = tls_guard_hello(900000000000000000i64, mut long_st[..])
+    assert((a4 & TLS_ACT_ALLOW) != 0u32)
+    assert(long_st[0] == TLS_BURST_US)
+}
+
+test "mem guard hysteresis, ota trial math, clock guard, and https redirect" {
+    let st: [i64; 5] = [0i64, 0i64, 0i64, 0i64, 0i64]
+    // Healthy memory -> no-op
+    assert(mem_guard_step(10000000i64, 160000u32, 0u32, false, mut st[..]) == 0u32)
+    // Drop below 16 KiB -> enters low and sheds
+    let low = mem_guard_step(20000000i64, 12000u32, 1u32, false, mut st[..])
+    assert((low & MEM_ACT_ENTERED_LOW) != 0u32)
+    assert((low & MEM_ACT_DO_SHED) != 0u32)
+    // 2 s later -> still low, shed cooldown active
+    assert(mem_guard_step(22000000i64, 11000u32, 1u32, false, mut st[..]) == 0u32)
+    assert(st[3] == 11000i64)
+    // Back above 24 KiB -> arms ok_since, recovers after 30 s
+    assert(mem_guard_step(30000000i64, 32000u32, 1u32, false, mut st[..]) == 0u32)
+    assert(mem_guard_step(59999999i64, 32000u32, 1u32, false, mut st[..]) == 0u32)
+    assert((mem_guard_step(60000000i64, 32000u32, 1u32, false, mut st[..]) & MEM_ACT_RECOVERED) != 0u32)
+
+    assert(!mem_guard_socket_idle(0u32, 5000u32))
+    assert(!mem_guard_socket_idle(3000u32, 5999u32))
+    assert(mem_guard_socket_idle(3000u32, 6000u32))
+    // Concurrent core skew (last_ms slightly ahead of now_ms) -> active, no trap.
+    assert(!mem_guard_socket_idle(6001u32, 6000u32))
+    assert(!mem_guard_socket_idle(65000u32, 6000u32))
+    // 49.7-day u32 wraparound -> exact elapsed duration without underflow trap.
+    assert(!mem_guard_socket_idle(0xffffff00u32, 100u32))
+    assert(mem_guard_socket_idle(0xffffffffu32, 3000u32))
+    assert(mem_guard_socket_idle(0xfffff800u32, 2000u32))
+
+    assert(ota_trial_secs_ok(0u32))
+    assert(!ota_trial_secs_ok(10u32))
+    assert(ota_trial_secs_ok(180u32))
+    assert(ota_trial_watchdog_secs(180u32) == 285u32)
+    assert(ota_trial_left_secs(0i64, 100i64) == 0u32)
+    assert(ota_trial_left_secs(5000000i64, 2500000i64) == 3u32)
+    assert(ota_trial_left_secs(5000000i64, 6000000i64) == 1u32)
+
+    assert(http_clock_accept(1000i64, 1750000000i64))
+    assert(!http_clock_accept(1750000000i64, 1750000000i64))
+    assert(!http_clock_accept(1000i64, 100i64))
+
+    let out: [u8; 64] = [0u8; 64]
+    let n1 = http_https_redirect(
+        std.bytes.of_str("espkvm.local:80").view_of(),
+        std.bytes.of_str("/api/v1/system/info").view_of(),
+        mut out[..],
+    )
+    assert(n1 == 39u32)
+    let n2 = http_https_redirect(
+        std.bytes.of_str("[fe80::1]:80").view_of(),
+        std.bytes.of_str("").view_of(),
+        mut out[..],
+    )
+    assert(n2 == 18u32)
+    assert(http_https_redirect(
+        std.bytes.of_str("bad\r\nhost").view_of(),
+        std.bytes.of_str("/").view_of(),
+        mut out[..],
+    ) == 0u32)
+}

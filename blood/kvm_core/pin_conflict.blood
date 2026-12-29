@@ -1,0 +1,80 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GPIO pin-conflict detection: catches settings colliding with fixed board
+/// peripherals or with another setting, while allowing OLED + RTC to share
+/// their second I2C bus lines (`disp_sda`/`rtc_sda` and `disp_scl`/`rtc_scl`).
+namespace kvm_core;
+
+@budget(max_heap_allocs: 0)
+priv fn bytes_eq_lit(xs: [u8], lit: str) -> bool {
+    if xs.len != lit.len() { return false }
+    for i in 0u64..xs.len {
+        if xs[i] != lit.byte(i) { return false }
+    }
+    true
+}
+
+/// Classify a setting key into its shared I2C bus role (`kvm_shared.PIN_BUS_*`).
+@budget(max_heap_allocs: 0)
+pub fn pin_bus_role(key: [u8]) -> u8 {
+    if bytes_eq_lit(key, "disp_sda") { return kvm_shared.PIN_BUS_DISP_SDA }
+    if bytes_eq_lit(key, "rtc_sda") { return kvm_shared.PIN_BUS_RTC_SDA }
+    if bytes_eq_lit(key, "disp_scl") { return kvm_shared.PIN_BUS_DISP_SCL }
+    if bytes_eq_lit(key, "rtc_scl") { return kvm_shared.PIN_BUS_RTC_SCL }
+    kvm_shared.PIN_BUS_NONE
+}
+
+/// Whether two bus roles are complementary lines on the same shared I2C bus.
+@budget(max_heap_allocs: 0)
+pub fn pin_roles_share_bus(a: u8, b: u8) -> bool {
+    (a == kvm_shared.PIN_BUS_DISP_SDA && b == kvm_shared.PIN_BUS_RTC_SDA)
+        || (a == kvm_shared.PIN_BUS_RTC_SDA && b == kvm_shared.PIN_BUS_DISP_SDA)
+        || (a == kvm_shared.PIN_BUS_DISP_SCL && b == kvm_shared.PIN_BUS_RTC_SCL)
+        || (a == kvm_shared.PIN_BUS_RTC_SCL && b == kvm_shared.PIN_BUS_DISP_SCL)
+}
+
+/// Inspect `gpios` and packed `flags` (see `kvm_shared.PIN_FLAG_*`) for a clash.
+/// Fixed board hardware wins over setting-vs-setting clashes; unassigned pins
+/// (`gpio < 0`) never clash, and already-stored clashes do not block unrelated edits.
+@budget(max_heap_allocs: 0)
+pub fn find_pin_conflict(gpios: [i32], flags: [u8]) -> kvm_shared.PinConflictResult {
+    let n: u64 = if gpios.len < flags.len { gpios.len } else { flags.len }
+    // Fixed hardware first: tells the operator which peripheral owns the pin.
+    for i in 0u64..n {
+        let changing: bool = (flags[i] & kvm_shared.PIN_FLAG_CHANGING) != 0u8
+        let fixed: bool = (flags[i] & kvm_shared.PIN_FLAG_FIXED_HELD) != 0u8
+        if changing && fixed && gpios[i] >= 0i32 {
+            return kvm_shared.PinConflictResult {
+                kind: kvm_shared.PIN_CONFLICT_FIXED,
+                mine_idx: i.to_i32(),
+                theirs_idx: -1i32,
+            }
+        }
+    }
+    for i in 0u64..n {
+        if gpios[i] < 0i32 { continue }
+        let ch_i: bool = (flags[i] & kvm_shared.PIN_FLAG_CHANGING) != 0u8
+        let role_i: u8 = (flags[i] >> kvm_shared.PIN_FLAG_BUS_SHIFT) & kvm_shared.PIN_FLAG_BUS_MASK
+        for j in (i + 1u64)..n {
+            if gpios[j] != gpios[i] { continue }
+            let ch_j: bool = (flags[j] & kvm_shared.PIN_FLAG_CHANGING) != 0u8
+            if !ch_i && !ch_j { continue }
+            let role_j: u8 = (flags[j] >> kvm_shared.PIN_FLAG_BUS_SHIFT) & kvm_shared.PIN_FLAG_BUS_MASK
+            if pin_roles_share_bus(role_i, role_j) { continue }
+            // Report the claim being modified now as `mine_idx`.
+            let mine: u64 = if ch_j { j } else { i }
+            let theirs: u64 = if ch_j { i } else { j }
+            return kvm_shared.PinConflictResult {
+                kind: kvm_shared.PIN_CONFLICT_SETTING,
+                mine_idx: mine.to_i32(),
+                theirs_idx: theirs.to_i32(),
+            }
+        }
+    }
+    kvm_shared.PinConflictResult {
+        kind: kvm_shared.PIN_CONFLICT_NONE,
+        mine_idx: -1i32,
+        theirs_idx: -1i32,
+    }
+}

@@ -1,0 +1,1201 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood replacement for `components/kvm_web/tls_cert.c`.
+/// Manages the device's root CA, leaf TLS certificate, and operator-supplied
+/// (BYO) certificate/key in NVS, running mbedTLS generation and validation on a
+/// short-lived 12 KiB internal-RAM FreeRTOS worker task.
+namespace kvm_fw;
+
+// ---- NVS & identity constants (byte-for-byte compatible with tls_cert.c) ---
+
+// NVS namespace: "kvm_tls".
+// Keys (passed inline as `[u8]` literals):
+//   "ca_cert", "ca_key", "cert", "key", "name", "byo_cert", "byo_key",
+//   "ca_ver" (u8 = 3), "ca_host", "ts_ip", "ts_fqdn", "ip6", "ip6_ula",
+//   "ip4", "ip4w" (WiFi backup), "ip4u" (USB).
+
+priv const TC_CA_VERSION: u8 = 3u8
+priv const TC_LEAF_VERSION: u32 = 3u32
+priv const TC_BYO_PEM_MAX: u64 = 3900u64
+priv const TC_KEY_PEM_MAX: u32 = 512u32
+priv const TC_CERT_PEM_MAX: u32 = 1536u32
+priv const TC_BYO_KEY_PEM_MAX: u32 = 4096u32
+
+// Matches `ethernet_mod.blood` IPv4 link indices (MAIN=0, BACKUP=1, USB=2).
+priv const TC_IP4_MAIN: i32 = 0i32
+priv const TC_IP4_BACKUP: i32 = 1i32
+priv const TC_IP4_USB: i32 = 2i32
+
+// Worker task parameters matching `tls_cert.c`.
+priv const TC_WORKER_STACK: u32 = 12288u32
+priv const TC_WORKER_PRIO: i32 = 5i32
+priv const TC_JOB_CA: u32 = 0u32
+priv const TC_JOB_LEAF: u32 = 1u32
+priv const TC_JOB_VALIDATE: u32 = 2u32
+
+// PSRAM job block layout passed to `kvm_blood_tls_worker_task` (808 bytes).
+priv const TC_JOB_BYTES: u64 = 808u64
+priv const TC_JOB_OFF_KIND: u64 = 0u64
+priv const TC_JOB_OFF_RESULT: u64 = 4u64
+priv const TC_JOB_OFF_DONE_Q: u64 = 8u64
+priv const TC_JOB_OFF_CA_KEY: u64 = 16u64
+priv const TC_JOB_OFF_CERT: u64 = 24u64
+priv const TC_JOB_OFF_KEY: u64 = 32u64
+priv const TC_JOB_OFF_NORM: u64 = 40u64
+priv const TC_JOB_OFF_CERT_CAP: u64 = 48u64
+priv const TC_JOB_OFF_KEY_CAP: u64 = 52u64
+priv const TC_JOB_OFF_NORM_CAP: u64 = 56u64
+priv const TC_JOB_OFF_SUBJECT: u64 = 64u64
+priv const TC_JOB_OFF_SUBJECT_CAP: u64 = 128u64
+priv const TC_JOB_OFF_ISSUER: u64 = 192u64
+priv const TC_JOB_OFF_ISSUER_CAP: u64 = 128u64
+priv const TC_JOB_OFF_SAN_DNS: u64 = 320u64
+priv const TC_JOB_OFF_SAN_DNS_CAP: u64 = 256u64
+priv const TC_JOB_OFF_SAN_DNS_LEN: u64 = 576u64
+priv const TC_JOB_OFF_SAN_IP_LEN: u64 = 580u64
+priv const TC_JOB_OFF_SAN_IP: u64 = 584u64
+priv const TC_JOB_OFF_SAN_IP_CAP: u64 = 96u64
+priv const TC_JOB_OFF_ERR: u64 = 680u64
+priv const TC_JOB_OFF_ERR_CAP: u64 = 128u64
+
+// ---- Little-endian PSRAM helpers ------------------------------------------
+
+// ---- Byte/string formatting helpers ---------------------------------------
+
+priv fn tc_cstr_slice_len(s: [u8]) -> u64 {
+    let i: u64 = 0u64
+    while i < s.len && s[i] != 0u8 {
+        i += 1u64
+    }
+    i
+}
+
+priv fn tc_cstr_eq(a: [u8], b: [u8]) -> bool {
+    let la = tc_cstr_slice_len(a)
+    let lb = tc_cstr_slice_len(b)
+    if la != lb {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < la {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn tc_put_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
+    let w = pos
+    let i: u64 = 0u64
+    while i < src.len && w < dst.len {
+        dst[w] = src[i]
+        w += 1u64
+        i += 1u64
+    }
+    w
+}
+
+priv fn tc_put_cstr(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
+    let n = tc_cstr_slice_len(src)
+    tc_put_bytes(mut dst, pos, src[0u64..n])
+}
+
+priv fn tc_put_byte(mut dst: [u8], pos: u64, b: u8) -> u64 {
+    if pos < dst.len {
+        dst[pos] = b
+        return pos + 1u64
+    }
+    pos
+}
+
+priv fn tc_put_u32(mut dst: [u8], pos: u64, val: u32) -> u64 {
+    let tmp: [u8; 10] = [0u8; 10]
+    let d: u64 = 0u64
+    if val == 0u32 {
+        tmp[0] = 48u8
+        d = 1u64
+    } else {
+        let cur = val
+        while cur > 0u32 && d < 10u64 {
+            tmp[d] = (48u32 + (cur % 10u32)).to_u8()
+            cur = cur / 10u32
+            d += 1u64
+        }
+    }
+    let w = pos
+    let k = d
+    while k > 0u64 && w < dst.len {
+        k -= 1u64
+        dst[w] = tmp[k]
+        w += 1u64
+    }
+    w
+}
+
+priv fn tc_copy_z(mut dst: [u8], src: [u8]) -> u64 {
+    if dst.len == 0u64 {
+        return 0u64
+    }
+    let n = tc_cstr_slice_len(src)
+    let limit = dst.len - 1u64
+    let take = if n < limit { n } else { limit }
+    let i: u64 = 0u64
+    while i < take {
+        dst[i] = src[i]
+        i += 1u64
+    }
+    dst[take] = 0u8
+    take
+}
+
+priv fn tc_put_z(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
+    if dst.len == 0u64 {
+        return 0u64
+    }
+    let limit = dst.len - 1u64
+    let p = if pos < limit { pos } else { limit }
+    let n = tc_cstr_slice_len(src)
+    let i: u64 = 0u64
+    while i < n && p < limit {
+        dst[p] = src[i]
+        p += 1u64
+        i += 1u64
+    }
+    dst[p] = 0u8
+    p
+}
+
+priv fn tc_put_byte_z(mut dst: [u8], pos: u64, b: u8) -> u64 {
+    if dst.len == 0u64 {
+        return 0u64
+    }
+    let limit = dst.len - 1u64
+    if pos < limit {
+        dst[pos] = b
+        dst[pos + 1u64] = 0u8
+        return pos + 1u64
+    }
+    dst[limit] = 0u8
+    limit
+}
+
+// ---- Hostname & IP address helpers ----------------------------------------
+
+priv fn tc_parse_ip4(s: [u8], mut out: [u8]) -> bool {
+    if out.len < 4u64 {
+        return false
+    }
+    let slen = tc_cstr_slice_len(s)
+    if slen == 0u64 {
+        return false
+    }
+    let tmp: [u8; 4] = [0u8; 4]
+    let p: u64 = 0u64
+    let part: u64 = 0u64
+    while part < 4u64 {
+        if part > 0u64 {
+            if p >= slen || s[p] != 46u8 {
+                return false
+            }
+            p += 1u64
+        }
+        let val: u32 = 0u32
+        let digits: u32 = 0u32
+        while p < slen {
+            let ch = s[p]
+            if ch < 48u8 || ch > 57u8 {
+                break
+            }
+            val = val * 10u32 + (ch - 48u8).to_u32()
+            if val > 255u32 {
+                return false
+            }
+            digits += 1u32
+            p += 1u64
+        }
+        if digits == 0u32 {
+            return false
+        }
+        tmp[part] = val.to_u8()
+        part += 1u64
+    }
+    if p != slen {
+        return false
+    }
+    out[0] = tmp[0]
+    out[1] = tmp[1]
+    out[2] = tmp[2]
+    out[3] = tmp[3]
+    true
+}
+
+priv fn tc_hostname_now(mut out: [u8]) -> u64 needs { Rt } {
+    if out.len == 0u64 {
+        return 0u64
+    }
+    let n = cfg_str_read_internal(b"net_hostname", mut out).to_u64()
+    if n == 0u64 {
+        return tc_copy_z(mut out, b"espkvm")
+    }
+    n
+}
+
+priv fn tc_ca_hostname(mut out: [u8]) -> u64 needs { Rt } {
+    if out.len == 0u64 {
+        return 0u64
+    }
+    out[0] = 0u8
+    let host: [u8; 40] = [0u8; 40]
+    let hlen = tc_hostname_now(mut host[..])
+    let mac: [u8; 6] = [0u8; 6]
+    let _ = Rt.efuse_mac(mut mac[..])
+    let room = if out.len > 6u64 { out.len - 6u64 } else { 0u64 }
+    let take = if hlen < room { hlen } else { room }
+    let p = tc_put_z(mut out, 0u64, host[0u64..take])
+    p = tc_put_byte_z(mut out, p, 45u8)
+    p = mem_push_hex2_z(mut out, p, mac[4])
+    mem_push_hex2_z(mut out, p, mac[5])
+}
+
+priv fn tc_format_ca_subject(mut dst: [u8], ca_host: [u8]) -> u64 {
+    if dst.len == 0u64 {
+        return 0u64
+    }
+    let p = tc_put_z(mut dst, 0u64, b"CN=")
+    p = tc_put_z(mut dst, p, ca_host)
+    tc_put_z(mut dst, p, b" ESP-KVM CA,O=ESP-KVM")
+}
+
+priv fn tc_format_leaf_subject(mut dst: [u8], name: [u8]) -> u64 {
+    if dst.len == 0u64 {
+        return 0u64
+    }
+    let p = tc_put_z(mut dst, 0u64, b"CN=")
+    p = tc_put_z(mut dst, p, name)
+    tc_put_z(mut dst, p, b".local,O=ESP-KVM")
+}
+
+priv fn tc_append_san_ip4(mut dst: [u8], pos: u64, ip_text: [u8]) -> u64 {
+    if tc_cstr_slice_len(ip_text) == 0u64 || pos + 5u64 > dst.len {
+        return pos
+    }
+    let b4: [u8; 4] = [0u8; 4]
+    if !tc_parse_ip4(ip_text, mut b4[..]) {
+        return pos
+    }
+    dst[pos] = 4u8
+    dst[pos + 1u64] = b4[0]
+    dst[pos + 2u64] = b4[1]
+    dst[pos + 3u64] = b4[2]
+    dst[pos + 4u64] = b4[3]
+    pos + 5u64
+}
+
+priv fn tc_append_san_ip6(mut dst: [u8], pos: u64, ip_text: [u8]) -> u64 needs { Rt } {
+    let n = tc_cstr_slice_len(ip_text)
+    if n == 0u64 || pos + 17u64 > dst.len {
+        return pos
+    }
+    let b16: [u8; 16] = [0u8; 16]
+    if !Rt.parse_ip6(ip_text[0u64..n], mut b16[..]) {
+        return pos
+    }
+    dst[pos] = 16u8
+    let i: u64 = 0u64
+    while i < 16u64 {
+        dst[pos + 1u64 + i] = b16[i]
+        i += 1u64
+    }
+    pos + 17u64
+}
+
+// ---- NVS helpers ----------------------------------------------------------
+
+priv fn tc_nvs_get_alloc(key: [u8], mut out_ptr: [u64], mut out_len: [u64]) -> i32 needs { Rt } {
+    out_ptr[0] = 0u64
+    out_len[0] = 0u64
+    let need = Rt.nvs_str_len(b"kvm_tls", key)
+    if need < 0i32 {
+        return ESP_ERR_NVS_NOT_FOUND
+    }
+    let cap: u32 = if need > 0i32 { need.to_u32() } else { 1u32 }
+    let buf = Rt.psram_calloc(cap.to_u64())
+    if buf == 0u64 {
+        return ESP_ERR_NO_MEM
+    }
+    let written: [u32; 1] = [0u32; 1]
+    let err = Rt.nvs_get_str_raw(b"kvm_tls", key, buf, cap, mut written[..])
+    if err != ESP_OK {
+        Rt.free_mem(buf)
+        return err
+    }
+    out_ptr[0] = buf
+    out_len[0] = written[0].to_u64() + 1u64
+    ESP_OK
+}
+
+priv fn tc_nvs_load_ca(
+    mut out_cert: [u64],
+    mut out_key: [u64],
+    mut out_key_len: [u64],
+    mut out_host: [u8],
+) -> i32 needs { Rt } {
+    out_cert[0] = 0u64
+    out_key[0] = 0u64
+    out_key_len[0] = 0u64
+    if out_host.len > 0u64 {
+        out_host[0] = 0u8
+    }
+    let ver: [u8; 1] = [0u8; 1]
+    if Rt.nvs_get_u8(b"kvm_tls", b"ca_ver", mut ver[..]) != ESP_OK || ver[0] != TC_CA_VERSION {
+        return ESP_ERR_INVALID_VERSION
+    }
+    let hlen: [u32; 1] = [0u32; 1]
+    if Rt.nvs_get_str(b"kvm_tls", b"ca_host", mut out_host, mut hlen[..]) != ESP_OK {
+        return ESP_ERR_INVALID_VERSION
+    }
+    let cert_len: [u64; 1] = [0u64; 1]
+    let err = tc_nvs_get_alloc(b"ca_cert", mut out_cert, mut cert_len[..])
+    if err != ESP_OK {
+        return err
+    }
+    err = tc_nvs_get_alloc(b"ca_key", mut out_key, mut out_key_len)
+    if err != ESP_OK {
+        Rt.free_mem(out_cert[0])
+        out_cert[0] = 0u64
+        out_key_len[0] = 0u64
+    }
+    err
+}
+
+priv fn tc_nvs_load_leaf(
+    idkey: [u8],
+    mut out_cert: [u64],
+    mut out_key: [u64],
+    mut out_key_len: [u64],
+) -> i32 needs { Rt } {
+    out_cert[0] = 0u64
+    out_key[0] = 0u64
+    out_key_len[0] = 0u64
+    let stored: [u8; 360] = [0u8; 360]
+    let slen: [u32; 1] = [0u32; 1]
+    if Rt.nvs_get_str(b"kvm_tls", b"name", mut stored[..], mut slen[..]) != ESP_OK {
+        return ESP_ERR_NOT_FOUND
+    }
+    if !tc_cstr_eq(stored[0u64..slen[0].to_u64()], idkey) {
+        return ESP_ERR_NOT_FOUND
+    }
+    let cert_len: [u64; 1] = [0u64; 1]
+    let err = tc_nvs_get_alloc(b"cert", mut out_cert, mut cert_len[..])
+    if err != ESP_OK {
+        return err
+    }
+    err = tc_nvs_get_alloc(b"key", mut out_key, mut out_key_len)
+    if err != ESP_OK {
+        Rt.free_mem(out_cert[0])
+        out_cert[0] = 0u64
+        out_key_len[0] = 0u64
+    }
+    err
+}
+
+priv fn tc_nvs_store_ca(cert_addr: u64, key_addr: u64, host: [u8]) -> i32 needs { Rt } {
+    let err = Rt.nvs_set_str_raw(b"kvm_tls", b"ca_cert", cert_addr)
+    if err == ESP_OK {
+        err = Rt.nvs_set_str_raw(b"kvm_tls", b"ca_key", key_addr)
+    }
+    if err == ESP_OK {
+        err = Rt.nvs_set_str(b"kvm_tls", b"ca_host", host)
+    }
+    if err == ESP_OK {
+        err = Rt.nvs_set_u8(b"kvm_tls", b"ca_ver", TC_CA_VERSION)
+    }
+    err
+}
+
+priv fn tc_nvs_store_leaf(idkey: [u8], cert_addr: u64, key_addr: u64) -> i32 needs { Rt } {
+    let err = Rt.nvs_set_str_raw(b"kvm_tls", b"cert", cert_addr)
+    if err == ESP_OK {
+        err = Rt.nvs_set_str_raw(b"kvm_tls", b"key", key_addr)
+    }
+    if err == ESP_OK {
+        err = Rt.nvs_set_str(b"kvm_tls", b"name", idkey)
+    }
+    err
+}
+
+priv fn tc_nvs_load_byo(
+    mut out_cert: [u64],
+    mut out_cert_len: [u64],
+    mut out_key: [u64],
+    mut out_key_len: [u64],
+) -> i32 needs { Rt } {
+    out_cert[0] = 0u64
+    out_cert_len[0] = 0u64
+    out_key[0] = 0u64
+    out_key_len[0] = 0u64
+    let err = tc_nvs_get_alloc(b"byo_cert", mut out_cert, mut out_cert_len)
+    if err != ESP_OK {
+        return err
+    }
+    err = tc_nvs_get_alloc(b"byo_key", mut out_key, mut out_key_len)
+    if err != ESP_OK {
+        Rt.free_mem(out_cert[0])
+        out_cert[0] = 0u64
+        out_cert_len[0] = 0u64
+        out_key_len[0] = 0u64
+    }
+    err
+}
+
+priv fn tc_nvs_load_str_opt(key: [u8], mut out: [u8]) -> u64 needs { Rt } {
+    if out.len == 0u64 {
+        return 0u64
+    }
+    out[0] = 0u8
+    let written: [u32; 1] = [0u32; 1]
+    if Rt.nvs_get_str(b"kvm_tls", key, mut out, mut written[..]) != ESP_OK {
+        out[0] = 0u8
+        return 0u64
+    }
+    written[0].to_u64()
+}
+
+priv fn tc_cert_ip_now(mut out: [u8]) -> u64 needs { Rt } {
+    if out.len == 0u64 {
+        return 0u64
+    }
+    out[0] = 0u8
+    let tmp: [u8; 4] = [0u8; 4]
+    if !cfg_bool_internal(b"net_dhcp") {
+        let ip_buf: [u8; 32] = [0u8; 32]
+        let n = cfg_str_read_internal(b"net_ip", mut ip_buf[..]).to_u64()
+        if tc_parse_ip4(ip_buf[0u64..n], mut tmp[..]) {
+            return tc_copy_z(mut out, ip_buf[0u64..n])
+        }
+        return 0u64
+    }
+    let stored: [u8; 16] = [0u8; 16]
+    let sn = tc_nvs_load_str_opt(b"ip4", mut stored[..])
+    if tc_parse_ip4(stored[0u64..sn], mut tmp[..]) {
+        return tc_copy_z(mut out, stored[0u64..sn])
+    }
+    0u64
+}
+
+// ---- Worker task (12 KiB internal-RAM stack) ------------------------------
+
+@overflow(wrap)
+priv fn tc_wrap_sub_u32(a: u32, b: u32) -> u32 {
+    a - b
+}
+
+@c_fn("kvm_blood_tls_worker_task")
+pub fn tls_worker_task_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
+    let job = match arg {
+        Option.Some(p) => p.raw(),
+        Option.None => 0u64,
+    }
+    if job == 0u64 {
+        return
+    }
+    let kind = mem_rd_u32(job + TC_JOB_OFF_KIND)
+    let done_q = mem_rd_u64(job + TC_JOB_OFF_DONE_Q)
+    let res: i32 = ESP_FAIL
+
+    if kind == TC_JOB_CA {
+        res = Rt.tls_gen_ca_raw(
+            job + TC_JOB_OFF_SUBJECT,
+            mem_rd_u64(job + TC_JOB_OFF_CERT),
+            mem_rd_u32(job + TC_JOB_OFF_CERT_CAP),
+            mem_rd_u64(job + TC_JOB_OFF_KEY),
+            mem_rd_u32(job + TC_JOB_OFF_KEY_CAP),
+        )
+    } else if kind == TC_JOB_LEAF {
+        let dns_len = mem_rd_u32(job + TC_JOB_OFF_SAN_DNS_LEN)
+        if dns_len > TC_JOB_OFF_SAN_DNS_CAP.to_u32() {
+            dns_len = TC_JOB_OFF_SAN_DNS_CAP.to_u32()
+        }
+        let ip_len = mem_rd_u32(job + TC_JOB_OFF_SAN_IP_LEN)
+        if ip_len > TC_JOB_OFF_SAN_IP_CAP.to_u32() {
+            ip_len = TC_JOB_OFF_SAN_IP_CAP.to_u32()
+        }
+        res = Rt.tls_gen_leaf_raw(
+            mem_rd_u64(job + TC_JOB_OFF_CA_KEY),
+            job + TC_JOB_OFF_SUBJECT,
+            job + TC_JOB_OFF_ISSUER,
+            job + TC_JOB_OFF_SAN_DNS,
+            dns_len,
+            job + TC_JOB_OFF_SAN_IP,
+            ip_len,
+            mem_rd_u64(job + TC_JOB_OFF_CERT),
+            mem_rd_u32(job + TC_JOB_OFF_CERT_CAP),
+            mem_rd_u64(job + TC_JOB_OFF_KEY),
+            mem_rd_u32(job + TC_JOB_OFF_KEY_CAP),
+        )
+    } else if kind == TC_JOB_VALIDATE {
+        res = Rt.tls_validate_pair_raw(
+            mem_rd_u64(job + TC_JOB_OFF_CERT),
+            mem_rd_u64(job + TC_JOB_OFF_KEY),
+            mem_rd_u64(job + TC_JOB_OFF_NORM),
+            mem_rd_u32(job + TC_JOB_OFF_NORM_CAP),
+            job + TC_JOB_OFF_ERR,
+            TC_JOB_OFF_ERR_CAP.to_u32(),
+        )
+    }
+
+    mem_wr_i32(job + TC_JOB_OFF_RESULT, res)
+    if done_q != 0u64 {
+        let sig: [u8; 4] = [1u8, 0u8, 0u8, 0u8]
+        let _ = Rt.queue_send_nowait(done_q, sig[..])
+    }
+}
+
+priv fn tc_run_job(job: u64, task_name: [u8]) -> i32 needs { Rt, TaskSyms } {
+    let done_q = Rt.queue_new(1u32, 4u32)
+    if done_q == 0u64 {
+        return ESP_ERR_NO_MEM
+    }
+    mem_wr_u64(job + TC_JOB_OFF_DONE_Q, done_q)
+    mem_wr_i32(job + TC_JOB_OFF_RESULT, ESP_FAIL)
+    let ok = Rt.spawn_task(
+        TaskSyms.tls_worker_task().raw(),
+        job,
+        task_name,
+        TC_WORKER_STACK,
+        TC_WORKER_PRIO,
+        false,
+    )
+    if !ok {
+        Rt.queue_delete(done_q)
+        return ESP_ERR_NO_MEM
+    }
+    let dummy: [u8; 4] = [0u8; 4]
+    let _ = Rt.queue_recv(done_q, mut dummy[..], -1i32)
+    Rt.queue_delete(done_q)
+    mem_rd_i32(job + TC_JOB_OFF_RESULT)
+}
+
+priv fn tc_run_validate(
+    cert_addr: u64,
+    key_addr: u64,
+    norm_addr: u64,
+    norm_cap: u32,
+    mut out_err: [u8],
+) -> i32 needs { Rt, TaskSyms } {
+    if out_err.len > 0u64 {
+        out_err[0] = 0u8
+    }
+    let job = Rt.psram_calloc(TC_JOB_BYTES)
+    if job == 0u64 {
+        return ESP_ERR_NO_MEM
+    }
+    mem_wr_u32(job + TC_JOB_OFF_KIND, TC_JOB_VALIDATE)
+    mem_wr_u64(job + TC_JOB_OFF_CERT, cert_addr)
+    mem_wr_u64(job + TC_JOB_OFF_KEY, key_addr)
+    mem_wr_u64(job + TC_JOB_OFF_NORM, norm_addr)
+    mem_wr_u32(job + TC_JOB_OFF_NORM_CAP, norm_cap)
+
+    let res = tc_run_job(job, b"tls_byo")
+    if res != ESP_OK && out_err.len > 0u64 {
+        let jerr: [u8; 128] = [0u8; 128]
+        Rt.read_bytes(job + TC_JOB_OFF_ERR, mut jerr[..])
+        let _ = tc_copy_z(mut out_err, jerr[..])
+    }
+    Rt.free_mem(job)
+    res
+}
+
+priv fn tc_run_gen_ca(
+    ca_host: [u8],
+    mut out_cert: [u64],
+    mut out_key: [u64],
+) -> i32 needs { Rt, TaskSyms } {
+    out_cert[0] = 0u64
+    out_key[0] = 0u64
+    let cert_buf = Rt.psram_calloc(TC_CERT_PEM_MAX.to_u64())
+    let key_buf = Rt.psram_calloc(TC_KEY_PEM_MAX.to_u64())
+    let job = Rt.psram_calloc(TC_JOB_BYTES)
+    if cert_buf == 0u64 || key_buf == 0u64 || job == 0u64 {
+        if cert_buf != 0u64 {
+            Rt.free_mem(cert_buf)
+        }
+        if key_buf != 0u64 {
+            Rt.zeroize_raw(key_buf, TC_KEY_PEM_MAX.to_u64())
+            Rt.free_mem(key_buf)
+        }
+        if job != 0u64 {
+            Rt.free_mem(job)
+        }
+        return ESP_ERR_NO_MEM
+    }
+    let subj: [u8; 128] = [0u8; 128]
+    let slen = tc_format_ca_subject(mut subj[..], ca_host)
+    mem_wr_u32(job + TC_JOB_OFF_KIND, TC_JOB_CA)
+    mem_wr_u64(job + TC_JOB_OFF_CERT, cert_buf)
+    mem_wr_u32(job + TC_JOB_OFF_CERT_CAP, TC_CERT_PEM_MAX)
+    mem_wr_u64(job + TC_JOB_OFF_KEY, key_buf)
+    mem_wr_u32(job + TC_JOB_OFF_KEY_CAP, TC_KEY_PEM_MAX)
+    if slen > 0u64 {
+        Rt.write_bytes(job + TC_JOB_OFF_SUBJECT, subj[0u64..slen])
+    }
+    let res = tc_run_job(job, b"tls_gen")
+    Rt.free_mem(job)
+    if res != ESP_OK {
+        Rt.free_mem(cert_buf)
+        Rt.zeroize_raw(key_buf, TC_KEY_PEM_MAX.to_u64())
+        Rt.free_mem(key_buf)
+        return res
+    }
+    out_cert[0] = cert_buf
+    out_key[0] = key_buf
+    ESP_OK
+}
+
+priv fn tc_run_gen_leaf(
+    ca_key_addr: u64,
+    name: [u8],
+    ca_host: [u8],
+    ip: [u8],
+    ip_backup: [u8],
+    ip_usb: [u8],
+    ts_ip: [u8],
+    ts_fqdn: [u8],
+    ip6: [u8],
+    ip6_ula: [u8],
+    mut out_cert: [u64],
+    mut out_key: [u64],
+) -> i32 needs { Rt, TaskSyms } {
+    out_cert[0] = 0u64
+    out_key[0] = 0u64
+    let cert_buf = Rt.psram_calloc(TC_CERT_PEM_MAX.to_u64())
+    let key_buf = Rt.psram_calloc(TC_KEY_PEM_MAX.to_u64())
+    let job = Rt.psram_calloc(TC_JOB_BYTES)
+    if cert_buf == 0u64 || key_buf == 0u64 || job == 0u64 {
+        if cert_buf != 0u64 {
+            Rt.free_mem(cert_buf)
+        }
+        if key_buf != 0u64 {
+            Rt.zeroize_raw(key_buf, TC_KEY_PEM_MAX.to_u64())
+            Rt.free_mem(key_buf)
+        }
+        if job != 0u64 {
+            Rt.free_mem(job)
+        }
+        return ESP_ERR_NO_MEM
+    }
+
+    let subj: [u8; 128] = [0u8; 128]
+    let iss: [u8; 128] = [0u8; 128]
+    let slen = tc_format_leaf_subject(mut subj[..], name)
+    let ilen = tc_format_ca_subject(mut iss[..], ca_host)
+
+    // NUL-separated DNS SANs: name, name.local, and optional ts_fqdn.
+    let dns: [u8; 256] = [0u8; 256]
+    let dp: u64 = 0u64
+    let nlen = tc_cstr_slice_len(name)
+    if nlen > 0u64 {
+        dp = tc_put_bytes(mut dns[..], dp, name[0u64..nlen])
+        dp = tc_put_byte(mut dns[..], dp, 0u8)
+        dp = tc_put_bytes(mut dns[..], dp, name[0u64..nlen])
+        dp = tc_put_bytes(mut dns[..], dp, b".local")
+        dp = tc_put_byte(mut dns[..], dp, 0u8)
+    }
+    let tflen = tc_cstr_slice_len(ts_fqdn)
+    if tflen > 0u64 {
+        dp = tc_put_bytes(mut dns[..], dp, ts_fqdn[0u64..tflen])
+        dp = tc_put_byte(mut dns[..], dp, 0u8)
+    }
+
+    // Packed (len: u8, bytes[len]) IP SAN entries.
+    let ips: [u8; 96] = [0u8; 96]
+    let ip_pos: u64 = 0u64
+    ip_pos = tc_append_san_ip4(mut ips[..], ip_pos, ip)
+    ip_pos = tc_append_san_ip4(mut ips[..], ip_pos, ip_backup)
+    ip_pos = tc_append_san_ip4(mut ips[..], ip_pos, ip_usb)
+    ip_pos = tc_append_san_ip4(mut ips[..], ip_pos, ts_ip)
+    ip_pos = tc_append_san_ip6(mut ips[..], ip_pos, ip6)
+    ip_pos = tc_append_san_ip6(mut ips[..], ip_pos, ip6_ula)
+
+    mem_wr_u32(job + TC_JOB_OFF_KIND, TC_JOB_LEAF)
+    mem_wr_u64(job + TC_JOB_OFF_CA_KEY, ca_key_addr)
+    mem_wr_u64(job + TC_JOB_OFF_CERT, cert_buf)
+    mem_wr_u32(job + TC_JOB_OFF_CERT_CAP, TC_CERT_PEM_MAX)
+    mem_wr_u64(job + TC_JOB_OFF_KEY, key_buf)
+    mem_wr_u32(job + TC_JOB_OFF_KEY_CAP, TC_KEY_PEM_MAX)
+    if slen > 0u64 && slen < TC_JOB_OFF_SUBJECT_CAP {
+        Rt.write_bytes(job + TC_JOB_OFF_SUBJECT, subj[0u64..slen])
+    }
+    if ilen > 0u64 && ilen < TC_JOB_OFF_ISSUER_CAP {
+        Rt.write_bytes(job + TC_JOB_OFF_ISSUER, iss[0u64..ilen])
+    }
+    mem_wr_u32(job + TC_JOB_OFF_SAN_DNS_LEN, dp.to_u32())
+    if dp > 0u64 {
+        Rt.write_bytes(job + TC_JOB_OFF_SAN_DNS, dns[0u64..dp])
+    }
+    mem_wr_u32(job + TC_JOB_OFF_SAN_IP_LEN, ip_pos.to_u32())
+    if ip_pos > 0u64 {
+        Rt.write_bytes(job + TC_JOB_OFF_SAN_IP, ips[0u64..ip_pos])
+    }
+
+    let res = tc_run_job(job, b"tls_gen")
+    Rt.free_mem(job)
+    if res != ESP_OK {
+        Rt.free_mem(cert_buf)
+        Rt.zeroize_raw(key_buf, TC_KEY_PEM_MAX.to_u64())
+        Rt.free_mem(key_buf)
+        return res
+    }
+    out_cert[0] = cert_buf
+    out_key[0] = key_buf
+    ESP_OK
+}
+
+// ---- Logging helpers ------------------------------------------------------
+
+priv fn tc_log_byo_unusable(why: [u8]) needs { Rt } {
+    let msg: [u8; 224] = [0u8; 224]
+    let p = tc_put_bytes(mut msg[..], 0u64, b"the stored certificate cannot be used (")
+    p = tc_put_cstr(mut msg[..], p, why)
+    p = tc_put_bytes(mut msg[..], p, b"); serving the device's own")
+    Rt.log(RT_LOG_ERR, b"tls", msg[0u64..p])
+}
+
+priv fn tc_log_ca_generated(elapsed_ms: u32) needs { Rt } {
+    let msg: [u8; 96] = [0u8; 96]
+    let p = tc_put_bytes(mut msg[..], 0u64, b"generated a device CA in ")
+    p = tc_put_u32(mut msg[..], p, elapsed_ms)
+    p = tc_put_bytes(mut msg[..], p, b" ms")
+    Rt.log(RT_LOG_INFO, b"tls", msg[0u64..p])
+}
+
+priv fn tc_log_leaf_issued(name: [u8], ip: [u8]) needs { Rt } {
+    let msg: [u8; 128] = [0u8; 128]
+    let p = tc_put_bytes(mut msg[..], 0u64, b"issued a certificate for ")
+    p = tc_put_cstr(mut msg[..], p, name)
+    p = tc_put_bytes(mut msg[..], p, b".local")
+    if tc_cstr_slice_len(ip) > 0u64 {
+        p = tc_put_bytes(mut msg[..], p, b" / ")
+        p = tc_put_cstr(mut msg[..], p, ip)
+    }
+    Rt.log(RT_LOG_INFO, b"tls", msg[0u64..p])
+}
+
+priv fn tc_log_leaf_loaded(name: [u8]) needs { Rt } {
+    let msg: [u8; 128] = [0u8; 128]
+    let p = tc_put_bytes(mut msg[..], 0u64, b"certificate for ")
+    p = tc_put_cstr(mut msg[..], p, name)
+    p = tc_put_bytes(mut msg[..], p, b".local loaded")
+    Rt.log(RT_LOG_INFO, b"tls", msg[0u64..p])
+}
+
+// ---- Public internal Blood APIs (for web_tls_api.blood) -------------------
+
+pub fn tls_byo_present_internal() -> bool needs { Rt } {
+    Rt.nvs_str_len(b"kvm_tls", b"byo_cert") > 1i32
+}
+
+pub fn tls_byo_set_internal(
+    cert_addr: u64,
+    key_addr: u64,
+    mut out_err: [u8],
+) -> i32 needs { Rt, TaskSyms } {
+    if out_err.len > 0u64 {
+        out_err[0] = 0u8
+    }
+    if cert_addr == 0u64 || key_addr == 0u64 {
+        if out_err.len > 0u64 {
+            let _ = tc_copy_z(mut out_err, b"both a certificate and a private key are required")
+        }
+        return ESP_ERR_INVALID_ARG
+    }
+    let cert_len = Rt.cstr_len(cert_addr)
+    let key_len = Rt.cstr_len(key_addr)
+    if cert_len == 0u64 || key_len == 0u64 {
+        if out_err.len > 0u64 {
+            let _ = tc_copy_z(mut out_err, b"both a certificate and a private key are required")
+        }
+        return ESP_ERR_INVALID_ARG
+    }
+    if cert_len >= TC_BYO_PEM_MAX || key_len >= TC_BYO_PEM_MAX {
+        if out_err.len > 0u64 {
+            let _ = tc_copy_z(
+                mut out_err,
+                b"certificate or key too large; include only the leaf and any intermediates",
+            )
+        }
+        return ESP_ERR_INVALID_SIZE
+    }
+
+    let key_store = Rt.psram_calloc(TC_BYO_KEY_PEM_MAX.to_u64())
+    if key_store == 0u64 {
+        if out_err.len > 0u64 {
+            let _ = tc_copy_z(mut out_err, b"out of memory rewriting the private key")
+        }
+        return ESP_ERR_NO_MEM
+    }
+
+    let reason: [u8; 128] = [0u8; 128]
+    let vr = tc_run_validate(cert_addr, key_addr, key_store, TC_BYO_KEY_PEM_MAX, mut reason[..])
+    if vr != ESP_OK {
+        Rt.zeroize_raw(key_store, TC_BYO_KEY_PEM_MAX.to_u64())
+        Rt.free_mem(key_store)
+        if out_err.len > 0u64 {
+            if tc_cstr_slice_len(reason[..]) > 0u64 {
+                let _ = tc_copy_z(mut out_err, reason[..])
+            } else {
+                let _ = tc_copy_z(mut out_err, b"the certificate could not be validated")
+            }
+        }
+        return vr
+    }
+
+    let key_to_store = if Rt.cstr_len(key_store) > 0u64 { key_store } else { key_addr }
+    let e = Rt.nvs_set_str_raw(b"kvm_tls", b"byo_cert", cert_addr)
+    if e == ESP_OK {
+        e = Rt.nvs_set_str_raw(b"kvm_tls", b"byo_key", key_to_store)
+        if e != ESP_OK {
+            let _ = Rt.nvs_erase_key(b"kvm_tls", b"byo_cert")
+        }
+    }
+    Rt.zeroize_raw(key_store, TC_BYO_KEY_PEM_MAX.to_u64())
+    Rt.free_mem(key_store)
+
+    if e != ESP_OK && out_err.len > 0u64 {
+        if e == ESP_ERR_NVS_NOT_ENOUGH_SPACE {
+            let st: [u32; 3] = [0u32; 3]
+            Rt.nvs_stats(mut st[..])
+            let p = tc_put_z(
+                mut out_err,
+                0u64,
+                b"no room left in the device's settings storage for a key this size (",
+            )
+            let tmp: [u8; 16] = [0u8; 16]
+            let n1 = tc_put_u32(mut tmp[..], 0u64, st[1])
+            p = tc_put_z(mut out_err, p, tmp[0u64..n1])
+            p = tc_put_z(mut out_err, p, b" of ")
+            let n2 = tc_put_u32(mut tmp[..], 0u64, st[2])
+            p = tc_put_z(mut out_err, p, tmp[0u64..n2])
+            let _ = tc_put_z(
+                mut out_err,
+                p,
+                b" entries free). An EC (P-256) key or RSA 2048 fits.",
+            )
+        } else {
+            let ename: [u8; 48] = [0u8; 48]
+            let en = Rt.err_name(e, mut ename[..]).to_u64()
+            let p = tc_put_z(mut out_err, 0u64, b"could not be stored (")
+            p = tc_put_z(mut out_err, p, ename[0u64..en])
+            let _ = tc_put_z(mut out_err, p, b")")
+        }
+    }
+    e
+}
+
+pub fn tls_byo_clear_internal() -> i32 needs { Rt } {
+    if !Rt.nvs_ns_exists(b"kvm_tls") {
+        return ESP_OK
+    }
+    let e1 = Rt.nvs_erase_key(b"kvm_tls", b"byo_cert")
+    let e2 = Rt.nvs_erase_key(b"kvm_tls", b"byo_key")
+    if e1 != ESP_OK && e1 != ESP_ERR_NVS_NOT_FOUND {
+        return e1
+    }
+    if e2 != ESP_OK && e2 != ESP_ERR_NVS_NOT_FOUND {
+        return e2
+    }
+    ESP_OK
+}
+
+// ---- Exported C FFI entrypoints -------------------------------------------
+
+pub fn tls_identity_get_ffi(
+    allow_byo: bool,
+    mut out_ptrs: [u64],
+    mut out_meta: [u64],
+) -> i32 needs { Rt, TaskSyms } {
+    if out_ptrs.len < 3u64 || out_meta.len < 4u64 {
+        return ESP_ERR_INVALID_ARG
+    }
+    out_ptrs[0] = 0u64
+    out_ptrs[1] = 0u64
+    out_ptrs[2] = 0u64
+    out_meta[0] = 0u64
+    out_meta[1] = 0u64
+    out_meta[2] = 0u64
+    out_meta[3] = 0u64
+
+    if allow_byo {
+        let byo_cert: [u64; 1] = [0u64; 1]
+        let byo_cert_len: [u64; 1] = [0u64; 1]
+        let byo_key: [u64; 1] = [0u64; 1]
+        let byo_key_len: [u64; 1] = [0u64; 1]
+        if tc_nvs_load_byo(
+            mut byo_cert[..],
+            mut byo_cert_len[..],
+            mut byo_key[..],
+            mut byo_key_len[..],
+        ) == ESP_OK {
+            let why: [u8; 128] = [0u8; 128]
+            if tc_run_validate(byo_cert[0], byo_key[0], 0u64, 0u32, mut why[..]) != ESP_OK {
+                tc_log_byo_unusable(why[..])
+                Rt.free_mem(byo_cert[0])
+                Rt.zeroize_raw(byo_key[0], byo_key_len[0])
+                Rt.free_mem(byo_key[0])
+            } else {
+                out_ptrs[0] = byo_cert[0]
+                out_ptrs[1] = byo_key[0]
+                out_ptrs[2] = 0u64
+                out_meta[0] = Rt.cstr_len(byo_cert[0]) + 1u64
+                out_meta[1] = Rt.cstr_len(byo_key[0]) + 1u64
+                out_meta[2] = 0u64
+                out_meta[3] = 1u64
+                Rt.log(RT_LOG_INFO, b"tls", b"serving the operator-supplied certificate")
+                return ESP_OK
+            }
+        }
+    }
+
+    let name: [u8; 40] = [0u8; 40]
+    let name_len = tc_hostname_now(mut name[..])
+    let ip: [u8; 16] = [0u8; 16]
+    let ip_len = tc_cert_ip_now(mut ip[..])
+    let ts_ip: [u8; 24] = [0u8; 24]
+    let ts_ip_len = tc_nvs_load_str_opt(b"ts_ip", mut ts_ip[..])
+    let ts_fqdn: [u8; 128] = [0u8; 128]
+    let ts_fqdn_len = tc_nvs_load_str_opt(b"ts_fqdn", mut ts_fqdn[..])
+    let ip6: [u8; 46] = [0u8; 46]
+    let ip6_len = tc_nvs_load_str_opt(b"ip6", mut ip6[..])
+    let ip6_ula: [u8; 46] = [0u8; 46]
+    let ip6_ula_len = tc_nvs_load_str_opt(b"ip6_ula", mut ip6_ula[..])
+    // Left empty to match `tls_cert.c` verbatim (zero cert churn on existing hardware).
+    let ip_backup: [u8; 16] = [0u8; 16]
+    let ip_backup_len: u64 = 0u64
+    let ip_usb: [u8; 16] = [0u8; 16]
+    let ip_usb_len: u64 = 0u64
+
+    // Exact idkey format: "v3|<name>|<ip>|<ts_ip>|<ts_fqdn>|<ip6>|<ip6_ula>[|<backup>][|u<usb>]"
+    let idkey: [u8; 360] = [0u8; 360]
+    let kp = tc_put_z(mut idkey[..], 0u64, b"v")
+    let vtmp: [u8; 12] = [0u8; 12]
+    let vn = tc_put_u32(mut vtmp[..], 0u64, TC_LEAF_VERSION)
+    kp = tc_put_z(mut idkey[..], kp, vtmp[0u64..vn])
+    kp = tc_put_byte_z(mut idkey[..], kp, 124u8)
+    kp = tc_put_z(mut idkey[..], kp, name[0u64..name_len])
+    kp = tc_put_byte_z(mut idkey[..], kp, 124u8)
+    kp = tc_put_z(mut idkey[..], kp, ip[0u64..ip_len])
+    kp = tc_put_byte_z(mut idkey[..], kp, 124u8)
+    kp = tc_put_z(mut idkey[..], kp, ts_ip[0u64..ts_ip_len])
+    kp = tc_put_byte_z(mut idkey[..], kp, 124u8)
+    kp = tc_put_z(mut idkey[..], kp, ts_fqdn[0u64..ts_fqdn_len])
+    kp = tc_put_byte_z(mut idkey[..], kp, 124u8)
+    kp = tc_put_z(mut idkey[..], kp, ip6[0u64..ip6_len])
+    kp = tc_put_byte_z(mut idkey[..], kp, 124u8)
+    kp = tc_put_z(mut idkey[..], kp, ip6_ula[0u64..ip6_ula_len])
+    if ip_backup_len > 0u64 {
+        kp = tc_put_byte_z(mut idkey[..], kp, 124u8)
+        kp = tc_put_z(mut idkey[..], kp, ip_backup[0u64..ip_backup_len])
+    }
+    if ip_usb_len > 0u64 {
+        kp = tc_put_z(mut idkey[..], kp, b"|u")
+        kp = tc_put_z(mut idkey[..], kp, ip_usb[0u64..ip_usb_len])
+    }
+
+    let ca_cert: [u64; 1] = [0u64; 1]
+    let ca_key: [u64; 1] = [0u64; 1]
+    let ca_key_len: [u64; 1] = [0u64; 1]
+    let ca_host: [u8; 40] = [0u8; 40]
+    let fresh_ca = false
+
+    if tc_nvs_load_ca(mut ca_cert[..], mut ca_key[..], mut ca_key_len[..], mut ca_host[..])
+        != ESP_OK {
+        let started = Rt.ticks_ms()
+        let chlen = tc_ca_hostname(mut ca_host[..])
+        let err = tc_run_gen_ca(ca_host[0u64..chlen], mut ca_cert[..], mut ca_key[..])
+        if err != ESP_OK {
+            return err
+        }
+        ca_key_len[0] = TC_KEY_PEM_MAX.to_u64()
+        fresh_ca = true
+        if tc_nvs_store_ca(ca_cert[0], ca_key[0], ca_host[0u64..chlen]) != ESP_OK {
+            Rt.log(RT_LOG_WARN, b"tls", b"CA not stored; it will be regenerated next boot")
+        }
+        tc_log_ca_generated(tc_wrap_sub_u32(Rt.ticks_ms(), started))
+    }
+
+    let leaf_cert: [u64; 1] = [0u64; 1]
+    let leaf_key: [u64; 1] = [0u64; 1]
+    let leaf_key_len: [u64; 1] = [0u64; 1]
+    let ca_host_len = tc_cstr_slice_len(ca_host[..])
+
+    if fresh_ca
+        || tc_nvs_load_leaf(
+            idkey[0u64..kp],
+            mut leaf_cert[..],
+            mut leaf_key[..],
+            mut leaf_key_len[..],
+        ) != ESP_OK {
+        let err = tc_run_gen_leaf(
+            ca_key[0],
+            name[0u64..name_len],
+            ca_host[0u64..ca_host_len],
+            ip[0u64..ip_len],
+            ip_backup[0u64..ip_backup_len],
+            ip_usb[0u64..ip_usb_len],
+            ts_ip[0u64..ts_ip_len],
+            ts_fqdn[0u64..ts_fqdn_len],
+            ip6[0u64..ip6_len],
+            ip6_ula[0u64..ip6_ula_len],
+            mut leaf_cert[..],
+            mut leaf_key[..],
+        )
+        if err != ESP_OK {
+            Rt.free_mem(ca_cert[0])
+            Rt.zeroize_raw(ca_key[0], ca_key_len[0])
+            Rt.free_mem(ca_key[0])
+            return err
+        }
+        leaf_key_len[0] = TC_KEY_PEM_MAX.to_u64()
+        if tc_nvs_store_leaf(idkey[0u64..kp], leaf_cert[0], leaf_key[0]) != ESP_OK {
+            Rt.log(
+                RT_LOG_WARN,
+                b"tls",
+                b"certificate not stored; it will be regenerated next boot",
+            )
+        }
+        tc_log_leaf_issued(name[0u64..name_len], ip[0u64..ip_len])
+    } else {
+        tc_log_leaf_loaded(name[0u64..name_len])
+    }
+
+    let leaf_cstr_len = Rt.cstr_len(leaf_cert[0])
+    let ca_cstr_len = Rt.cstr_len(ca_cert[0])
+    let chain = Rt.psram_calloc(leaf_cstr_len + ca_cstr_len + 1u64)
+    if chain == 0u64 {
+        Rt.free_mem(ca_cert[0])
+        Rt.zeroize_raw(ca_key[0], ca_key_len[0])
+        Rt.free_mem(ca_key[0])
+        Rt.free_mem(leaf_cert[0])
+        Rt.zeroize_raw(leaf_key[0], leaf_key_len[0])
+        Rt.free_mem(leaf_key[0])
+        return ESP_ERR_NO_MEM
+    }
+    if leaf_cstr_len > 0u64 {
+        Rt.memcpy_raw(chain, leaf_cert[0], leaf_cstr_len)
+    }
+    if ca_cstr_len > 0u64 {
+        Rt.memcpy_raw(chain + leaf_cstr_len, ca_cert[0], ca_cstr_len)
+    }
+
+    out_ptrs[0] = chain
+    out_ptrs[1] = leaf_key[0]
+    out_ptrs[2] = ca_cert[0]
+    out_meta[0] = leaf_cstr_len + ca_cstr_len + 1u64
+    out_meta[1] = Rt.cstr_len(leaf_key[0]) + 1u64
+    out_meta[2] = ca_cstr_len + 1u64
+    out_meta[3] = 0u64
+
+    Rt.free_mem(leaf_cert[0])
+    Rt.zeroize_raw(ca_key[0], ca_key_len[0])
+    Rt.free_mem(ca_key[0])
+    ESP_OK
+}
+
+pub fn tls_identity_free_ffi(cert_addr: u64, key_addr: u64, ca_addr: u64) needs { Rt } {
+    if cert_addr != 0u64 {
+        Rt.free_mem(cert_addr)
+    }
+    if key_addr != 0u64 {
+        let klen = Rt.cstr_len(key_addr)
+        if klen > 0u64 {
+            Rt.zeroize_raw(key_addr, klen)
+        }
+        Rt.free_mem(key_addr)
+    }
+    if ca_addr != 0u64 {
+        Rt.free_mem(ca_addr)
+    }
+}
+
+pub fn tls_set_ip4_ffi(ip: [u8], link: i32) -> bool needs { Rt } {
+    if link == TC_IP4_MAIN && !cfg_bool_internal(b"net_dhcp") {
+        return false
+    }
+    let cur: [u8; 16] = [0u8; 16]
+    let cur_len: u64 = 0u64
+    if link == TC_IP4_BACKUP {
+        cur_len = tc_nvs_load_str_opt(b"ip4w", mut cur[..])
+    } else if link == TC_IP4_USB {
+        cur_len = tc_nvs_load_str_opt(b"ip4u", mut cur[..])
+    } else {
+        cur_len = tc_nvs_load_str_opt(b"ip4", mut cur[..])
+    }
+    if tc_cstr_eq(cur[0u64..cur_len], ip) {
+        return false
+    }
+    let ip_n = tc_cstr_slice_len(ip)
+    let err: i32 = ESP_FAIL
+    if link == TC_IP4_BACKUP {
+        err = Rt.nvs_set_str(b"kvm_tls", b"ip4w", ip[0u64..ip_n])
+    } else if link == TC_IP4_USB {
+        err = Rt.nvs_set_str(b"kvm_tls", b"ip4u", ip[0u64..ip_n])
+    } else {
+        err = Rt.nvs_set_str(b"kvm_tls", b"ip4", ip[0u64..ip_n])
+    }
+    if err != ESP_OK {
+        return false
+    }
+    let msg: [u8; 128] = [0u8; 128]
+    let p = tc_put_bytes(mut msg[..], 0u64, b"IPv4 address")
+    if link == TC_IP4_BACKUP {
+        p = tc_put_bytes(mut msg[..], p, b" (WiFi backup)")
+    } else if link == TC_IP4_USB {
+        p = tc_put_bytes(mut msg[..], p, b" (USB)")
+    }
+    p = tc_put_bytes(mut msg[..], p, b" recorded for the certificate: ")
+    if ip_n > 0u64 {
+        p = tc_put_bytes(mut msg[..], p, ip[0u64..ip_n])
+    } else {
+        p = tc_put_bytes(mut msg[..], p, b"(none)")
+    }
+    Rt.log(RT_LOG_INFO, b"tls", msg[0u64..p])
+    true
+}
+
+pub fn tls_set_ip6_ffi(global: [u8], ula: [u8]) -> bool needs { Rt } {
+    let cur_global: [u8; 46] = [0u8; 46]
+    let cur_ula: [u8; 46] = [0u8; 46]
+    let cur_g_len = tc_nvs_load_str_opt(b"ip6", mut cur_global[..])
+    let cur_u_len = tc_nvs_load_str_opt(b"ip6_ula", mut cur_ula[..])
+    if tc_cstr_eq(cur_global[0u64..cur_g_len], global)
+        && tc_cstr_eq(cur_ula[0u64..cur_u_len], ula) {
+        return false
+    }
+    let g_n = tc_cstr_slice_len(global)
+    let u_n = tc_cstr_slice_len(ula)
+    if Rt.nvs_set_str(b"kvm_tls", b"ip6", global[0u64..g_n]) != ESP_OK {
+        return false
+    }
+    if Rt.nvs_set_str(b"kvm_tls", b"ip6_ula", ula[0u64..u_n]) != ESP_OK {
+        return false
+    }
+    let msg: [u8; 160] = [0u8; 160]
+    let p = tc_put_bytes(mut msg[..], 0u64, b"IPv6 addresses recorded for the certificate: ")
+    if g_n > 0u64 {
+        p = tc_put_bytes(mut msg[..], p, global[0u64..g_n])
+    } else {
+        p = tc_put_bytes(mut msg[..], p, b"(none)")
+    }
+    p = tc_put_bytes(mut msg[..], p, b" / ")
+    if u_n > 0u64 {
+        p = tc_put_bytes(mut msg[..], p, ula[0u64..u_n])
+    } else {
+        p = tc_put_bytes(mut msg[..], p, b"(none)")
+    }
+    Rt.log(RT_LOG_INFO, b"tls", msg[0u64..p])
+    true
+}
+

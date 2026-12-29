@@ -1,0 +1,120 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Pure-Blood USB XInput (Xbox 360) & XID (original Xbox) descriptor builders,
+// XID vendor control request responder, and USB NCM transmit retry backoff.
+
+namespace kvm_drivers;
+
+pub const XID_IFACE_DESC_LEN: u64 = 23u64
+pub const XINPUT_IFACE_DESC_LEN: u64 = 40u64
+pub const XINPUT_REPORT_LEN: u64 = 20u64
+
+pub const USB_NET_RETRY_US: u32 = 250u32
+pub const USB_NET_RETRY_MAX_US: u32 = 50000u32
+
+const K_XID_DESC: [u8; 16] = [
+    16u8, 0x42u8, 0x00u8, 0x01u8, 0x01u8, 0x02u8, 20u8, 6u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+]
+
+// Build 23-byte original Xbox XID interface + interrupt endpoints descriptor.
+@budget(max_heap_allocs: 0)
+pub fn xid_iface_desc(ep_in: u8, ep_out: u8, mut out: [u8]) -> u32 {
+    if out.len < XID_IFACE_DESC_LEN { return 0u32 }
+    let d: [u8; 23] = [
+        0x09u8, 0x04u8, 0x00u8, 0x00u8, 0x02u8, 0x58u8, 0x42u8, 0x00u8, 0x00u8,
+        0x07u8, 0x05u8, ep_in, 0x03u8, 0x20u8, 0x00u8, 0x04u8,
+        0x07u8, 0x05u8, ep_out, 0x03u8, 0x20u8, 0x00u8, 0x04u8,
+    ]
+    let i: u64 = 0u64
+    while i < XID_IFACE_DESC_LEN {
+        out[i] = d[i]
+        i = i + 1u64
+    }
+    XID_IFACE_DESC_LEN.to_u32()
+}
+
+// Build 40-byte Xbox 360 XInput interface + class descriptor + interrupt endpoints.
+@budget(max_heap_allocs: 0)
+pub fn xinput_iface_desc(itf: u8, ep_in: u8, ep_out: u8, mut out: [u8]) -> u32 {
+    if out.len < XINPUT_IFACE_DESC_LEN { return 0u32 }
+    let d: [u8; 40] = [
+        0x09u8, 0x04u8, itf, 0x00u8, 0x02u8, 0xFFu8, 0x5Du8, 0x01u8, 0x00u8,
+        0x11u8, 0x21u8, 0x00u8, 0x01u8, 0x01u8, 0x25u8, ep_in, 0x14u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x13u8, ep_out, 0x08u8, 0x00u8, 0x00u8,
+        0x07u8, 0x05u8, ep_in, 0x03u8, 0x20u8, 0x00u8, 0x01u8,
+        0x07u8, 0x05u8, ep_out, 0x03u8, 0x20u8, 0x00u8, 0x08u8,
+    ]
+    let i: u64 = 0u64
+    while i < XINPUT_IFACE_DESC_LEN {
+        out[i] = d[i]
+        i = i + 1u64
+    }
+    XINPUT_IFACE_DESC_LEN.to_u32()
+}
+
+// Handle original Xbox XID vendor/class control setup requests.
+// Returns transfer length >= 0 on handled request (reply bytes written into `out`
+// for IN requests, or 6 for OUT SET_REPORT rumble sink), or -1 to stall.
+@budget(max_heap_allocs: 0)
+pub fn xid_control_reply(
+    bm_req_type: u8,
+    b_req: u8,
+    w_value: u16,
+    w_length: u16,
+    last_report: [u8],
+    mut out: [u8],
+) -> i32 {
+    // GET_DESCRIPTOR 0x42: 16-byte XID descriptor
+    if bm_req_type == 0xC1u8 && b_req == 0x06u8 && w_value == 0x4200u16 {
+        if out.len < 16u64 { return -1i32 }
+        let i: u64 = 0u64
+        while i < 16u64 {
+            out[i] = K_XID_DESC[i]
+            i = i + 1u64
+        }
+        return 16i32
+    }
+    // GET_CAPABILITIES: input (0x0100, 20 B) or output (0x0200, 6 B)
+    if bm_req_type == 0xC1u8 && b_req == 0x01u8 && (w_value == 0x0100u16 || w_value == 0x0200u16) {
+        let n: u64 = if w_value == 0x0100u16 { XINPUT_REPORT_LEN } else { 6u64 }
+        if out.len < n { return -1i32 }
+        let i: u64 = 0u64
+        while i < n {
+            out[i] = 0xFFu8
+            i = i + 1u64
+        }
+        out[0] = 0u8
+        out[1] = n.to_u8()
+        if n == XINPUT_REPORT_LEN { out[3] = 0u8 }
+        return n.to_i32()
+    }
+    // HID-style GET_REPORT: return current 20-byte report
+    if bm_req_type == 0xA1u8 && b_req == 0x01u8 && w_value == 0x0100u16 {
+        if out.len < XINPUT_REPORT_LEN || last_report.len < XINPUT_REPORT_LEN { return -1i32 }
+        let i: u64 = 0u64
+        while i < XINPUT_REPORT_LEN {
+            out[i] = last_report[i]
+            i = i + 1u64
+        }
+        return XINPUT_REPORT_LEN.to_i32()
+    }
+    // SET_REPORT (rumble motors, 6 bytes): accept and drop
+    if bm_req_type == 0x21u8 && b_req == 0x09u8 && w_value == 0x0200u16 && w_length == 6u16 {
+        return 6i32
+    }
+    -1i32
+}
+
+// USB NCM transmit retry exponential backoff: doubles up to USB_NET_RETRY_MAX_US
+// only when the timer was newly armed (`armed_now == true`).
+@budget(max_heap_allocs: 0)
+pub fn usb_net_retry_next(delay_us: u32, armed_now: bool) -> u32 {
+    if !armed_now { return delay_us }
+    if delay_us >= USB_NET_RETRY_MAX_US / 2u32 {
+        USB_NET_RETRY_MAX_US
+    } else {
+        delay_us * 2u32
+    }
+}

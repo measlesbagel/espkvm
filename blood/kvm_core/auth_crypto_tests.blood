@@ -1,0 +1,133 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+namespace kvm_core;
+
+test "auth hmac, hkdf, and pbkdf2 KATs" {
+    // RFC 4231 Test Case 2: key="Jefe", data="what do ya want for nothing?"
+    let key = std.bytes.of_str("Jefe")
+    let msg = std.bytes.of_str("what do ya want for nothing?")
+    let mac: [u8; 32] = [0u8; 32]
+    assert(auth_hmac_sha256(key.view_of(), msg.view_of(), mut mac[..]))
+    assert(mac[0] == 0x5bu8 && mac[1] == 0xdcu8 && mac[2] == 0xc1u8 && mac[31] == 0x43u8)
+
+    // RFC 6070 / auth.c self_test() PBKDF2-HMAC-SHA256: "password", "salt", 4096 iters
+    let pw = std.bytes.of_str("password")
+    let salt = std.bytes.of_str("salt")
+    let dk: [u8; 32] = [0u8; 32]
+    assert(auth_pbkdf2_sha256(pw.view_of(), salt.view_of(), 4096u32, mut dk[..]))
+    let expected: [u8; 32] = [
+        0xc5u8, 0xe4u8, 0x78u8, 0xd5u8, 0x92u8, 0x88u8, 0xc8u8, 0x41u8,
+        0xaau8, 0x53u8, 0x0du8, 0xb6u8, 0x84u8, 0x5cu8, 0x4cu8, 0x8du8,
+        0x96u8, 0x28u8, 0x93u8, 0xa0u8, 0x01u8, 0xceu8, 0x4eu8, 0x11u8,
+        0xa4u8, 0x96u8, 0x38u8, 0x73u8, 0xaau8, 0x98u8, 0x13u8, 0x4au8,
+    ]
+    assert(auth_equal_ct(dk[..], expected[..]))
+
+    // Multi-block PBKDF2 (40 bytes) with 1 iteration ("password", "salt", 1)
+    let dk40: [u8; 40] = [0u8; 40]
+    assert(auth_pbkdf2_sha256(pw.view_of(), salt.view_of(), 1u32, mut dk40[..]))
+    assert(dk40[0] == 0x12u8 && dk40[1] == 0x0fu8 && dk40[2] == 0xb6u8 && dk40[3] == 0xcfu8)
+    assert(dk40[31] == 0x7bu8 && dk40[32] == 0x4du8 && dk40[39] == 0x77u8)
+
+    // HKDF-Expand 1 block
+    let prk: [u8; 32] = [0x07u8; 32]
+    let info = std.bytes.of_str("Content-Encoding: aes128gcm\0")
+    let okm: [u8; 16] = [0u8; 16]
+    assert(auth_hkdf_expand_sha256(prk[..], info.view_of(), mut okm[..]))
+    assert(!auth_equal_ct(okm[..], [0u8; 16][..]))
+}
+
+test "auth policy and storage guards" {
+    // Cookie extraction
+    let hdr = std.bytes.of_str("theme=dark; kvm_session=deadbeef0123; other=1")
+    let cname = std.bytes.of_str("kvm_session")
+    let out: [u8; 32] = [0u8; 32]
+    let n = auth_cookie_extract(hdr.view_of(), cname.view_of(), mut out[..])
+    assert(n == 12i32)
+    assert(out[0] == 100u8 && out[11] == 51u8 && out[12] == 0u8)
+
+    // Origin vs Host
+    let o1 = std.bytes.of_str("https://albipes.kvm.measlesbagel.dev")
+    let h1 = std.bytes.of_str("albipes.kvm.measlesbagel.dev")
+    let h2 = std.bytes.of_str("evil.example")
+    assert(auth_origin_matches_host(o1.view_of(), h1.view_of()))
+    assert(!auth_origin_matches_host(o1.view_of(), h2.view_of()))
+
+    // Recovery code normalize
+    let rc_in = std.bytes.of_str("ab34-cd 56")
+    let rc_out: [u8; 9] = [0u8; 9]
+    assert(auth_rc_normalize(rc_in.view_of(), mut rc_out[..]))
+    assert(rc_out[0] == 65u8 && rc_out[4] == 67u8 && rc_out[7] == 54u8 && rc_out[8] == 0u8)
+    let rc_bad = std.bytes.of_str("ab34-cd567")
+    assert(!auth_rc_normalize(rc_bad.view_of(), mut rc_out[..]))
+
+    // Lockout ms
+    assert(auth_lockout_ms(0u32) == 0u32)
+    assert(auth_lockout_ms(3u32) == 0u32)
+    assert(auth_lockout_ms(4u32) == 500u32)
+    assert(auth_lockout_ms(5u32) == 1000u32)
+    assert(auth_lockout_ms(9u32) == 15000u32)
+    assert(auth_lockout_ms(99u32) == 15000u32)
+
+    // View-only allowlist (slim P4 routes)
+    let u_ok = std.bytes.of_str("/api/v1/video/status?foo=1")
+    let u_bad = std.bytes.of_str("/api/v1/system/log")
+    let u_out = std.bytes.of_str("/api/v1/auth/logout")
+    let u_rtc = std.bytes.of_str("/api/v1/video/webrtc")
+    assert(auth_view_allowed(AUTH_METHOD_GET, u_ok.view_of()))
+    assert(!auth_view_allowed(AUTH_METHOD_GET, u_bad.view_of()))
+    assert(auth_view_allowed(AUTH_METHOD_POST, u_out.view_of()))
+    assert(!auth_view_allowed(AUTH_METHOD_POST, u_rtc.view_of()))
+    assert(!auth_view_allowed(AUTH_METHOD_DELETE, u_rtc.view_of()))
+    assert(!auth_view_allowed(AUTH_METHOD_POST, u_ok.view_of()))
+
+    // Must-change allowlist, write verdict, code_time, session LRU, recovery codes, self-test
+    assert(auth_must_change_allowed(std.bytes.of_str("/api/v1/auth/password").view_of()))
+    assert(!auth_must_change_allowed(std.bytes.of_str("/api/v1/settings").view_of()))
+
+    assert(auth_write_verdict(0u32) == AUTH_WRITE_MEANT)
+    assert(auth_write_verdict(1u32) == AUTH_WRITE_FOREIGN_ORIGIN)
+    assert(auth_write_verdict(3u32) == AUTH_WRITE_UNMARKED)
+    assert(auth_write_verdict(7u32) == AUTH_WRITE_MEANT)
+    assert(auth_write_verdict(11u32) == AUTH_WRITE_MEANT)
+
+    assert(auth_code_time(1750000000i64, 1740000000i64) == 1750000000u64)
+    assert(auth_code_time(100i64, 1740000000i64) == 1740000000u64)
+    assert(auth_code_time(100i64, 100i64) == 0u64)
+
+    let used: [i64; 4] = [500i64, 100i64, 900i64, 200i64]
+    assert(auth_session_pick_slot(0b1011u32, used[..]) == 2u32)
+    assert(auth_session_pick_slot(0b1111u32, used[..]) == 1u32)
+
+    let rnd: [u8; 8] = [0u8, 1u8, 2u8, 3u8, 24u8, 25u8, 30u8, 31u8]
+    let raw: [u8; 9] = [0u8; 9]
+    let fmt: [u8; 10] = [0u8; 10]
+    assert(auth_rc_format_code(rnd[..], mut raw[..], mut fmt[..]))
+    assert(raw[0] == 65u8 && raw[7] == 57u8 && fmt[4] == 45u8 && fmt[9] == 0u8)
+
+    let tbl: [u8; 128] = [0u8; 128]
+    let needle: [u8; 16] = [0x42u8; 16]
+    for j in 0u64..16u64 { tbl[3u64 * 16u64 + j] = 0x42u8 }
+    assert(auth_rc_find_match(tbl[..], needle[..]) == 3i32)
+    let zeros: [u8; 16] = [0u8; 16]
+    assert(auth_rc_find_match(tbl[..], zeros[..]) == -1i32)
+
+    assert(auth_pbkdf2_self_test())
+
+    // Storage image name gate & url decode
+    let good_img = std.bytes.of_str("debian-12.5-amd64.iso")
+    let bad_trav = std.bytes.of_str("../secret.bin")
+    let bad_slash = std.bytes.of_str("dir/a.iso")
+    let bad_quote = std.bytes.of_str("a\"b.iso")
+    assert(storage_image_name_ok(good_img.view_of()))
+    assert(!storage_image_name_ok(bad_trav.view_of()))
+    assert(!storage_image_name_ok(bad_slash.view_of()))
+    assert(!storage_image_name_ok(bad_quote.view_of()))
+
+    let enc = std.bytes.of_str("win%2011+pro%2B1.iso")
+    let dec: [u8; 32] = [0u8; 32]
+    let dlen = storage_url_decode(enc.view_of(), mut dec[..])
+    assert(dlen == 16u32)
+    assert(dec[3] == 32u8 && dec[6] == 43u8 && dec[10] == 43u8 && dec[16] == 0u8)
+}

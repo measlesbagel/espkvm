@@ -1,0 +1,1159 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Blood-native notification service: inbound ring queue, PSRAM pending retry
+/// queue, screen-alert and flat-screen event poller, and webhook + ntfy HTTP
+/// delivery worker. Replaces components/kvm_notify/{kvm_notify,notify_hook,notify_ntfy}.c.
+namespace kvm_fw;
+
+// Event kinds matching `kvm_notify_ev_t` in `components/kvm_notify/include/kvm_notify.h`.
+const NT_EV_WATCH: u32 = 0u32
+const NT_EV_FLAT: u32 = 1u32
+const NT_EV_KINDS: u32 = 7u32
+const NT_EV_ALL: u32 = 31u32
+
+// Channel bitmask values stored in each pending entry's `left_mask`.
+const NT_CH_HOOK: u8 = 1u8
+const NT_CH_NTFY: u8 = 2u8
+
+// Worker task and timing constants.
+const NT_TASK_STACK: u32 = 16384u32
+const NT_TASK_STACK_DRAM: u32 = 12288u32
+const NT_TASK_PRIO: i32 = 3i32
+const NT_POLL_STEP_MS: u32 = 200u32
+const NT_POLL_PERIOD_US: i64 = 2_000_000i64
+const NT_RETRY_FIRST_MS: u32 = 15000u32
+const NT_RETRY_MAX_MS: u32 = 300000u32
+const NT_LATE_NOTE_US: i64 = 60_000_000i64
+const NT_FLAT_OVER_MS: u32 = 30000u32
+
+// Memory budgets and payload limits (verified against notify_priv.h).
+const NT_PHOTO_MAX: u32 = 2097152u32
+const NT_PENDING_PHOTO_BYTES: u64 = 2097152u64
+const NT_PHOTO_TYPICAL: u64 = 524288u64
+const NT_PSRAM_RESERVE: u64 = 3145728u64
+const NT_LOG_TAIL_MAX: u64 = 2048u64
+const NT_SCREENTEXT_ALERT_MAX: u64 = 384u64
+const NT_WEBHOOK_TIMEOUT_MS: i32 = 15000i32
+const NT_NTFY_TIMEOUT_MS: i32 = 15000i32
+const NT_NTFY_TEXT_MAX: u64 = 4096u64
+const NT_NTFY_URL_MAX: u64 = 2048u64
+const NT_NTFY_TEXT_IN_URL: u64 = 500u64
+const NT_NTFY_TX_BUF_SZ: i32 = 2112i32
+const NT_UNIX_VALID_MIN: i64 = 1600000000i64
+
+// NotifyEv field sizes and layout (368 bytes, 8-byte aligned).
+const NT_ONLY_MAX: u64 = 24u64
+const NT_TITLE_MAX: u64 = 80u64
+const NT_BODY_MAX: u64 = 256u64
+const NT_EV_OFF_KIND: u64 = 0u64
+const NT_EV_OFF_WANT_PHOTO: u64 = 1u64
+const NT_EV_OFF_ONLY: u64 = 2u64
+const NT_EV_OFF_TITLE: u64 = 26u64
+const NT_EV_OFF_BODY: u64 = 106u64
+const NT_EV_SIZE: u64 = 368u64
+
+// PendingEntry layout (416 bytes, 8-byte aligned): embeds NotifyEv at 0..368.
+const NT_P_OFF_AT_SEC: u64 = 368u64
+const NT_P_OFF_AT_US: u64 = 376u64
+const NT_P_OFF_PHOTO_PTR: u64 = 384u64
+const NT_P_OFF_LOGTAIL_PTR: u64 = 392u64
+const NT_P_OFF_PHOTO_LEN: u64 = 400u64
+const NT_P_OFF_LOGTAIL_LEN: u64 = 404u64
+const NT_P_OFF_LEFT_MASK: u64 = 408u64
+const NT_PEND_SIZE: u64 = 416u64
+
+// Queue capacities.
+const NT_INQ_CAP: u32 = 8u32
+const NT_PENDING_MAX: i32 = 50i32
+
+// Status and last-alert field capacities.
+const NT_STATUS_RESULT_CAP: u64 = 96u64
+const NT_STATUS_AT_CAP: u64 = 24u64
+const NT_LAST_TITLE_CAP: u64 = 32u64
+const NT_LAST_BODY_CAP: u64 = 96u64
+
+// Single PSRAM state block layout anchored at RT_SLOT_NOTIFY (24064 bytes total).
+const NT_OFF_LOCK: u64 = 0u64
+const NT_OFF_INQ_HEAD: u64 = 8u64
+const NT_OFF_INQ_COUNT: u64 = 12u64
+const NT_OFF_PENDING_COUNT: u64 = 16u64
+const NT_OFF_DROPPED: u64 = 20u64
+const NT_OFF_PENDING_PHOTO_BYTES: u64 = 24u64
+const NT_OFF_NEXT_RETRY_US: u64 = 32u64
+const NT_OFF_LAST_TRY_US: u64 = 40u64
+const NT_OFF_RETRY_MS: u64 = 48u64
+const NT_OFF_ALERT_SEEN_SEQ: u64 = 52u64
+const NT_OFF_FLAT_SEEN: u64 = 56u64
+const NT_OFF_STATUS_ENABLED: u64 = 57u64
+const NT_OFF_STATUS_PENDING: u64 = 60u64
+const NT_OFF_STATUS_RESULT: u64 = 64u64
+const NT_OFF_STATUS_AT: u64 = 160u64
+const NT_OFF_LAST_SEQ: u64 = 184u64
+const NT_OFF_LAST_KIND: u64 = 188u64
+const NT_OFF_LAST_TITLE: u64 = 192u64
+const NT_OFF_LAST_BODY: u64 = 224u64
+const NT_OFF_INQ: u64 = 320u64
+const NT_OFF_PENDING: u64 = 3264u64
+const NT_STATE_TOTAL_SIZE: u64 = 24064u64
+
+// ---- PSRAM little-endian scalar accessors ---------------------------------
+
+// ---- Byte-slice & formatting helpers --------------------------------------
+
+priv fn nt_bytes_has_byte(s: [u8], needle: u8) -> bool {
+    for i in 0u64..s.len {
+        if s[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn nt_copy_cstr(mut dst: [u8], dst_off: u64, dst_cap: u64, src: [u8]) {
+    if dst_cap == 0u64 || dst_off + dst_cap > dst.len {
+        return
+    }
+    let slen = mem_cstr_len(src)
+    let limit = dst_cap - 1u64
+    let n = if slen < limit { slen } else { limit }
+    for i in 0u64..n {
+        dst[dst_off + i] = src[i]
+    }
+    dst[dst_off + n] = 0u8
+}
+
+priv fn nt_push_byte(mut dst: [u8], pos: u64, b: u8) -> u64 {
+    if pos + 1u64 < dst.len {
+        dst[pos] = b
+        dst[pos + 1u64] = 0u8
+        return pos + 1u64
+    }
+    pos
+}
+
+priv fn nt_push_2d(mut dst: [u8], pos: u64, v: i32) -> u64 {
+    let c = if v < 0i32 { 0i32 } else if v > 99i32 { 99i32 } else { v }
+    let w = nt_push_byte(mut dst, pos, (48i32 + (c / 10i32)).to_u8())
+    nt_push_byte(mut dst, w, (48i32 + (c % 10i32)).to_u8())
+}
+
+priv fn nt_push_4d(mut dst: [u8], pos: u64, v: i32) -> u64 {
+    let c = if v < 0i32 { 0i32 } else if v > 9999i32 { 9999i32 } else { v }
+    let w = nt_push_byte(mut dst, pos, (48i32 + ((c / 1000i32) % 10i32)).to_u8())
+    w = nt_push_byte(mut dst, w, (48i32 + ((c / 100i32) % 10i32)).to_u8())
+    w = nt_push_byte(mut dst, w, (48i32 + ((c / 10i32) % 10i32)).to_u8())
+    nt_push_byte(mut dst, w, (48i32 + (c % 10i32)).to_u8())
+}
+
+priv fn nt_pack_ev(
+    mut ev: [u8],
+    kind: u8,
+    want_photo: u8,
+    only: [u8],
+    title: [u8],
+    body: [u8],
+) {
+    for elem in mut ev {
+        elem = 0u8
+    }
+    if ev.len < NT_EV_SIZE {
+        return
+    }
+    ev[NT_EV_OFF_KIND] = kind
+    ev[NT_EV_OFF_WANT_PHOTO] = want_photo
+    nt_copy_cstr(mut ev, NT_EV_OFF_ONLY, NT_ONLY_MAX, only)
+    nt_copy_cstr(mut ev, NT_EV_OFF_TITLE, NT_TITLE_MAX, title)
+    nt_copy_cstr(mut ev, NT_EV_OFF_BODY, NT_BODY_MAX, body)
+}
+
+priv fn nt_read_setting_into(key: std.ffi.CStr, mut dst: [u8]) -> u64 needs { Rt, SysDeps } {
+    Rt.cstr_read(SysDeps.setting_str(key).raw(), mut dst).to_u64()
+}
+
+priv fn nt_read_psram_into(addr: u64, mut dst: [u8]) -> u64 needs { Rt } {
+    Rt.cstr_read(addr, mut dst).to_u64()
+}
+
+// ---- State slot helpers ---------------------------------------------------
+
+priv fn nt_hdr() -> u64 needs { Rt } {
+    Rt.slot_get(RT_SLOT_NOTIFY)
+}
+
+priv fn nt_inq_slot(hdr: u64, idx: u64) -> u64 {
+    hdr + NT_OFF_INQ + idx * NT_EV_SIZE
+}
+
+priv fn nt_pending_slot(hdr: u64, idx: u64) -> u64 {
+    hdr + NT_OFF_PENDING + idx * NT_PEND_SIZE
+}
+
+priv fn nt_hook_targets() -> bool needs { Rt, SysDeps } {
+    let ptr = SysDeps.setting_str(c"notify_url")
+    let probe: [u8; 2] = [0u8; 2]
+    Rt.cstr_read(ptr.raw(), mut probe[..]) > 0u32
+}
+
+priv fn nt_ntfy_targets() -> bool needs { Rt, SysDeps } {
+    let ptr = SysDeps.setting_str(c"notify_ntfy_url")
+    let probe: [u8; 2] = [0u8; 2]
+    Rt.cstr_read(ptr.raw(), mut probe[..]) > 0u32
+}
+
+priv fn nt_set_result(hdr: u64, msg: [u8]) needs { Rt } {
+    let now = Rt.unix_sec()
+    let at_buf: [u8; 24] = [0u8; 24]
+    let at_len: u64 = 0u64
+    if now > NT_UNIX_VALID_MIN {
+        let tm: [i32; 7] = [0i32; 7]
+        Rt.localtime(now, mut tm[..])
+        at_len = nt_push_4d(mut at_buf[..], at_len, tm[0])
+        at_len = nt_push_byte(mut at_buf[..], at_len, 45u8)
+        at_len = nt_push_2d(mut at_buf[..], at_len, tm[1])
+        at_len = nt_push_byte(mut at_buf[..], at_len, 45u8)
+        at_len = nt_push_2d(mut at_buf[..], at_len, tm[2])
+        at_len = nt_push_byte(mut at_buf[..], at_len, 32u8)
+        at_len = nt_push_2d(mut at_buf[..], at_len, tm[3])
+        at_len = nt_push_byte(mut at_buf[..], at_len, 58u8)
+        at_len = nt_push_2d(mut at_buf[..], at_len, tm[4])
+        at_len = nt_push_byte(mut at_buf[..], at_len, 58u8)
+        at_len = nt_push_2d(mut at_buf[..], at_len, tm[5])
+    }
+    let lock = mem_rd_u64(hdr + NT_OFF_LOCK)
+    Rt.mutex_lock(lock)
+    Rt.cstr_write(hdr + NT_OFF_STATUS_RESULT, NT_STATUS_RESULT_CAP, msg)
+    if now > NT_UNIX_VALID_MIN {
+        Rt.cstr_write(hdr + NT_OFF_STATUS_AT, NT_STATUS_AT_CAP, at_buf[0u64..at_len])
+    }
+    Rt.mutex_unlock(lock)
+}
+
+priv fn nt_sync_status(hdr: u64, on: bool) needs { Rt } {
+    let pend = mem_rd_i32(hdr + NT_OFF_PENDING_COUNT)
+    let lock = mem_rd_u64(hdr + NT_OFF_LOCK)
+    Rt.mutex_lock(lock)
+    mem_wr_u8(hdr + NT_OFF_STATUS_ENABLED, if on { 1u8 } else { 0u8 })
+    mem_wr_i32(hdr + NT_OFF_STATUS_PENDING, pend)
+    Rt.mutex_unlock(lock)
+}
+
+// ---- Inbound ring queue ---------------------------------------------------
+
+priv fn nt_inq_push(hdr: u64, ev: [u8]) -> bool needs { Rt } {
+    if hdr == 0u64 || ev.len < NT_EV_SIZE {
+        return false
+    }
+    let lock = mem_rd_u64(hdr + NT_OFF_LOCK)
+    Rt.mutex_lock(lock)
+    let count = mem_rd_u32(hdr + NT_OFF_INQ_COUNT)
+    let ok = false
+    if count < NT_INQ_CAP {
+        let head = mem_rd_u32(hdr + NT_OFF_INQ_HEAD)
+        let tail = (head + count) % NT_INQ_CAP
+        Rt.write_bytes(nt_inq_slot(hdr, tail.to_u64()), ev[0u64..NT_EV_SIZE])
+        mem_wr_u32(hdr + NT_OFF_INQ_COUNT, count + 1u32)
+        ok = true
+    }
+    Rt.mutex_unlock(lock)
+    ok
+}
+
+priv fn nt_inq_pop(hdr: u64, mut ev_out: [u8]) -> bool needs { Rt } {
+    if hdr == 0u64 || ev_out.len < NT_EV_SIZE {
+        return false
+    }
+    let lock = mem_rd_u64(hdr + NT_OFF_LOCK)
+    Rt.mutex_lock(lock)
+    let count = mem_rd_u32(hdr + NT_OFF_INQ_COUNT)
+    let got = false
+    if count > 0u32 {
+        let head = mem_rd_u32(hdr + NT_OFF_INQ_HEAD)
+        Rt.read_bytes(nt_inq_slot(hdr, head.to_u64()), mut ev_out[0u64..NT_EV_SIZE])
+        mem_wr_u32(hdr + NT_OFF_INQ_HEAD, (head + 1u32) % NT_INQ_CAP)
+        mem_wr_u32(hdr + NT_OFF_INQ_COUNT, count - 1u32)
+        got = true
+    }
+    Rt.mutex_unlock(lock)
+    got
+}
+
+priv fn nt_inq_has_more(hdr: u64) -> bool needs { Rt } {
+    let lock = mem_rd_u64(hdr + NT_OFF_LOCK)
+    Rt.mutex_lock(lock)
+    let count = mem_rd_u32(hdr + NT_OFF_INQ_COUNT)
+    Rt.mutex_unlock(lock)
+    count > 0u32
+}
+
+// ---- Pending queue management (worker task exclusive) ---------------------
+
+priv fn nt_pending_pop_front(hdr: u64) needs { Rt } {
+    let np = mem_rd_i32(hdr + NT_OFF_PENDING_COUNT)
+    if np <= 0i32 {
+        return
+    }
+    let s0 = nt_pending_slot(hdr, 0u64)
+    let photo_ptr = mem_rd_u64(s0 + NT_P_OFF_PHOTO_PTR)
+    let photo_len = mem_rd_u32(s0 + NT_P_OFF_PHOTO_LEN).to_u64()
+    if photo_ptr != 0u64 {
+        let cur = mem_rd_u64(hdr + NT_OFF_PENDING_PHOTO_BYTES)
+        let next_bytes = if cur >= photo_len { cur - photo_len } else { 0u64 }
+        mem_wr_u64(hdr + NT_OFF_PENDING_PHOTO_BYTES, next_bytes)
+        Rt.free_mem(photo_ptr)
+    }
+    let log_ptr = mem_rd_u64(s0 + NT_P_OFF_LOGTAIL_PTR)
+    if log_ptr != 0u64 {
+        Rt.free_mem(log_ptr)
+    }
+    let rem = (np - 1i32).to_u64()
+    for i in 0u64..rem {
+        Rt.memcpy_raw(nt_pending_slot(hdr, i), nt_pending_slot(hdr, i + 1u64), NT_PEND_SIZE)
+    }
+    Rt.memset_raw(nt_pending_slot(hdr, rem), 0u8, NT_PEND_SIZE)
+    mem_wr_i32(hdr + NT_OFF_PENDING_COUNT, np - 1i32)
+}
+
+priv fn nt_pending_clear(hdr: u64) needs { Rt } {
+    while mem_rd_i32(hdr + NT_OFF_PENDING_COUNT) > 0i32 {
+        nt_pending_pop_front(hdr)
+    }
+    mem_wr_u32(hdr + NT_OFF_DROPPED, 0u32)
+    mem_wr_i64(hdr + NT_OFF_NEXT_RETRY_US, 0i64)
+    mem_wr_u32(hdr + NT_OFF_RETRY_MS, NT_RETRY_FIRST_MS)
+}
+
+priv fn nt_pending_add(hdr: u64, ev: [u8]) needs { Rt, SysDeps } {
+    if ev.len < NT_EV_SIZE {
+        return
+    }
+    let kind = ev[NT_EV_OFF_KIND]
+    let want_photo = ev[NT_EV_OFF_WANT_PHOTO]
+    let only_slice = ev[NT_EV_OFF_ONLY..(NT_EV_OFF_ONLY + NT_ONLY_MAX)]
+    let only_len = mem_cstr_len(only_slice)
+
+    let hook_up = nt_hook_targets()
+    let ntfy_up = nt_ntfy_targets()
+    if !hook_up && !ntfy_up {
+        nt_set_result(hdr, b"no channel configured (set a webhook URL or ntfy topic)")
+        return
+    }
+
+    let takes_hook = false
+    let takes_ntfy = false
+    if only_len > 0u64 {
+        let only = only_slice[0u64..only_len]
+        takes_hook = mem_bytes_eq(only, b"notify_hook_ev")
+        takes_ntfy = mem_bytes_eq(only, b"notify_ntfy_ev")
+    } else if kind.to_u32() == NT_EV_ALL {
+        takes_hook = true
+        takes_ntfy = true
+    } else if kind.to_u32() < NT_EV_KINDS {
+        let shift = kind.to_u32()
+        takes_hook = ((SysDeps.setting_int(c"notify_hook_ev").to_u32() >> shift) & 1u32) != 0u32
+        takes_ntfy = ((SysDeps.setting_int(c"notify_ntfy_ev").to_u32() >> shift) & 1u32) != 0u32
+    }
+
+    let left_mask: u8 = 0u8
+    if takes_hook && hook_up {
+        left_mask = left_mask | NT_CH_HOOK
+    }
+    if takes_ntfy && ntfy_up {
+        left_mask = left_mask | NT_CH_NTFY
+    }
+    if left_mask == 0u8 {
+        return
+    }
+
+    let at_sec = Rt.unix_sec()
+    if at_sec < NT_UNIX_VALID_MIN {
+        at_sec = 0i64
+    }
+    let at_us = Rt.time_us()
+
+    let photo_ptr: u64 = 0u64
+    let photo_len: u32 = 0u32
+    let ch_wants_photo = (left_mask & NT_CH_NTFY) != 0u8
+    let cur_photo_bytes = mem_rd_u64(hdr + NT_OFF_PENDING_PHOTO_BYTES)
+    if ch_wants_photo
+        && want_photo != 0u8
+        && SysDeps.setting_bool(c"notify_snap")
+        && cur_photo_bytes < NT_PENDING_PHOTO_BYTES
+        && Rt.psram_free_bytes() > (NT_PHOTO_TYPICAL + NT_PSRAM_RESERVE)
+    {
+        let out_len: u32 = 0u32
+        let jp = SysDeps.capture_snapshot_jpeg_alloc(NT_PHOTO_MAX, mut out_len)
+        if jp != 0u64 && out_len > 0u32 {
+            if (cur_photo_bytes + out_len.to_u64()) > NT_PENDING_PHOTO_BYTES
+                || Rt.psram_free_bytes() < NT_PSRAM_RESERVE
+            {
+                Rt.free_mem(jp)
+            } else {
+                photo_ptr = jp
+                photo_len = out_len
+                mem_wr_u64(hdr + NT_OFF_PENDING_PHOTO_BYTES, cur_photo_bytes + out_len.to_u64())
+            }
+        } else if jp != 0u64 {
+            Rt.free_mem(jp)
+        }
+    }
+
+    let logtail_ptr: u64 = 0u64
+    let logtail_len: u32 = 0u32
+    if SysDeps.setting_bool(c"notify_log") {
+        let tmp = std.bytes.Bytes.zeroed(NT_LOG_TAIL_MAX)
+        let got_n: u32 = 0u32
+        {
+            let dst: [u8] = tmp.slice_mut(0u64, NT_LOG_TAIL_MAX)
+            got_n = Rt.log_read(mut dst)
+        }
+        let keep = if got_n.to_u64() >= NT_LOG_TAIL_MAX {
+            NT_LOG_TAIL_MAX - 1u64
+        } else {
+            got_n.to_u64()
+        }
+        if keep > 0u64 {
+            let lp = Rt.psram_calloc(keep + 1u64)
+            if lp != 0u64 {
+                Rt.write_bytes(lp, tmp.view_range(0u64, keep))
+                logtail_ptr = lp
+                logtail_len = keep.to_u32()
+            }
+        }
+    }
+
+    let np = mem_rd_i32(hdr + NT_OFF_PENDING_COUNT)
+    if np >= NT_PENDING_MAX {
+        nt_pending_pop_front(hdr)
+        mem_wr_u32(hdr + NT_OFF_DROPPED, mem_rd_u32(hdr + NT_OFF_DROPPED) + 1u32)
+        np = mem_rd_i32(hdr + NT_OFF_PENDING_COUNT)
+    }
+
+    let slot = nt_pending_slot(hdr, np.to_u64())
+    Rt.write_bytes(slot, ev[0u64..NT_EV_SIZE])
+    mem_wr_i64(slot + NT_P_OFF_AT_SEC, at_sec)
+    mem_wr_i64(slot + NT_P_OFF_AT_US, at_us)
+    mem_wr_u64(slot + NT_P_OFF_PHOTO_PTR, photo_ptr)
+    mem_wr_u64(slot + NT_P_OFF_LOGTAIL_PTR, logtail_ptr)
+    mem_wr_u32(slot + NT_P_OFF_PHOTO_LEN, photo_len)
+    mem_wr_u32(slot + NT_P_OFF_LOGTAIL_LEN, logtail_len)
+    mem_wr_u8(slot + NT_P_OFF_LEFT_MASK, left_mask)
+    mem_wr_i32(hdr + NT_OFF_PENDING_COUNT, np + 1i32)
+}
+
+// ---- Webhook delivery channel ---------------------------------------------
+
+priv fn nt_send_hook(slot: u64) -> u8 needs { Rt, SysDeps } {
+    let url_buf = std.bytes.Bytes.zeroed(512u64)
+    let url_len: u64 = 0u64
+    {
+        let dst = url_buf.slice_mut(0u64, 512u64)
+        url_len = nt_read_setting_into(c"notify_url", mut dst)
+    }
+    if url_len == 0u64 {
+        return kvm_core.NOTIFY_SEND_OK
+    }
+    let title: [u8; 80] = [0u8; 80]
+    let tlen = nt_read_psram_into(slot + NT_EV_OFF_TITLE, mut title[..])
+    let body: [u8; 256] = [0u8; 256]
+    let blen = nt_read_psram_into(slot + NT_EV_OFF_BODY, mut body[..])
+    let host: [u8; 64] = [0u8; 64]
+    let hlen = nt_read_setting_into(c"net_hostname", mut host[..])
+    let at_sec = mem_rd_i64(slot + NT_P_OFF_AT_SEC)
+    let log_ptr = mem_rd_u64(slot + NT_P_OFF_LOGTAIL_PTR)
+    let log_len = mem_rd_u32(slot + NT_P_OFF_LOGTAIL_LEN).to_u64()
+
+    let json_cap: u64 = (tlen + blen + hlen + log_len) * 6u64 + 256u64
+    let json_ptr = Rt.psram_calloc(json_cap)
+    if json_ptr == 0u64 {
+        return kvm_core.NOTIFY_SEND_RETRY
+    }
+    let p = wh_psram_push_bytes(json_ptr, json_cap, 0u64, b"{\"title\":\"")
+    p = mem_psram_push_json_escaped(json_ptr, json_cap, p, title[0u64..tlen])
+    p = wh_psram_push_bytes(json_ptr, json_cap, p, b"\",\"message\":\"")
+    p = mem_psram_push_json_escaped(json_ptr, json_cap, p, body[0u64..blen])
+    p = wh_psram_push_bytes(json_ptr, json_cap, p, b"\",\"device\":\"")
+    if hlen > 0u64 {
+        p = mem_psram_push_json_escaped(json_ptr, json_cap, p, host[0u64..hlen])
+    } else {
+        p = wh_psram_push_bytes(json_ptr, json_cap, p, b"espkvm")
+    }
+    p = wh_psram_push_bytes(json_ptr, json_cap, p, b"\"")
+    if at_sec > NT_UNIX_VALID_MIN {
+        p = wh_psram_push_bytes(json_ptr, json_cap, p, b",\"at\":")
+        p = wh_psram_push_i64(json_ptr, json_cap, p, at_sec)
+    }
+    if log_ptr != 0u64 && log_len > 0u64 {
+        let eff_len = Rt.cstr_len(log_ptr)
+        let take = if eff_len < log_len { eff_len } else { log_len }
+        if take > 0u64 {
+            p = wh_psram_push_bytes(json_ptr, json_cap, p, b",\"log\":\"")
+            p = mem_psram_push_psram_json_escaped(json_ptr, json_cap, p, log_ptr, take)
+            p = wh_psram_push_bytes(json_ptr, json_cap, p, b"\"")
+        }
+    }
+    p = wh_psram_push_bytes(json_ptr, json_cap, p, b"}")
+
+    let status = Rt.http_request_raw_body(
+        url_buf.view_range(0u64, url_len),
+        0i32,
+        b"application/json",
+        b"",
+        json_ptr,
+        p,
+        NT_WEBHOOK_TIMEOUT_MS,
+        512i32,
+    )
+    Rt.free_mem(json_ptr)
+    let res = kvm_core.notify_http_classify(status)
+    if res == kvm_core.NOTIFY_SEND_OK {
+        Rt.log(RT_LOG_INFO, b"notify", b"webhook: sent")
+    } else if res == kvm_core.NOTIFY_SEND_RETRY {
+        Rt.log(RT_LOG_INFO, b"notify", b"webhook: will retry")
+    } else {
+        Rt.log(RT_LOG_INFO, b"notify", b"webhook: refused")
+    }
+    res
+}
+
+// ---- ntfy delivery channel ------------------------------------------------
+
+priv fn nt_build_ntfy_auth(mut out: [u8]) -> u64 needs { Rt, SysDeps } {
+    let key: [u8; 192] = [0u8; 192]
+    let klen = nt_read_setting_into(c"notify_ntfy_key", mut key[..])
+    if klen == 0u64 {
+        return 0u64
+    }
+    let ks = key[0u64..klen]
+    if nt_bytes_has_byte(ks, 58u8) { // ':'
+        let b64: [u8; 260] = [0u8; 260]
+        let n = kvm_core.b64_std_encode(ks, mut b64[..])
+        if n > 0u32 {
+            let p = wh_push_bytes(mut out, 0u64, b"Basic ")
+            return wh_push_bytes(mut out, p, b64[0u64..n.to_u64()])
+        }
+        return 0u64
+    }
+    let p = wh_push_bytes(mut out, 0u64, b"Bearer ")
+    wh_push_bytes(mut out, p, ks)
+}
+
+priv fn nt_build_ntfy_url(title: [u8], extra: [u8], mut out_url: [u8]) -> u64 needs { Rt, SysDeps } {
+    let topic_buf = std.bytes.Bytes.zeroed(512u64)
+    let tlen: u64 = 0u64
+    {
+        let dst = topic_buf.slice_mut(0u64, 512u64)
+        tlen = nt_read_setting_into(c"notify_ntfy_url", mut dst)
+    }
+    if tlen == 0u64 {
+        return 0u64
+    }
+    let enc_title: [u8; 244] = [0u8; 244]
+    let et_len = kvm_core.dav_enc_segment(title, mut enc_title[..]).to_u64()
+    let need = tlen + 1u64 + 6u64 + et_len + extra.len
+    if need >= NT_NTFY_URL_MAX || need >= out_url.len {
+        return 0u64
+    }
+    let ts = topic_buf.view_range(0u64, tlen)
+    let p = wh_push_bytes(mut out_url, 0u64, ts)
+    p = nt_push_byte(mut out_url, p, if nt_bytes_has_byte(ts, 63u8) { 38u8 } else { 63u8 })
+    p = wh_push_bytes(mut out_url, p, b"title=")
+    p = wh_push_bytes(mut out_url, p, enc_title[0u64..et_len])
+    wh_push_bytes(mut out_url, p, extra)
+}
+
+priv fn nt_log_ntfy_status(status: i32) needs { Rt } {
+    if status / 100i32 != 2i32 {
+        let lm: [u8; 32] = [0u8; 32]
+        let p = wh_push_bytes(mut lm[..], 0u64, b"ntfy: HTTP ")
+        p = wh_push_i64(mut lm[..], p, status.to_i64())
+        Rt.log(RT_LOG_WARN, b"notify", lm[0u64..p])
+    }
+}
+
+priv fn nt_ntfy_http(
+    url: [u8],
+    method: i32,
+    ct: [u8],
+    auth: [u8],
+    body: [u8],
+) -> u8 needs { Rt } {
+    let status = Rt.http_request(
+        url,
+        method,
+        ct,
+        auth,
+        body,
+        NT_NTFY_TIMEOUT_MS,
+        NT_NTFY_TX_BUF_SZ,
+    )
+    nt_log_ntfy_status(status)
+    kvm_core.notify_http_classify(status)
+}
+
+priv fn nt_ntfy_http_raw_body(
+    url: [u8],
+    method: i32,
+    ct: [u8],
+    auth: [u8],
+    body_addr: u64,
+    body_len: u64,
+) -> u8 needs { Rt } {
+    let status = Rt.http_request_raw_body(
+        url,
+        method,
+        ct,
+        auth,
+        body_addr,
+        body_len,
+        NT_NTFY_TIMEOUT_MS,
+        NT_NTFY_TX_BUF_SZ,
+    )
+    nt_log_ntfy_status(status)
+    kvm_core.notify_http_classify(status)
+}
+
+priv fn nt_compose_ntfy_msg(slot: u64, title: [u8], body: [u8], mut out: [u8]) -> u64 needs { Rt } {
+    let p: u64 = 0u64
+    if body.len > 0u64 {
+        p = wh_push_bytes(mut out, p, body)
+    }
+    let at_us = mem_rd_i64(slot + NT_P_OFF_AT_US)
+    let late_us = Rt.time_us() - at_us
+    if late_us >= NT_LATE_NOTE_US {
+        let mins = (late_us / 60_000_000i64).to_u64()
+        let at_sec = mem_rd_i64(slot + NT_P_OFF_AT_SEC)
+        if p > 0u64 {
+            p = wh_push_bytes(mut out, p, b"\n\n")
+        }
+        if at_sec > 0i64 {
+            let tm: [i32; 7] = [0i32; 7]
+            Rt.localtime(at_sec, mut tm[..])
+            p = wh_push_bytes(mut out, p, b"(Happened at ")
+            p = nt_push_2d(mut out, p, tm[3])
+            p = nt_push_byte(mut out, p, 58u8)
+            p = nt_push_2d(mut out, p, tm[4])
+            p = nt_push_byte(mut out, p, 58u8)
+            p = nt_push_2d(mut out, p, tm[5])
+            p = wh_push_bytes(mut out, p, b", ")
+            p = wh_push_u64(mut out, p, mins)
+            p = wh_push_bytes(mut out, p, b" min ago - the device could not send it then.)")
+        } else {
+            p = wh_push_bytes(mut out, p, b"(Happened ")
+            p = wh_push_u64(mut out, p, mins)
+            p = wh_push_bytes(mut out, p, b" min ago - the device could not send it then.)")
+        }
+    }
+    if p == 0u64 {
+        p = wh_push_bytes(mut out, p, title)
+    }
+    p
+}
+
+priv fn nt_send_ntfy(slot: u64) -> u8 needs { Rt, SysDeps } {
+    let title: [u8; 80] = [0u8; 80]
+    let tlen = nt_read_psram_into(slot + NT_EV_OFF_TITLE, mut title[..])
+    let body: [u8; 256] = [0u8; 256]
+    let blen = nt_read_psram_into(slot + NT_EV_OFF_BODY, mut body[..])
+    let auth: [u8; 280] = [0u8; 280]
+    let alen = nt_build_ntfy_auth(mut auth[..])
+
+    let msg_buf = std.bytes.Bytes.zeroed(NT_NTFY_TEXT_MAX)
+    let msg_len: u64 = 0u64
+    {
+        let mdst = msg_buf.slice_mut(0u64, NT_NTFY_TEXT_MAX)
+        msg_len = nt_compose_ntfy_msg(slot, title[0u64..tlen], body[0u64..blen], mut mdst)
+    }
+    let url_buf = std.bytes.Bytes.zeroed(NT_NTFY_URL_MAX)
+
+    let res: u8 = kvm_core.NOTIFY_SEND_RETRY
+    let sent = false
+
+    let photo_ptr = mem_rd_u64(slot + NT_P_OFF_PHOTO_PTR)
+    let photo_len = mem_rd_u32(slot + NT_P_OFF_PHOTO_LEN).to_u64()
+    if photo_ptr != 0u64 && photo_len > 0u64 {
+        let short_len = if msg_len > NT_NTFY_TEXT_IN_URL {
+            NT_NTFY_TEXT_IN_URL
+        } else {
+            msg_len
+        }
+        let enc_cap = NT_NTFY_TEXT_IN_URL * 3u64 + 4u64
+        let enc_msg = std.bytes.Bytes.zeroed(enc_cap)
+        let em_len: u64 = 0u64
+        {
+            let dst: [u8] = enc_msg.slice_mut(0u64, enc_cap)
+            em_len = kvm_core.dav_enc_segment(msg_buf.view_range(0u64, short_len), mut dst).to_u64()
+        }
+        let extra_cap = em_len + 36u64
+        let extra = std.bytes.Bytes.zeroed(extra_cap)
+        let extra_len: u64 = 0u64
+        {
+            let edst = extra.slice_mut(0u64, extra_cap)
+            extra_len = wh_push_bytes(mut edst, 0u64, b"&filename=screen.jpg&message=")
+            extra_len = wh_push_bytes(mut edst, extra_len, enc_msg.view_range(0u64, em_len))
+        }
+        let ulen: u64 = 0u64
+        {
+            let udst = url_buf.slice_mut(0u64, NT_NTFY_URL_MAX)
+            ulen = nt_build_ntfy_url(title[0u64..tlen], extra.view_range(0u64, extra_len), mut udst)
+        }
+        if ulen > 0u64 {
+            res = nt_ntfy_http_raw_body(
+                url_buf.view_range(0u64, ulen),
+                1i32,
+                b"image/jpeg",
+                auth[0u64..alen],
+                photo_ptr,
+                photo_len,
+            )
+            sent = res != kvm_core.NOTIFY_SEND_REFUSED
+        }
+    }
+
+    if !sent {
+        let log_ptr = mem_rd_u64(slot + NT_P_OFF_LOGTAIL_PTR)
+        let log_len = mem_rd_u32(slot + NT_P_OFF_LOGTAIL_LEN).to_u64()
+        if log_ptr != 0u64 && log_len > 0u64 && msg_len + 3u64 < NT_NTFY_TEXT_MAX {
+            let eff_len = Rt.cstr_len(log_ptr)
+            let take = if eff_len < log_len { eff_len } else { log_len }
+            let avail = (NT_NTFY_TEXT_MAX - 1u64) - (msg_len + 2u64)
+            let copy_n = if take < avail { take } else { avail }
+            if copy_n > 0u64 {
+                let mdst = msg_buf.slice_mut(0u64, NT_NTFY_TEXT_MAX)
+                msg_len = wh_push_bytes(mut mdst, msg_len, b"\n\n")
+                Rt.read_bytes(log_ptr, mut mdst[msg_len..(msg_len + copy_n)])
+                msg_len += copy_n
+                mdst[msg_len] = 0u8
+            }
+        }
+        let ulen: u64 = 0u64
+        {
+            let udst = url_buf.slice_mut(0u64, NT_NTFY_URL_MAX)
+            ulen = nt_build_ntfy_url(title[0u64..tlen], b"", mut udst)
+        }
+        if ulen > 0u64 {
+            res = nt_ntfy_http(
+                url_buf.view_range(0u64, ulen),
+                0i32,
+                b"text/plain; charset=utf-8",
+                auth[0u64..alen],
+                msg_buf.view_range(0u64, msg_len),
+            )
+        } else {
+            res = kvm_core.NOTIFY_SEND_REFUSED
+        }
+    }
+
+    if res == kvm_core.NOTIFY_SEND_OK {
+        Rt.log(RT_LOG_INFO, b"notify", b"ntfy: sent")
+    } else if res == kvm_core.NOTIFY_SEND_RETRY {
+        Rt.log(RT_LOG_INFO, b"notify", b"ntfy: will retry")
+    } else {
+        Rt.log(RT_LOG_INFO, b"notify", b"ntfy: refused")
+    }
+    res
+}
+
+// ---- Delivery queue flush & backoff ---------------------------------------
+
+priv fn nt_try_front(hdr: u64) -> bool needs { Rt, SysDeps } {
+    let s0 = nt_pending_slot(hdr, 0u64)
+    let left = mem_rd_u8(s0 + NT_P_OFF_LEFT_MASK)
+    let refused = false
+    let waiting = false
+
+    if (left & NT_CH_HOOK) != 0u8 {
+        if !nt_hook_targets() {
+            left = left & (0xffu8 ^ NT_CH_HOOK)
+        } else {
+            let r = nt_send_hook(s0)
+            if r != kvm_core.NOTIFY_SEND_RETRY {
+                left = left & (0xffu8 ^ NT_CH_HOOK)
+            }
+            if r == kvm_core.NOTIFY_SEND_REFUSED {
+                refused = true
+            }
+            if (left & NT_CH_HOOK) != 0u8 {
+                waiting = true
+            }
+        }
+    }
+
+    if (left & NT_CH_NTFY) != 0u8 {
+        if !nt_ntfy_targets() {
+            left = left & (0xffu8 ^ NT_CH_NTFY)
+        } else {
+            let r = nt_send_ntfy(s0)
+            if r != kvm_core.NOTIFY_SEND_RETRY {
+                left = left & (0xffu8 ^ NT_CH_NTFY)
+            }
+            if r == kvm_core.NOTIFY_SEND_REFUSED {
+                refused = true
+            }
+            if (left & NT_CH_NTFY) != 0u8 {
+                waiting = true
+            }
+        }
+    }
+
+    mem_wr_u8(s0 + NT_P_OFF_LEFT_MASK, left)
+
+    if waiting {
+        let np = mem_rd_i32(hdr + NT_OFF_PENDING_COUNT)
+        let msg: [u8; 80] = [0u8; 80]
+        let p = wh_push_bytes(mut msg[..], 0u64, b"no network to send on - ")
+        p = wh_push_i64(mut msg[..], p, np.to_i64())
+        p = wh_push_bytes(mut msg[..], p, b" waiting, retrying")
+        nt_set_result(hdr, msg[0u64..p])
+        return false
+    }
+    if refused {
+        nt_set_result(hdr, b"the last send failed - check the webhook URL or ntfy topic")
+    } else {
+        nt_set_result(hdr, b"ok")
+    }
+    true
+}
+
+priv fn nt_flush_pending(hdr: u64) needs { Rt, SysDeps } {
+    while mem_rd_i32(hdr + NT_OFF_PENDING_COUNT) > 0i32 {
+        let next_retry = mem_rd_i64(hdr + NT_OFF_NEXT_RETRY_US)
+        if next_retry != 0i64 && Rt.time_us() < next_retry {
+            return
+        }
+        mem_wr_i64(hdr + NT_OFF_LAST_TRY_US, Rt.time_us())
+        if !nt_try_front(hdr) {
+            let rms = mem_rd_u32(hdr + NT_OFF_RETRY_MS)
+            mem_wr_i64(hdr + NT_OFF_NEXT_RETRY_US, Rt.time_us() + rms.to_i64() * 1000i64)
+            let doubled = rms * 2u32
+            let next_ms = if doubled > NT_RETRY_MAX_MS { NT_RETRY_MAX_MS } else { doubled }
+            mem_wr_u32(hdr + NT_OFF_RETRY_MS, next_ms)
+            return
+        }
+        nt_pending_pop_front(hdr)
+        mem_wr_i64(hdr + NT_OFF_NEXT_RETRY_US, 0i64)
+        mem_wr_u32(hdr + NT_OFF_RETRY_MS, NT_RETRY_FIRST_MS)
+    }
+
+    let dropped = mem_rd_u32(hdr + NT_OFF_DROPPED)
+    if dropped > 0u32 {
+        mem_wr_u32(hdr + NT_OFF_DROPPED, 0u32)
+        let body: [u8; 96] = [0u8; 96]
+        let p = wh_push_u64(mut body[..], 0u64, dropped.to_u64())
+        p = wh_push_bytes(
+            mut body[..],
+            p,
+            if dropped == 1u32 {
+                b" older alert did not fit while the device was offline."[..]
+            } else {
+                b" older alerts did not fit while the device was offline."[..]
+            },
+        )
+        let ev: [u8; 368] = [0u8; 368]
+        nt_pack_ev(mut ev[..], NT_EV_ALL.to_u8(), 0u8, b"", b"Alerts dropped", body[0u64..p])
+        nt_pending_add(hdr, ev[..])
+    }
+}
+
+// ---- Core service operations (shared by worker & C FFI exports) -----------
+
+priv fn nt_send_impl(kind: u32, title: [u8], body: [u8], want_photo: bool) needs { Rt } {
+    let hdr = nt_hdr()
+    if hdr == 0u64 {
+        return
+    }
+    let ev: [u8; 368] = [0u8; 368]
+    nt_pack_ev(
+        mut ev[..],
+        (kind & 0xffu32).to_u8(),
+        if want_photo { 1u8 } else { 0u8 },
+        b"",
+        title,
+        body,
+    )
+    let lock = mem_rd_u64(hdr + NT_OFF_LOCK)
+    Rt.mutex_lock(lock)
+    mem_wr_u32(hdr + NT_OFF_LAST_SEQ, mem_rd_u32(hdr + NT_OFF_LAST_SEQ) + 1u32)
+    mem_wr_u8(hdr + NT_OFF_LAST_KIND, (kind & 0xffu32).to_u8())
+    Rt.cstr_write(hdr + NT_OFF_LAST_TITLE, NT_LAST_TITLE_CAP, title)
+    Rt.cstr_write(hdr + NT_OFF_LAST_BODY, NT_LAST_BODY_CAP, body)
+    let count = mem_rd_u32(hdr + NT_OFF_INQ_COUNT)
+    if count < NT_INQ_CAP {
+        let head = mem_rd_u32(hdr + NT_OFF_INQ_HEAD)
+        let tail = (head + count) % NT_INQ_CAP
+        Rt.write_bytes(nt_inq_slot(hdr, tail.to_u64()), ev[..])
+        mem_wr_u32(hdr + NT_OFF_INQ_COUNT, count + 1u32)
+    }
+    Rt.mutex_unlock(lock)
+}
+
+priv fn nt_send_test_impl(route_key: [u8]) -> i32 needs { Rt } {
+    let rk_len = mem_cstr_len(route_key)
+    let rk = route_key[0u64..rk_len]
+    if rk_len > 0u64 {
+        let known = mem_bytes_eq(rk, b"notify_hook_ev") || mem_bytes_eq(rk, b"notify_ntfy_ev")
+        if !known || rk_len >= NT_ONLY_MAX {
+            return ESP_ERR_NOT_FOUND
+        }
+    }
+    let hdr = nt_hdr()
+    if hdr == 0u64 {
+        return ESP_ERR_NO_MEM
+    }
+    let ev: [u8; 368] = [0u8; 368]
+    nt_pack_ev(
+        mut ev[..],
+        NT_EV_ALL.to_u8(),
+        1u8,
+        rk,
+        b"ESP-KVM test",
+        b"If you can read this, notifications work.",
+    )
+    if nt_inq_push(hdr, ev[..]) { ESP_OK } else { ESP_ERR_NO_MEM }
+}
+
+priv fn nt_poll_events(hdr: u64) needs { Rt, SysDeps } {
+    let phrase: [u8; 384] = [0u8; 384]
+    let seq_arr: [u32; 1] = [0u32]
+    let alerting = st_alert_get_buf(mut phrase[..], mut seq_arr[..])
+    let seen = mem_rd_u32(hdr + NT_OFF_ALERT_SEEN_SEQ)
+    if seq_arr[0] != seen {
+        mem_wr_u32(hdr + NT_OFF_ALERT_SEEN_SEQ, seq_arr[0])
+        if alerting {
+            let plen = mem_cstr_len(phrase[..])
+            let take = if plen > 180u64 { 180u64 } else { plen }
+            let body: [u8; 200] = [0u8; 200]
+            let p = wh_push_bytes(mut body[..], 0u64, b"On the screen: ")
+            p = wh_push_bytes(mut body[..], p, phrase[0u64..take])
+            nt_send_impl(NT_EV_WATCH, b"Screen alert", body[0u64..p], true)
+        }
+    }
+
+    let flat = SysDeps.capture_is_flat_over(NT_FLAT_OVER_MS)
+    let flat_seen = mem_rd_u8(hdr + NT_OFF_FLAT_SEEN) != 0u8
+    if flat && !flat_seen {
+        nt_send_impl(
+            NT_EV_FLAT,
+            b"Screen went blank",
+            b"The output has been one flat colour for a while.",
+            true,
+        )
+    }
+    mem_wr_u8(hdr + NT_OFF_FLAT_SEEN, if flat { 1u8 } else { 0u8 })
+}
+
+priv fn nt_status_impl(
+    mut out_en_pend: [i32],
+    mut out_result: [u8],
+    mut out_at: [u8],
+) needs { Rt } {
+    let hdr = nt_hdr()
+    if hdr == 0u64 {
+        if out_en_pend.len >= 2u64 {
+            out_en_pend[0] = 0i32
+            out_en_pend[1] = 0i32
+        }
+        if out_result.len > 0u64 {
+            nt_copy_cstr(mut out_result, 0u64, out_result.len, b"nothing sent yet")
+        }
+        if out_at.len > 0u64 {
+            out_at[0] = 0u8
+        }
+        return
+    }
+    let lock = mem_rd_u64(hdr + NT_OFF_LOCK)
+    Rt.mutex_lock(lock)
+    if out_en_pend.len >= 2u64 {
+        out_en_pend[0] = mem_rd_u8(hdr + NT_OFF_STATUS_ENABLED).to_i32()
+        out_en_pend[1] = mem_rd_i32(hdr + NT_OFF_STATUS_PENDING)
+    }
+    if out_result.len > 0u64 {
+        let _ = Rt.cstr_read(hdr + NT_OFF_STATUS_RESULT, mut out_result)
+    }
+    if out_at.len > 0u64 {
+        let _ = Rt.cstr_read(hdr + NT_OFF_STATUS_AT, mut out_at)
+    }
+    Rt.mutex_unlock(lock)
+}
+
+priv fn nt_last_impl(
+    mut out_kind: [u32],
+    mut out_title: [u8],
+    mut out_body: [u8],
+) -> u32 needs { Rt } {
+    let hdr = nt_hdr()
+    if hdr == 0u64 {
+        if out_kind.len > 0u64 {
+            out_kind[0] = 0u32
+        }
+        if out_title.len > 0u64 {
+            out_title[0] = 0u8
+        }
+        if out_body.len > 0u64 {
+            out_body[0] = 0u8
+        }
+        return 0u32
+    }
+    let lock = mem_rd_u64(hdr + NT_OFF_LOCK)
+    Rt.mutex_lock(lock)
+    let seq = mem_rd_u32(hdr + NT_OFF_LAST_SEQ)
+    if out_kind.len > 0u64 {
+        out_kind[0] = mem_rd_u8(hdr + NT_OFF_LAST_KIND).to_u32()
+    }
+    if out_title.len > 0u64 {
+        let _ = Rt.cstr_read(hdr + NT_OFF_LAST_TITLE, mut out_title)
+    }
+    if out_body.len > 0u64 {
+        let _ = Rt.cstr_read(hdr + NT_OFF_LAST_BODY, mut out_body)
+    }
+    Rt.mutex_unlock(lock)
+    seq
+}
+
+priv fn nt_ready_json_impl(mut out: [u8]) -> u32 needs { Rt, SysDeps } {
+    if out.len == 0u64 {
+        return 0u32
+    }
+    let hook_up = nt_hook_targets()
+    let ntfy_up = nt_ntfy_targets()
+    let js: [u8; 64] = [0u8; 64]
+    let p = wh_push_bytes(mut js[..], 0u64, b"{\"notify_hook_ev\":")
+    p = wh_push_bool(mut js[..], p, hook_up)
+    p = wh_push_bytes(mut js[..], p, b",\"notify_ntfy_ev\":")
+    p = wh_push_bool(mut js[..], p, ntfy_up)
+    p = nt_push_byte(mut js[..], p, 125u8)
+    if p + 1u64 > out.len {
+        return 0u32
+    }
+    for i in 0u64..p {
+        out[i] = js[i]
+    }
+    out[p] = 0u8
+    p.to_u32()
+}
+
+priv fn nt_routes_impl(kind: u32) -> bool needs { Rt, SysDeps } {
+    if !SysDeps.setting_bool(c"notify_enable") || kind >= NT_EV_KINDS {
+        return false
+    }
+    if nt_hook_targets()
+        && (((SysDeps.setting_int(c"notify_hook_ev").to_u32() >> kind) & 1u32) != 0u32)
+    {
+        return true
+    }
+    if nt_ntfy_targets()
+        && (((SysDeps.setting_int(c"notify_ntfy_ev").to_u32() >> kind) & 1u32) != 0u32)
+    {
+        return true
+    }
+    false
+}
+
+priv fn nt_init_impl() needs { Rt, SysDeps, TaskSyms } {
+    if nt_hdr() != 0u64 {
+        return
+    }
+    let hdr = Rt.psram_calloc(NT_STATE_TOTAL_SIZE)
+    if hdr == 0u64 {
+        Rt.log(RT_LOG_ERR, b"notify", b"out of memory for notify state")
+        return
+    }
+    let lock = Rt.mutex_new()
+    if lock == 0u64 {
+        Rt.free_mem(hdr)
+        return
+    }
+    mem_wr_u64(hdr + NT_OFF_LOCK, lock)
+    mem_wr_u32(hdr + NT_OFF_RETRY_MS, NT_RETRY_FIRST_MS)
+    Rt.cstr_write(hdr + NT_OFF_STATUS_RESULT, NT_STATUS_RESULT_CAP, b"nothing sent yet")
+    Rt.slot_set(RT_SLOT_NOTIFY, hdr)
+
+    let fn_addr = TaskSyms.notify_task().raw()
+    let spawned = Rt.spawn_task(fn_addr, 0u64, b"notify", NT_TASK_STACK, NT_TASK_PRIO, true)
+    if !spawned {
+        spawned = Rt.spawn_task(fn_addr, 0u64, b"notify", NT_TASK_STACK_DRAM, NT_TASK_PRIO, false)
+    }
+    if !spawned {
+        Rt.log(RT_LOG_ERR, b"notify", b"could not start the notify task")
+        return
+    }
+    cap_report_ok_internal(CAP_NOTIFY)
+}
+
+// ---- Background worker task entry -----------------------------------------
+
+@c_fn("kvm_blood_notify_task")
+pub fn notify_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps } {
+    let hdr = nt_hdr()
+    if hdr == 0u64 {
+        return
+    }
+    let last_poll_us: i64 = 0i64
+    while true {
+        let ev_buf: [u8; 368] = [0u8; 368]
+        let got = nt_inq_pop(hdr, mut ev_buf[..])
+        let now_us = Rt.time_us()
+        let due = got || last_poll_us == 0i64 || (now_us - last_poll_us) >= NT_POLL_PERIOD_US
+        if !due {
+            Rt.sleep_ms(NT_POLL_STEP_MS)
+            continue
+        }
+        let on = SysDeps.setting_bool(c"notify_enable")
+        nt_sync_status(hdr, on)
+        if !on {
+            nt_pending_clear(hdr)
+            nt_sync_status(hdr, false)
+            last_poll_us = Rt.time_us()
+            if !got {
+                Rt.sleep_ms(NT_POLL_STEP_MS)
+            }
+            continue
+        }
+        if got {
+            nt_pending_add(hdr, ev_buf[..])
+            let last_try = mem_rd_i64(hdr + NT_OFF_LAST_TRY_US)
+            if (Rt.time_us() - last_try) >= (NT_RETRY_FIRST_MS.to_i64() * 1000i64) {
+                mem_wr_i64(hdr + NT_OFF_NEXT_RETRY_US, 0i64)
+            }
+        }
+        nt_flush_pending(hdr)
+        if !got || (Rt.time_us() - last_poll_us) >= NT_POLL_PERIOD_US {
+            nt_poll_events(hdr)
+            last_poll_us = Rt.time_us()
+        }
+        nt_sync_status(hdr, on)
+        if !nt_inq_has_more(hdr) {
+            Rt.sleep_ms(NT_POLL_STEP_MS)
+        }
+    }
+}
+
+// ---- C FFI exports --------------------------------------------------------
+
+pub fn notify_svc_init() needs { Rt, SysDeps, TaskSyms } {
+    nt_init_impl()
+}
+
+pub fn notify_svc_send(kind: u32, title: [u8], body: [u8], want_photo: bool) needs { Rt } {
+    nt_send_impl(kind, title, body, want_photo)
+}
+
+pub fn notify_svc_send_test(route_key: [u8]) -> i32 needs { Rt } {
+    nt_send_test_impl(route_key)
+}
+
+pub fn notify_svc_status(
+    mut out_en_pend: [i32],
+    mut out_result: [u8],
+    mut out_at: [u8],
+) needs { Rt } {
+    nt_status_impl(mut out_en_pend, mut out_result, mut out_at)
+}
+
+pub fn notify_svc_ready_json(mut out: [u8]) -> u32 needs { Rt, SysDeps } {
+    nt_ready_json_impl(mut out)
+}
+
+pub fn notify_svc_routes(kind: u32) -> bool needs { Rt, SysDeps } {
+    nt_routes_impl(kind)
+}

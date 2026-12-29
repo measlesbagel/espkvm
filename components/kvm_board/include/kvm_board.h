@@ -11,6 +11,7 @@
 #pragma once
 
 #include "esp_err.h"
+#include "kvm_blood.h"
 #include "sdkconfig.h"
 
 /* Not pins: the P4's internal LDO that powers the MIPI PHY, and the capture
@@ -60,4 +61,7 @@
 #endif
 
 /* Install the chip's one GPIO ISR service; safe to call from every driver. */
-esp_err_t kvm_board_gpio_isr_service(void);
+static inline esp_err_t kvm_board_gpio_isr_service(void)
+{
+    return (esp_err_t)kvm_blood_board_gpio_isr_service();
+}

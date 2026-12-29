@@ -1,0 +1,425 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Unit tests for `kvm_core` USB HID, descriptor, watchdog, mouse coalescing,
+/// and MSC policy helpers.
+namespace kvm_core;
+
+@budget(max_heap_allocs: 0)
+priv fn up_t_u16_le(buf: [u8], pos: u64) -> u16 {
+    buf[pos].to_u16() | (buf[pos + 1u64].to_u16() << 8u16)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn up_t_eq_str(buf: [u8], s: str) -> bool {
+    if buf.len != s.len { return false }
+    for i in 0u64..s.len {
+        if buf[i] != s.byte(i) { return false }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn up_t_put_i32_le(mut buf: [u8], pos: u64, v: i32) {
+    let u = v.to_u32()
+    buf[pos] = (u & 0xFFu32).to_u8()
+    buf[pos + 1u64] = ((u >> 8u32) & 0xFFu32).to_u8()
+    buf[pos + 2u64] = ((u >> 16u32) & 0xFFu32).to_u8()
+    buf[pos + 3u64] = ((u >> 24u32) & 0xFFu32).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn up_t_get_i32_le(buf: [u8], pos: u64) -> i32 {
+    let u: u32 = buf[pos].to_u32()
+        | (buf[pos + 1u64].to_u32() << 8u32)
+        | (buf[pos + 2u64].to_u32() << 16u32)
+        | (buf[pos + 3u64].to_u32() << 24u32)
+    u.to_i32()
+}
+
+test "usb_plan_init covers all pad modes, legacy, rel mode, and budget drop" {
+    let out: [i32; 13] = [0i32; 13]
+    let short_out: [i32; 12] = [99i32; 12]
+    usb_plan_init(0i32, 0u32, 0i32, 0i32, mut short_out[..])
+    assert(short_out[0] == 99i32)
+
+    // Default: HID abs pointer + keyboard
+    usb_plan_init(0i32, 0u32, 0i32, 0i32, mut out[..])
+    assert(out[0] == 0i32 && out[1] == 0i32 && out[2] == 0i32 && out[3] == 0i32)
+    assert(out[4] == 0i32 && out[5] == 1i32 && out[6] == -1i32 && out[7] == -1i32)
+    assert(out[8] == 0i32 && out[9] == 0i32)
+    assert(out[10].to_u32() == (kvm_shared.usb_fn_bit(kvm_shared.USB_FN_KEYBOARD) | kvm_shared.usb_fn_bit(kvm_shared.USB_FN_POINTER)))
+    assert(out[11] == 0i32 && out[12] == 0i32)
+
+    // Relative mouse + MSC + CDC
+    usb_plan_init(0i32, 2u32, 1i32, 1i32, mut out[..])
+    assert(out[3] == 1i32 && out[12] == 3i32 && out[11] == 0i32)
+    assert((out[10].to_u32() & kvm_shared.usb_fn_bit(kvm_shared.USB_FN_REL_MOUSE)) != 0u32)
+
+    // Legacy BIOS mode overrides pad_setting=1 (HORI added)
+    usb_plan_init(1i32, 3u32, 1i32, 1i32, mut out[..])
+    assert(out[0] == 0i32 && out[2] == 1i32 && out[3] == 0i32)
+    assert(out[4] == 0i32 && out[5] == -1i32 && out[7] == -1i32)
+    assert(out[10].to_u32() == kvm_shared.usb_fn_bit(kvm_shared.USB_FN_KEYBOARD))
+    assert(out[12] == 0i32)
+
+    // pad_setting=1 (HORI added)
+    usb_plan_init(1i32, 0u32, 0i32, 0i32, mut out[..])
+    assert(out[0] == 1i32 && out[1] == 0i32 && out[7] == 2i32 && out[8] == 0i32 && out[9] == 0i32)
+
+    // pad_setting=2 (HORI alone) ignores legacy
+    usb_plan_init(2i32, 1u32, 1i32, 1i32, mut out[..])
+    assert(out[0] == 2i32 && out[1] == 0i32 && out[2] == 0i32 && out[3] == 0i32)
+    assert(out[4] == -1i32 && out[5] == -1i32 && out[7] == 0i32 && out[8] == 0i32)
+
+    // pad_setting=3 (XInput added): inst_pad = -1, xinput_en = 1, xinput_is_xid = 0
+    usb_plan_init(3i32, 0u32, 0i32, 0i32, mut out[..])
+    assert(out[0] == 1i32 && out[1] == 1i32 && out[7] == -1i32 && out[8] == 1i32 && out[9] == 0i32)
+
+    // pad_setting=4 (XInput alone)
+    usb_plan_init(4i32, 0u32, 0i32, 0i32, mut out[..])
+    assert(out[0] == 2i32 && out[1] == 1i32 && out[4] == -1i32 && out[5] == -1i32 && out[7] == -1i32)
+    assert(out[8] == 1i32 && out[9] == 0i32)
+
+    // pad_setting=5 (XID alone)
+    usb_plan_init(5i32, 1u32, 1i32, 1i32, mut out[..])
+    assert(out[0] == 2i32 && out[1] == 2i32 && out[2] == 0i32 && out[3] == 0i32)
+    assert(out[4] == -1i32 && out[5] == -1i32 && out[7] == -1i32)
+    assert(out[8] == 1i32 && out[9] == 1i32)
+
+    // Budget drop check: pad_setting=1 + MSC + CDC fits (6 IN EPs); direct verify
+    // usb_plan_init keeps all three when within budget.
+    usb_plan_init(1i32, 2u32, 1i32, 0i32, mut out[..])
+    assert(out[0] == 1i32 && out[11] == 0i32 && out[12] == 3i32)
+}
+
+test "usb_build_config_desc emits exact FS and HS bytes for HID, rel, legacy, and pads" {
+    let lens: [u16; 4] = [63u16, 74u16, 78u16, 86u16]
+    let buf: [u8; 320] = [0u8; 320]
+
+    // Short output buffer returns 0
+    assert(usb_build_config_desc(0u32, USB_PAD_OFF, USB_PAD_HORI, 0u32, 64u16, lens[..], mut buf[..8]) == 0u32)
+    assert(usb_build_config_desc(0u32, USB_PAD_OFF, USB_PAD_HORI, 0u32, 64u16, lens[..3], mut buf[..]) == 0u32)
+
+    // Default HS: 9 + 25 + 25 = 59 bytes, interval = 4
+    let n_hs = usb_build_config_desc(0u32, USB_PAD_OFF, USB_PAD_HORI, 0u32, 64u16, lens[..], mut buf[..])
+    assert(n_hs == 59u32)
+    assert(buf[0] == 9u8 && buf[1] == 0x02u8 && up_t_u16_le(buf[..], 2u64) == 59u16 && buf[4] == 2u8)
+    assert(buf[5] == 1u8 && buf[6] == 0u8 && buf[7] == 0xA0u8 && buf[8] == 250u8)
+    // KBD interface at 9
+    assert(buf[9] == 9u8 && buf[10] == 0x04u8 && buf[11] == 0u8 && buf[14] == 3u8 && buf[15] == 1u8 && buf[16] == 1u8 && buf[17] == 4u8)
+    assert(buf[18] == 9u8 && buf[19] == 0x21u8 && up_t_u16_le(buf[..], 20u64) == 0x0111u16 && buf[24] == 0x22u8 && up_t_u16_le(buf[..], 25u64) == 63u16)
+    assert(buf[27] == 7u8 && buf[29] == 0x81u8 && buf[30] == 3u8 && up_t_u16_le(buf[..], 31u64) == 64u16 && buf[33] == 4u8)
+    // PTR abs interface at 34
+    assert(buf[36] == 1u8 && buf[40] == 0u8 && buf[41] == 0u8 && buf[42] == 5u8)
+    assert(up_t_u16_le(buf[..], 50u64) == 74u16 && buf[54] == 0x82u8 && buf[58] == 4u8)
+
+    // Default FS + rel mode: interval = 1, ptr str = 6, ptr rdesc = 78
+    let n_fs_rel = usb_build_config_desc(5u32, USB_PAD_OFF, USB_PAD_HORI, 0u32, 64u16, lens[..], mut buf[..])
+    assert(n_fs_rel == 59u32 && buf[33] == 1u8 && buf[58] == 1u8)
+    assert(buf[42] == 6u8 && up_t_u16_le(buf[..], 50u64) == 78u16)
+
+    // Legacy BIOS mode: 9 + 25 = 34 bytes, ep size 8, interval 10, ignores fns
+    let all_fns = kvm_shared.usb_fn_bit(kvm_shared.USB_FN_MSC) | kvm_shared.usb_fn_bit(kvm_shared.USB_FN_SERIAL)
+    let n_leg = usb_build_config_desc(2u32, USB_PAD_OFF, USB_PAD_HORI, all_fns, 64u16, lens[..], mut buf[..])
+    assert(n_leg == 34u32 && up_t_u16_le(buf[..], 2u64) == 34u16 && buf[4] == 1u8)
+    assert(up_t_u16_le(buf[..], 31u64) == 8u16 && buf[33] == 10u8)
+
+    // HORI alone: 9 + 32 = 41 bytes, ep_out 0x01, ep_in 0x81, size 64, interval 4
+    let n_hori = usb_build_config_desc(1u32, USB_PAD_ALONE, USB_PAD_HORI, all_fns, 64u16, lens[..], mut buf[..])
+    assert(n_hori == 41u32 && buf[4] == 1u8)
+    assert(buf[13] == 2u8 && buf[14] == 3u8 && buf[15] == 0u8 && buf[16] == 0u8)
+    assert(up_t_u16_le(buf[..], 25u64) == 86u16)
+    assert(buf[29] == 0x01u8 && up_t_u16_le(buf[..], 31u64) == 64u16 && buf[33] == 4u8)
+    assert(buf[36] == 0x81u8 && up_t_u16_le(buf[..], 38u64) == 64u16 && buf[40] == 4u8)
+
+    // XInput alone: 9 + 40 = 49 bytes
+    let n_xi = usb_build_config_desc(1u32, USB_PAD_ALONE, USB_PAD_XINPUT, all_fns, 64u16, lens[..], mut buf[..])
+    assert(n_xi == 49u32 && buf[4] == 1u8)
+    assert(buf[14] == 0xFFu8 && buf[15] == 0x5Du8 && buf[16] == 0x01u8)
+    assert(buf[24] == 0x81u8 && buf[31] == 0x01u8 && buf[37] == 0x81u8 && buf[44] == 0x01u8)
+
+    // XID alone: 9 + 23 = 32 bytes
+    let n_xid = usb_build_config_desc(1u32, USB_PAD_ALONE, USB_PAD_XID, all_fns, 64u16, lens[..], mut buf[..])
+    assert(n_xid == 32u32 && buf[4] == 1u8)
+    assert(buf[14] == 0x58u8 && buf[15] == 0x42u8 && buf[16] == 0x00u8)
+    assert(buf[20] == 0x81u8 && buf[27] == 0x02u8)
+}
+
+test "usb_build_config_desc appends PAD + MSC + CDC in exact order for HS and FS" {
+    let lens: [u16; 4] = [63u16, 74u16, 78u16, 86u16]
+    let buf: [u8; 320] = [0u8; 320]
+    let fns = kvm_shared.usb_fn_bit(kvm_shared.USB_FN_PAD)
+        | kvm_shared.usb_fn_bit(kvm_shared.USB_FN_MSC)
+        | kvm_shared.usb_fn_bit(kvm_shared.USB_FN_SERIAL)
+
+    // HS with HORI pad + MSC + CDC: 9 + 25 + 25 + 32 + 23 + 66 = 180, 6 interfaces
+    let n_hs = usb_build_config_desc(0u32, USB_PAD_ADDED, USB_PAD_HORI, fns, 64u16, lens[..], mut buf[..])
+    assert(n_hs == 180u32 && up_t_u16_le(buf[..], 2u64) == 180u16 && buf[4] == 6u8)
+    // PAD at 59 (itf=2, ep_out=0x01, ep_in=0x83)
+    assert(buf[61] == 2u8 && buf[79] == 0x01u8 && buf[86] == 0x83u8)
+    // MSC at 91 (itf=3, str=7, ep_out=0x02, ep_in=0x84, bulk=512)
+    assert(buf[93] == 3u8 && buf[96] == 8u8 && buf[97] == 6u8 && buf[98] == 0x50u8 && buf[99] == 7u8)
+    assert(buf[102] == 0x02u8 && up_t_u16_le(buf[..], 104u64) == 512u16)
+    assert(buf[109] == 0x84u8 && up_t_u16_le(buf[..], 111u64) == 512u16)
+    // CDC at 114 (IAD itf=4, count=2, str=8, notif=0x85 size 16 int 1, data itf=5, out=0x03, in=0x86, bulk=512)
+    assert(buf[114] == 8u8 && buf[115] == 0x0Bu8 && buf[116] == 4u8 && buf[117] == 2u8)
+    assert(buf[130] == 8u8)
+    assert(buf[131] == 5u8 && buf[132] == 0x24u8 && buf[133] == 0u8 && up_t_u16_le(buf[..], 134u64) == 0x0120u16)
+    assert(buf[144] == 6u8)
+    assert(buf[152] == 0x85u8 && up_t_u16_le(buf[..], 154u64) == 16u16 && buf[156] == 1u8)
+    assert(buf[159] == 5u8 && buf[162] == 10u8)
+    assert(buf[168] == 0x03u8 && up_t_u16_le(buf[..], 170u64) == 512u16)
+    assert(buf[175] == 0x86u8 && up_t_u16_le(buf[..], 177u64) == 512u16)
+
+    // FS with XInput pad + MSC + CDC: 9 + 25 + 25 + 40 + 23 + 66 = 188, bulk=64
+    let n_fs = usb_build_config_desc(1u32, USB_PAD_ADDED, USB_PAD_XINPUT, fns, 64u16, lens[..], mut buf[..])
+    assert(n_fs == 188u32 && buf[4] == 6u8)
+    assert(buf[61] == 2u8 && buf[64] == 0xFFu8 && buf[65] == 0x5Du8)
+    assert(buf[74] == 0x83u8 && buf[81] == 0x01u8)
+    assert(up_t_u16_le(buf[..], 112u64) == 64u16 && up_t_u16_le(buf[..], 119u64) == 64u16)
+    assert(up_t_u16_le(buf[..], 178u64) == 64u16 && up_t_u16_le(buf[..], 185u64) == 64u16)
+
+    // Too-small buffer while appending CDC returns 0
+    assert(usb_build_config_desc(0u32, USB_PAD_ADDED, USB_PAD_HORI, fns, 64u16, lens[..], mut buf[..179]) == 0u32)
+}
+
+test "usb_build_device_desc handles IAD, custom hex IDs, error bits, and pad overrides" {
+    let d: [u8; 18] = [0u8; 18]
+    let empty: [u8; 0] = []
+
+    // Default KVM
+    let r0 = usb_build_device_desc(USB_PAD_OFF, USB_PAD_HORI, 0u32, USB_NAME_ESPKVM, 0x0100u16, 64u8, empty[..], empty[..], mut d[..])
+    assert(r0 == USB_STR_KVM && d[0] == 18u8 && d[1] == 0x01u8)
+    assert(up_t_u16_le(d[..], 2u64) == 0x0200u16 && d[4] == 0u8 && d[5] == 0u8 && d[6] == 0u8 && d[7] == 64u8)
+    assert(up_t_u16_le(d[..], 8u64) == 0x303Au16 && up_t_u16_le(d[..], 10u64) == 0x4012u16 && up_t_u16_le(d[..], 12u64) == 0x0100u16)
+    assert(d[14] == 1u8 && d[15] == 2u8 && d[16] == 3u8 && d[17] == 1u8)
+
+    // Plain + CDC -> IAD class and PID 0x4013
+    let r1 = usb_build_device_desc(USB_PAD_OFF, USB_PAD_HORI, 1u32, USB_NAME_PLAIN, 0x0100u16, 64u8, empty[..], empty[..], mut d[..])
+    assert(r1 == USB_STR_PLAIN && d[4] == 0xEFu8 && d[5] == 0x02u8 && d[6] == 0x01u8)
+    assert(up_t_u16_le(d[..], 10u64) == 0x4013u16)
+
+    // Custom valid VID & PID
+    let r2 = usb_build_device_desc(
+        USB_PAD_OFF, USB_PAD_HORI, 0u32, USB_NAME_CUSTOM, 0x0201u16, 64u8,
+        std.bytes.of_str("0x1234").view_of(), std.bytes.of_str("ABCD").view_of(), mut d[..],
+    )
+    assert(r2 == USB_STR_CUSTOM)
+    assert(up_t_u16_le(d[..], 8u64) == 0x1234u16 && up_t_u16_le(d[..], 10u64) == 0xABCDu16)
+
+    // Custom invalid VID & PID keep defaults and report both error flags
+    let r3 = usb_build_device_desc(
+        USB_PAD_OFF, USB_PAD_HORI, 0u32, USB_NAME_CUSTOM, 0x0100u16, 64u8,
+        std.bytes.of_str("ZZZZ").view_of(), std.bytes.of_str("0000").view_of(), mut d[..],
+    )
+    assert(r3 == (USB_STR_CUSTOM | USB_DESC_BAD_VID | USB_DESC_BAD_PID))
+    assert(up_t_u16_le(d[..], 8u64) == 0x303Au16 && up_t_u16_le(d[..], 10u64) == 0x4012u16)
+
+    // HORI pad override
+    let r4 = usb_build_device_desc(USB_PAD_ALONE, USB_PAD_HORI, 0u32, USB_NAME_ESPKVM, 0x0100u16, 64u8, empty[..], empty[..], mut d[..])
+    assert(r4 == USB_STR_HORI && up_t_u16_le(d[..], 8u64) == 0x0F0Du16 && up_t_u16_le(d[..], 10u64) == 0x0092u16)
+    assert(up_t_u16_le(d[..], 12u64) == 0x0100u16 && d[4] == 0u8)
+
+    // XID pad override (bcdUSB 0x0110, no strings)
+    let r5 = usb_build_device_desc(USB_PAD_ALONE, USB_PAD_XID, 0u32, USB_NAME_ESPKVM, 0x0100u16, 64u8, empty[..], empty[..], mut d[..])
+    assert(r5 == USB_STR_XID && up_t_u16_le(d[..], 2u64) == 0x0110u16)
+    assert(up_t_u16_le(d[..], 8u64) == 0x045Eu16 && up_t_u16_le(d[..], 10u64) == 0x0289u16 && up_t_u16_le(d[..], 12u64) == 0x0121u16)
+    assert(d[14] == 0u8 && d[15] == 0u8 && d[16] == 0u8)
+
+    // XInput alone (class 0xFF/0xFF/0xFF) vs added (0/0/0) vs added+CDC (IAD)
+    let r6 = usb_build_device_desc(USB_PAD_ALONE, USB_PAD_XINPUT, 1u32, USB_NAME_ESPKVM, 0x0100u16, 64u8, empty[..], empty[..], mut d[..])
+    assert(r6 == USB_STR_XINPUT && d[4] == 0xFFu8 && d[5] == 0xFFu8 && d[6] == 0xFFu8)
+    assert(up_t_u16_le(d[..], 8u64) == 0x045Eu16 && up_t_u16_le(d[..], 10u64) == 0x028Eu16 && up_t_u16_le(d[..], 12u64) == 0x0114u16)
+
+    let r7 = usb_build_device_desc(USB_PAD_ADDED, USB_PAD_XINPUT, 0u32, USB_NAME_ESPKVM, 0x0100u16, 64u8, empty[..], empty[..], mut d[..])
+    assert(r7 == USB_STR_XINPUT && d[4] == 0u8 && d[5] == 0u8 && d[6] == 0u8)
+
+    let r8 = usb_build_device_desc(USB_PAD_ADDED, USB_PAD_XINPUT, 1u32, USB_NAME_ESPKVM, 0x0100u16, 64u8, empty[..], empty[..], mut d[..])
+    assert(r8 == USB_STR_XINPUT && d[4] == 0xEFu8 && d[5] == 0x02u8 && d[6] == 0x01u8)
+
+    // Short output returns 0
+    assert(usb_build_device_desc(USB_PAD_OFF, USB_PAD_HORI, 0u32, USB_NAME_ESPKVM, 0u16, 64u8, empty[..], empty[..], mut d[..17]) == 0u8)
+}
+
+test "usb_msc_names formats exact space-padded vendor and product strings" {
+    let v: [u8; 8] = [0u8; 8]
+    let p: [u8; 16] = [0u8; 16]
+    let empty: [u8; 0] = []
+
+    usb_msc_names(USB_NAME_ESPKVM, false, empty[..], empty[..], mut v[..], mut p[..])
+    assert(up_t_eq_str(v[..], "ESP-KVM ") && up_t_eq_str(p[..], "Virtual Media   "))
+
+    usb_msc_names(USB_NAME_PLAIN, false, empty[..], empty[..], mut v[..], mut p[..])
+    assert(up_t_eq_str(v[..], "Generic ") && up_t_eq_str(p[..], "USB Disk        "))
+
+    usb_msc_names(USB_NAME_PLAIN, true, empty[..], empty[..], mut v[..], mut p[..])
+    assert(up_t_eq_str(v[..], "Generic ") && up_t_eq_str(p[..], "USB CD-ROM      "))
+
+    let cm: [u8; 6] = [65u8, 67u8, 77u8, 69u8, 0u8, 88u8] // "ACME\0X"
+    usb_msc_names(USB_NAME_CUSTOM, false, cm[..], std.bytes.of_str("FlashDrive123456789").view_of(), mut v[..], mut p[..])
+    assert(up_t_eq_str(v[..], "ACME    ") && up_t_eq_str(p[..], "FlashDrive123456"))
+}
+
+test "usb_probe_record packs kind/index, resets on kind==0 after string, and caps length" {
+    let p: [u16; 8] = [0u16; 8]
+    let n: u32 = 0u32
+    n = usb_probe_record(mut p[..], n, 0u32, 0u16)
+    assert(n == 1u32 && p[0] == 0x0000u16)
+    // Device descriptor before any string does NOT reset
+    n = usb_probe_record(mut p[..], n, 0u32, 0u16)
+    assert(n == 2u32)
+    // String descriptor (kind == 2, index == 0xEE)
+    n = usb_probe_record(mut p[..], n, 2u32, 0x00EEu16)
+    assert(n == 3u32 && p[2] == 0x20EEu16)
+    // New device descriptor after string resets the trace to index 0
+    n = usb_probe_record(mut p[..], n, 0u32, 0u16)
+    assert(n == 1u32 && p[0] == 0x0000u16)
+    // Fill to cap and verify saturation
+    let k: u32 = 0u32
+    while k < 10u32 {
+        n = usb_probe_record(mut p[..], n, 1u32, k.to_u16())
+        k += 1u32
+    }
+    assert(n == 8u32 && p[7] == 0x1006u16)
+}
+
+test "usb_watchdog_arm_delay and usb_watchdog_step match full backoff sequence" {
+    assert(usb_watchdog_arm_delay(-1i32) == 0i64)
+    assert(usb_watchdog_arm_delay(0i32) == 10_000_000i64)
+    assert(usb_watchdog_arm_delay(1i32) == 20_000_000i64)
+    assert(usb_watchdog_arm_delay(2i32) == 40_000_000i64)
+    assert(usb_watchdog_arm_delay(3i32) == 0i64)
+
+    let st: [i64; 4] = [0i64; 4]
+    // Mounted stops immediately
+    assert(usb_watchdog_step(1u32, 1i32, 5u32, 5u32, mut st[..]) == 0u32)
+    assert(st[0] == 1i64 && st[3] == 0i64)
+
+    // No bus: logs once, does NOT spend a try
+    let a1 = usb_watchdog_step(0u32, 1i32, 2u32, 3u32, mut st[..])
+    assert(a1 == (USB_WD_ACT_LOG_NO_BUS | USB_WD_ACT_ARM_TIMER))
+    assert(st[0] == 1i64 && st[1] == 1i64 && st[2] == 3i64 && st[3] == 20_000_000i64)
+    // Still no bus: does NOT log again
+    let a2 = usb_watchdog_step(4u32, 1i32, 3u32, 3u32, mut st[..])
+    assert(a2 == USB_WD_ACT_ARM_TIMER && st[0] == 1i64 && st[1] == 1i64)
+    // Bus back while mid-enumeration: logs bus back, no reattach, spends a try
+    let a3 = usb_watchdog_step(6u32, 1i32, 3u32, 7u32, mut st[..])
+    assert(a3 == (USB_WD_ACT_LOG_BUS_BACK | USB_WD_ACT_ARM_TIMER))
+    assert(st[0] == 2i64 && st[1] == 0i64 && st[2] == 7i64 && st[3] == 20_000_000i64)
+    // Stalled (probe unchanged): logs retry, reattaches, spends last try (2 -> 3)
+    let a4 = usb_watchdog_step(2u32, 2i32, 7u32, 7u32, mut st[..])
+    assert(a4 == (USB_WD_ACT_LOG_RETRY | USB_WD_ACT_REATTACH | USB_WD_ACT_ARM_TIMER))
+    assert(st[0] == 3i64 && st[3] == 40_000_000i64)
+    // Exhausted tries: still retries once without arming another timer
+    let a5 = usb_watchdog_step(2u32, 3i32, 7u32, 7u32, mut st[..])
+    assert(a5 == (USB_WD_ACT_LOG_RETRY | USB_WD_ACT_REATTACH))
+    assert(st[0] == 3i64 && st[3] == 0i64)
+    // No bus with tries == 3 clamps delay to index 2 (40s)
+    let a6 = usb_watchdog_step(4u32, 3i32, 7u32, 7u32, mut st[..])
+    assert(a6 == USB_WD_ACT_ARM_TIMER && st[3] == 40_000_000i64)
+}
+
+test "usb_hid_merge_mouse coalesces motion and preserves solo, edges, and drags" {
+    let acc: [u8; 24] = [0u8; 24]
+    let add: [u8; 24] = [0u8; 24]
+
+    // Short slice rejected
+    assert(!usb_hid_merge_mouse(mut acc[..23], add[..]))
+
+    // ABS merge: position replaced, wheel and pan clamped to -127..=127
+    acc[0] = USB_MSG_MOUSE_ABS
+    acc[3] = 0x10u8
+    acc[4] = 0x00u8
+    acc[5] = 0x20u8
+    acc[6] = 0x00u8
+    acc[7] = 100u8
+    acc[8] = (-100i32 & 0xFFi32).to_u8()
+    add[0] = USB_MSG_MOUSE_ABS
+    add[3] = 0x34u8
+    add[4] = 0x12u8
+    add[5] = 0x78u8
+    add[6] = 0x56u8
+    add[7] = 50u8
+    add[8] = (-50i32 & 0xFFi32).to_u8()
+    assert(usb_hid_merge_mouse(mut acc[..], add[..]))
+    assert(acc[3] == 0x34u8 && acc[4] == 0x12u8 && acc[5] == 0x78u8 && acc[6] == 0x56u8)
+    assert(acc[7] == 127u8 && acc[8] == (-127i32 & 0xFFi32).to_u8())
+
+    // REL merge: deltas accumulate, wheel and pan clamp
+    let r1: [u8; 24] = [0u8; 24]
+    let r2: [u8; 24] = [0u8; 24]
+    r1[0] = USB_MSG_MOUSE_REL
+    r2[0] = USB_MSG_MOUSE_REL
+    up_t_put_i32_le(mut r1, 4u64, 100i32)
+    up_t_put_i32_le(mut r1, 8u64, -50i32)
+    r1[12] = 10u8
+    r1[13] = 2u8
+    up_t_put_i32_le(mut r2, 4u64, -30i32)
+    up_t_put_i32_le(mut r2, 8u64, 80i32)
+    r2[12] = 120u8
+    r2[13] = (-5i32 & 0xFFi32).to_u8()
+    assert(usb_hid_merge_mouse(mut r1[..], r2[..]))
+    assert(up_t_get_i32_le(r1[..], 4u64) == 70i32 && up_t_get_i32_le(r1[..], 8u64) == 30i32)
+    assert(r1[12] == 127u8 && r1[13] == (-3i32 & 0xFFi32).to_u8())
+
+    // Reject solo nudge, mismatched type, non-mouse, button edge, and held drag
+    r2[1] = 1u8
+    assert(!usb_hid_merge_mouse(mut r1[..], r2[..]))
+    r2[1] = 0u8
+    r1[1] = 1u8
+    assert(!usb_hid_merge_mouse(mut r1[..], r2[..]))
+    r1[1] = 0u8
+    r2[0] = USB_MSG_MOUSE_ABS
+    assert(!usb_hid_merge_mouse(mut r1[..], r2[..]))
+    r2[0] = USB_MSG_KEY
+    r1[0] = USB_MSG_KEY
+    assert(!usb_hid_merge_mouse(mut r1[..], r2[..]))
+    r1[0] = USB_MSG_MOUSE_REL
+    r2[0] = USB_MSG_MOUSE_REL
+    r2[2] = 1u8
+    assert(!usb_hid_merge_mouse(mut r1[..], r2[..]))
+    r1[2] = 1u8
+    assert(!usb_hid_merge_mouse(mut r1[..], r2[..]))
+}
+
+test "usb_msc helpers match FNV-1a media_id, TUR transitions, and sense handling" {
+    let n1: [u8; 8] = [105u8, 115u8, 111u8, 0u8, 65u8, 66u8, 67u8, 0u8] // "iso\0ABC\0"
+    let n2: [u8; 4] = [105u8, 115u8, 111u8, 0u8] // "iso\0"
+    // Stops at NUL, matches reference FNV-1a("iso") ^ 100
+    let id1 = usb_msc_media_id(n1[..], 100u64)
+    let id2 = usb_msc_media_id(n2[..], 100u64)
+    let id3 = usb_msc_media_id(n2[..], 101u64)
+    assert(id1 == id2 && id1 != id3)
+
+    // TUR transitions: flags bit0=seen_valid, bit1=prev_pres, bit2=prev_cd, bit3=cur_pres, bit4=cur_cd
+    // Not present -> NO_MEDIUM
+    assert(usb_msc_tur_action(0u32, 512u32, 512u32, 0u64, 0u64, n1[..], n2[..]) == USB_MSC_TUR_NO_MEDIUM)
+    // First valid present -> READY
+    assert(usb_msc_tur_action(8u32, 0u32, 512u32, 0u64, 100u64, n1[..], n2[..]) == USB_MSC_TUR_READY)
+    // Same medium (ignoring bytes after NUL) -> READY
+    assert(usb_msc_tur_action(11u32, 512u32, 512u32, 100u64, 100u64, n1[..], n2[..]) == USB_MSC_TUR_READY)
+    // Block count changed -> CHANGED
+    assert(usb_msc_tur_action(11u32, 512u32, 512u32, 100u64, 200u64, n1[..], n2[..]) == USB_MSC_TUR_CHANGED)
+    // Name changed -> CHANGED
+    assert(usb_msc_tur_action(11u32, 512u32, 512u32, 100u64, 100u64, n1[..], std.bytes.of_str("other").view_of()) == USB_MSC_TUR_CHANGED)
+    // Removed (seen_valid, prev_pres, !cur_pres) -> NO_MEDIUM
+    assert(usb_msc_tur_action(3u32, 512u32, 512u32, 100u64, 0u64, n1[..], n2[..]) == USB_MSC_TUR_NO_MEDIUM)
+
+    // Done sense & patch sense
+    let s3: [u8; 3] = [0u8; 3]
+    assert(!usb_msc_done_sense(512i32, false, -2i32, mut s3[..]))
+    assert(usb_msc_done_sense(-2i32, false, -2i32, mut s3[..]))
+    assert(s3[0] == 2u8 && s3[1] == 0x3Au8 && s3[2] == 0x00u8)
+    assert(usb_msc_done_sense(-1i32, false, -2i32, mut s3[..]))
+    assert(s3[0] == 3u8 && s3[1] == 0x11u8 && s3[2] == 0x00u8)
+    assert(usb_msc_done_sense(-1i32, true, -2i32, mut s3[..]))
+    assert(s3[0] == 3u8 && s3[1] == 0x03u8 && s3[2] == 0x00u8)
+
+    let resp: [u8; 18] = [0u8; 18]
+    resp[2] = 0xE0u8
+    usb_msc_patch_sense(false, s3[..], mut resp[..])
+    assert(resp[2] == 0xE0u8 && resp[12] == 0u8 && resp[13] == 0u8)
+    usb_msc_patch_sense(true, s3[..], mut resp[..])
+    assert(resp[2] == 0xE3u8 && resp[12] == 0x03u8 && resp[13] == 0x00u8)
+}

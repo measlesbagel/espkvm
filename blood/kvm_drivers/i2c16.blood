@@ -1,0 +1,75 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// 16-bit register-addressed I2C bus and millisecond delay services.
+/// Used by HDMI bridge drivers (TC358743, etc.) so register sequences run identically
+/// against real ESP-IDF `i2c_master` hardware and simulated Linux test harnesses.
+namespace kvm_drivers;
+
+pub service I2c16Bus {
+    fn read_reg(reg: u16, mut dst: [u8]) fails { I2cError };
+    fn write_reg(reg: u16, data: [u8]) fails { I2cError };
+}
+
+pub service DelayMs {
+    fn delay_ms(ms: u32);
+}
+
+@budget(max_heap_allocs: 0)
+pub fn i2c16_rd8(reg: u16) -> u8 needs { I2c16Bus } fails { I2cError } {
+    let b: [u8; 1] = [0u8]
+    I2c16Bus.read_reg(reg, mut b[..])?
+    b[0]
+}
+
+@budget(max_heap_allocs: 0)
+pub fn i2c16_rd16(reg: u16) -> u16 needs { I2c16Bus } fails { I2cError } {
+    let b: [u8; 2] = [0u8; 2]
+    I2c16Bus.read_reg(reg, mut b[..])?
+    b[0].to_u16() | (b[1].to_u16() << 8u16)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn i2c16_rd32(reg: u16) -> u32 needs { I2c16Bus } fails { I2cError } {
+    let b: [u8; 4] = [0u8; 4]
+    I2c16Bus.read_reg(reg, mut b[..])?
+    b[0].to_u32()
+        | (b[1].to_u32() << 8u32)
+        | (b[2].to_u32() << 16u32)
+        | (b[3].to_u32() << 24u32)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn i2c16_wr8(reg: u16, v: u8) needs { I2c16Bus } fails { I2cError } {
+    let b: [u8; 1] = [v]
+    I2c16Bus.write_reg(reg, b[..])?
+}
+
+@budget(max_heap_allocs: 0)
+pub fn i2c16_wr16(reg: u16, v: u16) needs { I2c16Bus } fails { I2cError } {
+    let b: [u8; 2] = [(v & 0xffu16).to_u8(), ((v >> 8u16) & 0xffu16).to_u8()]
+    I2c16Bus.write_reg(reg, b[..])?
+}
+
+@budget(max_heap_allocs: 0)
+pub fn i2c16_wr32(reg: u16, v: u32) needs { I2c16Bus } fails { I2cError } {
+    let b: [u8; 4] = [
+        (v & 0xffu32).to_u8(),
+        ((v >> 8u32) & 0xffu32).to_u8(),
+        ((v >> 16u32) & 0xffu32).to_u8(),
+        ((v >> 24u32) & 0xffu32).to_u8(),
+    ]
+    I2c16Bus.write_reg(reg, b[..])?
+}
+
+@budget(max_heap_allocs: 0)
+pub fn i2c16_wr8_and_or(reg: u16, mask: u8, val: u8) needs { I2c16Bus } fails { I2cError } {
+    let cur = i2c16_rd8(reg)?
+    i2c16_wr8(reg, (cur & mask) | val)?
+}
+
+@budget(max_heap_allocs: 0)
+pub fn i2c16_wr16_and_or(reg: u16, mask: u16, val: u16) needs { I2c16Bus } fails { I2cError } {
+    let cur = i2c16_rd16(reg)?
+    i2c16_wr16(reg, (cur & mask) | val)?
+}

@@ -1,0 +1,177 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Unit and property tests for the pure-Blood Toshiba TC358743 HDMI bridge driver.
+namespace kvm_drivers;
+
+priv fn waveshare_default_cfg() -> Tc358743Cfg {
+    // 27 MHz crystal, 972 Mbps/lane (2 lanes): pll_prd = 4, pll_fbd = 144 -> hsck = 972 MHz
+    Tc358743Cfg {
+        refclk_hz: 27000000u32,
+        pll_prd: 4u16,
+        pll_fbd: 144u16,
+        fifo_level: 374u16,
+        lineinitcnt: 0x1b58u32,
+        lptxtimecnt: 0x007u32,
+        tclk_headercnt: 0x2806u32,
+        tclk_trailcnt: 0x00u32,
+        ths_headercnt: 0x0806u32,
+        twakeup: 0x4268u32,
+        tclk_postcnt: 0x008u32,
+        ths_trailcnt: 0x05u32,
+        hstxvregcnt: 0u32,
+        ddc5v_mode: 0x02u8,
+        lanes: 2u32,
+        hdmi_detection_delay: 0u8,
+        phy_flags: 0u8,
+        mipi_lane_mbps: 972u32,
+    }
+}
+
+test "tc358743 init_streaming programs PLL, EDID, CSI lanes, and interrupt mask" {
+    provide { SimI2c16 } {
+        let cfg = waveshare_default_cfg()
+        SimI2c16Ctl.set_u16(TC_REG_CHIPID, 0x0001u16)
+
+        let edid: [u8; 256] = [0u8; 256]
+        edid[0] = 0x00u8
+        edid[1] = 0xffu8
+        edid[128] = 0x02u8
+        edid[255] = 0x5au8
+
+        let id = try { tc358743_init_streaming(cfg, edid[..], false)? } catch { I2cError.Io => 0xffffu16 }
+        assert id == 0x0001u16 && tc358743_chip_id_valid(id)
+        assert !tc358743_chip_id_valid(0x1200u16)
+
+        // PLLCTL0 = ((4-1) << 12) | (144-1) = 0x308f; PLLCTL1 has RESETB|PLL_EN|CKEN (0x13) and FRS=0 (>500 MHz)
+        assert SimI2c16Ctl.get_u16(TC_REG_PLLCTL0) == 0x308fu16
+        assert (SimI2c16Ctl.get_u16(TC_REG_PLLCTL1) & 0x0c13u16) == 0x0013u16
+
+        // FIFOCTL & EDID uploaded
+        assert SimI2c16Ctl.get_u16(TC_REG_FIFOCTL) == 374u16
+        assert SimI2c16Ctl.get_byte(TC_REG_EDID_LEN1) == 0u8
+        assert SimI2c16Ctl.get_byte(TC_REG_EDID_LEN2) == 1u8
+        assert SimI2c16Ctl.get_byte(TC_REG_EDID_RAM + 1u16) == 0xffu8
+        assert SimI2c16Ctl.get_byte(TC_REG_EDID_RAM + 128u16) == 0x02u8
+        assert SimI2c16Ctl.get_byte(TC_REG_EDID_RAM + 255u16) == 0x5au8
+
+        // 2 lanes: D2/D3 disabled, HSTXVREGEN = CLM|D0M|D1M = 0x07
+        assert SimI2c16Ctl.get_u32(TC_REG_D2W_CNTRL) == 1u32
+        assert SimI2c16Ctl.get_u32(TC_REG_D3W_CNTRL) == 1u32
+        assert SimI2c16Ctl.get_u32(TC_REG_HSTXVREGEN) == 0x07u32
+
+        // HPD remains low after init_streaming; delays = 20 + 10 + 1 = 31 ms
+        assert (SimI2c16Ctl.get_byte(TC_REG_HPD_CTL) & 0x01u8) == 0u8
+        assert SimI2c16Ctl.delay_total() == 31u32
+
+        // enable_hdmi_output raises stream + HPD and pulses CSI_START (+200 ms)
+        let ok = try { tc358743_enable_hdmi_output()?; true } catch { I2cError.Io => false }
+        assert ok
+        assert (SimI2c16Ctl.get_byte(TC_REG_HPD_CTL) & 0x01u8) == 1u8
+        assert SimI2c16Ctl.get_byte(TC_REG_VI_MUTE) == 0xc0u8
+        assert SimI2c16Ctl.delay_total() == 231u32
+    }
+}
+
+test "tc358743 read_timings measures 1080p50 UYVY, adapts FIFOCTL, and detects lost setup" {
+    provide { SimI2c16 } {
+        let cfg = waveshare_default_cfg()
+        SimI2c16Ctl.set_u16(TC_REG_FIFOCTL, 374u16)
+        // 1920x1080@50Hz (htotal=2640, vtotal=2250 half-lines, interval=200 * 100us = 20ms)
+        SimI2c16Ctl.set_byte(TC_REG_HACT0, (1920u16 & 0xffu16).to_u8())
+        SimI2c16Ctl.set_byte(TC_REG_HACT1, (1920u16 >> 8u16).to_u8())
+        SimI2c16Ctl.set_byte(TC_REG_VACT0, (1080u16 & 0xffu16).to_u8())
+        SimI2c16Ctl.set_byte(TC_REG_VACT1, (1080u16 >> 8u16).to_u8())
+        SimI2c16Ctl.set_byte(TC_REG_HTOTAL0, (2640u16 & 0xffu16).to_u8())
+        SimI2c16Ctl.set_byte(TC_REG_HTOTAL1, (2640u16 >> 8u16).to_u8())
+        SimI2c16Ctl.set_byte(TC_REG_VTOTAL0, (2250u16 & 0xffu16).to_u8())
+        SimI2c16Ctl.set_byte(TC_REG_VTOTAL1, (2250u16 >> 8u16).to_u8())
+        SimI2c16Ctl.set_byte(TC_REG_FV_CNT_LO, 200u8)
+        SimI2c16Ctl.set_byte(TC_REG_FV_CNT_HI, 0u8)
+        // DDC5V | TMDS | HDMI_MODE | SYNC = 0x93
+        SimI2c16Ctl.set_byte(TC_REG_SYS_STATUS, 0x93u8)
+        SimI2c16Ctl.set_byte(TC_REG_AU_STATUS0, 0x01u8)
+        SimI2c16Ctl.set_byte(TC_REG_FS_SET, 0x02u8) // 48 kHz
+
+        let st0 = Tc358743State { uyvy422: true, fifo_set: 374u16, analog_on: false }
+        let t = try {
+            tc358743_read_timings(cfg, st0)?
+        } catch {
+            I2cError.Io => Tc358743Timings {
+                lost_setup: true, hact: 0u16, vact: 0u16, htotal: 0u16, vtotal: 0u16,
+                sys_status: 0u8, ddc5v: false, tmds: false, hdmi_mode: false,
+                sync: false, interlaced: false, hz: 0u8, audio_hz: 0u32,
+                new_fifo_set: 0u16, new_analog_on: false,
+            }
+        }
+        assert !t.lost_setup
+        assert t.hact == 1920u16 && t.vact == 1080u16 && t.hz == 50u8
+        assert t.ddc5v && t.tmds && t.hdmi_mode && t.sync && !t.interlaced
+        assert t.audio_hz == 48000u32
+        assert t.new_analog_on && SimI2c16Ctl.get_byte(TC_REG_ANA_CTL) == 0x31u8
+        // 1080p50 UYVY line arrives faster than 2-lane 972 Mbps CSI sends it -> fast-in FIFO = 32
+        assert t.new_fifo_set == TC_FIFO_LEVEL_FAST_IN
+        assert SimI2c16Ctl.get_u16(TC_REG_FIFOCTL) == TC_FIFO_LEVEL_FAST_IN
+
+        // Simulate spontaneous chip power-glitch reset: FIFOCTL drops to 0
+        SimI2c16Ctl.set_u16(TC_REG_FIFOCTL, 0u16)
+        let st1 = Tc358743State { uyvy422: true, fifo_set: t.new_fifo_set, analog_on: t.new_analog_on }
+        let t2 = try {
+            tc358743_read_timings(cfg, st1)?
+        } catch {
+            I2cError.Io => t
+        }
+        assert t2.lost_setup
+    }
+}
+
+test "tc358743 AVI colorimetry and HDMI-CEC tx/rx poll work over SimI2c16" {
+    provide { SimI2c16 } {
+        // Valid AVI InfoFrame (HB0=0x82, HB2=13, PB1=0x40 -> Y=2 YCbCr444)
+        SimI2c16Ctl.set_byte(TC_REG_PK_AVI_0HEAD, 0x82u8)
+        SimI2c16Ctl.set_byte(TC_REG_PK_AVI_0HEAD + 2u16, 13u8)
+        SimI2c16Ctl.set_byte(TC_REG_PK_AVI_0HEAD + 5u16, 0x40u8)
+        let y = try { tc358743_get_avi_color_format()? } catch { I2cError.Io => -2i32 }
+        assert y == 2i32
+
+        // CEC enable on logical address 4
+        let en_ok = try { tc358743_cec_enable(true, 4u8)?; true } catch { I2cError.Io => false }
+        assert en_ok
+        assert SimI2c16Ctl.get_u32(TC_REG_CECEN) == 1u32
+        assert SimI2c16Ctl.get_u32(TC_REG_CECADD) == (1u32 << 4u32)
+
+        // CEC broadcast transmit (dest=0xf -> MASK_CECBRD set, last byte has EOM bit 0x100)
+        let tx_msg: [u8; 2] = [0x4fu8, 0x84u8]
+        let tx_ok = try { tc358743_cec_transmit(tx_msg[..], 5u8)? } catch { I2cError.Io => false }
+        assert tx_ok
+        assert SimI2c16Ctl.get_u32(TC_REG_CECTCTL) == 0x14u32
+        assert SimI2c16Ctl.get_u32(TC_REG_CECTBUF1) == 0x4fu32
+        assert SimI2c16Ctl.get_u32(TC_REG_CECTBUF1 + 4u16) == 0x184u32
+
+        // Simulate RX frame + TX OK interrupt
+        SimI2c16Ctl.set_u16(TC_REG_INTSTATUS, 0x000cu16)
+        SimI2c16Ctl.set_u32(TC_REG_CECTSTAT, 0x02u32)
+        SimI2c16Ctl.set_u32(TC_REG_CECRSTAT, 0x01u32)
+        SimI2c16Ctl.set_u32(TC_REG_CECRCTR, 2u32)
+        SimI2c16Ctl.set_u32(TC_REG_CECRBUF1, 0x04u32)
+        SimI2c16Ctl.set_u32(TC_REG_CECRBUF1 + 4u16, 0x83u32)
+
+        let rx: [u8; 16] = [0u8; 16]
+        let (rx_len, tx_res) = try { tc358743_cec_poll(mut rx[..])? } catch { I2cError.Io => (0u8, -1i32) }
+        assert tx_res == 1i32 && rx_len == 2u8 && rx[0] == 0x04u8 && rx[1] == 0x83u8
+    }
+}
+
+test "tc358743 fit_fifo_level never exceeds default or 7/8 of a line" (seed: u64, mut random: std.Tape) {
+    let hact: u16 = (320u64 + random.pick(1601u64)).to_u16()
+    let htotal: u16 = hact + (100u64 + random.pick(800u64)).to_u16()
+    let vtotal: u16 = (480u64 + random.pick(2000u64)).to_u16()
+    let frame_100us: u32 = (100u64 + random.pick(400u64)).to_u32()
+    let uyvy: bool = random.pick(2u64) == 1u64
+    let lvl = tc358743_fit_fifo_level(hact, htotal, vtotal, frame_100us, 374u16, uyvy, 2u32, 972u32)
+
+    assert lvl <= 374u16
+    let bpp: u32 = if uyvy { 16u32 } else { 24u32 }
+    let line_words: u32 = (hact.to_u32() * bpp) / 32u32
+    assert lvl.to_u32() <= line_words
+}

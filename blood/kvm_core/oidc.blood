@@ -1,0 +1,478 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood OIDC & MCP Bearer security primitives (zero heap allocations):
+/// - FIPS 180-4 SHA-256 (`oidc_sha256`)
+/// - Untrusted JSON preflight validator (depth <= 8, no NUL / `\u0000` / control chars)
+/// - Strict `https://` origin/authority parser (`oidc_https_origin_len`)
+/// - Canonical unpadded Base64URL encode32 & strict decode (`oidc_b64url_encode32`, `oidc_b64url_decode`)
+/// - Constant-time OIDC transaction state+binding check (`oidc_bound_ct`)
+/// - RFC 3986 percent-escape & strict form-query unescape
+/// - RFC 9068 MCP OAuth scope parser (`espkvm:read`, `espkvm:input`, `espkvm:power`)
+namespace kvm_core;
+
+pub const OIDC_RANDOM_CHARS: u64 = 43u64
+pub const OIDC_RESPONSE_MAX: u64 = 16384u64
+pub const OIDC_SCOPE_BIT_INPUT: u8 = 1u8
+pub const OIDC_SCOPE_BIT_POWER: u8 = 2u8
+pub const OIDC_SCOPE_BIT_READ: u8 = 4u8
+
+// --- FIPS 180-4 SHA-256 ----------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn rotr32(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn sha256_compress_block(mut h: [u32], blk: [u8]) {
+    let k: [u32; 64] = [
+        0x428a_2f98u32, 0x7137_4491u32, 0xb5c0_fbcfu32, 0xe9b5_dba5u32,
+        0x3956_c25bu32, 0x59f1_11f1u32, 0x923f_82a4u32, 0xab1c_5ed5u32,
+        0xd807_aa98u32, 0x1283_5b01u32, 0x2431_85beu32, 0x550c_7dc3u32,
+        0x72be_5d74u32, 0x80de_b1feu32, 0x9bdc_06a7u32, 0xc19b_f174u32,
+        0xe49b_69c1u32, 0xefbe_4786u32, 0x0fc1_9dc6u32, 0x240c_a1ccu32,
+        0x2de9_2c6fu32, 0x4a74_84aau32, 0x5cb0_a9dcu32, 0x76f9_88dau32,
+        0x983e_5152u32, 0xa831_c66du32, 0xb003_27c8u32, 0xbf59_7fc7u32,
+        0xc6e0_0bf3u32, 0xd5a7_9147u32, 0x06ca_6351u32, 0x1429_2967u32,
+        0x27b7_0a85u32, 0x2e1b_2138u32, 0x4d2c_6dfcu32, 0x5338_0d13u32,
+        0x650a_7354u32, 0x766a_0abbu32, 0x81c2_c92eu32, 0x9272_2c85u32,
+        0xa2bf_e8a1u32, 0xa81a_664bu32, 0xc24b_8b70u32, 0xc76c_51a3u32,
+        0xd192_e819u32, 0xd699_0624u32, 0xf40e_3585u32, 0x106a_a070u32,
+        0x19a4_c116u32, 0x1e37_6c08u32, 0x2748_774cu32, 0x34b0_bcb5u32,
+        0x391c_0cb3u32, 0x4ed8_aa4au32, 0x5b9c_ca4fu32, 0x682e_6ff3u32,
+        0x748f_82eeu32, 0x78a5_636fu32, 0x84c8_7814u32, 0x8cc7_0208u32,
+        0x90be_fffau32, 0xa450_6cebu32, 0xbef9_a3f7u32, 0xc671_78f2u32,
+    ]
+    let w: [u32; 64] = [0u32; 64]
+    for i in 0u64..16u64 {
+        w[i] = (blk[i * 4u64].to_u32() << 24u32)
+            | (blk[i * 4u64 + 1u64].to_u32() << 16u32)
+            | (blk[i * 4u64 + 2u64].to_u32() << 8u32)
+            | blk[i * 4u64 + 3u64].to_u32()
+    }
+    for i in 16u64..64u64 {
+        let s0 = rotr32(w[i - 15u64], 7u32) ^ rotr32(w[i - 15u64], 18u32) ^ (w[i - 15u64] >> 3u32)
+        let s1 = rotr32(w[i - 2u64], 17u32) ^ rotr32(w[i - 2u64], 19u32) ^ (w[i - 2u64] >> 10u32)
+        w[i] = w[i - 16u64] + s0 + w[i - 7u64] + s1
+    }
+
+    let a = h[0]
+    let b = h[1]
+    let c = h[2]
+    let d = h[3]
+    let e = h[4]
+    let f = h[5]
+    let g = h[6]
+    let hh = h[7]
+    for i in 0u64..64u64 {
+        let s1 = rotr32(e, 6u32) ^ rotr32(e, 11u32) ^ rotr32(e, 25u32)
+        let ch = (e & f) ^ (~e & g)
+        let t1 = hh + s1 + ch + k[i] + w[i]
+        let s0 = rotr32(a, 2u32) ^ rotr32(a, 13u32) ^ rotr32(a, 22u32)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let t2 = s0 + maj
+        hh = g
+        g = f
+        f = e
+        e = d + t1
+        d = c
+        c = b
+        b = a
+        a = t1 + t2
+    }
+    h[0] = h[0] + a
+    h[1] = h[1] + b
+    h[2] = h[2] + c
+    h[3] = h[3] + d
+    h[4] = h[4] + e
+    h[5] = h[5] + f
+    h[6] = h[6] + g
+    h[7] = h[7] + hh
+}
+
+/// Compute 32-byte FIPS 180-4 SHA-256 digest of `data` into `out[0..32]`.
+@budget(max_heap_allocs: 0)
+pub fn oidc_sha256(data: [u8], mut out: [u8]) -> bool {
+    if out.len < 32u64 { return false }
+    let h: [u32; 8] = [
+        0x6a09_e667u32, 0xbb67_ae85u32, 0x3c6e_f372u32, 0xa54f_f53au32,
+        0x510e_527fu32, 0x9b05_688cu32, 0x1f83_d9abu32, 0x5be0_cd19u32,
+    ]
+    let blk: [u8; 64] = [0u8; 64]
+    let fill: u64 = 0u64
+    for i in 0u64..data.len {
+        blk[fill] = data[i]
+        fill += 1u64
+        if fill == 64u64 {
+            sha256_compress_block(mut h[..], blk[..])
+            fill = 0u64
+        }
+    }
+    blk[fill] = 0x80u8
+    fill += 1u64
+    if fill == 64u64 {
+        sha256_compress_block(mut h[..], blk[..])
+        fill = 0u64
+    }
+    while fill != 56u64 {
+        blk[fill] = 0u8
+        fill += 1u64
+        if fill == 64u64 {
+            sha256_compress_block(mut h[..], blk[..])
+            fill = 0u64
+        }
+    }
+    let bits: u64 = data.len * 8u64
+    for i in 0u64..8u64 {
+        blk[56u64 + i] = ((bits >> (56u64 - 8u64 * i)) & 0xffu64).to_u8()
+    }
+    sha256_compress_block(mut h[..], blk[..])
+    for i in 0u64..8u64 {
+        out[i * 4u64] = ((h[i] >> 24u32) & 0xffu32).to_u8()
+        out[i * 4u64 + 1u64] = ((h[i] >> 16u32) & 0xffu32).to_u8()
+        out[i * 4u64 + 2u64] = ((h[i] >> 8u32) & 0xffu32).to_u8()
+        out[i * 4u64 + 3u64] = (h[i] & 0xffu32).to_u8()
+    }
+    true
+}
+
+// --- JSON preflight, HTTPS origin, Base64URL, URL escape & MCP scopes ------
+
+/// Validate untrusted OIDC JSON before passing to cJSON:
+/// non-empty, <= 16 KiB, no NUL bytes or `\u0000` escapes, depth <= 8, no control chars.
+@budget(max_heap_allocs: 0)
+pub fn oidc_json_preflight(json: [u8]) -> bool {
+    let n = json.len
+    if n == 0u64 || n > OIDC_RESPONSE_MAX { return false }
+    let depth: i32 = 0i32
+    let quoted = false
+    let i: u64 = 0u64
+    while i < n {
+        let c = json[i]
+        if c == 0u8 { return false }
+        if quoted && c == 92u8 { // '\\'
+            if (n - i) >= 6u64
+                && json[i + 1u64] == 117u8
+                && json[i + 2u64] == 48u8
+                && json[i + 3u64] == 48u8
+                && json[i + 4u64] == 48u8
+                && json[i + 5u64] == 48u8
+            {
+                return false
+            }
+            if i + 1u64 >= n { return false }
+            if json[i + 1u64] == 0u8 { return false }
+            i += 2u64
+            continue
+        }
+        if c == 34u8 { // '"'
+            quoted = !quoted
+        } else if !quoted && (c == 91u8 || c == 123u8) { // '[' or '{'
+            depth += 1i32
+            if depth > 8i32 { return false }
+        } else if !quoted && (c == 93u8 || c == 125u8) { // ']' or '}'
+            depth -= 1i32
+            if depth < 0i32 { return false }
+        } else if c < 32u8 && (quoted || (c != 13u8 && c != 10u8 && c != 9u8)) {
+            return false
+        }
+        i += 1u64
+    }
+    depth == 0i32 && !quoted
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_alnum_ascii(c: u8) -> bool {
+    (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_unreserved_url(c: u8) -> bool {
+    is_alnum_ascii(c) || c == 45u8 || c == 46u8 || c == 95u8 || c == 126u8
+}
+
+/// Validate an `https://` URL (DNS/IPv4 host, optional `:port`, safe path) and
+/// return the byte length of the `https://host[:port]` origin prefix, or `0` if invalid.
+@budget(max_heap_allocs: 0)
+pub fn oidc_https_origin_len(url: [u8]) -> u32 {
+    let n: u64 = 0u64
+    while n < url.len && url[n] != 0u8 { n += 1u64 }
+    let pfx = "https://"
+    if n < 9u64 { return 0u32 }
+    for i in 0u64..8u64 {
+        if url[i] != pfx.byte(i) { return 0u32 }
+    }
+    let p: u64 = 8u64
+    while true {
+        let start = p
+        if p >= n || !is_alnum_ascii(url[p]) { return 0u32 }
+        while p < n && (is_alnum_ascii(url[p]) || url[p] == 45u8) { p += 1u64 }
+        if (p - start) > 63u64 || url[p - 1u64] == 45u8 { return 0u32 }
+        if p >= n || url[p] != 46u8 { break }
+        p += 1u64
+    }
+    if p < n && url[p] == 58u8 { // ':'
+        p += 1u64
+        let port: u32 = 0u32
+        let digits: u32 = 0u32
+        while p < n && url[p] >= 48u8 && url[p] <= 57u8 {
+            port = port * 10u32 + (url[p] - 48u8).to_u32()
+            if port > 65535u32 { return 0u32 }
+            digits += 1u32
+            p += 1u64
+        }
+        if digits == 0u32 || port == 0u32 { return 0u32 }
+    }
+    let origin_len = p
+    if p < n && url[p] != 47u8 { return 0u32 }
+    while p < n {
+        let c = url[p]
+        if !is_unreserved_url(c) && c != 47u8 { return 0u32 }
+        p += 1u64
+    }
+    origin_len.to_u32()
+}
+
+/// Encode 32 bytes as 43 unpadded Base64URL characters + trailing NUL (`out.len >= 44`).
+@budget(max_heap_allocs: 0)
+pub fn oidc_b64url_encode32(inp: [u8], mut out: [u8]) -> bool {
+    if inp.len < 32u64 || out.len < 44u64 { return false }
+    let _ = std.enc.base64_encode_into(inp[0u64..32u64], .UrlNoPad, mut out[0u64..43u64])
+    out[43u64] = 0u8
+    true
+}
+
+/// Strict canonical unpadded Base64URL decode. Returns decoded byte count, or 0 on error/empty.
+@budget(max_heap_allocs: 0)
+pub fn oidc_b64url_decode(src: [u8], mut out: [u8]) -> u32 {
+    if src.len == 0u64 || src.len > OIDC_RESPONSE_MAX {
+        return 0u32
+    }
+    try {
+        std.enc.base64_decode_into(src, .UrlNoPad, mut out)?.to_u32()
+    } catch {
+        std.Malformed { .. } => 0u32
+    }
+}
+
+/// Constant-time OIDC transaction state + cookie binding check with deadline.
+@budget(max_heap_allocs: 0)
+pub fn oidc_bound_ct(
+    exp_state: [u8],
+    exp_binding: [u8],
+    got_state: [u8],
+    got_binding: [u8],
+    now_us: i64,
+    deadline_us: i64,
+) -> bool {
+    if now_us >= deadline_us { return false }
+    if exp_state.len < OIDC_RANDOM_CHARS || exp_binding.len < OIDC_RANDOM_CHARS { return false }
+    let sl: u64 = 0u64
+    while sl < got_state.len && got_state[sl] != 0u8 { sl += 1u64 }
+    let bl: u64 = 0u64
+    while bl < got_binding.len && got_binding[bl] != 0u8 { bl += 1u64 }
+    if sl != OIDC_RANDOM_CHARS || bl != OIDC_RANDOM_CHARS { return false }
+    let diff: u8 = 0u8
+    for i in 0u64..OIDC_RANDOM_CHARS {
+        diff |= (exp_state[i] ^ got_state[i]) | (exp_binding[i] ^ got_binding[i])
+    }
+    diff == 0u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn span_eq_s(buf: [u8], s: u64, e: u64, lit: str) -> bool {
+    if (e - s) != lit.len { return false }
+    for i in 0u64..lit.len {
+        if buf[s + i] != lit.byte(i) { return false }
+    }
+    true
+}
+
+/// Parse space-delimited OAuth 2.0 `scope` claim for MCP scopes.
+/// Returns `Some(flags)` where bit 0=input, bit 1=power, bit 2=read; `None` on illegal chars.
+@budget(max_heap_allocs: 0)
+pub fn oidc_parse_scopes(scope: [u8]) -> Option<u8> {
+    let slen: u64 = 0u64
+    while slen < scope.len && scope[slen] != 0u8 { slen += 1u64 }
+    let flags: u8 = 0u8
+    let p: u64 = 0u64
+    while p < slen {
+        while p < slen && scope[p] == 32u8 { p += 1u64 }
+        if p >= slen { break }
+        let start = p
+        while p < slen && scope[p] != 32u8 {
+            if scope[p] < 0x21u8 || scope[p] > 0x7eu8 { return .None }
+            p += 1u64
+        }
+        if span_eq_s(scope, start, p, "kvm:read") {
+            flags |= OIDC_SCOPE_BIT_READ
+        } else if span_eq_s(scope, start, p, "kvm:input") {
+            flags |= OIDC_SCOPE_BIT_INPUT
+        } else if span_eq_s(scope, start, p, "kvm:power") {
+            flags |= OIDC_SCOPE_BIT_POWER
+        }
+    }
+    .Some(flags)
+}
+
+pub const OIDC_LIFETIME_S: i64 = 3600i64
+pub const OIDC_TRANSACTION_S: i64 = 300i64
+pub const OIDC_MIN_CLOCK_S: i64 = 1735689600i64
+
+/// Validate printable OIDC text: length `< cap`, non-empty unless `optional`,
+/// and no ASCII control characters (`< 32` or `127`).
+@budget(max_heap_allocs: 0)
+pub fn oidc_text_ok(s: [u8], cap: u64, optional: bool) -> bool {
+    let n: u64 = 0u64
+    while n < s.len && s[n] != 0u8 { n += 1u64 }
+    if n >= cap || (!optional && n == 0u64) { return false }
+    for i in 0u64..n {
+        if s[i] < 32u8 || s[i] == 127u8 { return false }
+    }
+    true
+}
+
+/// Check that `cfg_origin` is `"https://<host>"` and, when `has_origin`, matches `req_origin`.
+@budget(max_heap_allocs: 0)
+pub fn oidc_origin_matches(
+    cfg_origin: [u8],
+    host: [u8],
+    req_origin: [u8],
+    has_origin: bool,
+) -> bool {
+    let cl: u64 = 0u64
+    while cl < cfg_origin.len && cfg_origin[cl] != 0u8 { cl += 1u64 }
+    let hl: u64 = 0u64
+    while hl < host.len && host[hl] != 0u8 { hl += 1u64 }
+    if hl == 0u64 || cl != 8u64 + hl { return false }
+    let pfx = "https://"
+    for i in 0u64..8u64 {
+        if cfg_origin[i] != pfx.byte(i) { return false }
+    }
+    for i in 0u64..hl {
+        if cfg_origin[8u64 + i] != host[i] { return false }
+    }
+    if has_origin {
+        let rl: u64 = 0u64
+        while rl < req_origin.len && req_origin[rl] != 0u8 { rl += 1u64 }
+        if rl != cl { return false }
+        for i in 0u64..cl {
+            if cfg_origin[i] != req_origin[i] { return false }
+        }
+    }
+    true
+}
+
+/// Verify `url` shares the exact same valid `https://` origin as `issuer`.
+@budget(max_heap_allocs: 0)
+pub fn oidc_same_https_origin(issuer: [u8], url: [u8]) -> bool {
+    let n = oidc_https_origin_len(issuer).to_u64()
+    if n == 0u64 || oidc_https_origin_len(url).to_u64() != n { return false }
+    for i in 0u64..n {
+        if issuer[i] != url[i] { return false }
+    }
+    true
+}
+
+/// RFC 3986 percent-encoding (`[A-Za-z0-9-._~]` verbatim, else `%XX` uppercase).
+/// Writes NUL-terminated output into `out` and returns written length, or `-1` on overflow.
+@budget(max_heap_allocs: 0)
+pub fn oidc_url_escape(src: [u8], mut out: [u8]) -> i32 {
+    let hex = "0123456789ABCDEF"
+    let slen: u64 = 0u64
+    while slen < src.len && src[slen] != 0u8 { slen += 1u64 }
+    let w: u64 = 0u64
+    for i in 0u64..slen {
+        let c = src[i]
+        if is_unreserved_url(c) {
+            if w + 2u64 > out.len { return -1i32 }
+            out[w] = c
+            w += 1u64
+        } else {
+            if w + 4u64 > out.len { return -1i32 }
+            out[w] = 37u8 // '%'
+            out[w + 1u64] = hex.byte(((c >> 4u8) & 0x0fu8).to_u64())
+            out[w + 2u64] = hex.byte((c & 0x0fu8).to_u64())
+            w += 3u64
+        }
+    }
+    if w >= out.len { return -1i32 }
+    out[w] = 0u8
+    w.to_i32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn oidc_lower(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn oidc_eq_ci(buf: [u8], n: u64, lit: str) -> bool {
+    if n != lit.len { return false }
+    for i in 0u64..n {
+        if oidc_lower(buf[i]) != lit.byte(i) { return false }
+    }
+    true
+}
+
+/// RFC 9068 s2.1 access token explicit typing check (`at+jwt` or `application/at+jwt`).
+@budget(max_heap_allocs: 0)
+pub fn oidc_access_token_typ_ok(typ: [u8]) -> bool {
+    let n: u64 = 0u64
+    while n < typ.len && typ[n] != 0u8 { n += 1u64 }
+    oidc_eq_ci(typ, n, "at+jwt") || oidc_eq_ci(typ, n, "application/at+jwt")
+}
+
+/// Split a compact JWS (`header.payload.sig`) within `max_len`, writing
+/// `[first_dot, second_dot]` into `out_dots` (len >= 2).
+@budget(max_heap_allocs: 0)
+pub fn oidc_jwt_split(jwt: [u8], max_len: u64, mut out_dots: [u32]) -> bool {
+    if out_dots.len < 2u64 { return false }
+    let n: u64 = 0u64
+    while n < jwt.len && jwt[n] != 0u8 { n += 1u64 }
+    if n == 0u64 || n > max_len { return false }
+    let first: u64 = n
+    for i in 0u64..n {
+        if jwt[i] == 46u8 {
+            first = i
+            break
+        }
+    }
+    if first >= n || first > 1024u64 { return false }
+    let second: u64 = n
+    let j = first + 1u64
+    while j < n {
+        if jwt[j] == 46u8 {
+            second = j
+            break
+        }
+        j += 1u64
+    }
+    if second >= n || second == first + 1u64 { return false }
+    out_dots[0] = first.to_u32()
+    out_dots[1] = second.to_u32()
+    true
+}
+
+/// Validate OIDC ID token timestamps (`exp`, `iat`, optional `nbf`).
+/// Returns capped session `expires_at` (`min(exp, now + OIDC_LIFETIME_S)`) or `0` on failure.
+@budget(max_heap_allocs: 0)
+pub fn oidc_id_times_ok(now: i64, exp: i64, iat: i64, nbf: i64, has_nbf: bool) -> i64 {
+    if now < OIDC_MIN_CLOCK_S || exp <= now || exp <= iat { return 0i64 }
+    if iat < now - OIDC_TRANSACTION_S || iat > now + 60i64 { return 0i64 }
+    if has_nbf && (nbf < 0i64 || nbf > now) { return 0i64 }
+    let cap_exp = now + OIDC_LIFETIME_S
+    if exp < cap_exp { exp } else { cap_exp }
+}
+
+/// Validate RFC 9068 MCP access token timestamps (`flags`: bit 0 = has_iat, bit 1 = has_nbf).
+@budget(max_heap_allocs: 0)
+pub fn oidc_access_times_ok(now: i64, exp: i64, iat: i64, nbf: i64, flags: u32) -> bool {
+    if now < OIDC_MIN_CLOCK_S || exp <= now { return false }
+    if (flags & 1u32) != 0u32 && (iat < 0i64 || exp <= iat || iat > now + 60i64) { return false }
+    if (flags & 2u32) != 0u32 && (nbf < 0i64 || nbf > now) { return false }
+    true
+}

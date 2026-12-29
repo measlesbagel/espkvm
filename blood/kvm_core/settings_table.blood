@@ -1,0 +1,1694 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood, zero-heap settings schema table translated verbatim from
+/// components/kvm_config/kvm_settings_table.c.
+namespace kvm_core;
+
+// Value types matching kvm_val_type_t in kvm_settings.h.
+pub const CFG_VT_BOOL: u8 = 0u8
+pub const CFG_VT_INT: u8 = 1u8
+pub const CFG_VT_ENUM: u8 = 2u8
+pub const CFG_VT_STR: u8 = 3u8
+
+// Setting flags matching KVM_SF_* in kvm_settings.h.
+pub const CFG_SF_REBOOT: u16 = 1u16
+pub const CFG_SF_SECRET: u16 = 2u16
+pub const CFG_SF_PIN: u16 = 4u16
+pub const CFG_SF_PROFILE: u16 = 8u16
+pub const CFG_SF_SHOW_NE: u16 = 16u16
+pub const CFG_SF_SHOW_IN: u16 = 32u16
+pub const CFG_SF_MASK: u16 = 64u16
+pub const CFG_SF_ASCII: u16 = 128u16
+pub const CFG_SF_LINES: u16 = 256u16
+
+// Kconfig integer parameter vector indices:
+// [0] CONFIG_KVM_JPEG_QUALITY (default 60)
+// [1] CONFIG_KVM_ENABLE_USB_NET (0 or 1)
+// [2] CONFIG_KVM_BTN_COUNT (default 4)
+// [3] CONFIG_KVM_BTN1_FIXED (0 or 1)
+// [4] CONFIG_KVM_BTN2_FIXED (0 or 1)
+// [5] CONFIG_KVM_BTN_GPIO_DEFAULT (-1)
+// [6] CONFIG_KVM_BTN_PRESS_DEFAULT (0)
+// [7] CONFIG_KVM_BTN_HOLD_DEFAULT (0)
+// [8] CONFIG_KVM_BTN2_GPIO_DEFAULT (-1)
+// [9] CONFIG_KVM_BTN2_PRESS_DEFAULT (0)
+// [10] CONFIG_KVM_BTN2_HOLD_DEFAULT (0)
+pub const CFG_KCFG_INTS_LEN: u64 = 11u64
+
+pub const CFG_ROW_COUNT: u32 = 106u32
+pub const CFG_MAX_ROWS: u64 = 128u64
+
+// Group heading kind returned by cfg_row_group_kind().
+pub const CFG_GROUP_LIT: u8 = 0u8
+pub const CFG_GROUP_BTN1: u8 = 1u8
+pub const CFG_GROUP_BTN2: u8 = 2u8
+
+// Default string kind returned by cfg_row_def_str_kind().
+pub const CFG_DEFSTR_LIT: u8 = 0u8
+pub const CFG_DEFSTR_HOSTNAME: u8 = 1u8
+pub const CFG_DEFSTR_UPD_URL: u8 = 2u8
+
+@budget(max_heap_allocs: 0)
+priv fn cfg_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    let i: u64 = 0u64
+    while i < a.len {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cfg_kcfg_get(kcfg_ints: [i32], idx: u64, fallback: i32) -> i32 {
+    if kcfg_ints.len > idx { kcfg_ints[idx] } else { fallback }
+}
+
+// ---- Sections (s_sections[]) ----------------------------------------------
+
+@budget(max_heap_allocs: 0)
+pub fn cfg_section_count() -> u32 {
+    11u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cfg_section_id(i: u32) -> [u8] {
+    if i == 0u32 { return b"video" }
+    if i == 1u32 { return b"input" }
+    if i == 2u32 { return b"usb" }
+    if i == 3u32 { return b"storage" }
+    if i == 4u32 { return b"power" }
+    if i == 5u32 { return b"buttons" }
+    if i == 6u32 { return b"network" }
+    if i == 7u32 { return b"mqtt" }
+    if i == 8u32 { return b"notify" }
+    if i == 9u32 { return b"security" }
+    if i == 10u32 { return b"system" }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cfg_section_title(i: u32) -> [u8] {
+    if i == 0u32 { return b"Video" }
+    if i == 1u32 { return b"Input" }
+    if i == 2u32 { return b"USB" }
+    if i == 3u32 { return b"Virtual media" }
+    if i == 4u32 { return b"Power" }
+    if i == 5u32 { return b"Buttons" }
+    if i == 6u32 { return b"Network" }
+    if i == 7u32 { return b"MQTT / Home Assistant" }
+    if i == 8u32 { return b"Notifications" }
+    if i == 9u32 { return b"Security" }
+    if i == 10u32 { return b"System" }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cfg_section_blurb(i: u32) -> [u8] {
+    if i == 0u32 { return b"H.264 stream, JPEG snapshots, EDID, and screen OCR." }
+    if i == 1u32 { return b"Keyboard and pointer, as the target sees them." }
+    if i == 2u32 { return b"What the target finds on its USB cable, and what fits on the port." }
+    if i == 3u32 { return b"Network virtual media offered to the target." }
+    if i == 4u32 { return b"Wake-on-LAN and the target serial console." }
+    if i == 5u32 { return b"Push buttons wired to the device, and what a press or a hold of each does." }
+    if i == 6u32 { return b"How the device is reached." }
+    if i == 7u32 { return b"Reporting to a home automation system." }
+    if i == 8u32 { return b"Webhook and ntfy alerts sent by the device." }
+    if i == 9u32 { return b"Who may connect, and over what." }
+    if i == 10u32 { return b"The clock, updates and logging." }
+    b""
+}
+
+// ---- Row metadata accessors (s_settings[]) -------------------------------
+
+@budget(max_heap_allocs: 0)
+pub fn cfg_row_count() -> u32 {
+    CFG_ROW_COUNT
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cfg_row_enabled(idx: u32, kcfg_ints: [i32]) -> bool {
+    if idx >= CFG_ROW_COUNT { return false }
+    if idx == 70u32 && kcfg_ints.len > 1u64 && kcfg_ints[1] == 0i32 { return false }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cfg_find_row(key: [u8], kcfg_ints: [i32]) -> i32 {
+    let i: u32 = 0u32
+    while i < CFG_ROW_COUNT {
+        if cfg_row_enabled(i, kcfg_ints) && cfg_bytes_eq(cfg_row_key(i), key) {
+            return i.to_i32()
+        }
+        i += 1u32
+    }
+    -1i32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cfg_row_key(idx: u32) -> [u8] {
+    if idx == 0u32 { return b"vid_codec" }
+    if idx == 1u32 { return b"jpg_quality" }
+    if idx == 2u32 { return b"h264_kbps" }
+    if idx == 3u32 { return b"vid_fps_max" }
+    if idx == 4u32 { return b"vid_adapt" }
+    if idx == 5u32 { return b"h264_guard" }
+    if idx == 6u32 { return b"edid_prof" }
+    if idx == 7u32 { return b"scr_watch" }
+    if idx == 8u32 { return b"scr_match" }
+    if idx == 9u32 { return b"mouse_mode" }
+    if idx == 10u32 { return b"jiggle_s" }
+    if idx == 11u32 { return b"usb_legacy" }
+    if idx == 12u32 { return b"usb_pad" }
+    if idx == 13u32 { return b"type_delay" }
+    if idx == 14u32 { return b"runbooks_json" }
+    if idx == 15u32 { return b"sched_enable" }
+    if idx == 16u32 { return b"time_sync" }
+    if idx == 17u32 { return b"sched_ntp" }
+    if idx == 18u32 { return b"sched_tz" }
+    if idx == 19u32 { return b"rtc_chip" }
+    if idx == 20u32 { return b"rtc_bus" }
+    if idx == 21u32 { return b"rtc_sda" }
+    if idx == 22u32 { return b"rtc_scl" }
+    if idx == 23u32 { return b"schedules_json" }
+    if idx == 24u32 { return b"notify_enable" }
+    if idx == 25u32 { return b"notify_snap" }
+    if idx == 26u32 { return b"notify_log" }
+    if idx == 27u32 { return b"notify_url" }
+    if idx == 28u32 { return b"notify_ntfy_url" }
+    if idx == 29u32 { return b"notify_ntfy_key" }
+    if idx == 30u32 { return b"notify_hook_ev" }
+    if idx == 31u32 { return b"notify_ntfy_ev" }
+    if idx == 32u32 { return b"msc_enable" }
+    if idx == 33u32 { return b"msc_mode" }
+    if idx == 34u32 { return b"msc_image" }
+    if idx == 35u32 { return b"msc_url" }
+    if idx == 36u32 { return b"pwr_wol_mac" }
+    if idx == 37u32 { return b"btn_gpio" }
+    if idx == 38u32 { return b"btn_press" }
+    if idx == 39u32 { return b"btn_hold" }
+    if idx == 40u32 { return b"btn_runbook" }
+    if idx == 41u32 { return b"btn_active_high" }
+    if idx == 42u32 { return b"btn2_gpio" }
+    if idx == 43u32 { return b"btn2_press" }
+    if idx == 44u32 { return b"btn2_hold" }
+    if idx == 45u32 { return b"btn2_runbook" }
+    if idx == 46u32 { return b"btn2_high" }
+    if idx == 47u32 { return b"btn3_gpio" }
+    if idx == 48u32 { return b"btn3_press" }
+    if idx == 49u32 { return b"btn3_hold" }
+    if idx == 50u32 { return b"btn3_runbook" }
+    if idx == 51u32 { return b"btn3_high" }
+    if idx == 52u32 { return b"btn4_gpio" }
+    if idx == 53u32 { return b"btn4_press" }
+    if idx == 54u32 { return b"btn4_hold" }
+    if idx == 55u32 { return b"btn4_runbook" }
+    if idx == 56u32 { return b"btn4_high" }
+    if idx == 57u32 { return b"ser_enable" }
+    if idx == 58u32 { return b"usb_serial" }
+    if idx == 59u32 { return b"ser_tx" }
+    if idx == 60u32 { return b"ser_rx" }
+    if idx == 61u32 { return b"ser_baud" }
+    if idx == 62u32 { return b"net_hostname" }
+    if idx == 63u32 { return b"net_mdns_ident" }
+    if idx == 64u32 { return b"net_dhcp" }
+    if idx == 65u32 { return b"net_ip" }
+    if idx == 66u32 { return b"net_mask" }
+    if idx == 67u32 { return b"net_gw" }
+    if idx == 68u32 { return b"net_dns" }
+    if idx == 69u32 { return b"net_ipv6" }
+    if idx == 70u32 { return b"usb_net" }
+    if idx == 71u32 { return b"net_trial" }
+    if idx == 72u32 { return b"net_watchdog" }
+    if idx == 73u32 { return b"mqtt_enable" }
+    if idx == 74u32 { return b"mqtt_host" }
+    if idx == 75u32 { return b"mqtt_port" }
+    if idx == 76u32 { return b"mqtt_tls" }
+    if idx == 77u32 { return b"mqtt_verify" }
+    if idx == 78u32 { return b"mqtt_user" }
+    if idx == 79u32 { return b"mqtt_pass" }
+    if idx == 80u32 { return b"mqtt_base" }
+    if idx == 81u32 { return b"mqtt_disco" }
+    if idx == 82u32 { return b"mqtt_interval" }
+    if idx == 83u32 { return b"mqtt_snap" }
+    if idx == 84u32 { return b"sec_https" }
+    if idx == 85u32 { return b"sec_auth" }
+    if idx == 86u32 { return b"sec_user" }
+    if idx == 87u32 { return b"agent_api" }
+    if idx == 88u32 { return b"usb_name" }
+    if idx == 89u32 { return b"usb_mfr" }
+    if idx == 90u32 { return b"usb_product" }
+    if idx == 91u32 { return b"usb_sn" }
+    if idx == 92u32 { return b"usb_vid" }
+    if idx == 93u32 { return b"usb_pid" }
+    if idx == 94u32 { return b"edid_ident" }
+    if idx == 95u32 { return b"edid_name" }
+    if idx == 96u32 { return b"edid_mfr" }
+    if idx == 97u32 { return b"edid_product" }
+    if idx == 98u32 { return b"edid_serial" }
+    if idx == 99u32 { return b"upd_check" }
+    if idx == 100u32 { return b"upd_url" }
+    if idx == 101u32 { return b"fw_fetch" }
+    if idx == 102u32 { return b"therm_guard" }
+    if idx == 103u32 { return b"therm_warn" }
+    if idx == 104u32 { return b"therm_stop" }
+    if idx == 105u32 { return b"log_level" }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cfg_row_section(idx: u32) -> [u8] {
+    if idx == 0u32 { return b"video" }
+    if idx == 1u32 { return b"video" }
+    if idx == 2u32 { return b"video" }
+    if idx == 3u32 { return b"video" }
+    if idx == 4u32 { return b"video" }
+    if idx == 5u32 { return b"video" }
+    if idx == 6u32 { return b"video" }
+    if idx == 7u32 { return b"video" }
+    if idx == 8u32 { return b"video" }
+    if idx == 9u32 { return b"input" }
+    if idx == 10u32 { return b"input" }
+    if idx == 11u32 { return b"input" }
+    if idx == 12u32 { return b"input" }
+    if idx == 13u32 { return b"input" }
+    if idx == 14u32 { return b"runbooks" }
+    if idx == 15u32 { return b"schedules" }
+    if idx == 16u32 { return b"system" }
+    if idx == 17u32 { return b"system" }
+    if idx == 18u32 { return b"system" }
+    if idx == 19u32 { return b"system" }
+    if idx == 20u32 { return b"system" }
+    if idx == 21u32 { return b"system" }
+    if idx == 22u32 { return b"system" }
+    if idx == 23u32 { return b"schedules" }
+    if idx == 24u32 { return b"notify" }
+    if idx == 25u32 { return b"notify" }
+    if idx == 26u32 { return b"notify" }
+    if idx == 27u32 { return b"notify" }
+    if idx == 28u32 { return b"notify" }
+    if idx == 29u32 { return b"notify" }
+    if idx == 30u32 { return b"notify" }
+    if idx == 31u32 { return b"notify" }
+    if idx == 32u32 { return b"storage" }
+    if idx == 33u32 { return b"storage" }
+    if idx == 34u32 { return b"storage_hidden" }
+    if idx == 35u32 { return b"storage_hidden" }
+    if idx == 36u32 { return b"power" }
+    if idx == 37u32 { return b"buttons" }
+    if idx == 38u32 { return b"buttons" }
+    if idx == 39u32 { return b"buttons" }
+    if idx == 40u32 { return b"buttons" }
+    if idx == 41u32 { return b"buttons" }
+    if idx == 42u32 { return b"buttons" }
+    if idx == 43u32 { return b"buttons" }
+    if idx == 44u32 { return b"buttons" }
+    if idx == 45u32 { return b"buttons" }
+    if idx == 46u32 { return b"buttons" }
+    if idx == 47u32 { return b"buttons" }
+    if idx == 48u32 { return b"buttons" }
+    if idx == 49u32 { return b"buttons" }
+    if idx == 50u32 { return b"buttons" }
+    if idx == 51u32 { return b"buttons" }
+    if idx == 52u32 { return b"buttons" }
+    if idx == 53u32 { return b"buttons" }
+    if idx == 54u32 { return b"buttons" }
+    if idx == 55u32 { return b"buttons" }
+    if idx == 56u32 { return b"buttons" }
+    if idx == 57u32 { return b"power" }
+    if idx == 58u32 { return b"power" }
+    if idx == 59u32 { return b"power" }
+    if idx == 60u32 { return b"power" }
+    if idx == 61u32 { return b"power" }
+    if idx == 62u32 { return b"network" }
+    if idx == 63u32 { return b"network" }
+    if idx == 64u32 { return b"network" }
+    if idx == 65u32 { return b"network" }
+    if idx == 66u32 { return b"network" }
+    if idx == 67u32 { return b"network" }
+    if idx == 68u32 { return b"network" }
+    if idx == 69u32 { return b"network" }
+    if idx == 70u32 { return b"network" }
+    if idx == 71u32 { return b"network" }
+    if idx == 72u32 { return b"network" }
+    if idx == 73u32 { return b"mqtt" }
+    if idx == 74u32 { return b"mqtt" }
+    if idx == 75u32 { return b"mqtt" }
+    if idx == 76u32 { return b"mqtt" }
+    if idx == 77u32 { return b"mqtt" }
+    if idx == 78u32 { return b"mqtt" }
+    if idx == 79u32 { return b"mqtt" }
+    if idx == 80u32 { return b"mqtt" }
+    if idx == 81u32 { return b"mqtt" }
+    if idx == 82u32 { return b"mqtt" }
+    if idx == 83u32 { return b"mqtt" }
+    if idx == 84u32 { return b"security" }
+    if idx == 85u32 { return b"security" }
+    if idx == 86u32 { return b"security" }
+    if idx == 87u32 { return b"security" }
+    if idx == 88u32 { return b"usb" }
+    if idx == 89u32 { return b"usb" }
+    if idx == 90u32 { return b"usb" }
+    if idx == 91u32 { return b"usb" }
+    if idx == 92u32 { return b"usb" }
+    if idx == 93u32 { return b"usb" }
+    if idx == 94u32 { return b"system" }
+    if idx == 95u32 { return b"system" }
+    if idx == 96u32 { return b"system" }
+    if idx == 97u32 { return b"system" }
+    if idx == 98u32 { return b"system" }
+    if idx == 99u32 { return b"system" }
+    if idx == 100u32 { return b"system" }
+    if idx == 101u32 { return b"system" }
+    if idx == 102u32 { return b"system" }
+    if idx == 103u32 { return b"system" }
+    if idx == 104u32 { return b"system" }
+    if idx == 105u32 { return b"system" }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cfg_row_group_kind(idx: u32) -> u8 {
+    if idx >= 37u32 && idx <= 41u32 { return CFG_GROUP_BTN1 }
+    if idx >= 42u32 && idx <= 46u32 { return CFG_GROUP_BTN2 }
+    CFG_GROUP_LIT
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cfg_row_group(idx: u32) -> [u8] {
+    if idx == 0u32 { return b"Picture" }
+    if idx == 1u32 { return b"Picture" }
+    if idx == 2u32 { return b"Picture" }
+    if idx == 3u32 { return b"Picture" }
+    if idx == 4u32 { return b"Picture" }
+    if idx == 5u32 { return b"Picture" }
+    if idx == 6u32 { return b"HDMI input" }
+    if idx == 7u32 { return b"Screen watch" }
+    if idx == 8u32 { return b"Screen watch" }
+    if idx == 9u32 { return b"Pointer" }
+    if idx == 10u32 { return b"Pointer" }
+    if idx == 11u32 { return b"Target" }
+    if idx == 12u32 { return b"Target" }
+    if idx == 13u32 { return b"Keyboard" }
+    if idx == 16u32 { return b"Clock" }
+    if idx == 17u32 { return b"Clock" }
+    if idx == 18u32 { return b"Clock" }
+    if idx == 19u32 { return b"Clock" }
+    if idx == 20u32 { return b"Clock" }
+    if idx == 21u32 { return b"Clock" }
+    if idx == 22u32 { return b"Clock" }
+    if idx == 27u32 { return b"Where" }
+    if idx == 28u32 { return b"Where" }
+    if idx == 29u32 { return b"Where" }
+    if idx == 30u32 { return b"What goes where" }
+    if idx == 31u32 { return b"What goes where" }
+    if idx == 32u32 { return b"Virtual media" }
+    if idx == 33u32 { return b"Virtual media" }
+    if idx == 36u32 { return b"Wake-on-LAN" }
+    if idx == 47u32 { return b"Button 3" }
+    if idx == 48u32 { return b"Button 3" }
+    if idx == 49u32 { return b"Button 3" }
+    if idx == 50u32 { return b"Button 3" }
+    if idx == 51u32 { return b"Button 3" }
+    if idx == 52u32 { return b"Button 4" }
+    if idx == 53u32 { return b"Button 4" }
+    if idx == 54u32 { return b"Button 4" }
+    if idx == 55u32 { return b"Button 4" }
+    if idx == 56u32 { return b"Button 4" }
+    if idx == 57u32 { return b"Serial console" }
+    if idx == 58u32 { return b"Serial console" }
+    if idx == 59u32 { return b"Serial console" }
+    if idx == 60u32 { return b"Serial console" }
+    if idx == 61u32 { return b"Serial console" }
+    if idx == 62u32 { return b"Address" }
+    if idx == 63u32 { return b"Address" }
+    if idx == 64u32 { return b"Address" }
+    if idx == 65u32 { return b"Address" }
+    if idx == 66u32 { return b"Address" }
+    if idx == 67u32 { return b"Address" }
+    if idx == 68u32 { return b"Address" }
+    if idx == 69u32 { return b"Address" }
+    if idx == 70u32 { return b"USB network" }
+    if idx == 71u32 { return b"Safety net" }
+    if idx == 72u32 { return b"Safety net" }
+    if idx == 73u32 { return b"Broker" }
+    if idx == 74u32 { return b"Broker" }
+    if idx == 75u32 { return b"Broker" }
+    if idx == 76u32 { return b"Broker" }
+    if idx == 77u32 { return b"Broker" }
+    if idx == 78u32 { return b"Broker" }
+    if idx == 79u32 { return b"Broker" }
+    if idx == 80u32 { return b"What it publishes" }
+    if idx == 81u32 { return b"What it publishes" }
+    if idx == 82u32 { return b"What it publishes" }
+    if idx == 83u32 { return b"What it publishes" }
+    if idx == 84u32 { return b"Access" }
+    if idx == 85u32 { return b"Access" }
+    if idx == 86u32 { return b"Access" }
+    if idx == 87u32 { return b"Access" }
+    if idx == 88u32 { return b"Names" }
+    if idx == 89u32 { return b"Names" }
+    if idx == 90u32 { return b"Names" }
+    if idx == 91u32 { return b"Names" }
+    if idx == 92u32 { return b"Names" }
+    if idx == 93u32 { return b"Names" }
+    if idx == 94u32 { return b"Seen by the target" }
+    if idx == 95u32 { return b"Seen by the target" }
+    if idx == 96u32 { return b"Seen by the target" }
+    if idx == 97u32 { return b"Seen by the target" }
+    if idx == 98u32 { return b"Seen by the target" }
+    if idx == 99u32 { return b"Updates" }
+    if idx == 100u32 { return b"Updates" }
+    if idx == 101u32 { return b"Updates" }
+    if idx == 102u32 { return b"Thermal" }
+    if idx == 103u32 { return b"Thermal" }
+    if idx == 104u32 { return b"Thermal" }
+    if idx == 105u32 { return b"Console" }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cfg_row_title(idx: u32) -> [u8] {
+    if idx == 0u32 { return b"Stream codec" }
+    if idx == 1u32 { return b"JPEG quality" }
+    if idx == 2u32 { return b"H.264 bitrate" }
+    if idx == 3u32 { return b"Frame rate limit" }
+    if idx == 4u32 { return b"Skip unchanged frames" }
+    if idx == 5u32 { return b"Rebuild a stuck H.264 encoder" }
+    if idx == 6u32 { return b"EDID profile" }
+    if idx == 7u32 { return b"Watch the screen for words" }
+    if idx == 8u32 { return b"Phrases to watch for" }
+    if idx == 9u32 { return b"Pointer mode" }
+    if idx == 10u32 { return b"Mouse jiggler" }
+    if idx == 11u32 { return b"Old BIOS keyboard" }
+    if idx == 12u32 { return b"Gamepad" }
+    if idx == 13u32 { return b"Paste keystroke delay" }
+    if idx == 14u32 { return b"Runbooks" }
+    if idx == 15u32 { return b"Run schedules" }
+    if idx == 16u32 { return b"Set the clock over the network" }
+    if idx == 17u32 { return b"Time server (NTP)" }
+    if idx == 18u32 { return b"Time zone" }
+    if idx == 19u32 { return b"Clock chip" }
+    if idx == 20u32 { return b"Clock chip wiring" }
+    if idx == 21u32 { return b"Clock chip SDA" }
+    if idx == 22u32 { return b"Clock chip SCL" }
+    if idx == 23u32 { return b"Schedules" }
+    if idx == 24u32 { return b"Send notifications" }
+    if idx == 25u32 { return b"Attach a screenshot" }
+    if idx == 26u32 { return b"Attach recent log" }
+    if idx == 27u32 { return b"Webhook URL" }
+    if idx == 28u32 { return b"ntfy topic" }
+    if idx == 29u32 { return b"ntfy access token" }
+    if idx == 30u32 { return b"Webhook" }
+    if idx == 31u32 { return b"ntfy" }
+    if idx == 32u32 { return b"Expose virtual media" }
+    if idx == 33u32 { return b"Media type" }
+    if idx == 34u32 { return b"Mounted image" }
+    if idx == 35u32 { return b"Image URL" }
+    if idx == 36u32 { return b"Target MAC for Wake-on-LAN" }
+    if idx == 37u32 { return b"GPIO" }
+    if idx == 38u32 { return b"A short press" }
+    if idx == 39u32 { return b"Held for 1.5 s" }
+    if idx == 40u32 { return b"Runbook to run" }
+    if idx == 41u32 { return b"Reads high when pressed" }
+    if idx == 42u32 { return b"GPIO" }
+    if idx == 43u32 { return b"A short press" }
+    if idx == 44u32 { return b"Held for 1.5 s" }
+    if idx == 45u32 { return b"Runbook to run" }
+    if idx == 46u32 { return b"Reads high when pressed" }
+    if idx == 47u32 { return b"GPIO" }
+    if idx == 48u32 { return b"A short press" }
+    if idx == 49u32 { return b"Held for 1.5 s" }
+    if idx == 50u32 { return b"Runbook to run" }
+    if idx == 51u32 { return b"Reads high when pressed" }
+    if idx == 52u32 { return b"GPIO" }
+    if idx == 53u32 { return b"A short press" }
+    if idx == 54u32 { return b"Held for 1.5 s" }
+    if idx == 55u32 { return b"Runbook to run" }
+    if idx == 56u32 { return b"Reads high when pressed" }
+    if idx == 57u32 { return b"Serial console" }
+    if idx == 58u32 { return b"Serial port over USB" }
+    if idx == 59u32 { return b"TX pin (to the target's RX)" }
+    if idx == 60u32 { return b"RX pin (from the target's TX)" }
+    if idx == 61u32 { return b"Speed (baud)" }
+    if idx == 62u32 { return b"Hostname" }
+    if idx == 63u32 { return b"Say on the network that this is an ESP-KVM" }
+    if idx == 64u32 { return b"Obtain address automatically" }
+    if idx == 65u32 { return b"Static address" }
+    if idx == 66u32 { return b"Netmask" }
+    if idx == 67u32 { return b"Gateway" }
+    if idx == 68u32 { return b"DNS server" }
+    if idx == 69u32 { return b"IPv6" }
+    if idx == 70u32 { return b"Network over the target's USB cable" }
+    if idx == 71u32 { return b"Undo a network change that cuts the device off" }
+    if idx == 72u32 { return b"Restart when the network is gone for long" }
+    if idx == 73u32 { return b"Publish to MQTT" }
+    if idx == 74u32 { return b"Broker host" }
+    if idx == 75u32 { return b"Broker port" }
+    if idx == 76u32 { return b"Use TLS" }
+    if idx == 77u32 { return b"Verify broker certificate" }
+    if idx == 78u32 { return b"Username" }
+    if idx == 79u32 { return b"Password" }
+    if idx == 80u32 { return b"Base topic" }
+    if idx == 81u32 { return b"Discovery prefix" }
+    if idx == 82u32 { return b"Publish interval" }
+    if idx == 83u32 { return b"Send a picture with a screen alert" }
+    if idx == 84u32 { return b"Serve over HTTPS" }
+    if idx == 85u32 { return b"Require login" }
+    if idx == 86u32 { return b"Username" }
+    if idx == 87u32 { return b"Agent REST API" }
+    if idx == 88u32 { return b"USB name on the target" }
+    if idx == 89u32 { return b"USB manufacturer" }
+    if idx == 90u32 { return b"USB product" }
+    if idx == 91u32 { return b"USB serial number" }
+    if idx == 92u32 { return b"USB vendor ID" }
+    if idx == 93u32 { return b"USB product ID" }
+    if idx == 94u32 { return b"Monitor name on the target" }
+    if idx == 95u32 { return b"Monitor name" }
+    if idx == 96u32 { return b"Monitor maker code" }
+    if idx == 97u32 { return b"Monitor product code" }
+    if idx == 98u32 { return b"Monitor serial number" }
+    if idx == 99u32 { return b"Offer firmware updates" }
+    if idx == 100u32 { return b"Update manifest" }
+    if idx == 101u32 { return b"Let the device fetch releases itself" }
+    if idx == 102u32 { return b"Thermal protection" }
+    if idx == 103u32 { return b"Warm threshold" }
+    if idx == 104u32 { return b"Hot threshold" }
+    if idx == 105u32 { return b"Log verbosity" }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cfg_row_help(idx: u32) -> [u8] {
+    if idx == 0u32 {
+        return b"H.264 costs a fraction of the bandwidth of MJPEG on a screen that barely changes, and about a third of the frame rate. Browsers decode it through WebCodecs, which they offer on HTTPS pages only, so it is unusable over plain HTTP until TLS is in place."
+    }
+    if idx == 1u32 {
+        return b"Higher is sharper and larger. Only affects the MJPEG codec."
+    }
+    if idx == 2u32 {
+        return b"Target bitrate for the hardware encoder."
+    }
+    if idx == 3u32 {
+        return b"Upper bound on encoded frames per second. Lower it to save bandwidth on a slow link."
+    }
+    if idx == 4u32 {
+        return b"Stop sending while the target's screen is static. Drops the bitrate to nearly zero on an idle desktop. MJPEG only: H.264 already codes an unchanged screen as a frame of a few hundred bytes."
+    }
+    if idx == 5u32 {
+        return b"The encoder's rate controller can settle at its coarsest setting and stay there: the picture goes to visible blocks on a screen that is not moving, and nothing short of building a new encoder brings it back. With this on, keyframes that collapse to a fraction of their usual size are taken as that fault and the encoder is rebuilt - a lost frame, once every two minutes at most. Turn it off if a screen of yours is being rebuilt for no reason; the log says when it happens."
+    }
+    if idx == 6u32 {
+        return b"What this device claims to be, as a monitor - the target picks its output mode from what is offered here. \"Full\" advertises the common modes from 640x480 up to 1920x1080@30. \"720p\" and \"1024x768\" stop lower, which is often what you want: a smaller picture encodes faster and costs less bandwidth. \"1080p30\" offers that one mode alone, for a source that refuses a list. \"480p\" offers 720x480 and nothing bigger, for old consoles and TV boxes. \"1080p50\", the default, is \"Full\" with 1920x1080@50 first: the target sends a frame every 20 ms instead of 33, so the pointer shows up sooner, for a frame or two a second less. It also offers 1280x1024 and 1600x900 at 60 Hz. Only boards with a rev 3.x chip and a TC358743 take 50 Hz; others get \"Full\". Text modes stay on offer either way, so a BIOS still comes through as text."
+    }
+    if idx == 7u32 {
+        return b"Read a text screen even when nobody is looking, and raise an alert when it says one of the phrases below. This is the case a KVM is bought for - a machine that fell over at three in the morning - so it keeps working with the console closed. Costs one pass over the frame a second, and only while the target is showing text."
+    }
+    if idx == 8u32 {
+        return b"Comma-separated, matched without regard to case, anywhere on a line - for example: no boot device, kernel panic, press F1 to continue. An alert is raised the moment one appears and cleared when it goes, and every phrase on screen is named, not only the first; the log records both, and Home Assistant gets a sensor if MQTT is on."
+    }
+    if idx == 9u32 {
+        return b"Absolute puts the target's cursor exactly where you click and is the right choice almost always. Relative is for software that captures the pointer, such as games and 3D viewers, and for SteamOS in game mode, where the absolute one does not move. In relative mode the console hides your own cursor while in control, so the target's is the only one; Esc gives it back. The target gets one USB mouse, of the kind picked here, so a change unplugs the device from the target for a moment."
+    }
+    if idx == 10u32 {
+        return b"0 turns it off. Otherwise the pointer is nudged one pixel and put straight back this often, so the target does not lock or fall asleep while you are watching it. It stands aside whenever you are using the mouse yourself, and does nothing when no target is attached."
+    }
+    if idx == 11u32 {
+        return b"For an old BIOS that does not see the keyboard. The target then gets one plain keyboard at USB 1.1 speed, the way a real keyboard looks. The mouse, media keys and virtual media are off while this is on. Takes effect after a restart."
+    }
+    if idx == 12u32 {
+        return b"A game controller for the target, and a gamepad panel in the console; a controller plugged into your own computer works through it too. \"Nintendo Switch\": a HORI Pokken pad. \"Xbox 360 (XInput)\": a wired Xbox 360 pad, for Windows, a Steam Deck and Linux. \"Original Xbox\": the original Xbox pad, always alone; the console's controller port needs an adapter to a USB socket. The pad joins the keyboard and mouse; the \"pad only\" choices show the pad and nothing else, the way the real one looks - Windows needs that for the Xbox pad, and a console may ignore a pad with company. Takes effect after a restart."
+    }
+    if idx == 13u32 {
+        return b"Raise it if the target drops characters while text is being pasted."
+    }
+    if idx == 14u32 {
+        return b"Saved runbooks, edited from the Runbooks panel."
+    }
+    if idx == 15u32 {
+        return b"Let the device fire scheduled actions. It needs the clock set over the network."
+    }
+    if idx == 16u32 {
+        return b"Recordings and screenshots are named by the clock, and schedules run by it. Without this, the console sets the clock when you sign in. Schedules set it over the network anyway."
+    }
+    if idx == 17u32 {
+        return b"Where the clock is set from. A name on the local network works with no internet."
+    }
+    if idx == 18u32 {
+        return b"Pick your city; the browser's own zone is at the top of the list. File names and schedules use it. Stored as a POSIX TZ string, e.g. MSK-3 or CET-1CEST,M3.5.0,M10.5.0/3."
+    }
+    if idx == 19u32 {
+        return b"A battery-backed clock module keeps the time through a restart with no network. Auto finds a DS3231 (or DS3231M, DS3232) and a PCF8563 or BM8563. A PCF85063 or PCF8523 shares an address with something else and must be named here. Off leaves the bus alone. Only the DS3231 has been tried on hardware."
+    }
+    if idx == 20u32 {
+        return b"Where the module is wired. The capture board's I2C is pins 3 (SDA) and 5 (SCL) of the 40-pin header on most boards, and a DS3231 for Raspberry Pi plugs straight on there. Own pins puts it on a second I2C bus."
+    }
+    if idx == 21u32 {
+        return b"The data line of the clock module's own bus."
+    }
+    if idx == 22u32 {
+        return b"The clock line of the clock module's own bus."
+    }
+    if idx == 23u32 {
+        return b"Saved schedules, edited from the Automation panel."
+    }
+    if idx == 24u32 {
+        return b"Send a message when something happens on the target: a watched phrase, a blank screen, a dashcam clip. The table below picks what goes where."
+    }
+    if idx == 25u32 {
+        return b"Send the screen with the message, where the channel can carry a picture."
+    }
+    if idx == 26u32 {
+        return b"Include the tail of the device log with the message - the context around an alert."
+    }
+    if idx == 27u32 {
+        return b"A URL to POST a small JSON message to. The body is {\"title\":\"...\",\"message\":\"...\",\"device\":\"<hostname>\"}, with a \"log\" field added when the log tail is switched on above, sent as application/json; anything answering 2xx counts as delivered. Optional."
+    }
+    if idx == 28u32 {
+        return b"The topic to post to, such as https://ntfy.sh/a-long-name-nobody-guesses, or a topic on your own ntfy server. Subscribe to the same topic in the ntfy app. Anyone who knows a topic on ntfy.sh can read it, so pick a long name. Optional."
+    }
+    if idx == 29u32 {
+        return b"For a topic that needs a login: an access token (tk_...), or user:password. Empty if it needs none."
+    }
+    if idx == 30u32 {
+        return b"A dashcam clip is named, with its file on the card."
+    }
+    if idx == 31u32 {
+        return b"The screenshot goes as an attachment where the server takes them, else the text alone. A dashcam clip is named, with its file on the card."
+    }
+    if idx == 32u32 {
+        return b"Present a USB drive to the target that it can boot from. Off keeps the device a plain keyboard and mouse, which also frees the USB endpoints the drive would use. Adding or removing the drive re-enumerates the device to the target, so it takes effect after a restart; swapping the image once the drive exists does not."
+    }
+    if idx == 33u32 {
+        return b"How an image is presented to the target. \"Auto\" serves a .iso as a CD-ROM (so it boots and mounts as an optical drive) and any other file as a removable disk - the right choice almost always. Force \"CD-ROM\" or \"Disk\" only if a file is misnamed. Handing over the whole card is picked in the Media panel, not here. Switching the type re-attaches the USB drive."
+    }
+    if idx == 34u32 {
+        return b"File on the microSD card currently offered to the target."
+    }
+    if idx == 35u32 {
+        return b"An image on a web server that the target boots without it being copied to the card, used while the mounted image is \"@url\". The server must answer HTTP Range requests. Secret: a link may carry a password or a signed token."
+    }
+    if idx == 36u32 {
+        return b"The target's Ethernet MAC, e.g. AA:BB:CC:DD:EE:FF. The Wake button sends it a magic packet. The target must have Wake-on-LAN enabled in its BIOS and keep standby power."
+    }
+    if idx == 37u32 || idx == 42u32 || idx == 47u32 || idx == 52u32 {
+        return b"A push button on a free pin: the M5Stack Unit Button on a Grove port (its yellow wire), or any switch to ground. -1 for none. Not tried with real hardware yet."
+    }
+    if idx == 38u32 || idx == 43u32 || idx == 48u32 || idx == 53u32 {
+        return b"What a short press does: the target's power button, a hard power off, reset, Wake-on-LAN, a runbook (named below), saving the dashcam's last seconds as a clip, or a screenshot to the card. On a board with WiFi it can also change the connection, which restarts the device: \"hotspot on/off\" goes to its own hotspot and back to the mode it had, \"next network mode\" steps through them all, \"Ethernet / WiFi\" swaps the two. \"next display page\" and \"display on/off\" drive the status display. \"power on over USB\" sends the wake signal a keyboard sends. \"menu on the screen\" opens a menu on the status display: a short press moves to the next item, a hold picks it, and Back at the end closes it. \"next machine\" presses the KVM switch's button."
+    }
+    if idx == 39u32 || idx == 44u32 || idx == 49u32 || idx == 54u32 {
+        return b"What holding it for 1.5 s does. It fires as soon as it has been held long enough, so you know it took."
+    }
+    if idx == 40u32 || idx == 45u32 || idx == 50u32 || idx == 55u32 {
+        return b"The name of the runbook, for either action set to \"runbook\"."
+    }
+    if idx == 41u32 || idx == 46u32 || idx == 51u32 || idx == 56u32 {
+        return b"Off for a button that connects the pin to ground, which is the usual kind and the M5Stack Unit Button. On for one that connects it to 3V3."
+    }
+    if idx == 57u32 {
+        return b"The target's serial port, for a machine with no screen at all - a NAS, a router, a server - or one that shows its BIOS over serial. Wire the target's TX to the RX pin below and its RX to the TX pin, plus ground. 3.3 V logic (a Raspberry Pi, a router's header) goes straight in; a real RS-232 port (9-pin, +-12 V) needs a MAX3232 module in between, or it damages the pin."
+    }
+    if idx == 58u32 {
+        return b"A serial port on the USB cable the target already has, so no wires. Linux sees it as /dev/ttyACM0, Windows as a COM port, macOS as /dev/cu.usbmodem*. \"Serial console\": the serial console uses it instead of the pins below; on Linux run a login on it with \"systemctl enable --now serial-getty@ttyACM0\". \"ESP-KVM Tools\": for the small program of that name on the target, which shows what the machine is and shares its clipboard. Takes effect after a restart."
+    }
+    if idx == 59u32 {
+        return b"The GPIO this device sends on. -1 until you pick one."
+    }
+    if idx == 60u32 {
+        return b"The GPIO this device listens on. -1 until you pick one."
+    }
+    if idx == 61u32 {
+        return b"What the target's console runs at; 115200 for Linux and most boards, 9600 or 115200 for a PC BIOS. Always 8 data bits, no parity, one stop bit."
+    }
+    if idx == 62u32 {
+        return b"Also the mDNS name: <hostname>.local"
+    }
+    if idx == 63u32 {
+        return b"Adds the product and the board to the mDNS announcement, and an _espkvm._tcp service, so a discovery tool or a script can find every ESP-KVM on the network. Off, only the hostname is announced. The firmware version is never announced."
+    }
+    if idx == 69u32 {
+        return b"Also answer on an IPv6 address, alongside IPv4. There is nothing to configure: the address comes from the router's advertisements. Turn it off to keep the device off IPv6 entirely."
+    }
+    if idx == 70u32 {
+        return b"For a device with no network cable of its own. The target gets a USB network card, \"ESP-KVM Network\"; share the target's connection on it (macOS: Internet Sharing; Linux: a \"Shared to other computers\" connection; Windows: Internet Connection Sharing, and if the card has no driver, pick Microsoft's \"UsbNcm Host Device\" for it in Device Manager) and this device takes an address from it. Ethernet and WiFi stay first while they are up. The link is there only while the target's system is running and sharing: not in its BIOS, while it restarts or after it crashes, so keep another way in for those. Uses the endpoints of the serial port over USB or the gamepad, so it may not fit with all of them, and not with the old BIOS keyboard or a pad-only gamepad. Needs Require login on, since the target reaches the console over it. Takes effect after a restart."
+    }
+    if idx == 71u32 {
+        return b"After a change to Wi-Fi, the address, Tailscale or WireGuard, the device checks for 10 minutes that it is still on the network (and on the VPN, if the change came over it). If not, it puts the old settings back and restarts. Opening the console in that time also keeps the change."
+    }
+    if idx == 72u32 {
+        return b"With no working network for 30 minutes, the device restarts, then waits longer each time: 1, 2 and 4 hours, then every 6 hours. It does not restart while a recording runs or while the Ethernet cable is simply unplugged. If the Wi-Fi chip does not start at all, the first restarts come after 2 and 5 minutes."
+    }
+    if idx == 73u32 {
+        return b"Report status to an MQTT broker and appear in Home Assistant (auto-discovered). Off by default; costs nothing when off."
+    }
+    if idx == 74u32 {
+        return b"Hostname or IP of the MQTT broker, e.g. the Home Assistant host."
+    }
+    if idx == 75u32 {
+        return b"1883 for plain MQTT, 8883 for MQTT over TLS."
+    }
+    if idx == 76u32 {
+        return b"Connect with mqtts. Set the port to 8883 as well."
+    }
+    if idx == 77u32 {
+        return b"With TLS on, check the broker's certificate against the built-in CA bundle (public CAs, e.g. Let's Encrypt). Turn off for a broker with a self-signed certificate."
+    }
+    if idx == 78u32 {
+        return b"Leave empty for an anonymous broker."
+    }
+    if idx == 79u32 {
+        return b"Stored on the device; never sent back to the console."
+    }
+    if idx == 80u32 {
+        return b"Topic prefix; the device id is appended, e.g. espkvm/a1b2c3."
+    }
+    if idx == 81u32 {
+        return b"Home Assistant MQTT discovery prefix. Default suits a stock HA."
+    }
+    if idx == 82u32 {
+        return b"How often telemetry is published."
+    }
+    if idx == 83u32 {
+        return b"When the screen watch fires, publish a still of the screen as a camera in Home Assistant, so the notification carries what the machine actually shows. The button is always there; this only decides whether an alert takes a picture by itself. Works on either codec, and a 1080p frame is a few hundred kilobytes over the broker."
+    }
+    if idx == 84u32 {
+        return b"Uses a self-signed certificate generated on first boot. Disable only on a trusted network or behind a VPN."
+    }
+    if idx == 87u32 {
+        return b"Enables the plain-REST snapshot and keyboard/mouse endpoints (/api/v1/video/frame.jpg, /api/v1/hid/*) used to drive the target from an AI agent or a script. Off by default: it grants the same control the console already has, over a simpler interface, so turn it on only when you mean to hand that control to a program."
+    }
+    if idx == 88u32 {
+        return b"What the target's device list calls this device. \"Plain\": Generic USB Device, USB Disk, USB Speaker. \"Custom\": names and USB IDs of your own. Takes effect after a restart."
+    }
+    if idx == 89u32 {
+        return b"Up to 32 plain Latin characters. The virtual drive shows the first 8. Empty: ESP-KVM."
+    }
+    if idx == 90u32 {
+        return b"Up to 32 plain Latin characters. The virtual drive shows the first 16. Empty: ESP-KVM."
+    }
+    if idx == 91u32 {
+        return b"Empty: made from the device's MAC address, so it differs between devices."
+    }
+    if idx == 92u32 {
+        return b"4 hex digits. 303A is Espressif's. ESP-KVM Tools on the target finds the device by these IDs, so with other IDs it does not see it. Use only an ID that is yours to use."
+    }
+    if idx == 93u32 {
+        return b"4 hex digits. Empty: one of 4012, 4013, 4032 or 4033, by the serial port and speaker settings. A set ID stays the same when those change, and Windows may then need the device removed in Device Manager once."
+    }
+    if idx == 94u32 {
+        return b"What the target's display settings call this device. \"Plain\": a monitor named HDMI, with no product code or serial number. \"Custom\": a name and codes of your own. A change makes it a new monitor to the target, which may then pick another resolution. Takes effect after a restart."
+    }
+    if idx == 95u32 {
+        return b"Up to 13 plain Latin characters. Empty: ESP-KVM."
+    }
+    if idx == 96u32 {
+        return b"3 letters, the maker's PnP ID, such as ESP. Empty: ESP."
+    }
+    if idx == 97u32 {
+        return b"Up to 4 hex digits. Empty: 8888."
+    }
+    if idx == 98u32 {
+        return b"A number up to 4294967295. Empty: 2290649088."
+    }
+    if idx == 99u32 {
+        return b"The browser asks the address below whether a newer build exists and offers to install it. With the project's own address it also tells check.espkvm.io, once a day and again after an update, this device's random id, its board, its version and the chip revision, so the author can count the devices in use. The counts also go on to Google Analytics, under a hash of the id, never the id or your address. The id is not taken from the hardware; erasing the flash makes a new one. The device itself asks only when New firmware is ticked for a channel under Notifications: once a day, and it sends nothing about itself when it does."
+    }
+    if idx == 100u32 {
+        return b"URL of a manifest.json describing the newest build. The project's own builds are published at the default address; point it at your fork, or at a file server inside your network, and it will use that instead. Whatever it points at is what gets written to the device, so point it somewhere you trust."
+    }
+    if idx == 101u32 {
+        return b"Off by default, and deliberately so: a KVM often sits where nothing is supposed to reach the internet, and it does not talk to GitHub unless it is told to. Turn it on and the console can offer any published release - which is how you go back to an earlier one, since the browser is not allowed to download the image itself. Ordinary updates do not need this; the browser fetches those and hands them over."
+    }
+    if idx == 102u32 {
+        return b"Cap the frame rate when the chip gets warm and stop encoding if it gets hot. Keyboard, mouse and the web interface keep running either way - a KVM that stops accepting keystrokes because it is warm has failed at its job."
+    }
+    if idx == 103u32 {
+        return b"Above this the frame rate is halved. Measured on this board: 1080p MJPEG at full rate settles around 46 C in open air, so the default leaves plenty of room before anything is given up."
+    }
+    if idx == 104u32 {
+        return b"Above this encoding stops until the chip cools. The ESP32 family is rated to 85 C ambient and the die runs hotter than the air around it."
+    }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cfg_row_type(idx: u32) -> u8 {
+    if idx == 0u32 { return CFG_VT_ENUM }
+    if idx == 1u32 { return CFG_VT_INT }
+    if idx == 2u32 { return CFG_VT_INT }
+    if idx == 3u32 { return CFG_VT_INT }
+    if idx == 4u32 { return CFG_VT_BOOL }
+    if idx == 5u32 { return CFG_VT_BOOL }
+    if idx == 6u32 { return CFG_VT_ENUM }
+    if idx == 7u32 { return CFG_VT_BOOL }
+    if idx == 8u32 { return CFG_VT_STR }
+    if idx == 9u32 { return CFG_VT_ENUM }
+    if idx == 10u32 { return CFG_VT_INT }
+    if idx == 11u32 { return CFG_VT_BOOL }
+    if idx == 12u32 { return CFG_VT_ENUM }
+    if idx == 13u32 { return CFG_VT_INT }
+    if idx == 14u32 { return CFG_VT_STR }
+    if idx == 15u32 { return CFG_VT_BOOL }
+    if idx == 16u32 { return CFG_VT_BOOL }
+    if idx == 17u32 { return CFG_VT_STR }
+    if idx == 18u32 { return CFG_VT_STR }
+    if idx == 19u32 { return CFG_VT_ENUM }
+    if idx == 20u32 { return CFG_VT_ENUM }
+    if idx == 21u32 { return CFG_VT_INT }
+    if idx == 22u32 { return CFG_VT_INT }
+    if idx == 23u32 { return CFG_VT_STR }
+    if idx == 24u32 { return CFG_VT_BOOL }
+    if idx == 25u32 { return CFG_VT_BOOL }
+    if idx == 26u32 { return CFG_VT_BOOL }
+    if idx == 27u32 { return CFG_VT_STR }
+    if idx == 28u32 { return CFG_VT_STR }
+    if idx == 29u32 { return CFG_VT_STR }
+    if idx == 30u32 { return CFG_VT_INT }
+    if idx == 31u32 { return CFG_VT_INT }
+    if idx == 32u32 { return CFG_VT_BOOL }
+    if idx == 33u32 { return CFG_VT_ENUM }
+    if idx == 34u32 { return CFG_VT_STR }
+    if idx == 35u32 { return CFG_VT_STR }
+    if idx == 36u32 { return CFG_VT_STR }
+    if idx == 37u32 { return CFG_VT_INT }
+    if idx == 38u32 { return CFG_VT_ENUM }
+    if idx == 39u32 { return CFG_VT_ENUM }
+    if idx == 40u32 { return CFG_VT_STR }
+    if idx == 41u32 { return CFG_VT_BOOL }
+    if idx == 42u32 { return CFG_VT_INT }
+    if idx == 43u32 { return CFG_VT_ENUM }
+    if idx == 44u32 { return CFG_VT_ENUM }
+    if idx == 45u32 { return CFG_VT_STR }
+    if idx == 46u32 { return CFG_VT_BOOL }
+    if idx == 47u32 { return CFG_VT_INT }
+    if idx == 48u32 { return CFG_VT_ENUM }
+    if idx == 49u32 { return CFG_VT_ENUM }
+    if idx == 50u32 { return CFG_VT_STR }
+    if idx == 51u32 { return CFG_VT_BOOL }
+    if idx == 52u32 { return CFG_VT_INT }
+    if idx == 53u32 { return CFG_VT_ENUM }
+    if idx == 54u32 { return CFG_VT_ENUM }
+    if idx == 55u32 { return CFG_VT_STR }
+    if idx == 56u32 { return CFG_VT_BOOL }
+    if idx == 57u32 { return CFG_VT_BOOL }
+    if idx == 58u32 { return CFG_VT_ENUM }
+    if idx == 59u32 { return CFG_VT_INT }
+    if idx == 60u32 { return CFG_VT_INT }
+    if idx == 61u32 { return CFG_VT_ENUM }
+    if idx == 62u32 { return CFG_VT_STR }
+    if idx == 63u32 { return CFG_VT_BOOL }
+    if idx == 64u32 { return CFG_VT_BOOL }
+    if idx == 65u32 { return CFG_VT_STR }
+    if idx == 66u32 { return CFG_VT_STR }
+    if idx == 67u32 { return CFG_VT_STR }
+    if idx == 68u32 { return CFG_VT_STR }
+    if idx == 69u32 { return CFG_VT_BOOL }
+    if idx == 70u32 { return CFG_VT_BOOL }
+    if idx == 71u32 { return CFG_VT_BOOL }
+    if idx == 72u32 { return CFG_VT_BOOL }
+    if idx == 73u32 { return CFG_VT_BOOL }
+    if idx == 74u32 { return CFG_VT_STR }
+    if idx == 75u32 { return CFG_VT_INT }
+    if idx == 76u32 { return CFG_VT_BOOL }
+    if idx == 77u32 { return CFG_VT_BOOL }
+    if idx == 78u32 { return CFG_VT_STR }
+    if idx == 79u32 { return CFG_VT_STR }
+    if idx == 80u32 { return CFG_VT_STR }
+    if idx == 81u32 { return CFG_VT_STR }
+    if idx == 82u32 { return CFG_VT_INT }
+    if idx == 83u32 { return CFG_VT_BOOL }
+    if idx == 84u32 { return CFG_VT_BOOL }
+    if idx == 85u32 { return CFG_VT_BOOL }
+    if idx == 86u32 { return CFG_VT_STR }
+    if idx == 87u32 { return CFG_VT_BOOL }
+    if idx == 88u32 { return CFG_VT_ENUM }
+    if idx == 89u32 { return CFG_VT_STR }
+    if idx == 90u32 { return CFG_VT_STR }
+    if idx == 91u32 { return CFG_VT_STR }
+    if idx == 92u32 { return CFG_VT_STR }
+    if idx == 93u32 { return CFG_VT_STR }
+    if idx == 94u32 { return CFG_VT_ENUM }
+    if idx == 95u32 { return CFG_VT_STR }
+    if idx == 96u32 { return CFG_VT_STR }
+    if idx == 97u32 { return CFG_VT_STR }
+    if idx == 98u32 { return CFG_VT_STR }
+    if idx == 99u32 { return CFG_VT_BOOL }
+    if idx == 100u32 { return CFG_VT_STR }
+    if idx == 101u32 { return CFG_VT_BOOL }
+    if idx == 102u32 { return CFG_VT_BOOL }
+    if idx == 103u32 { return CFG_VT_INT }
+    if idx == 104u32 { return CFG_VT_INT }
+    if idx == 105u32 { return CFG_VT_ENUM }
+    CFG_VT_BOOL
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cfg_row_min(idx: u32) -> i32 {
+    if idx == 1u32 { return 1i32 }
+    if idx == 2u32 { return 500i32 }
+    if idx == 3u32 { return 1i32 }
+    if idx == 13u32 { return 1i32 }
+    if idx == 21u32 { return -1i32 }
+    if idx == 22u32 { return -1i32 }
+    if idx == 37u32 { return -1i32 }
+    if idx == 42u32 { return -1i32 }
+    if idx == 47u32 { return -1i32 }
+    if idx == 52u32 { return -1i32 }
+    if idx == 59u32 { return -1i32 }
+    if idx == 60u32 { return -1i32 }
+    if idx == 75u32 { return 1i32 }
+    if idx == 82u32 { return 5i32 }
+    if idx == 103u32 { return 35i32 }
+    if idx == 104u32 { return 40i32 }
+    0i32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cfg_row_max(idx: u32) -> i32 {
+    if idx == 0u32 { return 1i32 }
+    if idx == 1u32 { return 100i32 }
+    if idx == 2u32 { return 20000i32 }
+    if idx == 3u32 { return 60i32 }
+    if idx == 6u32 { return 5i32 }
+    if idx == 9u32 { return 1i32 }
+    if idx == 10u32 { return 3600i32 }
+    if idx == 12u32 { return 5i32 }
+    if idx == 13u32 { return 200i32 }
+    if idx == 19u32 { return 5i32 }
+    if idx == 20u32 { return 1i32 }
+    if idx == 21u32 { return 54i32 }
+    if idx == 22u32 { return 54i32 }
+    if idx == 30u32 { return 127i32 }
+    if idx == 31u32 { return 127i32 }
+    if idx == 33u32 { return 2i32 }
+    if idx == 37u32 { return 54i32 }
+    if idx == 38u32 { return 15i32 }
+    if idx == 39u32 { return 15i32 }
+    if idx == 42u32 { return 54i32 }
+    if idx == 43u32 { return 15i32 }
+    if idx == 44u32 { return 15i32 }
+    if idx == 47u32 { return 54i32 }
+    if idx == 48u32 { return 15i32 }
+    if idx == 49u32 { return 15i32 }
+    if idx == 52u32 { return 54i32 }
+    if idx == 53u32 { return 15i32 }
+    if idx == 54u32 { return 15i32 }
+    if idx == 58u32 { return 2i32 }
+    if idx == 59u32 { return 54i32 }
+    if idx == 60u32 { return 54i32 }
+    if idx == 61u32 { return 7i32 }
+    if idx == 75u32 { return 65535i32 }
+    if idx == 82u32 { return 3600i32 }
+    if idx == 88u32 { return 2i32 }
+    if idx == 94u32 { return 2i32 }
+    if idx == 103u32 { return 100i32 }
+    if idx == 104u32 { return 110i32 }
+    if idx == 105u32 { return 3i32 }
+    0i32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cfg_row_def_int(idx: u32, kcfg_ints: [i32]) -> i32 {
+    if idx == 1u32 { return cfg_kcfg_get(kcfg_ints, 0u64, 60i32) }
+    if idx == 37u32 { return cfg_kcfg_get(kcfg_ints, 5u64, -1i32) }
+    if idx == 38u32 { return cfg_kcfg_get(kcfg_ints, 6u64, 0i32) }
+    if idx == 39u32 { return cfg_kcfg_get(kcfg_ints, 7u64, 0i32) }
+    if idx == 42u32 { return cfg_kcfg_get(kcfg_ints, 8u64, -1i32) }
+    if idx == 43u32 { return cfg_kcfg_get(kcfg_ints, 9u64, 0i32) }
+    if idx == 44u32 { return cfg_kcfg_get(kcfg_ints, 10u64, 0i32) }
+    if idx == 2u32 { return 4000i32 }
+    if idx == 3u32 { return 60i32 }
+    if idx == 4u32 { return 1i32 }
+    if idx == 5u32 { return 1i32 }
+    if idx == 6u32 { return 5i32 }
+    if idx == 13u32 { return 8i32 }
+    if idx == 21u32 { return -1i32 }
+    if idx == 22u32 { return -1i32 }
+    if idx == 25u32 { return 1i32 }
+    if idx == 30u32 { return 125i32 }
+    if idx == 31u32 { return 125i32 }
+    if idx == 47u32 { return -1i32 }
+    if idx == 52u32 { return -1i32 }
+    if idx == 59u32 { return -1i32 }
+    if idx == 60u32 { return -1i32 }
+    if idx == 61u32 { return 4i32 }
+    if idx == 64u32 { return 1i32 }
+    if idx == 69u32 { return 1i32 }
+    if idx == 71u32 { return 1i32 }
+    if idx == 72u32 { return 1i32 }
+    if idx == 75u32 { return 1883i32 }
+    if idx == 77u32 { return 1i32 }
+    if idx == 82u32 { return 30i32 }
+    if idx == 84u32 { return 1i32 }
+    if idx == 85u32 { return 1i32 }
+    if idx == 102u32 { return 1i32 }
+    if idx == 103u32 { return 70i32 }
+    if idx == 104u32 { return 85i32 }
+    if idx == 105u32 { return 2i32 }
+    0i32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cfg_row_def_str_kind(idx: u32) -> u8 {
+    if idx == 62u32 { return CFG_DEFSTR_HOSTNAME }
+    if idx == 100u32 { return CFG_DEFSTR_UPD_URL }
+    CFG_DEFSTR_LIT
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cfg_row_def_str(idx: u32) -> [u8] {
+    if idx == 14u32 { return b"[]" }
+    if idx == 17u32 { return b"pool.ntp.org" }
+    if idx == 18u32 { return b"UTC0" }
+    if idx == 23u32 { return b"[]" }
+    if idx == 66u32 { return b"255.255.255.0" }
+    if idx == 80u32 { return b"espkvm" }
+    if idx == 81u32 { return b"homeassistant" }
+    if idx == 86u32 { return b"admin" }
+    if idx == 89u32 { return b"ESP-KVM" }
+    if idx == 90u32 { return b"ESP-KVM" }
+    if idx == 92u32 { return b"303A" }
+    if idx == 95u32 { return b"ESP-KVM" }
+    if idx == 96u32 { return b"ESP" }
+    if idx == 97u32 { return b"8888" }
+    if idx == 98u32 { return b"2290649088" }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cfg_row_max_len(idx: u32) -> u16 {
+    if idx == 8u32 { return 255u16 }
+    if idx == 14u32 { return 3000u16 }
+    if idx == 17u32 { return 64u16 }
+    if idx == 18u32 { return 48u16 }
+    if idx == 23u32 { return 3000u16 }
+    if idx == 27u32 { return 200u16 }
+    if idx == 28u32 { return 200u16 }
+    if idx == 29u32 { return 100u16 }
+    if idx == 34u32 { return 63u16 }
+    if idx == 35u32 { return 500u16 }
+    if idx == 36u32 { return 17u16 }
+    if idx == 40u32 { return 47u16 }
+    if idx == 45u32 { return 47u16 }
+    if idx == 50u32 { return 47u16 }
+    if idx == 55u32 { return 47u16 }
+    if idx == 62u32 { return 31u16 }
+    if idx == 65u32 { return 15u16 }
+    if idx == 66u32 { return 15u16 }
+    if idx == 67u32 { return 15u16 }
+    if idx == 68u32 { return 15u16 }
+    if idx == 74u32 { return 63u16 }
+    if idx == 78u32 { return 47u16 }
+    if idx == 79u32 { return 63u16 }
+    if idx == 80u32 { return 31u16 }
+    if idx == 81u32 { return 31u16 }
+    if idx == 86u32 { return 31u16 }
+    if idx == 89u32 { return 32u16 }
+    if idx == 90u32 { return 32u16 }
+    if idx == 91u32 { return 32u16 }
+    if idx == 92u32 { return 6u16 }
+    if idx == 93u32 { return 6u16 }
+    if idx == 95u32 { return 13u16 }
+    if idx == 96u32 { return 3u16 }
+    if idx == 97u32 { return 4u16 }
+    if idx == 98u32 { return 10u16 }
+    if idx == 100u32 { return 200u16 }
+    0u16
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cfg_row_requires_cap(idx: u32) -> i8 {
+    if idx == 0u32 { return 2i8 }
+    if idx == 1u32 { return 1i8 }
+    if idx == 2u32 { return 2i8 }
+    if idx == 3u32 { return 0i8 }
+    if idx == 4u32 { return 0i8 }
+    if idx == 5u32 { return 2i8 }
+    if idx == 6u32 { return 21i8 }
+    if idx == 7u32 { return 0i8 }
+    if idx == 8u32 { return 0i8 }
+    if idx == 9u32 { return 3i8 }
+    if idx == 10u32 { return 3i8 }
+    if idx == 11u32 { return 3i8 }
+    if idx == 12u32 { return 3i8 }
+    if idx == 13u32 { return 3i8 }
+    if idx == 14u32 { return 15i8 }
+    if idx == 15u32 { return 16i8 }
+    if idx == 16u32 { return 16i8 }
+    if idx == 17u32 { return 16i8 }
+    if idx == 18u32 { return 16i8 }
+    if idx == 19u32 { return 23i8 }
+    if idx == 20u32 { return 23i8 }
+    if idx == 21u32 { return 23i8 }
+    if idx == 22u32 { return 23i8 }
+    if idx == 23u32 { return 16i8 }
+    if idx == 24u32 { return 17i8 }
+    if idx == 25u32 { return 17i8 }
+    if idx == 26u32 { return 17i8 }
+    if idx == 27u32 { return 17i8 }
+    if idx == 28u32 { return 17i8 }
+    if idx == 29u32 { return 17i8 }
+    if idx == 30u32 { return 17i8 }
+    if idx == 31u32 { return 17i8 }
+    if idx == 32u32 { return 4i8 }
+    if idx == 33u32 { return 4i8 }
+    if idx == 34u32 { return 4i8 }
+    if idx == 35u32 { return 4i8 }
+    if idx == 36u32 { return 6i8 }
+    if idx == 57u32 { return 23i8 }
+    if idx == 58u32 { return 3i8 }
+    if idx == 59u32 { return 23i8 }
+    if idx == 60u32 { return 23i8 }
+    if idx == 61u32 { return 23i8 }
+    if idx == 64u32 { return 10i8 }
+    if idx == 65u32 { return 10i8 }
+    if idx == 66u32 { return 10i8 }
+    if idx == 67u32 { return 10i8 }
+    if idx == 68u32 { return 10i8 }
+    if idx == 70u32 { return 3i8 }
+    if idx == 84u32 { return 8i8 }
+    if idx == 85u32 { return 8i8 }
+    if idx == 86u32 { return 8i8 }
+    if idx == 88u32 { return 3i8 }
+    if idx == 89u32 { return 3i8 }
+    if idx == 90u32 { return 3i8 }
+    if idx == 91u32 { return 3i8 }
+    if idx == 92u32 { return 3i8 }
+    if idx == 93u32 { return 3i8 }
+    if idx == 94u32 { return 21i8 }
+    if idx == 95u32 { return 21i8 }
+    if idx == 96u32 { return 21i8 }
+    if idx == 97u32 { return 21i8 }
+    if idx == 98u32 { return 21i8 }
+    if idx == 99u32 { return 9i8 }
+    if idx == 100u32 { return 9i8 }
+    if idx == 101u32 { return 9i8 }
+    -1i8
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cfg_row_flags(idx: u32, kcfg_ints: [i32]) -> u16 {
+    let btn_count = cfg_kcfg_get(kcfg_ints, 2u64, 4i32)
+    let btn2_fixed = cfg_kcfg_get(kcfg_ints, 4u64, 0i32) != 0i32
+    if idx == 37u32 { return CFG_SF_PIN }
+    if idx >= 38u32 && idx <= 41u32 { return CFG_SF_SHOW_NE }
+    if idx == 42u32 {
+        if btn2_fixed { return CFG_SF_PIN }
+        if btn_count >= 2i32 { return CFG_SF_PIN | CFG_SF_SHOW_NE }
+        return CFG_SF_PIN
+    }
+    if idx >= 43u32 && idx <= 46u32 { return CFG_SF_SHOW_NE }
+    if idx == 47u32 {
+        if btn_count >= 3i32 { return CFG_SF_PIN | CFG_SF_SHOW_NE }
+        return CFG_SF_PIN
+    }
+    if idx >= 48u32 && idx <= 51u32 { return CFG_SF_SHOW_NE }
+    if idx == 52u32 {
+        if btn_count >= 4i32 { return CFG_SF_PIN | CFG_SF_SHOW_NE }
+        return CFG_SF_PIN
+    }
+    if idx >= 53u32 && idx <= 56u32 { return CFG_SF_SHOW_NE }
+    if idx == 0u32 { return 8u16 }
+    if idx == 1u32 { return 8u16 }
+    if idx == 2u32 { return 8u16 }
+    if idx == 3u32 { return 8u16 }
+    if idx == 6u32 { return 9u16 }
+    if idx == 9u32 { return 8u16 }
+    if idx == 11u32 { return 9u16 }
+    if idx == 12u32 { return 9u16 }
+    if idx == 19u32 { return 1u16 }
+    if idx == 20u32 { return 17u16 }
+    if idx == 21u32 { return 5u16 }
+    if idx == 22u32 { return 5u16 }
+    if idx == 29u32 { return 2u16 }
+    if idx == 30u32 { return 64u16 }
+    if idx == 31u32 { return 64u16 }
+    if idx == 32u32 { return 1u16 }
+    if idx == 35u32 { return 2u16 }
+    if idx == 58u32 { return 1u16 }
+    if idx == 59u32 { return 4u16 }
+    if idx == 60u32 { return 4u16 }
+    if idx == 62u32 { return 1u16 }
+    if idx == 63u32 { return 1u16 }
+    if idx == 64u32 { return 1u16 }
+    if idx == 65u32 { return 1u16 }
+    if idx == 66u32 { return 1u16 }
+    if idx == 67u32 { return 1u16 }
+    if idx == 68u32 { return 1u16 }
+    if idx == 69u32 { return 1u16 }
+    if idx == 70u32 { return 1u16 }
+    if idx == 79u32 { return 2u16 }
+    if idx == 84u32 { return 1u16 }
+    if idx == 85u32 { return 1u16 }
+    if idx == 88u32 { return 1u16 }
+    if idx == 89u32 { return 1u16 }
+    if idx == 90u32 { return 1u16 }
+    if idx == 91u32 { return 1u16 }
+    if idx == 92u32 { return 1u16 }
+    if idx == 93u32 { return 1u16 }
+    if idx == 94u32 { return 1u16 }
+    if idx == 95u32 { return 1u16 }
+    if idx == 96u32 { return 1u16 }
+    if idx == 97u32 { return 1u16 }
+    if idx == 98u32 { return 1u16 }
+    0u16
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cfg_row_visible_key(idx: u32, kcfg_ints: [i32]) -> [u8] {
+    let btn_count = cfg_kcfg_get(kcfg_ints, 2u64, 4i32)
+    let btn1_fixed = cfg_kcfg_get(kcfg_ints, 3u64, 0i32) != 0i32
+    let btn2_fixed = cfg_kcfg_get(kcfg_ints, 4u64, 0i32) != 0i32
+    if idx == 37u32 {
+        if btn1_fixed { return b"btn_gpio" } else { return b"" }
+    }
+    if idx >= 38u32 && idx <= 41u32 {
+        if btn1_fixed { return b"" } else { return b"btn_gpio" }
+    }
+    if idx == 42u32 {
+        if btn2_fixed { return b"btn2_gpio" }
+        if btn_count >= 2i32 {
+            if btn1_fixed { return b"" } else { return b"btn_gpio" }
+        }
+        return b"btn2_gpio"
+    }
+    if idx >= 43u32 && idx <= 46u32 {
+        if btn2_fixed { return b"" } else { return b"btn2_gpio" }
+    }
+    if idx == 47u32 {
+        if btn_count >= 3i32 {
+            if btn2_fixed { return b"" } else { return b"btn2_gpio" }
+        }
+        return b"btn3_gpio"
+    }
+    if idx >= 48u32 && idx <= 51u32 {
+        return b"btn3_gpio"
+    }
+    if idx == 52u32 {
+        if btn_count >= 4i32 { return b"btn3_gpio" } else { return b"btn4_gpio" }
+    }
+    if idx >= 53u32 && idx <= 56u32 {
+        return b"btn4_gpio"
+    }
+    if idx == 8u32 { return b"scr_watch" }
+    if idx == 17u32 { return b"time_sync" }
+    if idx == 20u32 { return b"rtc_chip" }
+    if idx == 21u32 { return b"rtc_bus" }
+    if idx == 22u32 { return b"rtc_bus" }
+    if idx == 25u32 { return b"notify_enable" }
+    if idx == 26u32 { return b"notify_enable" }
+    if idx == 27u32 { return b"notify_enable" }
+    if idx == 28u32 { return b"notify_enable" }
+    if idx == 29u32 { return b"notify_enable" }
+    if idx == 30u32 { return b"notify_enable" }
+    if idx == 31u32 { return b"notify_enable" }
+    if idx == 33u32 { return b"msc_enable" }
+    if idx == 59u32 { return b"ser_enable" }
+    if idx == 60u32 { return b"ser_enable" }
+    if idx == 61u32 { return b"ser_enable" }
+    if idx == 65u32 { return b"net_dhcp" }
+    if idx == 66u32 { return b"net_dhcp" }
+    if idx == 67u32 { return b"net_dhcp" }
+    if idx == 68u32 { return b"net_dhcp" }
+    if idx == 74u32 { return b"mqtt_enable" }
+    if idx == 75u32 { return b"mqtt_enable" }
+    if idx == 76u32 { return b"mqtt_enable" }
+    if idx == 77u32 { return b"mqtt_tls" }
+    if idx == 78u32 { return b"mqtt_enable" }
+    if idx == 79u32 { return b"mqtt_enable" }
+    if idx == 80u32 { return b"mqtt_enable" }
+    if idx == 81u32 { return b"mqtt_enable" }
+    if idx == 82u32 { return b"mqtt_enable" }
+    if idx == 83u32 { return b"mqtt_enable" }
+    if idx == 89u32 { return b"usb_name" }
+    if idx == 90u32 { return b"usb_name" }
+    if idx == 91u32 { return b"usb_name" }
+    if idx == 92u32 { return b"usb_name" }
+    if idx == 93u32 { return b"usb_name" }
+    if idx == 95u32 { return b"edid_ident" }
+    if idx == 96u32 { return b"edid_ident" }
+    if idx == 97u32 { return b"edid_ident" }
+    if idx == 98u32 { return b"edid_ident" }
+    if idx == 100u32 { return b"upd_check" }
+    if idx == 101u32 { return b"upd_check" }
+    if idx == 103u32 { return b"therm_guard" }
+    if idx == 104u32 { return b"therm_guard" }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cfg_row_visible_val(idx: u32, kcfg_ints: [i32]) -> i32 {
+    let btn_count = cfg_kcfg_get(kcfg_ints, 2u64, 4i32)
+    let btn1_fixed = cfg_kcfg_get(kcfg_ints, 3u64, 0i32) != 0i32
+    let btn2_fixed = cfg_kcfg_get(kcfg_ints, 4u64, 0i32) != 0i32
+    if idx == 37u32 {
+        if btn1_fixed { return -2i32 } else { return 0i32 }
+    }
+    if idx >= 38u32 && idx <= 41u32 { return -1i32 }
+    if idx == 42u32 {
+        if btn2_fixed { return -2i32 }
+        if btn_count >= 2i32 { return -1i32 }
+        return -2i32
+    }
+    if idx >= 43u32 && idx <= 46u32 { return -1i32 }
+    if idx == 47u32 {
+        if btn_count >= 3i32 { return -1i32 } else { return -2i32 }
+    }
+    if idx >= 48u32 && idx <= 51u32 { return -1i32 }
+    if idx == 52u32 {
+        if btn_count >= 4i32 { return -1i32 } else { return -2i32 }
+    }
+    if idx >= 53u32 && idx <= 56u32 { return -1i32 }
+    if idx == 8u32 { return 1i32 }
+    if idx == 17u32 { return 1i32 }
+    if idx == 20u32 { return 1i32 }
+    if idx == 21u32 { return 1i32 }
+    if idx == 22u32 { return 1i32 }
+    if idx == 25u32 { return 1i32 }
+    if idx == 26u32 { return 1i32 }
+    if idx == 27u32 { return 1i32 }
+    if idx == 28u32 { return 1i32 }
+    if idx == 29u32 { return 1i32 }
+    if idx == 30u32 { return 1i32 }
+    if idx == 31u32 { return 1i32 }
+    if idx == 33u32 { return 1i32 }
+    if idx == 59u32 { return 1i32 }
+    if idx == 60u32 { return 1i32 }
+    if idx == 61u32 { return 1i32 }
+    if idx == 74u32 { return 1i32 }
+    if idx == 75u32 { return 1i32 }
+    if idx == 76u32 { return 1i32 }
+    if idx == 77u32 { return 1i32 }
+    if idx == 78u32 { return 1i32 }
+    if idx == 79u32 { return 1i32 }
+    if idx == 80u32 { return 1i32 }
+    if idx == 81u32 { return 1i32 }
+    if idx == 82u32 { return 1i32 }
+    if idx == 83u32 { return 1i32 }
+    if idx == 89u32 { return 2i32 }
+    if idx == 90u32 { return 2i32 }
+    if idx == 91u32 { return 2i32 }
+    if idx == 92u32 { return 2i32 }
+    if idx == 93u32 { return 2i32 }
+    if idx == 95u32 { return 2i32 }
+    if idx == 96u32 { return 2i32 }
+    if idx == 97u32 { return 2i32 }
+    if idx == 98u32 { return 2i32 }
+    if idx == 100u32 { return 1i32 }
+    if idx == 101u32 { return 1i32 }
+    if idx == 103u32 { return 1i32 }
+    if idx == 104u32 { return 1i32 }
+    0i32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cfg_row_unit(idx: u32) -> [u8] {
+    if idx == 2u32 { return b"kbit/s" }
+    if idx == 3u32 { return b"fps" }
+    if idx == 10u32 { return b"s" }
+    if idx == 13u32 { return b"ms" }
+    if idx == 82u32 { return b"s" }
+    if idx == 103u32 { return b"\xc2\xb0C" }
+    if idx == 104u32 { return b"\xc2\xb0C" }
+    b""
+}
+
+// ---- Choice and label tables --------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn cfg_arr_s_codec_choices(c: u32) -> [u8] {
+    if c == 0u32 { return b"mjpeg" }
+    if c == 1u32 { return b"h264" }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cfg_arr_s_edid_choices(c: u32) -> [u8] {
+    if c == 0u32 { return b"full" }
+    if c == 1u32 { return b"1080p30" }
+    if c == 2u32 { return b"720p" }
+    if c == 3u32 { return b"1024x768" }
+    if c == 4u32 { return b"480p" }
+    if c == 5u32 { return b"1080p50" }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cfg_arr_s_mouse_choices(c: u32) -> [u8] {
+    if c == 0u32 { return b"absolute" }
+    if c == 1u32 { return b"relative" }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cfg_arr_s_pad_choices(c: u32) -> [u8] {
+    if c == 0u32 { return b"off" }
+    if c == 1u32 { return b"switch" }
+    if c == 2u32 { return b"switch_alone" }
+    if c == 3u32 { return b"xinput" }
+    if c == 4u32 { return b"xinput_alone" }
+    if c == 5u32 { return b"xbox" }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cfg_arr_s_rtc_chip_choices(c: u32) -> [u8] {
+    if c == 0u32 { return b"Auto" }
+    if c == 1u32 { return b"Off" }
+    if c == 2u32 { return b"DS3231" }
+    if c == 3u32 { return b"PCF8563 / BM8563" }
+    if c == 4u32 { return b"PCF85063" }
+    if c == 5u32 { return b"PCF8523" }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cfg_arr_s_rtc_bus_choices(c: u32) -> [u8] {
+    if c == 0u32 { return b"The capture board's I2C" }
+    if c == 1u32 { return b"Its own pins" }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cfg_arr_s_notify_ev(c: u32) -> [u8] {
+    if c == 0u32 { return b"watch" }
+    if c == 1u32 { return b"flat" }
+    if c == 2u32 { return b"area" }
+    if c == 3u32 { return b"clip" }
+    if c == 4u32 { return b"netlog" }
+    if c == 5u32 { return b"tskey" }
+    if c == 6u32 { return b"release" }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cfg_arr_s_media_choices(c: u32) -> [u8] {
+    if c == 0u32 { return b"auto" }
+    if c == 1u32 { return b"cdrom" }
+    if c == 2u32 { return b"disk" }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cfg_arr_s_btn_action_choices(c: u32) -> [u8] {
+    if c == 0u32 { return b"nothing" }
+    if c == 1u32 { return b"power" }
+    if c == 2u32 { return b"power off (hold)" }
+    if c == 3u32 { return b"reset" }
+    if c == 4u32 { return b"wake (WoL)" }
+    if c == 5u32 { return b"runbook" }
+    if c == 6u32 { return b"save clip" }
+    if c == 7u32 { return b"screenshot" }
+    if c == 8u32 { return b"hotspot on/off" }
+    if c == 9u32 { return b"next network mode" }
+    if c == 10u32 { return b"Ethernet / WiFi" }
+    if c == 11u32 { return b"next display page" }
+    if c == 12u32 { return b"display on/off" }
+    if c == 13u32 { return b"power on over USB" }
+    if c == 14u32 { return b"menu on the screen" }
+    if c == 15u32 { return b"next machine" }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cfg_arr_s_usb_serial_choices(c: u32) -> [u8] {
+    if c == 0u32 { return b"off" }
+    if c == 1u32 { return b"console" }
+    if c == 2u32 { return b"tools" }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cfg_arr_s_baud_choices(c: u32) -> [u8] {
+    if c == 0u32 { return b"9600" }
+    if c == 1u32 { return b"19200" }
+    if c == 2u32 { return b"38400" }
+    if c == 3u32 { return b"57600" }
+    if c == 4u32 { return b"115200" }
+    if c == 5u32 { return b"230400" }
+    if c == 6u32 { return b"460800" }
+    if c == 7u32 { return b"921600" }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cfg_arr_s_usbname_choices(c: u32) -> [u8] {
+    if c == 0u32 { return b"espkvm" }
+    if c == 1u32 { return b"plain" }
+    if c == 2u32 { return b"custom" }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cfg_arr_s_edidid_choices(c: u32) -> [u8] {
+    if c == 0u32 { return b"espkvm" }
+    if c == 1u32 { return b"plain" }
+    if c == 2u32 { return b"custom" }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cfg_arr_s_log_choices(c: u32) -> [u8] {
+    if c == 0u32 { return b"error" }
+    if c == 1u32 { return b"warn" }
+    if c == 2u32 { return b"info" }
+    if c == 3u32 { return b"debug" }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cfg_arr_s_codec_labels(c: u32) -> [u8] {
+    if c == 0u32 { return b"MJPEG" }
+    if c == 1u32 { return b"H.264" }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cfg_arr_s_pad_labels(c: u32) -> [u8] {
+    if c == 0u32 { return b"Off" }
+    if c == 1u32 { return b"Nintendo Switch" }
+    if c == 2u32 { return b"Nintendo Switch, pad only" }
+    if c == 3u32 { return b"Xbox 360 (XInput)" }
+    if c == 4u32 { return b"Xbox 360, pad only" }
+    if c == 5u32 { return b"Original Xbox" }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cfg_arr_s_notify_ev_labels(c: u32) -> [u8] {
+    if c == 0u32 { return b"A watched phrase on the screen" }
+    if c == 1u32 { return b"Blank screen" }
+    if c == 2u32 { return b"Screen area" }
+    if c == 3u32 { return b"Dashcam clip" }
+    if c == 4u32 { return b"Target log alert" }
+    if c == 5u32 { return b"Tailscale key running out" }
+    if c == 6u32 { return b"New firmware" }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cfg_arr_s_media_labels(c: u32) -> [u8] {
+    if c == 0u32 { return b"Auto" }
+    if c == 1u32 { return b"CD-ROM" }
+    if c == 2u32 { return b"Disk" }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cfg_arr_s_usb_serial_labels(c: u32) -> [u8] {
+    if c == 0u32 { return b"Off" }
+    if c == 1u32 { return b"Serial console" }
+    if c == 2u32 { return b"ESP-KVM Tools" }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cfg_arr_s_usbname_labels(c: u32) -> [u8] {
+    if c == 0u32 { return b"ESP-KVM" }
+    if c == 1u32 { return b"Plain (Generic USB Device)" }
+    if c == 2u32 { return b"Custom" }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cfg_arr_s_edidid_labels(c: u32) -> [u8] {
+    if c == 0u32 { return b"ESP-KVM" }
+    if c == 1u32 { return b"Plain (HDMI)" }
+    if c == 2u32 { return b"Custom" }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cfg_arr_s_log_labels(c: u32) -> [u8] {
+    if c == 0u32 { return b"Errors" }
+    if c == 1u32 { return b"Warnings" }
+    if c == 2u32 { return b"Info" }
+    if c == 3u32 { return b"Debug" }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cfg_row_choice_count(idx: u32) -> u32 {
+    if idx == 0u32 { return 2u32 }
+    if idx == 6u32 { return 6u32 }
+    if idx == 9u32 { return 2u32 }
+    if idx == 12u32 { return 6u32 }
+    if idx == 19u32 { return 6u32 }
+    if idx == 20u32 { return 2u32 }
+    if idx == 30u32 || idx == 31u32 { return 7u32 }
+    if idx == 33u32 { return 3u32 }
+    if idx == 38u32 || idx == 39u32 || idx == 43u32 || idx == 44u32 || idx == 48u32 || idx == 49u32 || idx == 53u32 || idx == 54u32 { return 16u32 }
+    if idx == 58u32 { return 3u32 }
+    if idx == 61u32 { return 8u32 }
+    if idx == 88u32 { return 3u32 }
+    if idx == 94u32 { return 3u32 }
+    if idx == 105u32 { return 4u32 }
+    0u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cfg_row_choice(idx: u32, c: u32) -> [u8] {
+    if idx == 0u32 { return cfg_arr_s_codec_choices(c) }
+    if idx == 6u32 { return cfg_arr_s_edid_choices(c) }
+    if idx == 9u32 { return cfg_arr_s_mouse_choices(c) }
+    if idx == 12u32 { return cfg_arr_s_pad_choices(c) }
+    if idx == 19u32 { return cfg_arr_s_rtc_chip_choices(c) }
+    if idx == 20u32 { return cfg_arr_s_rtc_bus_choices(c) }
+    if idx == 30u32 || idx == 31u32 { return cfg_arr_s_notify_ev(c) }
+    if idx == 33u32 { return cfg_arr_s_media_choices(c) }
+    if idx == 38u32 || idx == 39u32 || idx == 43u32 || idx == 44u32 || idx == 48u32 || idx == 49u32 || idx == 53u32 || idx == 54u32 { return cfg_arr_s_btn_action_choices(c) }
+    if idx == 58u32 { return cfg_arr_s_usb_serial_choices(c) }
+    if idx == 61u32 { return cfg_arr_s_baud_choices(c) }
+    if idx == 88u32 { return cfg_arr_s_usbname_choices(c) }
+    if idx == 94u32 { return cfg_arr_s_edidid_choices(c) }
+    if idx == 105u32 { return cfg_arr_s_log_choices(c) }
+    b""
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cfg_row_label_count(idx: u32) -> u32 {
+    if idx == 0u32 { return 2u32 }
+    if idx == 12u32 { return 6u32 }
+    if idx == 30u32 || idx == 31u32 { return 7u32 }
+    if idx == 33u32 { return 3u32 }
+    if idx == 58u32 { return 3u32 }
+    if idx == 88u32 { return 3u32 }
+    if idx == 94u32 { return 3u32 }
+    if idx == 105u32 { return 4u32 }
+    0u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cfg_row_label(idx: u32, c: u32) -> [u8] {
+    if idx == 0u32 { return cfg_arr_s_codec_labels(c) }
+    if idx == 12u32 { return cfg_arr_s_pad_labels(c) }
+    if idx == 30u32 || idx == 31u32 { return cfg_arr_s_notify_ev_labels(c) }
+    if idx == 33u32 { return cfg_arr_s_media_labels(c) }
+    if idx == 58u32 { return cfg_arr_s_usb_serial_labels(c) }
+    if idx == 88u32 { return cfg_arr_s_usbname_labels(c) }
+    if idx == 94u32 { return cfg_arr_s_edidid_labels(c) }
+    if idx == 105u32 { return cfg_arr_s_log_labels(c) }
+    b""
+}

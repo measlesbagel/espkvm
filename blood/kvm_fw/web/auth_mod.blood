@@ -1,0 +1,2884 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood, zero-cJSON replacement for `components/kvm_web/auth.c`.
+/// Manages password / viewer-password PBKDF2-HMAC-SHA256 hashes, local and
+/// OIDC sessions, viewing and MCP agent tokens, TOTP two-factor auth and
+/// recovery codes, WebSocket session tracking, CSRF/origin/view-only guards,
+/// all 9 `/api/v1/auth/*` HTTP routes, and the start-up reset button window.
+namespace kvm_fw;
+
+// ---- Protocol, NVS, and policy constants (exact parity with auth.c) -------
+
+priv const AU_SALT_LEN: u64 = 16u64
+priv const AU_HASH_LEN: u64 = 32u64
+priv const AU_TOKEN_BYTES: u64 = 16u64
+priv const AU_TOKEN_CHARS: u64 = 32u64
+priv const AU_VIEW_TOKEN_BYTES: u64 = 16u64
+priv const AU_VIEW_TOKEN_CHARS: u64 = 32u64
+priv const AU_AGENT_TOKEN_BYTES: u64 = 32u64
+priv const AU_AGENT_TOKEN_CHARS: u64 = 64u64
+priv const AU_AGENT_SCOPES: u8 = 0x03u8
+
+priv const AU_PBKDF2_ITERATIONS: u32 = 2500u32
+
+priv const AU_MAX_SESSIONS: u64 = 8u64
+priv const AU_SAVED_SESS_BYTES: u64 = 33u64
+priv const AU_SESSION_TTL_S: i64 = 43200i64
+priv const AU_SESSION_TTL_US: i64 = 43200000000i64
+
+priv const AU_SESS_FLAG_MUST_CHANGE: u8 = 1u8
+priv const AU_SESS_FLAG_VIEW_ONLY: u8 = 2u8
+
+priv const AU_MAX_WS_SOCKETS: u64 = 12u64
+
+priv const AU_TOTP_SECRET_LEN: u64 = 20u64
+priv const AU_TOTP_DIGITS: u64 = 6u64
+priv const AU_RC_COUNT: u64 = 8u64
+priv const AU_RC_CHARS: u64 = 8u64
+priv const AU_RC_HASH: u64 = 16u64
+priv const AU_RC_BYTES: u64 = 128u64
+priv const AU_ENROLL_TTL_US: i64 = 600000000i64
+
+priv const AU_RESET_WINDOW_MS: i32 = 4000i32
+priv const AU_RESET_HOLD_MS: i32 = 1500i32
+priv const AU_RESET_POLL_MS: i32 = 50i32
+
+// Matches ESP-IDF `esp_reset_reason_t` (`esp_system.h`).
+priv const AU_RST_UNKNOWN: i32 = 0i32
+priv const AU_RST_POWERON: i32 = 1i32
+priv const AU_RST_EXT: i32 = 2i32
+priv const AU_RST_BROWNOUT: i32 = 9i32
+priv const AU_RST_PWR_GLITCH: i32 = 14i32
+
+// PSRAM state block layout anchored at `RT_SLOT_AUTH` (1280 bytes).
+priv const AU_STATE_BYTES: u64 = 1280u64
+priv const AU_OFF_MU: u64 = 0u64
+priv const AU_OFF_CLOSE_DEAD: u64 = 8u64
+priv const AU_OFF_INITED: u64 = 16u64
+priv const AU_OFF_HAVE_PW: u64 = 17u64
+priv const AU_OFF_HAVE_VIEWER: u64 = 18u64
+priv const AU_OFF_TOTP_ON: u64 = 19u64
+priv const AU_OFF_ITERATIONS: u64 = 20u64
+priv const AU_OFF_FAILURES: u64 = 24u64
+priv const AU_OFF_LOCKED_UNTIL: u64 = 32u64
+priv const AU_OFF_TOTP_LAST: u64 = 40u64
+priv const AU_OFF_ENROLL_UNTIL: u64 = 48u64
+priv const AU_OFF_SALT: u64 = 56u64
+priv const AU_OFF_HASH: u64 = 72u64
+priv const AU_OFF_VSALT: u64 = 104u64
+priv const AU_OFF_VHASH: u64 = 120u64
+priv const AU_OFF_TOTP_SECRET: u64 = 152u64
+priv const AU_OFF_ENROLL: u64 = 172u64
+priv const AU_OFF_RCODES: u64 = 192u64
+priv const AU_OFF_WS_AUTHED: u64 = 320u64
+priv const AU_OFF_WS_SESSION: u64 = 368u64
+priv const AU_OFF_SESSIONS: u64 = 752u64
+
+// Per-session slot layout (stride 64 bytes, 8 slots = 512 bytes).
+priv const AU_SESS_STRIDE: u64 = 64u64
+priv const AU_SESS_OFF_HASH: u64 = 0u64
+priv const AU_SESS_OFF_EXPIRES: u64 = 32u64
+priv const AU_SESS_OFF_USED: u64 = 40u64
+priv const AU_SESS_OFF_MUST_CHANGE: u64 = 48u64
+priv const AU_SESS_OFF_VIEW_ONLY: u64 = 49u64
+priv const AU_SESS_OFF_OIDC: u64 = 56u64
+
+// PSRAM OIDC session identity block (384 bytes, matches `kvm_core.OIDC_ID_*`).
+priv const AU_OIDC_BYTES: u64 = 384u64
+
+// PSRAM scratch sizes for large HTTP responses.
+priv const AU_QR_CAP: u64 = 4096u64
+priv const AU_2FA_BODY_CAP: u64 = 4608u64
+priv const AU_SESSION_JSON_CAP: u64 = 1024u64
+
+// ---- Low-level PSRAM scalar accessors -------------------------------------
+
+// ---- Byte / ASCII helpers -------------------------------------------------
+
+priv fn au_ascii_lower(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 {
+        c + 32u8
+    } else {
+        c
+    }
+}
+
+priv fn au_starts_with_ci(s: [u8], prefix: [u8]) -> bool {
+    if s.len < prefix.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < prefix.len {
+        if au_ascii_lower(s[i]) != au_ascii_lower(prefix[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn au_is_all_zero32(b: [u8]) -> bool {
+    if b.len < 32u64 {
+        return true
+    }
+    let acc: u8 = 0u8
+    let i: u64 = 0u64
+    while i < 32u64 {
+        acc = acc | b[i]
+        i += 1u64
+    }
+    acc == 0u8
+}
+
+priv fn au_copy_bytes(mut dst: [u8], src: [u8], count: u64) {
+    let i: u64 = 0u64
+    while i < count && i < dst.len && i < src.len {
+        dst[i] = src[i]
+        i += 1u64
+    }
+}
+
+priv fn au_extract_now_i64(obj: [u8]) -> i64 {
+    let out: [i64; 1] = [0i64; 1]
+    if kvm_core.json_obj_i64(obj, b"now", mut out[..]) {
+        return out[0]
+    }
+    0i64
+}
+
+priv fn au_parse_totp_digits(code: [u8], require_exact_len: bool, mut out_val: [u32]) -> bool {
+    if out_val.len == 0u64 || code.len == 0u64 {
+        return false
+    }
+    if require_exact_len {
+        if code.len != AU_TOTP_DIGITS {
+            return false
+        }
+    } else if code.len > 9u64 {
+        return false
+    }
+    let acc: u32 = 0u32
+    let i: u64 = 0u64
+    while i < code.len {
+        let c = code[i]
+        if c < 48u8 || c > 57u8 {
+            return false
+        }
+        acc = acc * 10u32 + (c - 48u8).to_u32()
+        i += 1u64
+    }
+    out_val[0] = acc
+    true
+}
+
+// ---- Singleton state & mutex helpers --------------------------------------
+
+priv fn au_state() -> u64 needs { Rt } {
+    let st = Rt.slot_get(RT_SLOT_AUTH)
+    if st != 0u64 {
+        return st
+    }
+    let fresh = Rt.psram_calloc(AU_STATE_BYTES)
+    if fresh == 0u64 {
+        return 0u64
+    }
+    let mu = Rt.mutex_new()
+    if mu == 0u64 {
+        Rt.free_mem(fresh)
+        return 0u64
+    }
+    mem_wr_u64(fresh + AU_OFF_MU, mu)
+    let i: u64 = 0u64
+    while i < AU_MAX_WS_SOCKETS {
+        mem_wr_i32(fresh + AU_OFF_WS_AUTHED + i * 4u64, -1i32)
+        i += 1u64
+    }
+    if Rt.slot_cas(RT_SLOT_AUTH, 0u64, fresh) {
+        return fresh
+    }
+    Rt.mutex_delete(mu)
+    Rt.free_mem(fresh)
+    Rt.slot_get(RT_SLOT_AUTH)
+}
+
+priv fn au_lock(st: u64) needs { Rt } {
+    let mu = mem_rd_u64(st + AU_OFF_MU)
+    if mu != 0u64 {
+        Rt.mutex_lock(mu)
+    }
+}
+
+priv fn au_unlock(st: u64) needs { Rt } {
+    let mu = mem_rd_u64(st + AU_OFF_MU)
+    if mu != 0u64 {
+        Rt.mutex_unlock(mu)
+    }
+}
+
+// ---- Lockout accounting ---------------------------------------------------
+
+priv fn au_note_failure(st: u64) -> u32 needs { Rt } {
+    au_lock(st)
+    let fails = mem_rd_u32(st + AU_OFF_FAILURES) + 1u32
+    mem_wr_u32(st + AU_OFF_FAILURES, fails)
+    let ms = kvm_core.auth_lockout_ms(fails)
+    if ms > 0u32 {
+        mem_wr_i64(st + AU_OFF_LOCKED_UNTIL, Rt.time_us() + ms.to_i64() * 1000i64)
+    }
+    au_unlock(st)
+    fails
+}
+
+priv fn au_attempt_succeeded(st: u64) needs { Rt } {
+    au_lock(st)
+    mem_wr_u32(st + AU_OFF_FAILURES, 0u32)
+    au_unlock(st)
+}
+
+priv fn au_locked_out(st: u64, req: u64, mut out_rc: [i32]) -> bool needs { Rt } {
+    au_lock(st)
+    let left_us = mem_rd_i64(st + AU_OFF_LOCKED_UNTIL) - Rt.time_us()
+    au_unlock(st)
+    if left_us <= 0i64 {
+        return false
+    }
+    let retry_s = (left_us / 1000000i64 + 1i64).to_u64()
+    let rbuf: [u8; 16] = [0u8; 16]
+    let rlen = wh_push_u64(mut rbuf[..], 0u64, retry_s)
+    let rc = Rt.http_send_sec_resp(
+        req,
+        b"429 Too Many Requests",
+        b"Retry-After",
+        rbuf[0u64..rlen],
+        b"{\"error\":\"too many wrong attempts, wait a few seconds\"}",
+    )
+    if out_rc.len > 0u64 {
+        out_rc[0] = rc
+    }
+    true
+}
+
+// ---- Session table & NVS persistence --------------------------------------
+
+priv fn au_session_slot_addr(st: u64, idx: u64) -> u64 {
+    st + AU_OFF_SESSIONS + idx * AU_SESS_STRIDE
+}
+
+priv fn au_session_drop(st: u64, idx: u64) needs { Rt } {
+    let slot = au_session_slot_addr(st, idx)
+    let oidc_ptr = mem_rd_u64(slot + AU_SESS_OFF_OIDC)
+    if oidc_ptr != 0u64 {
+        Rt.zeroize_raw(oidc_ptr, AU_OIDC_BYTES)
+        Rt.free_mem(oidc_ptr)
+    }
+    Rt.zeroize_raw(slot, AU_SESS_STRIDE)
+}
+
+priv fn au_session_live(st: u64, idx: u64, now_us: i64) -> bool needs { Rt } {
+    let slot = au_session_slot_addr(st, idx)
+    if mem_rd_i64(slot + AU_SESS_OFF_EXPIRES) <= now_us {
+        return false
+    }
+    let oidc_ptr = mem_rd_u64(slot + AU_SESS_OFF_OIDC)
+    if oidc_ptr != 0u64 {
+        let oidc_exp = mem_rd_i64(oidc_ptr + kvm_core.OIDC_ID_OFF_EXPIRES_AT)
+        if oidc_exp <= Rt.unix_sec() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn au_sessions_save_locked(st: u64) needs { Rt } {
+    let blob: [u8; 264] = [0u8; 264]
+    let n: u64 = 0u64
+    let now = Rt.time_us()
+    let hash_tmp: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < AU_MAX_SESSIONS {
+        let slot = au_session_slot_addr(st, i)
+        if mem_rd_u64(slot + AU_SESS_OFF_OIDC) == 0u64
+            && mem_rd_i64(slot + AU_SESS_OFF_EXPIRES) > now
+        {
+            Rt.read_bytes(slot + AU_SESS_OFF_HASH, mut hash_tmp[..])
+            let off = n * AU_SAVED_SESS_BYTES
+            let k: u64 = 0u64
+            while k < 32u64 {
+                blob[off + k] = hash_tmp[k]
+                k += 1u64
+            }
+            let mc = mem_rd_u8(slot + AU_SESS_OFF_MUST_CHANGE) != 0u8
+            let vo = mem_rd_u8(slot + AU_SESS_OFF_VIEW_ONLY) != 0u8
+            let fl: u8 = (if mc { AU_SESS_FLAG_MUST_CHANGE } else { 0u8 })
+                | (if vo { AU_SESS_FLAG_VIEW_ONLY } else { 0u8 })
+            blob[off + 32u64] = fl
+            n += 1u64
+        }
+        i += 1u64
+    }
+    Rt.zeroize_slice(mut hash_tmp[..])
+
+    let err: i32 = if n > 0u64 {
+        Rt.nvs_set_blob(b"kvm_auth", b"sessions", blob[0u64..(n * AU_SAVED_SESS_BYTES)])
+    } else {
+        Rt.nvs_erase_key(b"kvm_auth", b"sessions")
+    }
+    if err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND {
+        let ename: [u8; 40] = [0u8; 40]
+        let elen = Rt.err_name(err, mut ename[..]).to_u64()
+        let msg: [u8; 96] = [0u8; 96]
+        let p = wh_push_bytes(mut msg[..], 0u64, b"could not save the sessions: ")
+        p = wh_push_bytes(mut msg[..], p, ename[0u64..elen])
+        Rt.log(RT_LOG_WARN, b"auth", msg[0u64..p])
+    }
+    Rt.zeroize_slice(mut blob[..])
+}
+
+priv fn au_sessions_load(st: u64) needs { Rt } {
+    let blob: [u8; 264] = [0u8; 264]
+    let out_len: [u32; 1] = [0u32; 1]
+    let err = Rt.nvs_get_blob(b"kvm_auth", b"sessions", mut blob[..], mut out_len[..])
+    let got = out_len[0].to_u64()
+    if err == ESP_OK && got > 0u64 && (got % AU_SAVED_SESS_BYTES) == 0u64 {
+        let n = got / AU_SAVED_SESS_BYTES
+        let lim = if n < AU_MAX_SESSIONS { n } else { AU_MAX_SESSIONS }
+        let now = Rt.time_us()
+        let i: u64 = 0u64
+        while i < lim {
+            let off = i * AU_SAVED_SESS_BYTES
+            let slot = au_session_slot_addr(st, i)
+            Rt.write_bytes(slot + AU_SESS_OFF_HASH, blob[off..(off + 32u64)])
+            let fl = blob[off + 32u64]
+            mem_wr_u8(slot + AU_SESS_OFF_MUST_CHANGE, if (fl & AU_SESS_FLAG_MUST_CHANGE) != 0u8 { 1u8 } else { 0u8 })
+            mem_wr_u8(slot + AU_SESS_OFF_VIEW_ONLY, if (fl & AU_SESS_FLAG_VIEW_ONLY) != 0u8 { 1u8 } else { 0u8 })
+            mem_wr_i64(slot + AU_SESS_OFF_EXPIRES, now + AU_SESSION_TTL_US)
+            mem_wr_i64(slot + AU_SESS_OFF_USED, 0i64)
+            mem_wr_u64(slot + AU_SESS_OFF_OIDC, 0u64)
+            i += 1u64
+        }
+        let msg: [u8; 64] = [0u8; 64]
+        let p = wh_push_u64(mut msg[..], 0u64, lim)
+        p = wh_push_bytes(mut msg[..], p, b" session(s) kept from before the restart")
+        Rt.log(RT_LOG_INFO, b"auth", msg[0u64..p])
+    }
+    Rt.zeroize_slice(mut blob[..])
+}
+
+priv fn au_session_clear_all(st: u64) needs { Rt } {
+    au_lock(st)
+    let i: u64 = 0u64
+    while i < AU_MAX_SESSIONS {
+        au_session_drop(st, i)
+        i += 1u64
+    }
+    au_sessions_save_locked(st)
+    au_unlock(st)
+}
+
+priv fn au_session_alive_locked(st: u64, hash32: [u8]) -> bool needs { Rt } {
+    if !auth_required_internal() {
+        return true
+    }
+    if hash32.len < 32u64 || au_is_all_zero32(hash32) {
+        return false
+    }
+    let now = Rt.time_us()
+    let shash: [u8; 32] = [0u8; 32]
+    let found = false
+    let i: u64 = 0u64
+    while i < AU_MAX_SESSIONS {
+        if au_session_live(st, i, now) {
+            let slot = au_session_slot_addr(st, i)
+            Rt.read_bytes(slot + AU_SESS_OFF_HASH, mut shash[..])
+            if kvm_core.auth_equal_ct(shash[..], hash32[0u64..32u64]) {
+                found = true
+                break
+            }
+        }
+        i += 1u64
+    }
+    Rt.zeroize_slice(mut shash[..])
+    found
+}
+
+priv fn au_session_find_locked(st: u64, token: [u8]) -> i32 needs { Rt } {
+    let tlen = mem_cstr_len(token)
+    if tlen != AU_TOKEN_CHARS {
+        return -1i32
+    }
+    let hash: [u8; 32] = [0u8; 32]
+    if !kvm_core.oidc_sha256(token[0u64..AU_TOKEN_CHARS], mut hash[..]) {
+        Rt.zeroize_slice(mut hash[..])
+        return -1i32
+    }
+    let now = Rt.time_us()
+    let shash: [u8; 32] = [0u8; 32]
+    let hit: i32 = -1i32
+    let i: u64 = 0u64
+    while i < AU_MAX_SESSIONS {
+        let slot = au_session_slot_addr(st, i)
+        if mem_rd_i64(slot + AU_SESS_OFF_EXPIRES) != 0i64 {
+            if !au_session_live(st, i, now) {
+                au_session_drop(st, i)
+            } else {
+                Rt.read_bytes(slot + AU_SESS_OFF_HASH, mut shash[..])
+                if kvm_core.auth_equal_ct(shash[..], hash[..]) {
+                    mem_wr_i64(slot + AU_SESS_OFF_USED, now)
+                    if mem_rd_u64(slot + AU_SESS_OFF_OIDC) == 0u64 {
+                        mem_wr_i64(slot + AU_SESS_OFF_EXPIRES, now + AU_SESSION_TTL_US)
+                    }
+                    hit = i.to_i32()
+                    break
+                }
+            }
+        }
+        i += 1u64
+    }
+    Rt.zeroize_slice(mut shash[..])
+    Rt.zeroize_slice(mut hash[..])
+    hit
+}
+
+priv fn au_session_create(
+    st: u64,
+    flags: u8,
+    oidc_role: i32,
+    oidc_expires_at: i64,
+    oidc_subj: [u8],
+    oidc_user: [u8],
+    mut out_tok: [u8],
+) -> bool needs { Rt } {
+    if out_tok.len < AU_TOKEN_CHARS + 1u64 {
+        return false
+    }
+    let raw: [u8; 16] = [0u8; 16]
+    if !Rt.random_bytes(mut raw[..]) {
+        Rt.zeroize_slice(mut raw[..])
+        return false
+    }
+    let hlen = kvm_core.auth_hex_encode(raw[..], mut out_tok)
+    Rt.zeroize_slice(mut raw[..])
+    if hlen != AU_TOKEN_CHARS.to_u32() {
+        Rt.zeroize_slice(mut out_tok)
+        return false
+    }
+    let hash: [u8; 32] = [0u8; 32]
+    if !kvm_core.oidc_sha256(out_tok[0u64..AU_TOKEN_CHARS], mut hash[..]) {
+        Rt.zeroize_slice(mut hash[..])
+        Rt.zeroize_slice(mut out_tok)
+        return false
+    }
+
+    let ttl = AU_SESSION_TTL_US
+    let oidc_ptr: u64 = 0u64
+    if oidc_role != 0i32 {
+        let left = oidc_expires_at - Rt.unix_sec()
+        if left <= 0i64 || left > kvm_core.OIDC_LIFETIME_S {
+            Rt.zeroize_slice(mut hash[..])
+            Rt.zeroize_slice(mut out_tok)
+            return false
+        }
+        oidc_ptr = Rt.psram_calloc(AU_OIDC_BYTES)
+        if oidc_ptr == 0u64 {
+            Rt.zeroize_slice(mut hash[..])
+            Rt.zeroize_slice(mut out_tok)
+            return false
+        }
+        mem_wr_i32(oidc_ptr + kvm_core.OIDC_ID_OFF_ROLE, oidc_role)
+        mem_wr_i64(oidc_ptr + kvm_core.OIDC_ID_OFF_EXPIRES_AT, oidc_expires_at)
+        let slen = mem_cstr_len(oidc_subj)
+        let stake = if slen < kvm_core.OIDC_ID_CAP_SUBJECT - 1u64 {
+            slen
+        } else {
+            kvm_core.OIDC_ID_CAP_SUBJECT - 1u64
+        }
+        if stake > 0u64 {
+            Rt.write_bytes(oidc_ptr + kvm_core.OIDC_ID_OFF_SUBJECT, oidc_subj[0u64..stake])
+        }
+        mem_wr_u8(oidc_ptr + kvm_core.OIDC_ID_OFF_SUBJECT + stake, 0u8)
+
+        let ulen = mem_cstr_len(oidc_user)
+        let utake = if ulen < kvm_core.OIDC_ID_CAP_USERNAME - 1u64 {
+            ulen
+        } else {
+            kvm_core.OIDC_ID_CAP_USERNAME - 1u64
+        }
+        if utake > 0u64 {
+            Rt.write_bytes(oidc_ptr + kvm_core.OIDC_ID_OFF_USERNAME, oidc_user[0u64..utake])
+        }
+        mem_wr_u8(oidc_ptr + kvm_core.OIDC_ID_OFF_USERNAME + utake, 0u8)
+        ttl = left * 1000000i64
+    }
+
+    au_lock(st)
+    let now = Rt.time_us()
+    let live_mask: u32 = 0u32
+    let used_arr: [i64; 8] = [0i64; 8]
+    let i: u64 = 0u64
+    while i < AU_MAX_SESSIONS {
+        if au_session_live(st, i, now) {
+            live_mask = live_mask | (1u32 << i.to_u32())
+        }
+        let saddr = au_session_slot_addr(st, i)
+        used_arr[i] = mem_rd_i64(saddr + AU_SESS_OFF_USED)
+        i += 1u64
+    }
+    let slot_idx = kvm_core.auth_session_pick_slot(live_mask, used_arr[..]).to_u64()
+    let slot = au_session_slot_addr(st, slot_idx)
+    let persist = (oidc_ptr == 0u64)
+        || (mem_rd_u64(slot + AU_SESS_OFF_OIDC) == 0u64
+            && mem_rd_i64(slot + AU_SESS_OFF_EXPIRES) != 0i64)
+    au_session_drop(st, slot_idx)
+    Rt.write_bytes(slot + AU_SESS_OFF_HASH, hash[..])
+    mem_wr_i64(slot + AU_SESS_OFF_EXPIRES, now + ttl)
+    mem_wr_i64(slot + AU_SESS_OFF_USED, now)
+    mem_wr_u8(
+        slot + AU_SESS_OFF_MUST_CHANGE,
+        if (flags & AU_SESS_FLAG_MUST_CHANGE) != 0u8 { 1u8 } else { 0u8 },
+    )
+    mem_wr_u8(
+        slot + AU_SESS_OFF_VIEW_ONLY,
+        if (flags & AU_SESS_FLAG_VIEW_ONLY) != 0u8 { 1u8 } else { 0u8 },
+    )
+    mem_wr_u64(slot + AU_SESS_OFF_OIDC, oidc_ptr)
+    if persist {
+        au_sessions_save_locked(st)
+    }
+    au_unlock(st)
+    Rt.zeroize_slice(mut hash[..])
+    true
+}
+
+// ---- WebSocket dead-socket cleanup ----------------------------------------
+
+priv fn au_close_dead_sockets(st: u64, hd: u64) needs { Rt } {
+    if hd == 0u64 {
+        return
+    }
+    let dead: [i32; 12] = [-1i32; 12]
+    let n: u64 = 0u64
+    let sess: [u8; 32] = [0u8; 32]
+    au_lock(st)
+    let i: u64 = 0u64
+    while i < AU_MAX_WS_SOCKETS {
+        let fd = mem_rd_i32(st + AU_OFF_WS_AUTHED + i * 4u64)
+        if fd >= 0i32 {
+            Rt.read_bytes(st + AU_OFF_WS_SESSION + i * 32u64, mut sess[..])
+            if !au_session_alive_locked(st, sess[..]) {
+                dead[n] = fd
+                n += 1u64
+            }
+        }
+        i += 1u64
+    }
+    au_unlock(st)
+    Rt.zeroize_slice(mut sess[..])
+
+    let j: u64 = 0u64
+    while j < n {
+        let fd = dead[j]
+        let msg: [u8; 64] = [0u8; 64]
+        let p = wh_push_bytes(mut msg[..], 0u64, b"closing socket ")
+        p = wh_push_i64(mut msg[..], p, fd.to_i64())
+        p = wh_push_bytes(mut msg[..], p, b": its sign-in has ended")
+        Rt.log(RT_LOG_INFO, b"auth", msg[0u64..p])
+        if Rt.httpd_close_fd(hd, fd) {
+            auth_forget_socket_internal(fd)
+        }
+        j += 1u64
+    }
+}
+
+// ---- Password & viewer-password hashing -----------------------------------
+
+priv fn au_store_password(st: u64, password: [u8]) -> i32 needs { Rt } {
+    let salt: [u8; 16] = [0u8; 16]
+    let hash: [u8; 32] = [0u8; 32]
+    if !Rt.random_bytes(mut salt[..]) {
+        Rt.zeroize_slice(mut salt[..])
+        return ESP_FAIL
+    }
+    let started = Rt.time_us()
+    if !kvm_core.auth_pbkdf2_sha256(password, salt[..], AU_PBKDF2_ITERATIONS, mut hash[..]) {
+        Rt.zeroize_slice(mut salt[..])
+        Rt.zeroize_slice(mut hash[..])
+        return ESP_FAIL
+    }
+    let elapsed_ms = (Rt.time_us() - started) / 1000i64
+    let lmsg: [u8; 64] = [0u8; 64]
+    let lp = wh_push_bytes(mut lmsg[..], 0u64, b"password hashed in ")
+    lp = wh_push_i64(mut lmsg[..], lp, elapsed_ms)
+    lp = wh_push_bytes(mut lmsg[..], lp, b" ms")
+    Rt.log(RT_LOG_INFO, b"auth", lmsg[0u64..lp])
+
+    let err = Rt.nvs_set_blob(b"kvm_auth", b"salt", salt[..])
+    if err == ESP_OK {
+        err = Rt.nvs_set_blob(b"kvm_auth", b"hash", hash[..])
+    }
+    if err == ESP_OK {
+        err = Rt.nvs_set_u32(b"kvm_auth", b"iter", AU_PBKDF2_ITERATIONS)
+    }
+    if err == ESP_OK {
+        au_lock(st)
+        Rt.write_bytes(st + AU_OFF_SALT, salt[..])
+        Rt.write_bytes(st + AU_OFF_HASH, hash[..])
+        mem_wr_u32(st + AU_OFF_ITERATIONS, AU_PBKDF2_ITERATIONS)
+        mem_wr_u8(st + AU_OFF_HAVE_PW, 1u8)
+        au_unlock(st)
+    }
+    Rt.zeroize_slice(mut salt[..])
+    Rt.zeroize_slice(mut hash[..])
+    err
+}
+
+priv fn au_password_matches(st: u64, password: [u8]) -> bool needs { Rt } {
+    let salt: [u8; 16] = [0u8; 16]
+    let hash: [u8; 32] = [0u8; 32]
+    au_lock(st)
+    let have = mem_rd_u8(st + AU_OFF_HAVE_PW) != 0u8
+    let iters = mem_rd_u32(st + AU_OFF_ITERATIONS)
+    if have {
+        Rt.read_bytes(st + AU_OFF_SALT, mut salt[..])
+        Rt.read_bytes(st + AU_OFF_HASH, mut hash[..])
+    }
+    au_unlock(st)
+    if !have {
+        return mem_bytes_eq(password, b"admin")
+    }
+    let candidate: [u8; 32] = [0u8; 32]
+    let ok = kvm_core.auth_pbkdf2_sha256(password, salt[..], iters, mut candidate[..])
+        && kvm_core.auth_equal_ct(candidate[..], hash[..])
+    Rt.zeroize_slice(mut candidate[..])
+    Rt.zeroize_slice(mut salt[..])
+    Rt.zeroize_slice(mut hash[..])
+    ok
+}
+
+priv fn au_store_viewer(st: u64, set_pw: bool, password: [u8]) -> i32 needs { Rt } {
+    let salt: [u8; 16] = [0u8; 16]
+    let hash: [u8; 32] = [0u8; 32]
+    let err: i32 = ESP_OK
+    if set_pw {
+        if !Rt.random_bytes(mut salt[..]) {
+            Rt.zeroize_slice(mut salt[..])
+            return ESP_FAIL
+        }
+        if !kvm_core.auth_pbkdf2_sha256(password, salt[..], AU_PBKDF2_ITERATIONS, mut hash[..]) {
+            Rt.zeroize_slice(mut salt[..])
+            Rt.zeroize_slice(mut hash[..])
+            return ESP_FAIL
+        }
+        err = Rt.nvs_set_blob(b"kvm_auth", b"vsalt", salt[..])
+        if err == ESP_OK {
+            err = Rt.nvs_set_blob(b"kvm_auth", b"vhash", hash[..])
+        }
+    } else {
+        let _ = Rt.nvs_erase_key(b"kvm_auth", b"vsalt")
+        err = Rt.nvs_erase_key(b"kvm_auth", b"vhash")
+        if err == ESP_ERR_NVS_NOT_FOUND {
+            err = ESP_OK
+        }
+    }
+    if err == ESP_OK {
+        au_lock(st)
+        if set_pw {
+            Rt.write_bytes(st + AU_OFF_VSALT, salt[..])
+            Rt.write_bytes(st + AU_OFF_VHASH, hash[..])
+            mem_wr_u8(st + AU_OFF_HAVE_VIEWER, 1u8)
+        } else {
+            Rt.zeroize_raw(st + AU_OFF_VSALT, AU_SALT_LEN)
+            Rt.zeroize_raw(st + AU_OFF_VHASH, AU_HASH_LEN)
+            mem_wr_u8(st + AU_OFF_HAVE_VIEWER, 0u8)
+        }
+        au_unlock(st)
+    }
+    Rt.zeroize_slice(mut salt[..])
+    Rt.zeroize_slice(mut hash[..])
+    err
+}
+
+priv fn au_viewer_matches(st: u64, password: [u8]) -> bool needs { Rt } {
+    let vsalt: [u8; 16] = [0u8; 16]
+    let vhash: [u8; 32] = [0u8; 32]
+    au_lock(st)
+    let ok_state = mem_rd_u8(st + AU_OFF_HAVE_VIEWER) != 0u8
+        && mem_rd_u8(st + AU_OFF_HAVE_PW) != 0u8
+    if ok_state {
+        Rt.read_bytes(st + AU_OFF_VSALT, mut vsalt[..])
+        Rt.read_bytes(st + AU_OFF_VHASH, mut vhash[..])
+    }
+    au_unlock(st)
+    if !ok_state {
+        return false
+    }
+    let candidate: [u8; 32] = [0u8; 32]
+    let ok = kvm_core.auth_pbkdf2_sha256(
+        password,
+        vsalt[..],
+        AU_PBKDF2_ITERATIONS,
+        mut candidate[..],
+    ) && kvm_core.auth_equal_ct(candidate[..], vhash[..])
+    Rt.zeroize_slice(mut candidate[..])
+    Rt.zeroize_slice(mut vsalt[..])
+    Rt.zeroize_slice(mut vhash[..])
+    ok
+}
+
+// ---- Cookie, CSRF, and policy helpers -------------------------------------
+
+priv fn au_cookie_token(req: u64, mut out: [u8]) -> bool needs { Rt } {
+    auth_cookie_internal(req, b"kvm_session", mut out)
+}
+
+priv fn au_format_cookie(
+    mut out: [u8],
+    token: [u8],
+    max_age: i64,
+    force_secure: bool,
+) -> u64 needs { Rt } {
+    let tls = force_secure || cfg_bool_internal(b"sec_https")
+    let p = wh_push_bytes(mut out, 0u64, b"kvm_session=")
+    p = wh_push_bytes(mut out, p, token)
+    p = wh_push_bytes(mut out, p, b"; Path=/; HttpOnly; SameSite=Strict")
+    if tls {
+        p = wh_push_bytes(mut out, p, b"; Secure")
+    }
+    p = wh_push_bytes(mut out, p, b"; Max-Age=")
+    wh_push_i64(mut out, p, max_age)
+}
+
+priv fn au_write_verdict(req: u64) -> u8 needs { Rt } {
+    let m = Rt.http_req_method(req)
+    // Rt.http_req_method: 0=GET, 1=POST, 2=PUT, 3=DELETE
+    if m != 1i32 && m != 2i32 && m != 3i32 {
+        return kvm_core.AUTH_WRITE_MEANT
+    }
+    let flags: u32 = 1u32
+    if auth_origin_ok_internal(req) {
+        flags = flags | 2u32
+    }
+    let v: [u8; 64] = [0u8; 64]
+    if Rt.http_get_hdr(req, b"X-ESP-KVM", mut v[..]) >= 0i32 {
+        flags = flags | 4u32
+    }
+    let ct_len = Rt.http_get_hdr(req, b"Content-Type", mut v[..])
+    if ct_len >= 16i32 && au_starts_with_ci(v[0u64..ct_len.to_u64()], b"application/json") {
+        flags = flags | 8u32
+    }
+    kvm_core.auth_write_verdict(flags)
+}
+
+priv fn au_view_allowed(req: u64) -> bool needs { Rt } {
+    let m = Rt.http_req_method(req)
+    let km: u8 = if m == 0i32 {
+        kvm_core.AUTH_METHOD_GET
+    } else if m == 1i32 {
+        kvm_core.AUTH_METHOD_POST
+    } else if m == 3i32 {
+        kvm_core.AUTH_METHOD_DELETE
+    } else {
+        return false
+    }
+    let uri: [u8; 128] = [0u8; 128]
+    let ulen = Rt.http_req_uri(req, mut uri[..]).to_u64()
+    kvm_core.auth_view_allowed(km, uri[0u64..ulen])
+}
+
+priv fn au_request_view_only(st: u64, req: u64) -> bool needs { Rt } {
+    if !auth_required_internal() {
+        return false
+    }
+    let token: [u8; 33] = [0u8; 33]
+    if !au_cookie_token(req, mut token[..]) {
+        Rt.zeroize_slice(mut token[..])
+        return false
+    }
+    au_lock(st)
+    let idx = au_session_find_locked(st, token[..])
+    let vo = idx >= 0i32
+        && mem_rd_u8(au_session_slot_addr(st, idx.to_u64()) + AU_SESS_OFF_VIEW_ONLY) != 0u8
+    au_unlock(st)
+    Rt.zeroize_slice(mut token[..])
+    vo
+}
+
+priv fn au_token_exists() -> bool needs { Rt } {
+    Rt.nvs_blob_len(b"kvm_auth", b"camtok") == 32i32
+}
+
+priv fn au_token_from_request(req: u64, mut out: [u8]) -> u64 needs { Rt } {
+    if out.len < 2u64 {
+        return 0u64
+    }
+    let hdr: [u8; 128] = [0u8; 128]
+    let hlen = Rt.http_get_hdr(req, b"Authorization", mut hdr[..])
+    if hlen > 7i32 && au_starts_with_ci(hdr[0u64..hlen.to_u64()], b"Bearer ") {
+        let avail = (hlen - 7i32).to_u64()
+        let take = if avail < out.len - 1u64 { avail } else { out.len - 1u64 }
+        au_copy_bytes(mut out, hdr[7u64..(7u64 + take)], take)
+        out[take] = 0u8
+        Rt.zeroize_slice(mut hdr[..])
+        return take
+    }
+    Rt.zeroize_slice(mut hdr[..])
+    let qlen = Rt.http_query_param(req, b"token", mut out)
+    if qlen > 0i32 {
+        return qlen.to_u64()
+    }
+    0u64
+}
+
+// ---- Two-factor & recovery code helpers -----------------------------------
+
+priv fn au_second_factor_ok(st: u64, code: [u8], browser_time: i64) -> bool needs { Rt } {
+    let code_val: [u32; 1] = [0u32; 1]
+    if au_parse_totp_digits(code, true, mut code_val[..]) {
+        let t = kvm_core.auth_code_time(Rt.unix_sec(), browser_time)
+        let secret: [u8; 20] = [0u8; 20]
+        let ok = false
+        let used: u64 = 0u64
+        au_lock(st)
+        if t > 0u64 {
+            Rt.read_bytes(st + AU_OFF_TOTP_SECRET, mut secret[..])
+            let last = mem_rd_u64(st + AU_OFF_TOTP_LAST)
+            let (matched, step) = kvm_core.totp_check(secret[..], t, code_val[0], last)
+            ok = matched
+            used = step
+            if ok {
+                mem_wr_u64(st + AU_OFF_TOTP_LAST, used)
+            }
+        }
+        au_unlock(st)
+        Rt.zeroize_slice(mut secret[..])
+        if ok {
+            let _ = Rt.nvs_set_u64(b"kvm_auth", b"totp_last", used)
+        } else if t == 0u64 {
+            Rt.log(
+                RT_LOG_WARN,
+                b"auth",
+                b"two-factor: the device has no clock and the browser sent none",
+            )
+        }
+        return ok
+    }
+
+    let norm: [u8; 9] = [0u8; 9]
+    if !kvm_core.auth_rc_normalize(code, mut norm[..]) {
+        Rt.zeroize_slice(mut norm[..])
+        return false
+    }
+    let h: [u8; 32] = [0u8; 32]
+    let hashed = kvm_core.oidc_sha256(norm[0u64..AU_RC_CHARS], mut h[..])
+    Rt.zeroize_slice(mut norm[..])
+    if !hashed {
+        Rt.zeroize_slice(mut h[..])
+        return false
+    }
+
+    let table: [u8; 128] = [0u8; 128]
+    au_lock(st)
+    Rt.read_bytes(st + AU_OFF_RCODES, mut table[..])
+    let hit = kvm_core.auth_rc_find_match(table[..], h[0u64..AU_RC_HASH])
+    if hit >= 0i32 {
+        let off = hit.to_u64() * AU_RC_HASH
+        Rt.zeroize_raw(st + AU_OFF_RCODES + off, AU_RC_HASH)
+        Rt.zeroize_slice(mut table[off..(off + AU_RC_HASH)])
+    }
+    au_unlock(st)
+    Rt.zeroize_slice(mut h[..])
+
+    if hit >= 0i32 {
+        let _ = Rt.nvs_set_blob(b"kvm_auth", b"rcodes", table[..])
+        Rt.log(RT_LOG_WARN, b"auth", b"signed in with a recovery code")
+    }
+    Rt.zeroize_slice(mut table[..])
+    hit >= 0i32
+}
+
+/// Generate 8 fresh recovery codes, write `["XXXX-XXXX",...]` into PSRAM at
+/// `dst_addr + pos`, persist their 16-byte SHA-256 prefixes to NVS and state.
+/// Returns new PSRAM write position in `out_pos[0]` and `ESP_OK` on success.
+priv fn au_rcodes_make_psram(
+    st: u64,
+    dst_addr: u64,
+    dst_cap: u64,
+    pos: u64,
+    mut out_pos: [u64],
+) -> i32 needs { Rt } {
+    let hashes: [u8; 128] = [0u8; 128]
+    let rnd: [u8; 8] = [0u8; 8]
+    let raw: [u8; 9] = [0u8; 9]
+    let fmt: [u8; 10] = [0u8; 10]
+    let h: [u8; 32] = [0u8; 32]
+    let p = wh_psram_push_bytes(dst_addr, dst_cap, pos, b"[")
+    let failed = false
+    let i: u64 = 0u64
+    while i < AU_RC_COUNT {
+        if !Rt.random_bytes(mut rnd[..])
+            || !kvm_core.auth_rc_format_code(rnd[..], mut raw[..], mut fmt[..])
+            || !kvm_core.oidc_sha256(raw[0u64..AU_RC_CHARS], mut h[..])
+        {
+            failed = true
+            break
+        }
+        let off = i * AU_RC_HASH
+        let k: u64 = 0u64
+        while k < AU_RC_HASH {
+            hashes[off + k] = h[k]
+            k += 1u64
+        }
+        if i > 0u64 {
+            p = wh_psram_push_bytes(dst_addr, dst_cap, p, b",")
+        }
+        p = wh_psram_push_bytes(dst_addr, dst_cap, p, b"\"")
+        p = wh_psram_push_bytes(dst_addr, dst_cap, p, fmt[0u64..9u64])
+        p = wh_psram_push_bytes(dst_addr, dst_cap, p, b"\"")
+        i += 1u64
+    }
+    Rt.zeroize_slice(mut rnd[..])
+    Rt.zeroize_slice(mut raw[..])
+    Rt.zeroize_slice(mut fmt[..])
+    Rt.zeroize_slice(mut h[..])
+    if failed {
+        Rt.zeroize_slice(mut hashes[..])
+        return ESP_FAIL
+    }
+    p = wh_psram_push_bytes(dst_addr, dst_cap, p, b"]")
+    let err = Rt.nvs_set_blob(b"kvm_auth", b"rcodes", hashes[..])
+    if err == ESP_OK {
+        au_lock(st)
+        Rt.write_bytes(st + AU_OFF_RCODES, hashes[..])
+        au_unlock(st)
+        if out_pos.len > 0u64 {
+            out_pos[0] = p
+        }
+    }
+    Rt.zeroize_slice(mut hashes[..])
+    err
+}
+
+// ---- Logging helpers (kept out of route frames for RV32 stack budget) -----
+
+priv fn au_log_refused(req: u64, suffix: [u8]) needs { Rt } {
+    let uri: [u8; 96] = [0u8; 96]
+    let ulen = Rt.http_req_uri(req, mut uri[..]).to_u64()
+    let msg: [u8; 160] = [0u8; 160]
+    let p = wh_push_bytes(mut msg[..], 0u64, uri[0u64..ulen])
+    p = wh_push_bytes(mut msg[..], p, suffix)
+    Rt.log(RT_LOG_WARN, b"auth", msg[0u64..p])
+}
+
+priv fn au_log_session_miss(req: u64, had_cookie: bool) needs { Rt } {
+    let ip: [u8; 48] = [0u8; 48]
+    let iplen = ws_peer_ip_internal(Rt.http_sockfd(req), mut ip[..]).to_u64()
+    let msg: [u8; 128] = [0u8; 128]
+    let p = wh_push_bytes(mut msg[..], 0u64, b"session check from ")
+    p = wh_push_bytes(mut msg[..], p, ip[0u64..iplen])
+    if had_cookie {
+        p = wh_push_bytes(mut msg[..], p, b": cookie holds no session I know")
+    } else {
+        p = wh_push_bytes(mut msg[..], p, b": no cookie sent")
+    }
+    Rt.log(RT_LOG_INFO, b"auth", msg[0u64..p])
+}
+
+priv fn au_log_login_fail(prefix: [u8], user: [u8], count: u32) needs { Rt } {
+    let msg: [u8; 128] = [0u8; 128]
+    let p = wh_push_bytes(mut msg[..], 0u64, prefix)
+    p = wh_push_bytes(mut msg[..], p, user)
+    p = wh_push_bytes(mut msg[..], p, b"' (")
+    p = wh_push_u64(mut msg[..], p, count.to_u64())
+    p = wh_push_bytes(mut msg[..], p, b" in a row)")
+    Rt.log(RT_LOG_WARN, b"auth", msg[0u64..p])
+}
+
+priv fn au_log_login_ok(req: u64, user: [u8], flags: u8) needs { Rt } {
+    let ip: [u8; 48] = [0u8; 48]
+    let iplen = ws_peer_ip_internal(Rt.http_sockfd(req), mut ip[..]).to_u64()
+    let msg: [u8; 160] = [0u8; 160]
+    let p = wh_push_bytes(mut msg[..], 0u64, b"logged in as '")
+    p = wh_push_bytes(mut msg[..], p, user)
+    p = wh_push_bytes(mut msg[..], p, b"' from ")
+    p = wh_push_bytes(mut msg[..], p, ip[0u64..iplen])
+    if (flags & AU_SESS_FLAG_MUST_CHANGE) != 0u8 {
+        p = wh_push_bytes(mut msg[..], p, b" with the default password")
+    }
+    if (flags & AU_SESS_FLAG_VIEW_ONLY) != 0u8 {
+        p = wh_push_bytes(mut msg[..], p, b" (view only)")
+    }
+    Rt.log(RT_LOG_INFO, b"auth", msg[0u64..p])
+}
+
+// ---- Shared password+code body parser for 2FA enable/disable/recovery -----
+
+priv fn au_read_pw_and_code(
+    st: u64,
+    req: u64,
+    mut code_out: [u8],
+    mut bt_out: [i64],
+    mut rc_out: [i32],
+) -> bool needs { Rt } {
+    let clen = Rt.http_content_len(req)
+    if clen == 0u32 || clen >= 256u32 {
+        rc_out[0] = Rt.http_send_sec_resp(
+            req,
+            b"400 Bad Request",
+            b"",
+            b"",
+            b"{\"error\":\"malformed request\"}",
+        )
+        return false
+    }
+    let body: [u8; 256] = [0u8; 256]
+    let got = Rt.http_recv_body(req, mut body[0u64..(clen.to_u64() + 1u64)])
+    if got != clen.to_i32() {
+        Rt.zeroize_slice(mut body[..])
+        rc_out[0] = Rt.http_send_sec_resp(
+            req,
+            b"400 Bad Request",
+            b"",
+            b"",
+            b"{\"error\":\"malformed request\"}",
+        )
+        return false
+    }
+    let password: [u8; 80] = [0u8; 80]
+    let jv = body[0u64..got.to_u64()]
+    let is_obj = kvm_core.json_is_object(jv)
+    let plen: i32 = if is_obj { kvm_core.json_obj_str(jv, b"password", mut password[..]) } else { -1i32 }
+    let clen_s: i32 = if is_obj { kvm_core.json_obj_str(jv, b"code", mut code_out) } else { -1i32 }
+    if bt_out.len > 0u64 {
+        bt_out[0] = if is_obj { au_extract_now_i64(jv) } else { 0i64 }
+    }
+    Rt.zeroize_slice(mut body[..])
+    if !is_obj || plen < 0i32 || clen_s < 0i32 {
+        Rt.zeroize_slice(mut password[..])
+        Rt.zeroize_slice(mut code_out)
+        rc_out[0] = Rt.http_send_sec_resp(
+            req,
+            b"400 Bad Request",
+            b"",
+            b"",
+            b"{\"error\":\"password and code are required\"}",
+        )
+        return false
+    }
+    if au_locked_out(st, req, mut rc_out) {
+        Rt.zeroize_slice(mut password[..])
+        Rt.zeroize_slice(mut code_out)
+        return false
+    }
+    let right = au_password_matches(st, password[0u64..plen.to_u64()])
+    Rt.zeroize_slice(mut password[..])
+    if !right {
+        Rt.zeroize_slice(mut code_out)
+        let _ = au_note_failure(st)
+        rc_out[0] = Rt.http_send_sec_resp(
+            req,
+            b"403 Forbidden",
+            b"",
+            b"",
+            b"{\"error\":\"the password is wrong\"}",
+        )
+        return false
+    }
+    true
+}
+
+// ---- Route 0: GET /api/v1/auth/session ------------------------------------
+
+priv fn au_route_session_get(st: u64, req: u64) -> i32 needs { Rt, SysDeps } {
+    let token: [u8; 33] = [0u8; 33]
+    let authenticated = false
+    let must_change = false
+    let view_only = false
+    let by_cookie = false
+    let sso = false
+    let display: [u8; 256] = [0u8; 256]
+    let display_len: u64 = 0u64
+
+    let had_cookie = au_cookie_token(req, mut token[..])
+    au_lock(st)
+    if had_cookie {
+        let idx = au_session_find_locked(st, token[..])
+        if idx >= 0i32 {
+            let slot = au_session_slot_addr(st, idx.to_u64())
+            authenticated = true
+            by_cookie = true
+            must_change = mem_rd_u8(slot + AU_SESS_OFF_MUST_CHANGE) != 0u8
+            view_only = mem_rd_u8(slot + AU_SESS_OFF_VIEW_ONLY) != 0u8
+            let oidc_ptr = mem_rd_u64(slot + AU_SESS_OFF_OIDC)
+            if oidc_ptr != 0u64 {
+                sso = true
+                let u_first = mem_rd_u8(oidc_ptr + kvm_core.OIDC_ID_OFF_USERNAME)
+                let src_off = if u_first != 0u8 {
+                    kvm_core.OIDC_ID_OFF_USERNAME
+                } else {
+                    kvm_core.OIDC_ID_OFF_SUBJECT
+                }
+                let src_cap = if u_first != 0u8 {
+                    kvm_core.OIDC_ID_CAP_USERNAME
+                } else {
+                    kvm_core.OIDC_ID_CAP_SUBJECT
+                }
+                Rt.read_bytes(oidc_ptr + src_off, mut display[0u64..src_cap])
+                display_len = mem_cstr_len(display[0u64..src_cap])
+            }
+        }
+    }
+    let have_viewer = mem_rd_u8(st + AU_OFF_HAVE_VIEWER) != 0u8
+    let totp_on = mem_rd_u8(st + AU_OFF_TOTP_ON) != 0u8
+    au_unlock(st)
+
+    let required = auth_required_internal()
+    if !authenticated && required {
+        au_log_session_miss(req, had_cookie)
+    }
+
+    let cookie: [u8; 192] = [0u8; 192]
+    let ck_len: u64 = 0u64
+    let send_cookie = by_cookie && !sso
+    if send_cookie {
+        ck_len = au_format_cookie(
+            mut cookie[..],
+            token[0u64..AU_TOKEN_CHARS],
+            AU_SESSION_TTL_S,
+            false,
+        )
+    }
+    Rt.zeroize_slice(mut token[..])
+
+    let body = Rt.psram_calloc(AU_SESSION_JSON_CAP)
+    if body == 0u64 {
+        Rt.zeroize_slice(mut cookie[..])
+        Rt.zeroize_slice(mut display[..])
+        return Rt.http_send_sec_resp(req, b"500 Internal Server Error", b"", b"", b"{}")
+    }
+
+    let p = wh_psram_push_bytes(body, AU_SESSION_JSON_CAP, 0u64, b"{\"required\":")
+    p = wh_psram_push_bool(body, AU_SESSION_JSON_CAP, p, required)
+    p = wh_psram_push_bytes(body, AU_SESSION_JSON_CAP, p, b",\"authenticated\":")
+    p = wh_psram_push_bool(body, AU_SESSION_JSON_CAP, p, authenticated)
+    p = wh_psram_push_bytes(body, AU_SESSION_JSON_CAP, p, b",\"mustChange\":")
+    p = wh_psram_push_bool(body, AU_SESSION_JSON_CAP, p, must_change)
+    p = wh_psram_push_bytes(body, AU_SESSION_JSON_CAP, p, b",\"user\":")
+    if sso {
+        p = wh_psram_push_json_str(
+            body,
+            AU_SESSION_JSON_CAP,
+            p,
+            display[0u64..display_len],
+        )
+    } else if view_only {
+        p = wh_psram_push_json_str(body, AU_SESSION_JSON_CAP, p, b"viewer")
+    } else if authenticated {
+        let sec_user: [u8; 40] = [0u8; 40]
+        let ulen = cfg_str_read_internal(b"sec_user", mut sec_user[..]).to_u64()
+        p = wh_psram_push_json_str(body, AU_SESSION_JSON_CAP, p, sec_user[0u64..ulen])
+    } else {
+        p = wh_psram_push_bytes(body, AU_SESSION_JSON_CAP, p, b"\"\"")
+    }
+    p = wh_psram_push_bytes(body, AU_SESSION_JSON_CAP, p, b",\"viewOnly\":")
+    p = wh_psram_push_bool(body, AU_SESSION_JSON_CAP, p, view_only)
+    p = wh_psram_push_bytes(body, AU_SESSION_JSON_CAP, p, b",\"viewer\":")
+    p = wh_psram_push_bool(body, AU_SESSION_JSON_CAP, p, have_viewer)
+    p = wh_psram_push_bytes(body, AU_SESSION_JSON_CAP, p, b",\"viewToken\":")
+    p = wh_psram_push_bool(body, AU_SESSION_JSON_CAP, p, au_token_exists())
+    p = wh_psram_push_bytes(body, AU_SESSION_JSON_CAP, p, b",\"twoFactor\":")
+    p = wh_psram_push_bool(body, AU_SESSION_JSON_CAP, p, totp_on)
+    p = wh_psram_push_bytes(body, AU_SESSION_JSON_CAP, p, b",\"oidcSession\":")
+    p = wh_psram_push_bool(body, AU_SESSION_JSON_CAP, p, sso)
+    p = wh_psram_push_bytes(body, AU_SESSION_JSON_CAP, p, b",\"oidc\":")
+    let prov_ptr = oidc_provider_ptr_ffi(req)
+    if prov_ptr != 0u64 {
+        let prov: [u8; 64] = [0u8; 64]
+        let plen = Rt.cstr_read(prov_ptr, mut prov[..]).to_u64()
+        p = wh_psram_push_json_str(body, AU_SESSION_JSON_CAP, p, prov[0u64..plen])
+    } else {
+        p = wh_psram_push_bytes(body, AU_SESSION_JSON_CAP, p, b"null")
+    }
+    p = wh_psram_push_bytes(body, AU_SESSION_JSON_CAP, p, b",\"setupNetwork\":null}")
+
+    let rc = if send_cookie {
+        Rt.http_send_sec_resp_raw(
+            req,
+            b"200 OK",
+            b"Set-Cookie",
+            cookie[0u64..ck_len],
+            body,
+            p,
+        )
+    } else {
+        Rt.http_send_sec_resp_raw(req, b"200 OK", b"", b"", body, p)
+    }
+    Rt.zeroize_slice(mut cookie[..])
+    Rt.zeroize_slice(mut display[..])
+    Rt.zeroize_raw(body, AU_SESSION_JSON_CAP)
+    Rt.free_mem(body)
+    rc
+}
+
+// ---- Route 1: POST /api/v1/auth/login -------------------------------------
+
+priv fn au_route_login_post(st: u64, req: u64) -> i32 needs { Rt } {
+    let clen = Rt.http_content_len(req)
+    if clen == 0u32 || clen >= 256u32 {
+        return Rt.http_send_sec_resp(
+            req,
+            b"400 Bad Request",
+            b"",
+            b"",
+            b"{\"error\":\"malformed request\"}",
+        )
+    }
+    let body: [u8; 256] = [0u8; 256]
+    let got = Rt.http_recv_body(req, mut body[0u64..(clen.to_u64() + 1u64)])
+    if got != clen.to_i32() {
+        Rt.zeroize_slice(mut body[..])
+        return Rt.http_send_sec_resp(
+            req,
+            b"400 Bad Request",
+            b"",
+            b"",
+            b"{\"error\":\"malformed request\"}",
+        )
+    }
+
+    let user: [u8; 40] = [0u8; 40]
+    let password: [u8; 80] = [0u8; 80]
+    let code: [u8; 24] = [0u8; 24]
+    let jv = body[0u64..got.to_u64()]
+    let is_obj = kvm_core.json_is_object(jv)
+    let ulen_i: i32 = if is_obj { kvm_core.json_obj_str(jv, b"user", mut user[..]) } else { -1i32 }
+    let plen_i: i32 = if is_obj { kvm_core.json_obj_str(jv, b"password", mut password[..]) } else { -1i32 }
+    let code_i: i32 = if is_obj { kvm_core.json_obj_str(jv, b"code", mut code[..]) } else { -1i32 }
+    let browser_time: i64 = if is_obj { au_extract_now_i64(jv) } else { 0i64 }
+    Rt.zeroize_slice(mut body[..])
+    if !is_obj || ulen_i < 0i32 || plen_i < 0i32 {
+        Rt.zeroize_slice(mut password[..])
+        Rt.zeroize_slice(mut code[..])
+        return Rt.http_send_sec_resp(
+            req,
+            b"400 Bad Request",
+            b"",
+            b"",
+            b"{\"error\":\"user and password are required\"}",
+        )
+    }
+
+    let lock_rc: [i32; 1] = [0i32; 1]
+    if au_locked_out(st, req, mut lock_rc[..]) {
+        Rt.zeroize_slice(mut password[..])
+        Rt.zeroize_slice(mut code[..])
+        return lock_rc[0]
+    }
+
+    let ulen = ulen_i.to_u64()
+    let plen = plen_i.to_u64()
+    let sec_user: [u8; 40] = [0u8; 40]
+    let sulen = cfg_str_read_internal(b"sec_user", mut sec_user[..]).to_u64()
+    let owner = mem_bytes_eq(user[0u64..ulen], sec_user[0u64..sulen])
+        && au_password_matches(st, password[0u64..plen])
+    let viewer = !owner
+        && mem_bytes_eq(user[0u64..ulen], b"viewer")
+        && au_viewer_matches(st, password[0u64..plen])
+    Rt.zeroize_slice(mut password[..])
+
+    if !owner && !viewer {
+        Rt.zeroize_slice(mut code[..])
+        let count = au_note_failure(st)
+        au_log_login_fail(b"failed login as '", user[0u64..ulen], count)
+        return Rt.http_send_sec_resp(
+            req,
+            b"401 Unauthorized",
+            b"",
+            b"",
+            b"{\"error\":\"wrong username or password\"}",
+        )
+    }
+
+    au_lock(st)
+    let totp_on = mem_rd_u8(st + AU_OFF_TOTP_ON) != 0u8
+    let have_pw = mem_rd_u8(st + AU_OFF_HAVE_PW) != 0u8
+    au_unlock(st)
+
+    if owner && totp_on && have_pw {
+        if code_i <= 0i32 {
+            Rt.zeroize_slice(mut code[..])
+            return Rt.http_send_sec_resp(
+                req,
+                b"401 Unauthorized",
+                b"",
+                b"",
+                b"{\"error\":\"enter the code from your authenticator app\",\"needCode\":true}",
+            )
+        }
+        let ok2fa = au_second_factor_ok(st, code[0u64..code_i.to_u64()], browser_time)
+        Rt.zeroize_slice(mut code[..])
+        if !ok2fa {
+            let count = au_note_failure(st)
+            au_log_login_fail(b"wrong two-factor code for '", user[0u64..ulen], count)
+            return Rt.http_send_sec_resp(
+                req,
+                b"401 Unauthorized",
+                b"",
+                b"",
+                b"{\"error\":\"wrong code\",\"needCode\":true}",
+            )
+        }
+    } else {
+        Rt.zeroize_slice(mut code[..])
+    }
+
+    au_attempt_succeeded(st)
+    if kvm_core.http_clock_accept(Rt.unix_sec(), browser_time) {
+        Rt.set_unix_sec(browser_time)
+        Rt.log(RT_LOG_INFO, b"web", b"clock set from the console")
+    }
+
+    let must_change = owner && !have_pw
+    let sflags: u8 = (if must_change { AU_SESS_FLAG_MUST_CHANGE } else { 0u8 })
+        | (if viewer { AU_SESS_FLAG_VIEW_ONLY } else { 0u8 })
+    let token: [u8; 33] = [0u8; 33]
+    if !au_session_create(st, sflags, 0i32, 0i64, b"", b"", mut token[..]) {
+        Rt.zeroize_slice(mut token[..])
+        return Rt.http_send_sec_resp(
+            req,
+            b"500 Internal Server Error",
+            b"",
+            b"",
+            b"{\"error\":\"session unavailable\"}",
+        )
+    }
+
+    let cookie: [u8; 192] = [0u8; 192]
+    let ck_len = au_format_cookie(
+        mut cookie[..],
+        token[0u64..AU_TOKEN_CHARS],
+        AU_SESSION_TTL_S,
+        false,
+    )
+    Rt.zeroize_slice(mut token[..])
+    au_log_login_ok(req, user[0u64..ulen], sflags)
+    let rc = if must_change {
+        Rt.http_send_sec_resp(
+            req,
+            b"200 OK",
+            b"Set-Cookie",
+            cookie[0u64..ck_len],
+            b"{\"mustChange\":true}",
+        )
+    } else {
+        Rt.http_send_sec_resp(
+            req,
+            b"200 OK",
+            b"Set-Cookie",
+            cookie[0u64..ck_len],
+            b"{\"mustChange\":false}",
+        )
+    }
+    Rt.zeroize_slice(mut cookie[..])
+    rc
+}
+
+// ---- Route 2: POST /api/v1/auth/logout ------------------------------------
+
+priv fn au_route_logout_post(st: u64, req: u64) -> i32 needs { Rt } {
+    let token: [u8; 33] = [0u8; 33]
+    if au_cookie_token(req, mut token[..]) {
+        au_lock(st)
+        let idx = au_session_find_locked(st, token[..])
+        if idx >= 0i32 {
+            let slot = au_session_slot_addr(st, idx.to_u64())
+            let persisted = mem_rd_u64(slot + AU_SESS_OFF_OIDC) == 0u64
+            au_session_drop(st, idx.to_u64())
+            if persisted {
+                au_sessions_save_locked(st)
+            }
+        }
+        au_unlock(st)
+    }
+    Rt.zeroize_slice(mut token[..])
+    au_close_dead_sockets(st, Rt.http_req_handle(req))
+
+    let cookie: [u8; 192] = [0u8; 192]
+    let ck_len = au_format_cookie(mut cookie[..], b"", 0i64, false)
+    Rt.http_send_sec_resp(
+        req,
+        b"200 OK",
+        b"Set-Cookie",
+        cookie[0u64..ck_len],
+        b"{\"status\":\"logged out\"}",
+    )
+}
+
+// ---- Route 3: POST /api/v1/auth/password ----------------------------------
+
+priv fn au_route_password_post(st: u64, req: u64) -> i32 needs { Rt } {
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
+    }
+    let clen = Rt.http_content_len(req)
+    if clen == 0u32 || clen >= 512u32 {
+        return Rt.http_send_sec_resp(
+            req,
+            b"400 Bad Request",
+            b"",
+            b"",
+            b"{\"error\":\"malformed request\"}",
+        )
+    }
+    let body: [u8; 512] = [0u8; 512]
+    let got = Rt.http_recv_body(req, mut body[0u64..(clen.to_u64() + 1u64)])
+    if got != clen.to_i32() {
+        Rt.zeroize_slice(mut body[..])
+        return Rt.http_send_sec_resp(
+            req,
+            b"400 Bad Request",
+            b"",
+            b"",
+            b"{\"error\":\"malformed request\"}",
+        )
+    }
+
+    let current: [u8; 80] = [0u8; 80]
+    let next: [u8; 80] = [0u8; 80]
+    let jv = body[0u64..got.to_u64()]
+    let is_obj = kvm_core.json_is_object(jv)
+    let clen_i: i32 = if is_obj { kvm_core.json_obj_str(jv, b"current", mut current[..]) } else { -1i32 }
+    let nlen_i: i32 = if is_obj { kvm_core.json_obj_str(jv, b"next", mut next[..]) } else { -1i32 }
+    Rt.zeroize_slice(mut body[..])
+    if !is_obj || clen_i < 0i32 || nlen_i < 0i32 {
+        Rt.zeroize_slice(mut current[..])
+        Rt.zeroize_slice(mut next[..])
+        return Rt.http_send_sec_resp(
+            req,
+            b"400 Bad Request",
+            b"",
+            b"",
+            b"{\"error\":\"current and next passwords are required\"}",
+        )
+    }
+    if nlen_i < 8i32 {
+        Rt.zeroize_slice(mut current[..])
+        Rt.zeroize_slice(mut next[..])
+        return Rt.http_send_sec_resp(
+            req,
+            b"400 Bad Request",
+            b"",
+            b"",
+            b"{\"error\":\"the new password must be at least 8 characters\"}",
+        )
+    }
+
+    let lock_rc: [i32; 1] = [0i32; 1]
+    if au_locked_out(st, req, mut lock_rc[..]) {
+        Rt.zeroize_slice(mut current[..])
+        Rt.zeroize_slice(mut next[..])
+        return lock_rc[0]
+    }
+    if !au_password_matches(st, current[0u64..clen_i.to_u64()]) {
+        Rt.zeroize_slice(mut current[..])
+        Rt.zeroize_slice(mut next[..])
+        let _ = au_note_failure(st)
+        return Rt.http_send_sec_resp(
+            req,
+            b"403 Forbidden",
+            b"",
+            b"",
+            b"{\"error\":\"the current password is wrong\"}",
+        )
+    }
+
+    let first = !auth_password_set_internal()
+    let err = au_store_password(st, next[0u64..nlen_i.to_u64()])
+    Rt.zeroize_slice(mut current[..])
+    Rt.zeroize_slice(mut next[..])
+    if err != ESP_OK {
+        return Rt.http_send_sec_resp(
+            req,
+            b"500 Internal Server Error",
+            b"",
+            b"",
+            b"{\"error\":\"the new password could not be stored\"}",
+        )
+    }
+    if first {
+        profiles_welcome_internal()
+    }
+    oidc_cancel_pending_ffi()
+    au_session_clear_all(st)
+    au_close_dead_sockets(st, Rt.http_req_handle(req))
+    let cookie: [u8; 192] = [0u8; 192]
+    let ck_len = au_format_cookie(mut cookie[..], b"", 0i64, false)
+    Rt.log(RT_LOG_INFO, b"auth", b"password changed; all sessions ended")
+    Rt.http_send_sec_resp(
+        req,
+        b"200 OK",
+        b"Set-Cookie",
+        cookie[0u64..ck_len],
+        b"{\"status\":\"changed\"}",
+    )
+}
+
+// ---- Route 4: POST /api/v1/auth/viewer ------------------------------------
+
+priv fn au_route_viewer_post(st: u64, req: u64) -> i32 needs { Rt } {
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
+    }
+    if !auth_password_set_internal() {
+        return Rt.http_send_sec_resp(
+            req,
+            b"409 Conflict",
+            b"",
+            b"",
+            b"{\"error\":\"set your own password first\"}",
+        )
+    }
+    let clen = Rt.http_content_len(req)
+    if clen == 0u32 || clen >= 256u32 {
+        return Rt.http_send_sec_resp(
+            req,
+            b"400 Bad Request",
+            b"",
+            b"",
+            b"{\"error\":\"malformed request\"}",
+        )
+    }
+    let body: [u8; 256] = [0u8; 256]
+    let got = Rt.http_recv_body(req, mut body[0u64..(clen.to_u64() + 1u64)])
+    if got != clen.to_i32() {
+        Rt.zeroize_slice(mut body[..])
+        return Rt.http_send_sec_resp(
+            req,
+            b"400 Bad Request",
+            b"",
+            b"",
+            b"{\"error\":\"malformed request\"}",
+        )
+    }
+
+    let current: [u8; 80] = [0u8; 80]
+    let next: [u8; 80] = [0u8; 80]
+    let jv = body[0u64..got.to_u64()]
+    let is_obj = kvm_core.json_is_object(jv)
+    let clen_i: i32 = if is_obj { kvm_core.json_obj_str(jv, b"current", mut current[..]) } else { -1i32 }
+    let nlen_i: i32 = if is_obj { kvm_core.json_obj_str(jv, b"next", mut next[..]) } else { -1i32 }
+    Rt.zeroize_slice(mut body[..])
+    if !is_obj || clen_i < 0i32 || nlen_i < 0i32 {
+        Rt.zeroize_slice(mut current[..])
+        Rt.zeroize_slice(mut next[..])
+        return Rt.http_send_sec_resp(
+            req,
+            b"400 Bad Request",
+            b"",
+            b"",
+            b"{\"error\":\"current and next are required\"}",
+        )
+    }
+    if nlen_i > 0i32 && nlen_i < 8i32 {
+        Rt.zeroize_slice(mut current[..])
+        Rt.zeroize_slice(mut next[..])
+        return Rt.http_send_sec_resp(
+            req,
+            b"400 Bad Request",
+            b"",
+            b"",
+            b"{\"error\":\"the viewer password must be at least 8 characters\"}",
+        )
+    }
+
+    let lock_rc: [i32; 1] = [0i32; 1]
+    if au_locked_out(st, req, mut lock_rc[..]) {
+        Rt.zeroize_slice(mut current[..])
+        Rt.zeroize_slice(mut next[..])
+        return lock_rc[0]
+    }
+    if !au_password_matches(st, current[0u64..clen_i.to_u64()]) {
+        Rt.zeroize_slice(mut current[..])
+        Rt.zeroize_slice(mut next[..])
+        let _ = au_note_failure(st)
+        return Rt.http_send_sec_resp(
+            req,
+            b"403 Forbidden",
+            b"",
+            b"",
+            b"{\"error\":\"your current password is wrong\"}",
+        )
+    }
+    if nlen_i > 0i32 && au_password_matches(st, next[0u64..nlen_i.to_u64()]) {
+        Rt.zeroize_slice(mut current[..])
+        Rt.zeroize_slice(mut next[..])
+        return Rt.http_send_sec_resp(
+            req,
+            b"400 Bad Request",
+            b"",
+            b"",
+            b"{\"error\":\"the viewer password must differ from yours\"}",
+        )
+    }
+
+    let removed = nlen_i == 0i32
+    let err = au_store_viewer(st, !removed, next[0u64..nlen_i.to_u64()])
+    Rt.zeroize_slice(mut current[..])
+    Rt.zeroize_slice(mut next[..])
+    if err != ESP_OK {
+        return Rt.http_send_sec_resp(
+            req,
+            b"500 Internal Server Error",
+            b"",
+            b"",
+            b"{\"error\":\"the viewer password could not be stored\"}",
+        )
+    }
+    au_lock(st)
+    let i: u64 = 0u64
+    while i < AU_MAX_SESSIONS {
+        let slot = au_session_slot_addr(st, i)
+        if mem_rd_u8(slot + AU_SESS_OFF_VIEW_ONLY) != 0u8 {
+            au_session_drop(st, i)
+        }
+        i += 1u64
+    }
+    au_sessions_save_locked(st)
+    au_unlock(st)
+    au_close_dead_sockets(st, Rt.http_req_handle(req))
+    if removed {
+        Rt.log(RT_LOG_INFO, b"auth", b"viewer password removed; view-only sign-ins ended")
+        Rt.http_send_sec_resp(req, b"200 OK", b"", b"", b"{\"viewer\":false}")
+    } else {
+        Rt.log(RT_LOG_INFO, b"auth", b"viewer password set; view-only sign-ins ended")
+        Rt.http_send_sec_resp(req, b"200 OK", b"", b"", b"{\"viewer\":true}")
+    }
+}
+
+// ---- Route 5: POST /api/v1/auth/2fa/begin ---------------------------------
+
+priv fn au_route_2fa_begin_post(st: u64, req: u64) -> i32 needs { Rt } {
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
+    }
+    if !auth_password_set_internal() {
+        return Rt.http_send_sec_resp(
+            req,
+            b"409 Conflict",
+            b"",
+            b"",
+            b"{\"error\":\"set a password first\"}",
+        )
+    }
+
+    let secret: [u8; 20] = [0u8; 20]
+    if !Rt.random_bytes(mut secret[..]) {
+        Rt.zeroize_slice(mut secret[..])
+        return Rt.http_send_sec_resp(
+            req,
+            b"500 Internal Server Error",
+            b"",
+            b"",
+            b"{\"error\":\"out of memory\"}",
+        )
+    }
+    au_lock(st)
+    Rt.write_bytes(st + AU_OFF_ENROLL, secret[..])
+    mem_wr_i64(st + AU_OFF_ENROLL_UNTIL, Rt.time_us() + AU_ENROLL_TTL_US)
+    au_unlock(st)
+
+    let b32: [u8; 40] = [0u8; 40]
+    let b32_len = kvm_core.totp_base32(secret[..], mut b32[..]).to_u64()
+    Rt.zeroize_slice(mut secret[..])
+
+    let sec_user: [u8; 40] = [0u8; 40]
+    let ulen = cfg_str_read_internal(b"sec_user", mut sec_user[..]).to_u64()
+    let host: [u8; 64] = [0u8; 64]
+    let hlen = cfg_str_read_internal(b"net_hostname", mut host[..]).to_u64()
+
+    let enc_user: [u8; 128] = [0u8; 128]
+    let enc_ulen = kvm_core.oidc_url_escape(sec_user[0u64..ulen], mut enc_user[..])
+
+    let uri: [u8; 256] = [0u8; 256]
+    let up = wh_push_bytes(mut uri[..], 0u64, b"otpauth://totp/ESP-KVM:")
+    if enc_ulen > 0i32 {
+        up = wh_push_bytes(mut uri[..], up, enc_user[0u64..enc_ulen.to_u64()])
+    }
+    Rt.zeroize_slice(mut enc_user[..])
+    up = wh_push_bytes(mut uri[..], up, b"%40")
+    if hlen > 0u64 {
+        up = wh_push_bytes(mut uri[..], up, host[0u64..hlen])
+    } else {
+        up = wh_push_bytes(mut uri[..], up, b"espkvm")
+    }
+    up = wh_push_bytes(mut uri[..], up, b"?secret=")
+    up = wh_push_bytes(mut uri[..], up, b32[0u64..b32_len])
+    up = wh_push_bytes(mut uri[..], up, b"&issuer=ESP-KVM&digits=6&period=30")
+
+    let qrbuf = Rt.psram_calloc(AU_QR_CAP)
+    let body = Rt.psram_calloc(AU_2FA_BODY_CAP)
+    if qrbuf == 0u64 || body == 0u64 {
+        if qrbuf != 0u64 {
+            Rt.free_mem(qrbuf)
+        }
+        if body != 0u64 {
+            Rt.free_mem(body)
+        }
+        Rt.zeroize_slice(mut b32[..])
+        Rt.zeroize_slice(mut uri[..])
+        return Rt.http_send_sec_resp(
+            req,
+            b"500 Internal Server Error",
+            b"",
+            b"",
+            b"{\"error\":\"out of memory\"}",
+        )
+    }
+
+    let qr_size: [i32; 1] = [0i32; 1]
+    let _ = Rt.qrcode_generate_raw(uri[0u64..up], qrbuf, AU_QR_CAP.to_u32(), mut qr_size[..])
+
+    let p = wh_psram_push_bytes(body, AU_2FA_BODY_CAP, 0u64, b"{\"secret\":")
+    p = wh_psram_push_json_str(body, AU_2FA_BODY_CAP, p, b32[0u64..b32_len])
+    p = wh_psram_push_bytes(body, AU_2FA_BODY_CAP, p, b",\"uri\":")
+    p = wh_psram_push_json_str(body, AU_2FA_BODY_CAP, p, uri[0u64..up])
+    p = wh_psram_push_bytes(body, AU_2FA_BODY_CAP, p, b",\"qrSize\":")
+    p = wh_psram_push_i64(body, AU_2FA_BODY_CAP, p, qr_size[0].to_i64())
+    p = wh_psram_push_bytes(body, AU_2FA_BODY_CAP, p, b",\"qr\":\"")
+    let qr_len = Rt.cstr_len(qrbuf)
+    if qr_len > 0u64 && p + qr_len + 3u64 < AU_2FA_BODY_CAP {
+        Rt.memcpy_raw(body + p, qrbuf, qr_len)
+        p += qr_len
+    }
+    p = wh_psram_push_bytes(body, AU_2FA_BODY_CAP, p, b"\"}")
+
+    let rc = Rt.http_send_sec_resp_raw(req, b"200 OK", b"", b"", body, p)
+    Rt.zeroize_slice(mut b32[..])
+    Rt.zeroize_slice(mut uri[..])
+    Rt.zeroize_raw(qrbuf, AU_QR_CAP)
+    Rt.zeroize_raw(body, AU_2FA_BODY_CAP)
+    Rt.free_mem(qrbuf)
+    Rt.free_mem(body)
+    rc
+}
+
+// ---- Route 6: POST /api/v1/auth/2fa/enable --------------------------------
+
+priv fn au_route_2fa_enable_post(st: u64, req: u64) -> i32 needs { Rt } {
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
+    }
+    if !auth_password_set_internal() {
+        return Rt.http_send_sec_resp(
+            req,
+            b"409 Conflict",
+            b"",
+            b"",
+            b"{\"error\":\"set a password first\"}",
+        )
+    }
+
+    let code: [u8; 24] = [0u8; 24]
+    let bt: [i64; 1] = [0i64; 1]
+    let err_rc: [i32; 1] = [0i32; 1]
+    if !au_read_pw_and_code(st, req, mut code[..], mut bt[..], mut err_rc[..]) {
+        Rt.zeroize_slice(mut code[..])
+        return err_rc[0]
+    }
+
+    let secret: [u8; 20] = [0u8; 20]
+    au_lock(st)
+    let pending = mem_rd_i64(st + AU_OFF_ENROLL_UNTIL) > Rt.time_us()
+    if pending {
+        Rt.read_bytes(st + AU_OFF_ENROLL, mut secret[..])
+    }
+    au_unlock(st)
+    if !pending {
+        Rt.zeroize_slice(mut code[..])
+        Rt.zeroize_slice(mut secret[..])
+        return Rt.http_send_sec_resp(
+            req,
+            b"409 Conflict",
+            b"",
+            b"",
+            b"{\"error\":\"start the setup again - it timed out\"}",
+        )
+    }
+
+    let clen = mem_cstr_len(code[..])
+    let code_val: [u32; 1] = [0u32; 1]
+    let valid_digits = au_parse_totp_digits(code[0u64..clen], true, mut code_val[..])
+    Rt.zeroize_slice(mut code[..])
+
+    let t = kvm_core.auth_code_time(Rt.unix_sec(), bt[0])
+    let ok = false
+    let used: u64 = 0u64
+    if t > 0u64 && valid_digits {
+        let (matched, step) = kvm_core.totp_check(secret[..], t, code_val[0], 0u64)
+        ok = matched
+        used = step
+    }
+    if !ok {
+        Rt.zeroize_slice(mut secret[..])
+        return Rt.http_send_sec_resp(
+            req,
+            b"403 Forbidden",
+            b"",
+            b"",
+            b"{\"error\":\"that code does not match - check the phone's clock and try the next one\"}",
+        )
+    }
+
+    let body = Rt.psram_calloc(512u64)
+    if body == 0u64 {
+        Rt.zeroize_slice(mut secret[..])
+        return Rt.http_send_sec_resp(
+            req,
+            b"500 Internal Server Error",
+            b"",
+            b"",
+            b"{\"error\":\"could not store it\"}",
+        )
+    }
+    let err = Rt.nvs_set_blob(b"kvm_auth", b"totp", secret[..])
+    if err == ESP_OK {
+        err = Rt.nvs_set_u64(b"kvm_auth", b"totp_last", used)
+    }
+    let p = wh_psram_push_bytes(body, 512u64, 0u64, b"{\"status\":\"on\",\"recovery\":")
+    let next_p: [u64; 1] = [p]
+    if err == ESP_OK {
+        err = au_rcodes_make_psram(st, body, 512u64, p, mut next_p[..])
+    }
+    if err != ESP_OK {
+        Rt.zeroize_slice(mut secret[..])
+        Rt.zeroize_raw(body, 512u64)
+        Rt.free_mem(body)
+        return Rt.http_send_sec_resp(
+            req,
+            b"500 Internal Server Error",
+            b"",
+            b"",
+            b"{\"error\":\"could not store it\"}",
+        )
+    }
+
+    au_lock(st)
+    Rt.write_bytes(st + AU_OFF_TOTP_SECRET, secret[..])
+    mem_wr_u64(st + AU_OFF_TOTP_LAST, used)
+    mem_wr_u8(st + AU_OFF_TOTP_ON, 1u8)
+    Rt.zeroize_raw(st + AU_OFF_ENROLL, AU_TOTP_SECRET_LEN)
+    mem_wr_i64(st + AU_OFF_ENROLL_UNTIL, 0i64)
+    au_unlock(st)
+    Rt.zeroize_slice(mut secret[..])
+
+    let end_p = wh_psram_push_bytes(body, 512u64, next_p[0], b"}")
+    Rt.log(RT_LOG_INFO, b"auth", b"two-factor sign-in turned on")
+    let rc = Rt.http_send_sec_resp_raw(req, b"200 OK", b"", b"", body, end_p)
+    Rt.zeroize_raw(body, 512u64)
+    Rt.free_mem(body)
+    rc
+}
+
+// ---- Routes 7 & 8: POST /api/v1/auth/2fa/disable & /recovery --------------
+
+priv fn au_route_2fa_change(st: u64, req: u64, disable: bool) -> i32 needs { Rt } {
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
+    }
+    au_lock(st)
+    let on = mem_rd_u8(st + AU_OFF_TOTP_ON) != 0u8
+    au_unlock(st)
+    if !on {
+        return Rt.http_send_sec_resp(
+            req,
+            b"409 Conflict",
+            b"",
+            b"",
+            b"{\"error\":\"two-factor sign-in is not on\"}",
+        )
+    }
+
+    let code: [u8; 24] = [0u8; 24]
+    let bt: [i64; 1] = [0i64; 1]
+    let err_rc: [i32; 1] = [0i32; 1]
+    if !au_read_pw_and_code(st, req, mut code[..], mut bt[..], mut err_rc[..]) {
+        Rt.zeroize_slice(mut code[..])
+        return err_rc[0]
+    }
+    let clen = mem_cstr_len(code[..])
+    let ok = au_second_factor_ok(st, code[0u64..clen], bt[0])
+    Rt.zeroize_slice(mut code[..])
+    if !ok {
+        let _ = au_note_failure(st)
+        return Rt.http_send_sec_resp(
+            req,
+            b"403 Forbidden",
+            b"",
+            b"",
+            b"{\"error\":\"wrong code\"}",
+        )
+    }
+
+    if disable {
+        let _ = Rt.nvs_erase_key(b"kvm_auth", b"totp")
+        let _ = Rt.nvs_erase_key(b"kvm_auth", b"totp_last")
+        let _ = Rt.nvs_erase_key(b"kvm_auth", b"rcodes")
+        au_lock(st)
+        mem_wr_u8(st + AU_OFF_TOTP_ON, 0u8)
+        Rt.zeroize_raw(st + AU_OFF_TOTP_SECRET, AU_TOTP_SECRET_LEN)
+        Rt.zeroize_raw(st + AU_OFF_RCODES, AU_RC_BYTES)
+        mem_wr_u64(st + AU_OFF_TOTP_LAST, 0u64)
+        au_unlock(st)
+        Rt.log(RT_LOG_INFO, b"auth", b"two-factor sign-in turned off")
+        return Rt.http_send_sec_resp(req, b"200 OK", b"", b"", b"{\"status\":\"off\"}")
+    }
+
+    let body = Rt.psram_calloc(256u64)
+    if body == 0u64 {
+        return Rt.http_send_sec_resp(
+            req,
+            b"500 Internal Server Error",
+            b"",
+            b"",
+            b"{\"error\":\"could not store them\"}",
+        )
+    }
+    let p = wh_psram_push_bytes(body, 256u64, 0u64, b"{\"recovery\":")
+    let next_p: [u64; 1] = [p]
+    if au_rcodes_make_psram(st, body, 256u64, p, mut next_p[..]) != ESP_OK {
+        Rt.zeroize_raw(body, 256u64)
+        Rt.free_mem(body)
+        return Rt.http_send_sec_resp(
+            req,
+            b"500 Internal Server Error",
+            b"",
+            b"",
+            b"{\"error\":\"could not store them\"}",
+        )
+    }
+    let end_p = wh_psram_push_bytes(body, 256u64, next_p[0], b"}")
+    let rc = Rt.http_send_sec_resp_raw(req, b"200 OK", b"", b"", body, end_p)
+    Rt.zeroize_raw(body, 256u64)
+    Rt.free_mem(body)
+    rc
+}
+
+// ---- Reset-button clear helper --------------------------------------------
+
+priv fn au_auth_clear() -> i32 needs { Rt } {
+    let err = Rt.nvs_erase_all(b"kvm_auth")
+    let st = Rt.slot_get(RT_SLOT_AUTH)
+    if st != 0u64 {
+        au_lock(st)
+        Rt.zeroize_raw(st + AU_OFF_HASH, AU_HASH_LEN)
+        Rt.zeroize_raw(st + AU_OFF_SALT, AU_SALT_LEN)
+        mem_wr_u8(st + AU_OFF_HAVE_PW, 0u8)
+        Rt.zeroize_raw(st + AU_OFF_VHASH, AU_HASH_LEN)
+        Rt.zeroize_raw(st + AU_OFF_VSALT, AU_SALT_LEN)
+        mem_wr_u8(st + AU_OFF_HAVE_VIEWER, 0u8)
+        mem_wr_u32(st + AU_OFF_FAILURES, 0u32)
+        mem_wr_i64(st + AU_OFF_LOCKED_UNTIL, 0i64)
+        let i: u64 = 0u64
+        while i < AU_MAX_SESSIONS {
+            au_session_drop(st, i)
+            i += 1u64
+        }
+        mem_wr_u8(st + AU_OFF_TOTP_ON, 0u8)
+        Rt.zeroize_raw(st + AU_OFF_TOTP_SECRET, AU_TOTP_SECRET_LEN)
+        Rt.zeroize_raw(st + AU_OFF_ENROLL, AU_TOTP_SECRET_LEN)
+        Rt.zeroize_raw(st + AU_OFF_RCODES, AU_RC_BYTES)
+        mem_wr_u64(st + AU_OFF_TOTP_LAST, 0u64)
+        mem_wr_i64(st + AU_OFF_ENROLL_UNTIL, 0i64)
+        au_unlock(st)
+    }
+    err
+}
+
+// ---- Public Internal Blood APIs (called directly by sibling modules) ------
+
+pub fn auth_required_internal() -> bool needs { Rt } {
+    cfg_bool_internal(b"sec_auth")
+}
+
+pub fn auth_password_set_internal() -> bool needs { Rt } {
+    let st = au_state()
+    if st == 0u64 {
+        return false
+    }
+    au_lock(st)
+    let set = mem_rd_u8(st + AU_OFF_HAVE_PW) != 0u8
+    au_unlock(st)
+    set
+}
+
+pub fn auth_attempt_locked_internal() -> bool needs { Rt } {
+    let st = au_state()
+    if st == 0u64 {
+        return false
+    }
+    au_lock(st)
+    let locked = mem_rd_i64(st + AU_OFF_LOCKED_UNTIL) > Rt.time_us()
+    au_unlock(st)
+    locked
+}
+
+pub fn auth_cookie_internal(req: u64, name: [u8], mut out: [u8]) -> bool needs { Rt } {
+    if out.len > 0u64 {
+        out[0] = 0u8
+    }
+    if req == 0u64 || name.len == 0u64 || out.len == 0u64 {
+        return false
+    }
+    let hlen = Rt.http_get_hdr_len(req, b"Cookie")
+    if hlen == 0u32 || hlen > 512u32 {
+        return false
+    }
+    let hdr: [u8; 513] = [0u8; 513]
+    let got = Rt.http_get_hdr(req, b"Cookie", mut hdr[0u64..(hlen.to_u64() + 1u64)])
+    let found = false
+    if got > 0i32 {
+        found = kvm_core.auth_cookie_extract(hdr[0u64..got.to_u64()], name, mut out) >= 0i32
+    }
+    Rt.zeroize_slice(mut hdr[..])
+    found
+}
+
+pub fn auth_origin_ok_internal(req: u64) -> bool needs { Rt } {
+    if req == 0u64 {
+        return false
+    }
+    let olen = Rt.http_get_hdr_len(req, b"Origin")
+    if olen == 0u32 {
+        return true
+    }
+    if olen >= 128u32 {
+        return false
+    }
+    let origin: [u8; 128] = [0u8; 128]
+    let got_o = Rt.http_get_hdr(req, b"Origin", mut origin[..])
+    if got_o < 0i32 {
+        return false
+    }
+    let host: [u8; 96] = [0u8; 96]
+    let got_h = Rt.http_get_hdr(req, b"Host", mut host[..])
+    if got_h < 0i32 {
+        return false
+    }
+    kvm_core.auth_origin_matches_host(
+        origin[0u64..got_o.to_u64()],
+        host[0u64..got_h.to_u64()],
+    )
+}
+
+pub fn auth_check_internal(req: u64) -> bool needs { Rt } {
+    if req == 0u64 {
+        return false
+    }
+    if au_write_verdict(req) != kvm_core.AUTH_WRITE_MEANT {
+        au_log_refused(req, b" refused: not from this console")
+        return false
+    }
+    if !auth_required_internal() {
+        net_guard_seen_ffi()
+        return true
+    }
+    let st = au_state()
+    if st == 0u64 {
+        return false
+    }
+    let token: [u8; 33] = [0u8; 33]
+    if !au_cookie_token(req, mut token[..]) {
+        Rt.zeroize_slice(mut token[..])
+        return false
+    }
+    au_lock(st)
+    let idx = au_session_find_locked(st, token[..])
+    let ok = idx >= 0i32
+    let must_change = false
+    let view_only = false
+    if ok {
+        let slot = au_session_slot_addr(st, idx.to_u64())
+        must_change = mem_rd_u8(slot + AU_SESS_OFF_MUST_CHANGE) != 0u8
+        view_only = mem_rd_u8(slot + AU_SESS_OFF_VIEW_ONLY) != 0u8
+    }
+    au_unlock(st)
+    Rt.zeroize_slice(mut token[..])
+    if !ok {
+        return false
+    }
+    if must_change {
+        let uri: [u8; 128] = [0u8; 128]
+        let ulen = Rt.http_req_uri(req, mut uri[..]).to_u64()
+        if !kvm_core.auth_must_change_allowed(uri[0u64..ulen]) {
+            return false
+        }
+    }
+    if view_only && !au_view_allowed(req) {
+        au_log_refused(req, b" refused: this sign-in can only watch")
+        return false
+    }
+    net_guard_seen_ffi()
+    true
+}
+
+pub fn auth_challenge_internal(req: u64) -> i32 needs { Rt } {
+    if req == 0u64 {
+        return ESP_ERR_INVALID_ARG
+    }
+    let v = au_write_verdict(req)
+    if v == kvm_core.AUTH_WRITE_FOREIGN_ORIGIN {
+        return Rt.http_send_resp(
+            req,
+            b"403 Forbidden",
+            b"application/json",
+            HTTP_HDR_NO_STORE,
+            b"{\"error\":\"this request came from another site\"}",
+        )
+    }
+    if v == kvm_core.AUTH_WRITE_UNMARKED {
+        return Rt.http_send_resp(
+            req,
+            b"403 Forbidden",
+            b"application/json",
+            HTTP_HDR_NO_STORE,
+            b"{\"error\":\"a write must say it is meant: send Content-Type: application/json, or the X-ESP-KVM header when the body is not JSON\"}",
+        )
+    }
+    let st = au_state()
+    if st != 0u64 && au_request_view_only(st, req) {
+        return Rt.http_send_resp(
+            req,
+            b"403 Forbidden",
+            b"application/json",
+            HTTP_HDR_NO_STORE,
+            b"{\"error\":\"this sign-in can only watch\",\"viewOnly\":true}",
+        )
+    }
+    Rt.http_send_resp(
+        req,
+        b"401 Unauthorized",
+        b"application/json",
+        HTTP_HDR_NO_STORE,
+        b"{\"error\":\"authentication required\"}",
+    )
+}
+
+pub fn auth_token_create_internal(mut out: [u8]) -> i32 needs { Rt } {
+    if out.len < AU_VIEW_TOKEN_CHARS + 1u64 {
+        return ESP_ERR_INVALID_ARG
+    }
+    let raw: [u8; 16] = [0u8; 16]
+    if !Rt.random_bytes(mut raw[..]) {
+        Rt.zeroize_slice(mut raw[..])
+        return ESP_FAIL
+    }
+    let hlen = kvm_core.auth_hex_encode(raw[..], mut out)
+    Rt.zeroize_slice(mut raw[..])
+    if hlen != AU_VIEW_TOKEN_CHARS.to_u32() {
+        Rt.zeroize_slice(mut out)
+        return ESP_FAIL
+    }
+    let digest: [u8; 32] = [0u8; 32]
+    if !kvm_core.oidc_sha256(out[0u64..AU_VIEW_TOKEN_CHARS], mut digest[..]) {
+        Rt.zeroize_slice(mut digest[..])
+        Rt.zeroize_slice(mut out)
+        return ESP_FAIL
+    }
+    let err = Rt.nvs_set_blob(b"kvm_auth", b"camtok", digest[..])
+    Rt.zeroize_slice(mut digest[..])
+    if err != ESP_OK {
+        Rt.zeroize_slice(mut out)
+    }
+    err
+}
+
+pub fn auth_token_revoke_internal() -> i32 needs { Rt } {
+    let err = Rt.nvs_erase_key(b"kvm_auth", b"camtok")
+    if err == ESP_ERR_NVS_NOT_FOUND {
+        return ESP_OK
+    }
+    err
+}
+
+pub fn auth_token_ok_internal(req: u64) -> bool needs { Rt } {
+    if req == 0u64 {
+        return false
+    }
+    let want: [u8; 32] = [0u8; 32]
+    let wlen: [u32; 1] = [0u32; 1]
+    if Rt.nvs_get_blob(b"kvm_auth", b"camtok", mut want[..], mut wlen[..]) != ESP_OK
+        || wlen[0] != 32u32
+    {
+        Rt.zeroize_slice(mut want[..])
+        return false
+    }
+    let given: [u8; 80] = [0u8; 80]
+    let glen = au_token_from_request(req, mut given[..])
+    if glen == 0u64 {
+        Rt.zeroize_slice(mut want[..])
+        Rt.zeroize_slice(mut given[..])
+        return false
+    }
+    let got: [u8; 32] = [0u8; 32]
+    let ok = kvm_core.oidc_sha256(given[0u64..glen], mut got[..])
+        && kvm_core.auth_equal_ct(got[..], want[..])
+    Rt.zeroize_slice(mut want[..])
+    Rt.zeroize_slice(mut given[..])
+    Rt.zeroize_slice(mut got[..])
+    ok
+}
+
+pub fn auth_agent_token_create_internal(scopes: u8, mut out: [u8]) -> i32 needs { Rt } {
+    if out.len < AU_AGENT_TOKEN_CHARS + 1u64 {
+        return ESP_ERR_INVALID_ARG
+    }
+    let raw: [u8; 32] = [0u8; 32]
+    if !Rt.random_bytes(mut raw[..]) {
+        Rt.zeroize_slice(mut raw[..])
+        return ESP_FAIL
+    }
+    let hlen = kvm_core.auth_hex_encode(raw[..], mut out)
+    Rt.zeroize_slice(mut raw[..])
+    if hlen != AU_AGENT_TOKEN_CHARS.to_u32() {
+        Rt.zeroize_slice(mut out)
+        return ESP_FAIL
+    }
+    let blob: [u8; 33] = [0u8; 33]
+    if !kvm_core.oidc_sha256(out[0u64..AU_AGENT_TOKEN_CHARS], mut blob[0u64..32u64]) {
+        Rt.zeroize_slice(mut blob[..])
+        Rt.zeroize_slice(mut out)
+        return ESP_FAIL
+    }
+    blob[32] = scopes & AU_AGENT_SCOPES
+    let err = Rt.nvs_set_blob(b"kvm_auth", b"agenttok", blob[..])
+    Rt.zeroize_slice(mut blob[..])
+    if err != ESP_OK {
+        Rt.zeroize_slice(mut out)
+    }
+    err
+}
+
+pub fn auth_agent_token_revoke_internal() -> i32 needs { Rt } {
+    let err = Rt.nvs_erase_key(b"kvm_auth", b"agenttok")
+    if err == ESP_ERR_NVS_NOT_FOUND {
+        return ESP_OK
+    }
+    err
+}
+
+pub fn auth_agent_token_info_internal(mut out_scopes: [u8]) -> bool needs { Rt } {
+    if out_scopes.len > 0u64 {
+        out_scopes[0] = 0u8
+    }
+    let blob: [u8; 33] = [0u8; 33]
+    let blen: [u32; 1] = [0u32; 1]
+    let ok = Rt.nvs_get_blob(b"kvm_auth", b"agenttok", mut blob[..], mut blen[..]) == ESP_OK
+        && blen[0] == 33u32
+    if ok && out_scopes.len > 0u64 {
+        out_scopes[0] = blob[32]
+    }
+    Rt.zeroize_slice(mut blob[..])
+    ok
+}
+
+pub fn auth_agent_token_ok_internal(req: u64, mut out_scopes: [u8]) -> bool needs { Rt } {
+    if out_scopes.len > 0u64 {
+        out_scopes[0] = 0u8
+    }
+    if req == 0u64 {
+        return false
+    }
+    let blob: [u8; 33] = [0u8; 33]
+    let blen: [u32; 1] = [0u32; 1]
+    if Rt.nvs_get_blob(b"kvm_auth", b"agenttok", mut blob[..], mut blen[..]) != ESP_OK
+        || blen[0] != 33u32
+    {
+        Rt.zeroize_slice(mut blob[..])
+        return false
+    }
+    let hdr: [u8; 96] = [0u8; 96]
+    let hlen = Rt.http_get_hdr(req, b"Authorization", mut hdr[..])
+    let ok = false
+    if hlen == (7u64 + AU_AGENT_TOKEN_CHARS).to_i32()
+        && au_starts_with_ci(hdr[0u64..hlen.to_u64()], b"Bearer ")
+    {
+        let got: [u8; 32] = [0u8; 32]
+        if kvm_core.oidc_sha256(hdr[7u64..(7u64 + AU_AGENT_TOKEN_CHARS)], mut got[..])
+            && kvm_core.auth_equal_ct(got[..], blob[0u64..32u64])
+        {
+            ok = true
+            if out_scopes.len > 0u64 {
+                out_scopes[0] = blob[32]
+            }
+        }
+        Rt.zeroize_slice(mut got[..])
+    }
+    Rt.zeroize_slice(mut hdr[..])
+    Rt.zeroize_slice(mut blob[..])
+    ok
+}
+
+pub fn auth_session_of_internal(req: u64, mut out32: [u8]) -> bool needs { Rt } {
+    if out32.len < 32u64 {
+        return false
+    }
+    Rt.zeroize_slice(mut out32[0u64..32u64])
+    if !auth_required_internal() {
+        return true
+    }
+    let st = au_state()
+    if st == 0u64 || req == 0u64 {
+        return false
+    }
+    let token: [u8; 33] = [0u8; 33]
+    if !au_cookie_token(req, mut token[..]) {
+        Rt.zeroize_slice(mut token[..])
+        return false
+    }
+    au_lock(st)
+    let idx = au_session_find_locked(st, token[..])
+    if idx >= 0i32 {
+        let slot = au_session_slot_addr(st, idx.to_u64())
+        Rt.read_bytes(slot + AU_SESS_OFF_HASH, mut out32[0u64..32u64])
+    }
+    au_unlock(st)
+    Rt.zeroize_slice(mut token[..])
+    idx >= 0i32
+}
+
+pub fn auth_session_alive_internal(hash32: [u8]) -> bool needs { Rt } {
+    if !auth_required_internal() {
+        return true
+    }
+    if hash32.len < 32u64 || au_is_all_zero32(hash32) {
+        return false
+    }
+    let st = au_state()
+    if st == 0u64 {
+        return false
+    }
+    au_lock(st)
+    let ok = au_session_alive_locked(st, hash32)
+    au_unlock(st)
+    ok
+}
+
+pub fn auth_session_view_only_internal(hash32: [u8]) -> bool needs { Rt } {
+    let v = auth_required_internal()
+    if hash32.len < 32u64 {
+        return v
+    }
+    let st = au_state()
+    if st == 0u64 {
+        return v
+    }
+    let now = Rt.time_us()
+    let shash: [u8; 32] = [0u8; 32]
+    au_lock(st)
+    let i: u64 = 0u64
+    while i < AU_MAX_SESSIONS {
+        if au_session_live(st, i, now) {
+            let slot = au_session_slot_addr(st, i)
+            Rt.read_bytes(slot + AU_SESS_OFF_HASH, mut shash[..])
+            if kvm_core.auth_equal_ct(shash[..], hash32[0u64..32u64]) {
+                v = mem_rd_u8(slot + AU_SESS_OFF_VIEW_ONLY) != 0u8
+                break
+            }
+        }
+        i += 1u64
+    }
+    au_unlock(st)
+    Rt.zeroize_slice(mut shash[..])
+    v
+}
+
+pub fn auth_mark_socket_internal(fd: i32, session32: [u8]) -> bool needs { Rt } {
+    if fd < 0i32 || session32.len < 32u64 {
+        return false
+    }
+    let st = au_state()
+    if st == 0u64 {
+        return false
+    }
+    au_lock(st)
+    let slot: i32 = -1i32
+    let i: u64 = 0u64
+    while i < AU_MAX_WS_SOCKETS && slot < 0i32 {
+        if mem_rd_i32(st + AU_OFF_WS_AUTHED + i * 4u64) == fd {
+            slot = i.to_i32()
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < AU_MAX_WS_SOCKETS && slot < 0i32 {
+        if mem_rd_i32(st + AU_OFF_WS_AUTHED + i * 4u64) < 0i32 {
+            slot = i.to_i32()
+        }
+        i += 1u64
+    }
+    if slot >= 0i32 {
+        let su = slot.to_u64()
+        mem_wr_i32(st + AU_OFF_WS_AUTHED + su * 4u64, fd)
+        Rt.write_bytes(st + AU_OFF_WS_SESSION + su * 32u64, session32[0u64..32u64])
+    }
+    au_unlock(st)
+    slot >= 0i32
+}
+
+pub fn auth_socket_session_internal(fd: i32, mut out32: [u8]) -> bool needs { Rt } {
+    if out32.len < 32u64 {
+        return false
+    }
+    Rt.zeroize_slice(mut out32[0u64..32u64])
+    if fd < 0i32 {
+        return false
+    }
+    let st = au_state()
+    if st == 0u64 {
+        return false
+    }
+    let found = false
+    au_lock(st)
+    let i: u64 = 0u64
+    while i < AU_MAX_WS_SOCKETS {
+        if mem_rd_i32(st + AU_OFF_WS_AUTHED + i * 4u64) == fd {
+            Rt.read_bytes(st + AU_OFF_WS_SESSION + i * 32u64, mut out32[0u64..32u64])
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    au_unlock(st)
+    found
+}
+
+pub fn auth_forget_socket_internal(fd: i32) needs { Rt } {
+    if fd < 0i32 {
+        return
+    }
+    let st = au_state()
+    if st == 0u64 {
+        return
+    }
+    au_lock(st)
+    let i: u64 = 0u64
+    while i < AU_MAX_WS_SOCKETS {
+        if mem_rd_i32(st + AU_OFF_WS_AUTHED + i * 4u64) == fd {
+            mem_wr_i32(st + AU_OFF_WS_AUTHED + i * 4u64, -1i32)
+            Rt.zeroize_raw(st + AU_OFF_WS_SESSION + i * 32u64, 32u64)
+        }
+        i += 1u64
+    }
+    au_unlock(st)
+}
+
+pub fn auth_socket_ok_internal(fd: i32) -> bool needs { Rt } {
+    if !auth_required_internal() {
+        return true
+    }
+    if fd < 0i32 {
+        return false
+    }
+    let st = au_state()
+    if st == 0u64 {
+        return false
+    }
+    let sess: [u8; 32] = [0u8; 32]
+    let ok = false
+    au_lock(st)
+    let i: u64 = 0u64
+    while i < AU_MAX_WS_SOCKETS {
+        if mem_rd_i32(st + AU_OFF_WS_AUTHED + i * 4u64) == fd {
+            Rt.read_bytes(st + AU_OFF_WS_SESSION + i * 32u64, mut sess[..])
+            ok = au_session_alive_locked(st, sess[..])
+            break
+        }
+        i += 1u64
+    }
+    au_unlock(st)
+    Rt.zeroize_slice(mut sess[..])
+    ok
+}
+
+pub fn auth_socket_view_only_internal(fd: i32) -> bool needs { Rt } {
+    if !auth_required_internal() {
+        return false
+    }
+    let hash: [u8; 32] = [0u8; 32]
+    let vo = !auth_socket_session_internal(fd, mut hash[..])
+        || !auth_session_alive_internal(hash[..])
+        || auth_session_view_only_internal(hash[..])
+    Rt.zeroize_slice(mut hash[..])
+    vo
+}
+
+pub fn auth_reject_ws_internal(req: u64) -> i32 needs { Rt } {
+    if req == 0u64 {
+        return ESP_FAIL
+    }
+    let fd = Rt.http_sockfd(req)
+    let msg: [u8; 80] = [0u8; 80]
+    let p = wh_push_bytes(mut msg[..], 0u64, b"websocket frame without a session on fd ")
+    p = wh_push_i64(mut msg[..], p, fd.to_i64())
+    p = wh_push_bytes(mut msg[..], p, b": closing")
+    Rt.log(RT_LOG_WARN, b"auth", msg[0u64..p])
+    if fd >= 0i32 {
+        let _ = Rt.httpd_close_fd(Rt.http_req_handle(req), fd)
+    }
+    ESP_FAIL
+}
+
+pub fn auth_oidc_password_internal(cur: [u8]) -> bool needs { Rt } {
+    let clen = mem_cstr_len(cur)
+    if clen == 0u64 || clen >= 80u64 || !auth_password_set_internal() || auth_attempt_locked_internal() {
+        return false
+    }
+    let st = au_state()
+    if st == 0u64 {
+        return false
+    }
+    if !au_password_matches(st, cur[0u64..clen]) {
+        let _ = au_note_failure(st)
+        return false
+    }
+    au_attempt_succeeded(st)
+    true
+}
+
+pub fn auth_oidc_login_and_redirect_internal(
+    req: u64,
+    role: i32,
+    subject: [u8],
+    username: [u8],
+    expires_at: i64,
+    clear_cookie: [u8],
+    fallback_loc: [u8],
+) -> i32 needs { Rt } {
+    if req == 0u64 {
+        return ESP_ERR_INVALID_ARG
+    }
+    let st = au_state()
+    let role_ok = role == kvm_core.OIDC_ROLE_OWNER || role == kvm_core.OIDC_ROLE_VIEWER
+    let left = expires_at - Rt.unix_sec()
+    let tok: [u8; 33] = [0u8; 33]
+    let flags: u8 = if role == kvm_core.OIDC_ROLE_VIEWER {
+        AU_SESS_FLAG_VIEW_ONLY
+    } else {
+        0u8
+    }
+    if st != 0u64
+        && role_ok
+        && left > 0i64
+        && left <= kvm_core.OIDC_LIFETIME_S
+        && au_session_create(st, flags, role, expires_at, subject, username, mut tok[..])
+    {
+        let sess_cookie: [u8; 192] = [0u8; 192]
+        let ck_len = au_format_cookie(
+            mut sess_cookie[..],
+            tok[0u64..AU_TOKEN_CHARS],
+            left,
+            true,
+        )
+        Rt.zeroize_slice(mut tok[..])
+        au_close_dead_sockets(st, Rt.http_req_handle(req))
+        let rc = Rt.http_send_redirect_cookies(
+            req,
+            b"303 See Other",
+            b"/",
+            sess_cookie[0u64..ck_len],
+            clear_cookie,
+        )
+        Rt.zeroize_slice(mut sess_cookie[..])
+        return rc
+    }
+    Rt.zeroize_slice(mut tok[..])
+    Rt.http_send_redirect_cookies(req, b"303 See Other", fallback_loc, b"", clear_cookie)
+}
+
+pub fn auth_oidc_revoke_internal(hd: u64) needs { Rt } {
+    let st = au_state()
+    if st == 0u64 {
+        return
+    }
+    au_lock(st)
+    let i: u64 = 0u64
+    while i < AU_MAX_SESSIONS {
+        let slot = au_session_slot_addr(st, i)
+        if mem_rd_u64(slot + AU_SESS_OFF_OIDC) != 0u64 {
+            au_session_drop(st, i)
+        }
+        i += 1u64
+    }
+    au_unlock(st)
+    au_close_dead_sockets(st, hd)
+}
+
+pub fn auth_sweep_internal(hd: u64) needs { Rt } {
+    if hd == 0u64 {
+        return
+    }
+    let st = au_state()
+    if st == 0u64 {
+        return
+    }
+    let sess: [u8; 32] = [0u8; 32]
+    let expired = false
+    au_lock(st)
+    let close_fn = mem_rd_u64(st + AU_OFF_CLOSE_DEAD)
+    let i: u64 = 0u64
+    while i < AU_MAX_WS_SOCKETS {
+        let fd = mem_rd_i32(st + AU_OFF_WS_AUTHED + i * 4u64)
+        if fd >= 0i32 {
+            Rt.read_bytes(st + AU_OFF_WS_SESSION + i * 32u64, mut sess[..])
+            if !au_session_alive_locked(st, sess[..]) {
+                expired = true
+                break
+            }
+        }
+        i += 1u64
+    }
+    au_unlock(st)
+    Rt.zeroize_slice(mut sess[..])
+    if expired && close_fn != 0u64 {
+        let _ = Rt.httpd_queue_work(hd, close_fn, hd)
+    }
+}
+
+// ---- @export / @c_fn C FFI Entrypoints ------------------------------------
+
+@c_fn("kvm_blood_auth_close_dead")
+pub fn auth_close_dead_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
+    let hd = match arg {
+        Option.Some(p) => p.raw(),
+        Option.None => 0u64,
+    }
+    let st = au_state()
+    if st != 0u64 && hd != 0u64 {
+        au_close_dead_sockets(st, hd)
+    }
+}
+
+pub fn auth_init_ffi() -> i32 needs { Rt, TaskSyms } {
+    let st = au_state()
+    if st == 0u64 {
+        return ESP_ERR_NO_MEM
+    }
+    mem_wr_u64(st + AU_OFF_CLOSE_DEAD, TaskSyms.auth_close_dead().raw())
+    if mem_rd_u8(st + AU_OFF_INITED) != 0u8 {
+        return ESP_OK
+    }
+
+    let started = Rt.time_us()
+    if !kvm_core.auth_pbkdf2_self_test() {
+        Rt.log(RT_LOG_ERR, b"auth", b"PBKDF2 self-test failed; authentication is not safe to use")
+        return ESP_FAIL
+    }
+    let elapsed_ms = (Rt.time_us() - started) / 1000i64
+    let lmsg: [u8; 80] = [0u8; 80]
+    let lp = wh_push_bytes(mut lmsg[..], 0u64, b"PBKDF2 self-test passed (4096 iterations in ")
+    lp = wh_push_i64(mut lmsg[..], lp, elapsed_ms)
+    lp = wh_push_bytes(mut lmsg[..], lp, b" ms)")
+    Rt.log(RT_LOG_INFO, b"auth", lmsg[0u64..lp])
+
+    if !Rt.nvs_ns_exists(b"kvm_auth") {
+        Rt.log(RT_LOG_WARN, b"auth", b"no password set; the default one works until it is changed")
+        mem_wr_u8(st + AU_OFF_INITED, 1u8)
+        return ESP_OK
+    }
+
+    let salt: [u8; 16] = [0u8; 16]
+    let hash: [u8; 32] = [0u8; 32]
+    let slen: [u32; 1] = [0u32; 1]
+    let hlen: [u32; 1] = [0u32; 1]
+    let iter_v: [u32; 1] = [0u32; 1]
+    if Rt.nvs_get_blob(b"kvm_auth", b"salt", mut salt[..], mut slen[..]) == ESP_OK
+        && Rt.nvs_get_blob(b"kvm_auth", b"hash", mut hash[..], mut hlen[..]) == ESP_OK
+        && Rt.nvs_get_u32(b"kvm_auth", b"iter", mut iter_v[..]) == ESP_OK
+        && slen[0] == AU_SALT_LEN.to_u32()
+        && hlen[0] == AU_HASH_LEN.to_u32()
+        && iter_v[0] > 0u32
+    {
+        Rt.write_bytes(st + AU_OFF_SALT, salt[..])
+        Rt.write_bytes(st + AU_OFF_HASH, hash[..])
+        mem_wr_u32(st + AU_OFF_ITERATIONS, iter_v[0])
+        mem_wr_u8(st + AU_OFF_HAVE_PW, 1u8)
+    } else {
+        Rt.log(RT_LOG_WARN, b"auth", b"no password set; the default one works until it is changed")
+    }
+    Rt.zeroize_slice(mut salt[..])
+    Rt.zeroize_slice(mut hash[..])
+
+    if Rt.nvs_get_blob(b"kvm_auth", b"vsalt", mut salt[..], mut slen[..]) == ESP_OK
+        && Rt.nvs_get_blob(b"kvm_auth", b"vhash", mut hash[..], mut hlen[..]) == ESP_OK
+        && slen[0] == AU_SALT_LEN.to_u32()
+        && hlen[0] == AU_HASH_LEN.to_u32()
+    {
+        Rt.write_bytes(st + AU_OFF_VSALT, salt[..])
+        Rt.write_bytes(st + AU_OFF_VHASH, hash[..])
+        mem_wr_u8(st + AU_OFF_HAVE_VIEWER, 1u8)
+    }
+    Rt.zeroize_slice(mut salt[..])
+    Rt.zeroize_slice(mut hash[..])
+
+    let totp: [u8; 20] = [0u8; 20]
+    let tlen: [u32; 1] = [0u32; 1]
+    if Rt.nvs_get_blob(b"kvm_auth", b"totp", mut totp[..], mut tlen[..]) == ESP_OK
+        && tlen[0] == AU_TOTP_SECRET_LEN.to_u32()
+    {
+        Rt.write_bytes(st + AU_OFF_TOTP_SECRET, totp[..])
+        mem_wr_u8(st + AU_OFF_TOTP_ON, 1u8)
+        let last_v: [u64; 1] = [0u64; 1]
+        if Rt.nvs_get_u64(b"kvm_auth", b"totp_last", mut last_v[..]) == ESP_OK {
+            mem_wr_u64(st + AU_OFF_TOTP_LAST, last_v[0])
+        }
+        let rc_buf: [u8; 128] = [0u8; 128]
+        let rlen: [u32; 1] = [0u32; 1]
+        let rerr = Rt.nvs_get_blob(b"kvm_auth", b"rcodes", mut rc_buf[..], mut rlen[..])
+        if rerr == ESP_OK && rlen[0] == AU_RC_BYTES.to_u32() {
+            Rt.write_bytes(st + AU_OFF_RCODES, rc_buf[..])
+        } else {
+            Rt.zeroize_raw(st + AU_OFF_RCODES, AU_RC_BYTES)
+        }
+        Rt.zeroize_slice(mut rc_buf[..])
+        Rt.log(RT_LOG_INFO, b"auth", b"two-factor sign-in is on")
+    }
+    Rt.zeroize_slice(mut totp[..])
+
+    au_sessions_load(st)
+    mem_wr_u8(st + AU_OFF_INITED, 1u8)
+    ESP_OK
+}
+
+pub fn auth_check_reset_button_ffi(ui_cb: u64) needs { Rt } {
+    let gpio = Rt.board_button_gpio()
+    if gpio < 0i32 {
+        return
+    }
+    if Rt.nvs_blob_len(b"kvm_auth", b"hash") != AU_HASH_LEN.to_i32() {
+        return
+    }
+    let reason = Rt.reset_reason()
+    if reason != AU_RST_POWERON
+        && reason != AU_RST_EXT
+        && reason != AU_RST_BROWNOUT
+        && reason != AU_RST_PWR_GLITCH
+        && reason != AU_RST_UNKNOWN
+    {
+        return
+    }
+    if !Rt.gpio_config_in(gpio, false) {
+        return
+    }
+    Rt.sleep_ms(20u32)
+    Rt.log(
+        RT_LOG_WARN,
+        b"auth",
+        b"hold the button now (2 s) to clear the password and restore the network",
+    )
+
+    let held_ms: i32 = 0i32
+    let shown_pct: i32 = -1i32
+    if ui_cb != 0u64 {
+        Rt.call_reset_ui(ui_cb, -1i32, b"")
+    }
+
+    let elapsed: i32 = 0i32
+    while elapsed < AU_RESET_WINDOW_MS {
+        if Rt.gpio_get(gpio) == 0i32 {
+            held_ms += AU_RESET_POLL_MS
+            let pct = ((held_ms * 100i32) / AU_RESET_HOLD_MS / 10i32) * 10i32
+            if ui_cb != 0u64 && pct != shown_pct {
+                shown_pct = pct
+                let clamped = if pct > 100i32 { 100i32 } else { pct }
+                Rt.call_reset_ui(ui_cb, clamped, b"")
+            }
+            if held_ms >= AU_RESET_HOLD_MS {
+                Rt.log(
+                    RT_LOG_WARN,
+                    b"auth",
+                    b"button held at start-up: clearing the password, reverting to DHCP",
+                )
+                let cleared = au_auth_clear() == ESP_OK
+                if cleared {
+                    Rt.log(
+                        RT_LOG_WARN,
+                        b"auth",
+                        b"password cleared - the default one works again",
+                    )
+                } else {
+                    Rt.log(RT_LOG_ERR, b"auth", b"password could not be cleared")
+                }
+                if cfg_set_int_internal(b"net_dhcp", 1i32) == ESP_OK {
+                    Rt.log(RT_LOG_WARN, b"auth", b"network reverted to DHCP")
+                }
+                net_guard_forget_ffi()
+                if tls_byo_present_internal() {
+                    let _ = tls_byo_clear_internal()
+                    Rt.log(RT_LOG_WARN, b"auth", b"operator TLS certificate cleared")
+                }
+                if ui_cb != 0u64 {
+                    if cleared {
+                        Rt.call_reset_ui(ui_cb, 100i32, b"password cleared")
+                    } else {
+                        Rt.call_reset_ui(ui_cb, 100i32, b"reset failed")
+                    }
+                }
+                break
+            }
+        } else {
+            if ui_cb != 0u64 && shown_pct >= 0i32 {
+                shown_pct = -1i32
+                Rt.call_reset_ui(ui_cb, -1i32, b"")
+            }
+            held_ms = 0i32
+        }
+        Rt.sleep_ms(AU_RESET_POLL_MS.to_u32())
+        elapsed += AU_RESET_POLL_MS
+    }
+
+    Rt.gpio_reset(gpio)
+}
+
+pub fn auth_route_ffi(action: u32, req: u64) -> i32 needs { Rt, SysDeps } {
+    if req == 0u64 {
+        return ESP_ERR_INVALID_ARG
+    }
+    let st = au_state()
+    if st == 0u64 {
+        return Rt.http_send_sec_resp(
+            req,
+            b"500 Internal Server Error",
+            b"",
+            b"",
+            b"{\"error\":\"out of memory\"}",
+        )
+    }
+    if action == 0u32 {
+        return au_route_session_get(st, req)
+    }
+    if action == 1u32 {
+        return au_route_login_post(st, req)
+    }
+    if action == 2u32 {
+        return au_route_logout_post(st, req)
+    }
+    if action == 3u32 {
+        return au_route_password_post(st, req)
+    }
+    if action == 4u32 {
+        return au_route_viewer_post(st, req)
+    }
+    if action == 5u32 {
+        return au_route_2fa_begin_post(st, req)
+    }
+    if action == 6u32 {
+        return au_route_2fa_enable_post(st, req)
+    }
+    if action == 7u32 {
+        return au_route_2fa_change(st, req, true)
+    }
+    if action == 8u32 {
+        return au_route_2fa_change(st, req, false)
+    }
+    ESP_ERR_INVALID_ARG
+}
+

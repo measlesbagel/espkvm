@@ -9,7 +9,6 @@
 #include <stdlib.h>
 #include <ctype.h>
 #include "capture_priv.h"
-#include "kvm_regions.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -848,6 +847,11 @@ capture_ctx_t *capture_hw_init_start(void)
                        CAPTURE_MAX_V_RES);
         return NULL;
     }
+    /* calloc zeroed the ring through the CPU cache; flush and drop those dirty
+     * lines once at boot. Afterwards CSI DMA is the sole writer of c->fb[] and
+     * CPU only reads it, so direct H.264 encodes never need a 4 MB C2M sync. */
+    (void)esp_cache_msync(blk, (CAPTURE_FB_COUNT + 1u) * max_frame,
+                          ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_INVALIDATE);
     for (int i = 0; i < CAPTURE_FB_COUNT; i++) {
         s_cap.fb[i] = blk + ((size_t)i * max_frame);
     }
@@ -1217,7 +1221,6 @@ static void capture_monitor_task(void *arg)
                  * screen the target is no longer showing. */
                 capture_screentext_forget();
                 capture_flat_forget();
-                kvm_regions_forget();
             }
 
             /*
@@ -1342,7 +1345,7 @@ void capture_monitor_start(capture_ctx_t *c)
      * core timed out waiting for it, dozens of times a minute. It spends its
      * time waiting on I2C, not computing, so it costs an encode nothing.
      */
-    xTaskCreatePinnedToCore(capture_monitor_task, "cam_mon", 4096, c, 6, NULL, 0);
+    xTaskCreatePinnedToCore(capture_monitor_task, "cam_mon", 8192, c, 6, NULL, 0);
 }
 void capture_frame_counter(uint32_t *frames, int64_t *last_us)
 {

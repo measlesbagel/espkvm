@@ -2,21 +2,33 @@
  * SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
  * SPDX-License-Identifier: Apache-2.0
  *
- * Schema-driven settings, persisted in NVS.
+ * Schema-driven settings, persisted in NVS and backed by Blood
+ * (`blood/kvm_core/settings_table.blood` + `blood/kvm_fw/settings_mod.blood`).
  *
- * Every setting is declared once in kvm_settings_table.c with its type, range,
- * default, owning section and required capability. The REST API serves that
- * schema verbatim, so the settings panel in the browser renders itself and a
- * new setting needs no UI work - only a table row.
+ * Every setting is declared once in `settings_table.blood` with its type,
+ * range, default, owning section and required capability. The REST API serves
+ * that schema verbatim, so the settings panel in the browser renders itself
+ * and a new setting needs no UI work - only a table row.
  */
 #pragma once
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "esp_err.h"
+#include "kvm_blood.h"
 #include "kvm_caps.h"
+
+#if defined(__has_include)
+#if __has_include("sdkconfig.h")
+#include "sdkconfig.h"
+#endif
+#elif defined(ESP_PLATFORM)
+#include "sdkconfig.h"
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -67,93 +79,180 @@ typedef struct {
     const char *visible_key;    /**< when non-NULL, the console shows this setting only
                                      while setting[visible_key] equals @p visible_val
                                      (or differs from it, with KVM_SF_SHOW_NE), and only
-                                     while that setting is shown itself
-                                     (e.g. the GC9A01 pins only for the round LCD type) */
+                                     while that setting is shown itself */
     int32_t visible_val;
     const char *const *labels;  /**< ENUM or KVM_SF_MASK, optional: what the console shows
                                      for each choice; @p choices stay the names the API takes */
     const char *unit;           /**< INT only, optional: shown after the number ("ms") */
 } kvm_setting_t;
 
-/**
- * A section of the settings, as the console draws it: the tabs, their order and
- * what each one is for. Declared beside the settings so the console needs no
- * list of its own - a new section appears by being written here.
- */
 typedef struct {
     const char *id;    /**< matches kvm_setting_t::section */
     const char *title; /**< what the tab says */
     const char *blurb; /**< one line under the title, or NULL */
 } kvm_section_t;
 
-const kvm_section_t *kvm_settings_sections(size_t *out_count);
-
 /** Called after a value changed and was persisted. @p key is never NULL. */
 typedef void (*kvm_settings_cb_t)(const char *key, void *user);
 
-/** Load every setting from NVS, filling in defaults for missing keys. */
-esp_err_t kvm_settings_init(void);
-
-const kvm_setting_t *kvm_settings_table(size_t *out_count);
-const kvm_setting_t *kvm_setting_find(const char *key);
-
-/* Reads give the value in effect: the active profile's own one when it has it,
- * else the stored (Default) one. */
-int32_t kvm_setting_int(const char *key);
-
-/**
- * The key of the pin setting in use that holds @p gpio (ATX, serial, HDMI
- * audio...), or NULL when none does. For a fixed function, such as the board's
- * speaker, that must stay off a pin the operator gave to something else.
- */
-const char *kvm_settings_pin_user(int gpio);
-bool kvm_setting_bool(const char *key);
-/** @return the stored string, never NULL; valid until the next set on that key. */
-const char *kvm_setting_str(const char *key);
-
-/* A KVM_SF_PROFILE key is written to the active profile unless that is Default. */
-esp_err_t kvm_setting_set_int(const char *key, int32_t value);
-esp_err_t kvm_setting_set_str(const char *key, const char *value);
-
 #define KVM_INSTALL_ID_LEN 32
-
-/**
- * This install's id: 128 random bits as hex, made on first use and kept in NVS.
- * Not derived from the hardware. It survives a settings reset, and erasing the
- * flash makes a new one. The console
- * sends it with the update check so devices in use can be counted.
- */
-void kvm_install_id(char out[KVM_INSTALL_ID_LEN + 1]);
-
-/** Restore every setting to its declared default and erase the NVS namespace,
- *  the profiles with it. The install id is kept. */
-esp_err_t kvm_settings_reset(void);
-
-esp_err_t kvm_settings_subscribe(kvm_settings_cb_t cb, void *user);
-
-/**
- * Says whether a network change on trial would turn the USB network back on
- * if it is undone (kvm_net_guard.h). Until that is settled, the USB network
- * counts as on for what may leave it out. NULL: never.
- */
-void kvm_settings_usb_net_trial(bool (*restores_usb_net)(void));
-
-/** malloc'd JSON; caller frees. Schema is static, values reflect current state. */
-char *kvm_settings_schema_json(void);
-char *kvm_settings_values_json(void);
-/** The values Default holds, under whatever profile is active. */
-char *kvm_settings_default_values_json(void);
 
 /** Room for any refusal kvm_settings_apply_json and the profile calls give:
  *  an @p err buffer this size gets the message whole. */
 #define KVM_SETTINGS_ERR_LEN 192
+
+/* Defined as thin C forwarders in kvm_blood_rt.c (referenced by Blood SysDeps). */
+int32_t kvm_setting_int(const char *key);
+bool kvm_setting_bool(const char *key);
+/** @return the stored string, never NULL; valid for the lifetime of the process. */
+const char *kvm_setting_str(const char *key);
+/* A KVM_SF_PROFILE key is written to the active profile unless that is Default. */
+esp_err_t kvm_setting_set_int(const char *key, int32_t value);
+
+/** Load every setting from NVS, filling in defaults for missing keys. */
+static inline esp_err_t kvm_settings_init(void)
+{
+    /* Order must match blood/kvm_core/settings_table.blood. */
+    int32_t kcfg_ints[11];
+#ifdef CONFIG_KVM_JPEG_QUALITY
+    kcfg_ints[0] = CONFIG_KVM_JPEG_QUALITY;
+#else
+    kcfg_ints[0] = 60;
+#endif
+#if defined(CONFIG_KVM_ENABLE_USB_NET) && CONFIG_KVM_ENABLE_USB_NET
+    kcfg_ints[1] = 1;
+#else
+    kcfg_ints[1] = 0;
+#endif
+#ifdef CONFIG_KVM_BTN_COUNT
+    kcfg_ints[2] = CONFIG_KVM_BTN_COUNT;
+#else
+    kcfg_ints[2] = 4;
+#endif
+#if defined(CONFIG_KVM_BTN1_FIXED) && CONFIG_KVM_BTN1_FIXED
+    kcfg_ints[3] = 1;
+#else
+    kcfg_ints[3] = 0;
+#endif
+#if defined(CONFIG_KVM_BTN2_FIXED) && CONFIG_KVM_BTN2_FIXED
+    kcfg_ints[4] = 1;
+#else
+    kcfg_ints[4] = 0;
+#endif
+#ifdef CONFIG_KVM_BTN_GPIO_DEFAULT
+    kcfg_ints[5] = CONFIG_KVM_BTN_GPIO_DEFAULT;
+#else
+    kcfg_ints[5] = -1;
+#endif
+#ifdef CONFIG_KVM_BTN_PRESS_DEFAULT
+    kcfg_ints[6] = CONFIG_KVM_BTN_PRESS_DEFAULT;
+#else
+    kcfg_ints[6] = 0;
+#endif
+#ifdef CONFIG_KVM_BTN_HOLD_DEFAULT
+    kcfg_ints[7] = CONFIG_KVM_BTN_HOLD_DEFAULT;
+#else
+    kcfg_ints[7] = 0;
+#endif
+#ifdef CONFIG_KVM_BTN2_GPIO_DEFAULT
+    kcfg_ints[8] = CONFIG_KVM_BTN2_GPIO_DEFAULT;
+#else
+    kcfg_ints[8] = -1;
+#endif
+#ifdef CONFIG_KVM_BTN2_PRESS_DEFAULT
+    kcfg_ints[9] = CONFIG_KVM_BTN2_PRESS_DEFAULT;
+#else
+    kcfg_ints[9] = 0;
+#endif
+#ifdef CONFIG_KVM_BTN2_HOLD_DEFAULT
+    kcfg_ints[10] = CONFIG_KVM_BTN2_HOLD_DEFAULT;
+#else
+    kcfg_ints[10] = 0;
+#endif
+
+#ifdef CONFIG_KVM_MDNS_HOSTNAME
+    const char *hostname = CONFIG_KVM_MDNS_HOSTNAME;
+#else
+    const char *hostname = "espkvm";
+#endif
+#ifdef CONFIG_KVM_UPDATE_URL
+    const char *upd_url = CONFIG_KVM_UPDATE_URL;
+#else
+    const char *upd_url = "https://fw.espkvm.io/";
+#endif
+#ifdef CONFIG_KVM_BTN1_NAME
+    const char *btn1_name = CONFIG_KVM_BTN1_NAME;
+#else
+    const char *btn1_name = "Button 1";
+#endif
+#ifdef CONFIG_KVM_BTN2_NAME
+    const char *btn2_name = CONFIG_KVM_BTN2_NAME;
+#else
+    const char *btn2_name = "Button 2";
+#endif
+
+    return (esp_err_t)kvm_blood_cfg_svc_init(
+        kcfg_ints, 11u, (const uint8_t *)hostname, strlen(hostname), (const uint8_t *)upd_url,
+        strlen(upd_url), (const uint8_t *)btn1_name, strlen(btn1_name), (const uint8_t *)btn2_name,
+        strlen(btn2_name));
+}
+
+/**
+ * This install's id: 128 random bits as hex, made on first use and kept in NVS.
+ */
+static inline void kvm_install_id(char out[KVM_INSTALL_ID_LEN + 1])
+{
+    if (!out) {
+        return;
+    }
+    (void)kvm_blood_cfg_install_id((uint8_t *)out, KVM_INSTALL_ID_LEN + 1u);
+}
+
+/** Restore every setting to its declared default and erase the NVS namespace,
+ *  the profiles with it. The install id is kept. */
+static inline esp_err_t kvm_settings_reset(void)
+{
+    return (esp_err_t)kvm_blood_cfg_reset();
+}
+
+static inline esp_err_t kvm_settings_subscribe(kvm_settings_cb_t cb, void *user)
+{
+    return (esp_err_t)kvm_blood_cfg_subscribe((uint64_t)(uintptr_t)cb, (uint64_t)(uintptr_t)user);
+}
+
+/**
+ * Says whether a network change on trial would turn the USB network back on
+ * if it is undone (kvm_net_guard.h). NULL: never (falls back to net_snap).
+ */
+static inline void kvm_settings_usb_net_trial(bool (*restores_usb_net)(void))
+{
+    kvm_blood_cfg_usb_net_trial((uint64_t)(uintptr_t)restores_usb_net);
+}
+
+/** The values Default holds, under whatever profile is active. */
+static inline char *kvm_settings_default_values_json(void)
+{
+    return (char *)(uintptr_t)kvm_blood_cfg_values_json_alloc(false);
+}
 
 /**
  * Apply a flat JSON object of key/value pairs. All-or-nothing: the request is
  * validated in full before anything is written.
  * @param err  buffer for a human-readable rejection message
  */
-esp_err_t kvm_settings_apply_json(const char *json, char *err, size_t err_len);
+static inline esp_err_t kvm_settings_apply_json(const char *json, char *err, size_t err_len)
+{
+    if (err && err_len) {
+        err[0] = '\0';
+    }
+    if (!json) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    uint8_t dummy = 0;
+    return (esp_err_t)kvm_blood_cfg_apply_json((const uint8_t *)json, strlen(json),
+                                               err ? (uint8_t *)err : &dummy,
+                                               err ? err_len : 0u);
+}
 
 #ifdef __cplusplus
 }

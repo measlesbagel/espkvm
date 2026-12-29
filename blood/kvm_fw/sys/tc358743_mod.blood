@@ -1,0 +1,632 @@
+// SPDX-FileCopyrightText: 2026 Jonathan Rowny
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood Toshiba TC358743 HDMI -> MIPI CSI-2 bridge service directly over
+/// `kvm_drivers.I2c16Bus` and `kvm_drivers.DelayMs` backed by `Rt.i2c_txrx16` /
+/// `Rt.i2c_tx16` / `Rt.sleep_ms` (zero `HalI2c16` C round-trip).
+/// Replaces `components/tc358743/tc358743.c` and `tc358743_bridge.c`.
+namespace kvm_fw;
+
+const TC_I2C_ADDR: u8 = 0x0fu8
+const TC_I2C_HZ: u32 = 100000u32
+const TC_PROBE_TRIES: u32 = 3u32
+const TC_PROBE_GAP_MS: u32 = 5u32
+const TC_PROBE_TIMEOUT_MS: i32 = 50i32
+const TC_REG_CHIPID: u16 = 0x0000u16
+const TC_REG_SYS_STATUS: u16 = 0x8520u16
+const TC_EDID_LEN: u64 = 256u64
+
+// PSRAM device state block layout (128 bytes total).
+const TC_OFF_I2C_DEV: u64 = 0u64
+const TC_OFF_MU: u64 = 8u64
+const TC_OFF_EDID_PROFILE: u64 = 16u64
+const TC_OFF_EDID_FLAGS: u64 = 20u64 // bit0=has_product, bit1=has_serial, bit2=has_id
+const TC_OFF_EDID_PRODUCT: u64 = 22u64
+const TC_OFF_EDID_SERIAL: u64 = 24u64
+const TC_OFF_EDID_MFR: u64 = 28u64 // 4 bytes (3 chars + NUL)
+const TC_OFF_EDID_NAME: u64 = 32u64 // 16 bytes (up to 13 chars + NUL)
+const TC_OFF_CSI_UYVY: u64 = 48u64
+const TC_OFF_ANALOG_ON: u64 = 49u64
+const TC_OFF_I2C_OK: u64 = 50u64
+const TC_OFF_FIFO_SET: u64 = 52u64
+const TC_OFF_I2C_FAILS: u64 = 56u64
+const TC_OFF_REFCLK_HZ: u64 = 60u64
+const TC_OFF_LANE_MBPS: u64 = 64u64
+const TC_DEV_SIZE: u64 = 128u64
+
+// ---- Small stack-buffer formatting helpers --------------------------------
+
+priv fn tc35_put_byte(mut dst: [u8], pos: u64, b: u8) -> u64 {
+    if pos < dst.len {
+        dst[pos] = b
+        return pos + 1u64
+    }
+    pos
+}
+
+priv fn tc35_put_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
+    let w = pos
+    let i: u64 = 0u64
+    while i < src.len && w < dst.len {
+        dst[w] = src[i]
+        w += 1u64
+        i += 1u64
+    }
+    w
+}
+
+priv fn tc35_put_str(mut dst: [u8], pos: u64, lit: str) -> u64 {
+    let w = pos
+    let i: u64 = 0u64
+    while i < lit.len && w < dst.len {
+        dst[w] = lit.byte(i)
+        w += 1u64
+        i += 1u64
+    }
+    w
+}
+
+priv fn tc35_put_hex4(mut dst: [u8], pos: u64, val: u16) -> u64 {
+    let w = mem_push_hex2(mut dst, pos, (val >> 8u16).to_u8())
+    mem_push_hex2(mut dst, w, (val & 0xffu16).to_u8())
+}
+
+priv fn tc35_put_u32(mut dst: [u8], pos: u64, val: u32) -> u64 {
+    if val == 0u32 {
+        return tc35_put_byte(mut dst, pos, 48u8)
+    }
+    let tmp: [u8; 12] = [0u8; 12]
+    let cur = val
+    let k: u64 = 0u64
+    while cur > 0u32 && k < 12u64 {
+        tmp[k] = (48u32 + (cur % 10u32)).to_u8()
+        cur = cur / 10u32
+        k += 1u64
+    }
+    let w = pos
+    while k > 0u64 {
+        k -= 1u64
+        w = tc35_put_byte(mut dst, w, tmp[k])
+    }
+    w
+}
+
+priv fn tc_edid_profile_label(profile: u32) -> str {
+    if profile == 1u32 { return "1080p30 only" }
+    if profile == 2u32 { return "up to 720p" }
+    if profile == 3u32 { return "up to 1024x768" }
+    if profile == 4u32 { return "up to 720x480" }
+    if profile == 5u32 { return "full mode list, 1080p50 preferred" }
+    "full mode list"
+}
+
+// ---- I2C transfer tracking + direct Blood bus providers -------------------
+
+priv fn tc_i2c_note_result(dev_blk: u64, reg: u16, err: i32) needs { Rt } {
+    if err != ESP_OK {
+        let fails = mem_rd_u32(dev_blk + TC_OFF_I2C_FAILS)
+        mem_wr_u32(dev_blk + TC_OFF_I2C_FAILS, fails + 1u32)
+    }
+    let was_ok = mem_rd_u8(dev_blk + TC_OFF_I2C_OK) != 0u8
+    if err == ESP_OK {
+        if !was_ok {
+            Rt.log(RT_LOG_INFO, b"tc358743", b"I2C works again")
+        }
+        mem_wr_u8(dev_blk + TC_OFF_I2C_OK, 1u8)
+        return
+    }
+    if was_ok {
+        let ename: [u8; 48] = [0u8; 48]
+        let elen = Rt.err_name(err, mut ename[..]).to_u64()
+        let msg: [u8; 160] = [0u8; 160]
+        let n = tc35_put_str(mut msg[..], 0u64, "I2C transfer failed at reg 0x")
+        n = tc35_put_hex4(mut msg[..], n, reg)
+        n = tc35_put_str(mut msg[..], n, ": ")
+        n = tc35_put_bytes(mut msg[..], n, ename[0u64..elen])
+        n = tc35_put_str(mut msg[..], n, " (bus wedged? register writes are being lost)")
+        Rt.log(RT_LOG_WARN, b"tc358743", msg[0u64..n])
+        mem_wr_u8(dev_blk + TC_OFF_I2C_OK, 0u8)
+    }
+}
+
+priv fn tc_i2c_read(dev_blk: u64, reg: u16, mut dst: [u8]) -> bool needs { Rt } {
+    let i2c = mem_rd_u64(dev_blk + TC_OFF_I2C_DEV)
+    let err = Rt.i2c_txrx16(i2c, reg, mut dst)
+    tc_i2c_note_result(dev_blk, reg, err)
+    err == ESP_OK
+}
+
+priv fn tc_i2c_write(dev_blk: u64, reg: u16, data: [u8]) -> bool needs { Rt } {
+    let i2c = mem_rd_u64(dev_blk + TC_OFF_I2C_DEV)
+    let err = Rt.i2c_tx16(i2c, reg, data)
+    tc_i2c_note_result(dev_blk, reg, err)
+    err == ESP_OK
+}
+
+priv layer RtI2c16Bus(dev_blk: u64): kvm_drivers.I2c16Bus needs { Rt } {
+    fn read_reg(reg: u16, mut dst: [u8]) fails { kvm_drivers.I2cError } {
+        if !tc_i2c_read(dev_blk, reg, mut dst) {
+            fail kvm_drivers.I2cError.Io
+        }
+    }
+
+    fn write_reg(reg: u16, data: [u8]) fails { kvm_drivers.I2cError } {
+        if !tc_i2c_write(dev_blk, reg, data) {
+            fail kvm_drivers.I2cError.Io
+        }
+    }
+}
+
+priv layer RtDelayMs: kvm_drivers.DelayMs needs { Rt } {
+    fn delay_ms(ms: u32) {
+        if ms > 0u32 {
+            Rt.sleep_ms(ms)
+        }
+    }
+}
+
+priv fn tc_lock(dev_blk: u64) needs { Rt } {
+    let mu = mem_rd_u64(dev_blk + TC_OFF_MU)
+    if mu != 0u64 {
+        Rt.rmutex_lock(mu)
+    }
+}
+
+priv fn tc_unlock(dev_blk: u64) needs { Rt } {
+    let mu = mem_rd_u64(dev_blk + TC_OFF_MU)
+    if mu != 0u64 {
+        Rt.rmutex_unlock(mu)
+    }
+}
+
+// Waveshare / Pi-style 27 MHz / 972 Mbps/lane defaults scaled by board Kconfig.
+priv fn tc_build_cfg(dev_blk: u64) -> kvm_drivers.Tc358743Cfg needs { Rt } {
+    let refclk_hz = mem_rd_u32(dev_blk + TC_OFF_REFCLK_HZ)
+    let lane_mbps = mem_rd_u32(dev_blk + TC_OFF_LANE_MBPS)
+    let rc = if refclk_hz > 0u32 { refclk_hz } else { 27000000u32 }
+    let lm = if lane_mbps > 0u32 { lane_mbps } else { 972u32 }
+    let pll_prd_u32 = rc / 6000000u32
+    let bps_per_lane = lm * 1000000u32
+    let pll_fbd_u32 = (bps_per_lane / rc) * pll_prd_u32
+    kvm_drivers.Tc358743Cfg {
+        refclk_hz: rc,
+        pll_prd: pll_prd_u32.to_u16(),
+        pll_fbd: pll_fbd_u32.to_u16(),
+        fifo_level: 374u16,
+        lineinitcnt: 0x1b58u32,
+        lptxtimecnt: 0x007u32,
+        tclk_headercnt: 0x2806u32,
+        tclk_trailcnt: 0x00u32,
+        ths_headercnt: 0x0806u32,
+        twakeup: 0x4268u32,
+        tclk_postcnt: 0x008u32,
+        ths_trailcnt: 0x5u32,
+        hstxvregcnt: 0u32,
+        ddc5v_mode: 0x02u8,
+        lanes: 2u32,
+        hdmi_detection_delay: 0u8,
+        phy_flags: 0u8,
+        mipi_lane_mbps: lm,
+    }
+}
+
+priv fn tc_log_sys_status(dev_blk: u64) needs { Rt } {
+    let b: [u8; 1] = [0u8; 1]
+    tc_lock(dev_blk)
+    let ok = tc_i2c_read(dev_blk, TC_REG_SYS_STATUS, mut b[..])
+    tc_unlock(dev_blk)
+    if !ok {
+        return
+    }
+    let st = b[0]
+    let msg: [u8; 96] = [0u8; 96]
+    let n = tc35_put_str(mut msg[..], 0u64, "SYS_STATUS=0x")
+    n = mem_push_hex2(mut msg[..], n, st)
+    n = tc35_put_str(mut msg[..], n, " (TMDS=")
+    n = tc35_put_byte(mut msg[..], n, 48u8 + ((st >> 1u8) & 1u8))
+    n = tc35_put_str(mut msg[..], n, " HDMI=")
+    n = tc35_put_byte(mut msg[..], n, 48u8 + ((st >> 4u8) & 1u8))
+    n = tc35_put_str(mut msg[..], n, " SYNC=")
+    n = tc35_put_byte(mut msg[..], n, 48u8 + ((st >> 7u8) & 1u8))
+    n = tc35_put_str(mut msg[..], n, " DDC5V=")
+    n = tc35_put_byte(mut msg[..], n, 48u8 + (st & 1u8))
+    n = tc35_put_byte(mut msg[..], n, 41u8)
+    Rt.log(RT_LOG_INFO, b"tc358743", msg[0u64..n])
+}
+
+// ---- Probe & lifecycle ----------------------------------------------------
+
+/// Probe for a TC358743 on `bus`, allocating and returning `(err, dev_blk)`.
+pub fn tc_probe_internal(bus: u64) -> (i32, u64) needs { Rt } {
+    if bus == 0u64 {
+        return (ESP_ERR_INVALID_ARG, 0u64)
+    }
+    let dev_blk = Rt.psram_calloc(TC_DEV_SIZE)
+    if dev_blk == 0u64 {
+        return (ESP_ERR_NO_MEM, 0u64)
+    }
+    let mu = Rt.rmutex_new()
+    if mu == 0u64 {
+        Rt.free_mem(dev_blk)
+        return (ESP_ERR_NO_MEM, 0u64)
+    }
+    let i2c_dev = Rt.i2c_add_dev(bus, TC_I2C_ADDR, TC_I2C_HZ)
+    if i2c_dev == 0u64 {
+        Rt.mutex_delete(mu)
+        Rt.free_mem(dev_blk)
+        Rt.log(RT_LOG_ERR, b"tc358743", b"i2c add device fail")
+        return (ESP_FAIL, 0u64)
+    }
+    let board: [u32; 2] = [0u32; 2]
+    Rt.tc_board_cfg(mut board[..])
+    mem_wr_u64(dev_blk + TC_OFF_I2C_DEV, i2c_dev)
+    mem_wr_u64(dev_blk + TC_OFF_MU, mu)
+    mem_wr_u8(dev_blk + TC_OFF_I2C_OK, 1u8)
+    mem_wr_u16(dev_blk + TC_OFF_FIFO_SET, 374u16)
+    mem_wr_u32(dev_blk + TC_OFF_REFCLK_HZ, board[0])
+    mem_wr_u32(dev_blk + TC_OFF_LANE_MBPS, board[1])
+
+    let found = false
+    let attempt: u32 = 0u32
+    while attempt < TC_PROBE_TRIES && !found {
+        if attempt > 0u32 {
+            Rt.sleep_ms(TC_PROBE_GAP_MS)
+        }
+        if Rt.i2c_probe(bus, TC_I2C_ADDR, TC_PROBE_TIMEOUT_MS) {
+            let id_bytes: [u8; 2] = [0u8; 2]
+            if tc_i2c_read(dev_blk, TC_REG_CHIPID, mut id_bytes[..]) {
+                let id: u16 = id_bytes[0].to_u16() | (id_bytes[1].to_u16() << 8u16)
+                if kvm_drivers.tc358743_chip_id_valid(id) {
+                    found = true
+                } else {
+                    let msg: [u8; 80] = [0u8; 80]
+                    let n = tc35_put_str(mut msg[..], 0u64, "0x")
+                    n = mem_push_hex2(mut msg[..], n, TC_I2C_ADDR)
+                    n = tc35_put_str(mut msg[..], n, " answers, but CHIPID 0x")
+                    n = tc35_put_hex4(mut msg[..], n, id)
+                    n = tc35_put_str(mut msg[..], n, " is not a TC358743")
+                    Rt.log(RT_LOG_WARN, b"tc358743", msg[0u64..n])
+                }
+            }
+        }
+        attempt += 1u32
+    }
+    if !found {
+        Rt.i2c_rm_dev(i2c_dev)
+        Rt.mutex_delete(mu)
+        Rt.free_mem(dev_blk)
+        return (ESP_ERR_NOT_FOUND, 0u64)
+    }
+    mem_wr_u8(dev_blk + TC_OFF_I2C_OK, 1u8)
+    (ESP_OK, dev_blk)
+}
+
+priv fn tc_init_streaming_inner(dev_blk: u64) -> i32 needs { Rt } {
+    let profile = mem_rd_u32(dev_blk + TC_OFF_EDID_PROFILE)
+    let flags = mem_rd_u8(dev_blk + TC_OFF_EDID_FLAGS)
+    let edid: [u8; 256] = [0u8; 256]
+    let _ = kvm_drivers.edid_profile_copy(profile, mut edid[..])
+    if (flags & 4u8) != 0u8 {
+        let mfr: [u8; 4] = [0u8; 4]
+        let name: [u8; 16] = [0u8; 16]
+        Rt.read_bytes(dev_blk + TC_OFF_EDID_MFR, mut mfr[..])
+        Rt.read_bytes(dev_blk + TC_OFF_EDID_NAME, mut name[..])
+        let mfr_len: u64 = if mfr[0] != 0u8 { 3u64 } else { 0u64 }
+        let name_len = mem_cstr_len(name[..])
+        let ov = kvm_drivers.EdidOverride {
+            has_product: (flags & 1u8) != 0u8,
+            product: mem_rd_u16(dev_blk + TC_OFF_EDID_PRODUCT),
+            has_serial: (flags & 2u8) != 0u8,
+            serial: mem_rd_u32(dev_blk + TC_OFF_EDID_SERIAL),
+        }
+        let _ = kvm_drivers.edid_apply_id(
+            mut edid[..],
+            mfr[0u64..mfr_len],
+            ov,
+            name[0u64..name_len],
+        )
+    }
+    let emsg: [u8; 80] = [0u8; 80]
+    let en = tc35_put_str(mut emsg[..], 0u64, "EDID profile: ")
+    en = tc35_put_str(mut emsg[..], en, tc_edid_profile_label(profile))
+    Rt.log(RT_LOG_INFO, b"tc358743", emsg[0u64..en])
+
+    let cfg = tc_build_cfg(dev_blk)
+    let chip_id: u16 = 0u16
+    tc_lock(dev_blk)
+    mem_wr_u8(dev_blk + TC_OFF_ANALOG_ON, 0u8)
+    mem_wr_u16(dev_blk + TC_OFF_FIFO_SET, cfg.fifo_level)
+    mem_wr_u8(dev_blk + TC_OFF_CSI_UYVY, 0u8)
+    let ok = provide { RtI2c16Bus(dev_blk), RtDelayMs } {
+        try {
+            chip_id = kvm_drivers.tc358743_init_streaming(cfg, edid[0u64..TC_EDID_LEN], false)?
+            true
+        } catch {
+            kvm_drivers.I2cError.Io => false
+        }
+    }
+    tc_unlock(dev_blk)
+    if !ok {
+        Rt.log(RT_LOG_WARN, b"tc358743", b"Blood tc358743_init_streaming hit I2C error")
+    }
+    let cmsg: [u8; 64] = [0u8; 64]
+    let cn = tc35_put_str(mut cmsg[..], 0u64, "CHIPID 0x")
+    cn = tc35_put_hex4(mut cmsg[..], cn, chip_id)
+    cn = tc35_put_str(mut cmsg[..], cn, " (Blood TC358743 driver)")
+    Rt.log(RT_LOG_INFO, b"tc358743", cmsg[0u64..cn])
+    tc_log_sys_status(dev_blk)
+    ESP_OK
+}
+
+priv fn tc_set_csi_uyvy_inner(dev_blk: u64, uyvy422: bool) needs { Rt } {
+    tc_lock(dev_blk)
+    mem_wr_u8(dev_blk + TC_OFF_CSI_UYVY, if uyvy422 { 1u8 } else { 0u8 })
+    let _ = provide { RtI2c16Bus(dev_blk) } {
+        try {
+            kvm_drivers.tc358743_set_csi_color_space(uyvy422)?
+            true
+        } catch {
+            kvm_drivers.I2cError.Io => false
+        }
+    }
+    tc_unlock(dev_blk)
+}
+
+priv fn tc_enable_hdmi_inner(dev_blk: u64) -> i32 needs { Rt } {
+    tc_lock(dev_blk)
+    let _ = provide { RtI2c16Bus(dev_blk), RtDelayMs } {
+        try {
+            kvm_drivers.tc358743_enable_hdmi_output()?
+            true
+        } catch {
+            kvm_drivers.I2cError.Io => false
+        }
+    }
+    tc_unlock(dev_blk)
+    tc_log_sys_status(dev_blk)
+    ESP_OK
+}
+
+// ---- C FFI entry points (bound into kvm_bridge_ops_t in kvm_bridge.h) -----
+
+@export("kvm_blood_tc_init_streaming")
+pub fn tc_init_streaming_ffi(dev_blk: u64) -> i32 needs { Rt } {
+    if dev_blk == 0u64 {
+        return ESP_ERR_INVALID_ARG
+    }
+    tc_init_streaming_inner(dev_blk)
+}
+
+@export("kvm_blood_tc_set_edid_profile")
+pub fn tc_set_edid_profile_ffi(dev_blk: u64, profile: u32) -> i32 needs { Rt } {
+    if dev_blk == 0u64 {
+        return ESP_ERR_INVALID_ARG
+    }
+    mem_wr_u32(dev_blk + TC_OFF_EDID_PROFILE, profile)
+    ESP_OK
+}
+
+@export("kvm_blood_tc_set_edid_id")
+pub fn tc_set_edid_id_ffi(
+    dev_blk: u64,
+    flags: u8,
+    mfr: [u8],
+    product: u16,
+    serial: u32,
+    name: [u8],
+) -> i32 needs { Rt } {
+    if dev_blk == 0u64 {
+        return ESP_ERR_INVALID_ARG
+    }
+    mem_wr_u8(dev_blk + TC_OFF_EDID_FLAGS, flags)
+    mem_wr_u16(dev_blk + TC_OFF_EDID_PRODUCT, product)
+    mem_wr_u32(dev_blk + TC_OFF_EDID_SERIAL, serial)
+    let mb: [u8; 4] = [0u8; 4]
+    let mlim = if mfr.len < 3u64 { mfr.len } else { 3u64 }
+    let i: u64 = 0u64
+    while i < mlim {
+        mb[i] = mfr[i]
+        i += 1u64
+    }
+    Rt.write_bytes(dev_blk + TC_OFF_EDID_MFR, mb[..])
+    let nb: [u8; 16] = [0u8; 16]
+    let nlim = if name.len < 13u64 { name.len } else { 13u64 }
+    let k: u64 = 0u64
+    while k < nlim {
+        nb[k] = name[k]
+        k += 1u64
+    }
+    Rt.write_bytes(dev_blk + TC_OFF_EDID_NAME, nb[..])
+    ESP_OK
+}
+
+@export("kvm_blood_tc_set_csi_uyvy422")
+pub fn tc_set_csi_uyvy422_ffi(dev_blk: u64, uyvy422: bool) needs { Rt } {
+    if dev_blk == 0u64 {
+        return
+    }
+    tc_set_csi_uyvy_inner(dev_blk, uyvy422)
+}
+
+@export("kvm_blood_tc_enable_hdmi_output")
+pub fn tc_enable_hdmi_output_ffi(dev_blk: u64) -> i32 needs { Rt } {
+    if dev_blk == 0u64 {
+        return ESP_ERR_INVALID_ARG
+    }
+    tc_enable_hdmi_inner(dev_blk)
+}
+
+@export("kvm_blood_tc_hotplug_reset")
+pub fn tc_hotplug_reset_ffi(dev_blk: u64) -> i32 needs { Rt } {
+    if dev_blk == 0u64 {
+        return ESP_ERR_INVALID_ARG
+    }
+    tc_lock(dev_blk)
+    let _ = provide { RtI2c16Bus(dev_blk), RtDelayMs } {
+        try {
+            kvm_drivers.tc358743_hdmi_hotplug_reset()?
+            true
+        } catch {
+            kvm_drivers.I2cError.Io => false
+        }
+    }
+    tc_unlock(dev_blk)
+    tc_log_sys_status(dev_blk)
+    ESP_OK
+}
+
+@export("kvm_blood_tc_reapply_csi_path")
+pub fn tc_reapply_csi_path_ffi(dev_blk: u64) -> i32 needs { Rt } {
+    if dev_blk == 0u64 {
+        return ESP_ERR_INVALID_ARG
+    }
+    let cfg = tc_build_cfg(dev_blk)
+    tc_lock(dev_blk)
+    let uyvy = mem_rd_u8(dev_blk + TC_OFF_CSI_UYVY) != 0u8
+    let _ = provide { RtI2c16Bus(dev_blk) } {
+        try {
+            kvm_drivers.tc358743_reapply_csi_path(cfg, uyvy)?
+            true
+        } catch {
+            kvm_drivers.I2cError.Io => false
+        }
+    }
+    tc_unlock(dev_blk)
+    ESP_OK
+}
+
+/// Read timings into `out8`: `[hact, vact, htotal, vtotal, sys_status, flags, hz, audio_hz]`.
+@export("kvm_blood_tc_get_timings")
+pub fn tc_get_timings_ffi(dev_blk: u64, mut out8: [u32]) -> i32 needs { Rt } {
+    if dev_blk == 0u64 || out8.len < 8u64 {
+        return ESP_ERR_INVALID_ARG
+    }
+    let zi: u64 = 0u64
+    while zi < 8u64 {
+        out8[zi] = 0u32
+        zi += 1u64
+    }
+    let cfg = tc_build_cfg(dev_blk)
+    tc_lock(dev_blk)
+    let uyvy = mem_rd_u8(dev_blk + TC_OFF_CSI_UYVY) != 0u8
+    let old_fifo = mem_rd_u16(dev_blk + TC_OFF_FIFO_SET)
+    let analog_on = mem_rd_u8(dev_blk + TC_OFF_ANALOG_ON) != 0u8
+    let st_in = kvm_drivers.Tc358743State {
+        uyvy422: uyvy,
+        fifo_set: old_fifo,
+        analog_on,
+    }
+    let got: Option<kvm_drivers.Tc358743Timings> = provide { RtI2c16Bus(dev_blk) } {
+        try {
+            let t = kvm_drivers.tc358743_read_timings(cfg, st_in)?
+            .Some(t)
+        } catch {
+            kvm_drivers.I2cError.Io => .None
+        }
+    }
+    match got {
+        .None => {
+            tc_unlock(dev_blk)
+            ESP_ERR_TIMEOUT
+        }
+        .Some(t) => {
+            if t.lost_setup {
+                Rt.log(
+                    RT_LOG_WARN,
+                    b"tc358743",
+                    b"the chip lost its setup (reset?) - setting it up again",
+                )
+                let _ = tc_init_streaming_inner(dev_blk)
+                tc_set_csi_uyvy_inner(dev_blk, uyvy)
+                let _ = tc_enable_hdmi_inner(dev_blk)
+                tc_unlock(dev_blk)
+                return ESP_OK
+            }
+            mem_wr_u16(dev_blk + TC_OFF_FIFO_SET, t.new_fifo_set)
+            mem_wr_u8(dev_blk + TC_OFF_ANALOG_ON, if t.new_analog_on { 1u8 } else { 0u8 })
+            tc_unlock(dev_blk)
+
+            out8[0] = t.hact.to_u32()
+            out8[1] = t.vact.to_u32()
+            out8[2] = t.htotal.to_u32()
+            out8[3] = t.vtotal.to_u32()
+            out8[4] = t.sys_status.to_u32()
+            out8[5] = (if t.ddc5v { 1u32 } else { 0u32 })
+                | (if t.tmds { 2u32 } else { 0u32 })
+                | (if t.hdmi_mode { 4u32 } else { 0u32 })
+                | (if t.sync { 8u32 } else { 0u32 })
+                | (if t.interlaced { 16u32 } else { 0u32 })
+            out8[6] = t.hz.to_u32()
+            out8[7] = t.audio_hz
+
+            if t.new_fifo_set != old_fifo {
+                let msg: [u8; 64] = [0u8; 64]
+                let n = tc35_put_str(mut msg[..], 0u64, "FIFOCTL ")
+                n = tc35_put_u32(mut msg[..], n, t.new_fifo_set.to_u32())
+                n = tc35_put_str(mut msg[..], n, " for ")
+                n = tc35_put_u32(mut msg[..], n, t.hact.to_u32())
+                n = tc35_put_str(mut msg[..], n, " px lines")
+                Rt.log(RT_LOG_INFO, b"tc358743", msg[0u64..n])
+            }
+            ESP_OK
+        }
+    }
+}
+
+@export("kvm_blood_tc_debug_status")
+pub fn tc_debug_status_ffi(dev_blk: u64) needs { Rt } {
+    if dev_blk == 0u64 {
+        return
+    }
+    tc_log_sys_status(dev_blk)
+}
+
+@export("kvm_blood_tc_csi_tx_state")
+pub fn tc_csi_tx_state_ffi(dev_blk: u64, mut buf: [u8]) needs { Rt } {
+    if buf.len == 0u64 {
+        return
+    }
+    let st: u16 = 0u16
+    let err: u16 = 0u16
+    if dev_blk != 0u64 {
+        tc_lock(dev_blk)
+        let _ = provide { RtI2c16Bus(dev_blk) } {
+            try {
+                let (s, e) = kvm_drivers.tc358743_csi_tx_status()?
+                st = s
+                err = e
+                true
+            } catch {
+                kvm_drivers.I2cError.Io => false
+            }
+        }
+        tc_unlock(dev_blk)
+    }
+    let lim = buf.len - 1u64
+    let n = tc35_put_str(mut buf[0u64..lim], 0u64, "TxAct=")
+    n = tc35_put_byte(mut buf[0u64..lim], n, 48u8 + ((st >> 9u16) & 1u16).to_u8())
+    n = tc35_put_str(mut buf[0u64..lim], n, " WSync=")
+    n = tc35_put_byte(mut buf[0u64..lim], n, 48u8 + ((st >> 10u16) & 1u16).to_u8())
+    n = tc35_put_str(mut buf[0u64..lim], n, " Hlt=")
+    n = tc35_put_byte(mut buf[0u64..lim], n, 48u8 + (st & 1u16).to_u8())
+    n = tc35_put_str(mut buf[0u64..lim], n, " err=0x")
+    n = tc35_put_hex4(mut buf[0u64..lim], n, err)
+    buf[n] = 0u8
+}
+
+@export("kvm_blood_tc_remove")
+pub fn tc_remove_ffi(dev_blk: u64) needs { Rt } {
+    if dev_blk == 0u64 {
+        return
+    }
+    let i2c = mem_rd_u64(dev_blk + TC_OFF_I2C_DEV)
+    let mu = mem_rd_u64(dev_blk + TC_OFF_MU)
+    if i2c != 0u64 {
+        Rt.i2c_rm_dev(i2c)
+    }
+    if mu != 0u64 {
+        Rt.mutex_delete(mu)
+    }
+    Rt.free_mem(dev_blk)
+}

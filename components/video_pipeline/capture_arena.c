@@ -29,7 +29,9 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 
-#define ARENA_ALIGN 64u
+/* Align to ESP32-P4 PSRAM L2 cache line (128 B) so slot headroom and DMA
+ * payload buffers sit on completely disjoint cache lines. */
+#define ARENA_ALIGN 128u
 
 static uint8_t *s_base;
 static size_t s_swap_len;  /* at the start, for good; 0 without the reorder pass */

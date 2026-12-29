@@ -1,0 +1,215 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood USB HID report encoders, pointer math, gamepad name resolvers,
+/// and USB descriptor string/ID helpers (zero heap).
+namespace kvm_core;
+
+// Gamepad button bitmask matching `USB_HID_PAD_*` in `usb_hid.h`.
+pub const PAD_Y: u16 = 1u16
+pub const PAD_B: u16 = 2u16
+pub const PAD_A: u16 = 4u16
+pub const PAD_X: u16 = 8u16
+pub const PAD_L: u16 = 16u16
+pub const PAD_R: u16 = 32u16
+pub const PAD_ZL: u16 = 64u16
+pub const PAD_ZR: u16 = 128u16
+pub const PAD_MINUS: u16 = 256u16
+pub const PAD_PLUS: u16 = 512u16
+pub const PAD_LSTICK: u16 = 1024u16
+pub const PAD_RSTICK: u16 = 2048u16
+pub const PAD_HOME: u16 = 4096u16
+pub const PAD_CAPTURE: u16 = 8192u16
+pub const PAD_HAT_NONE: u8 = 8u8
+
+@budget(max_heap_allocs: 0)
+priv fn hr_eq_icase(a: [u8], b: str) -> bool {
+    if a.len != b.len { return false }
+    for i in 0u64..a.len {
+        let ca = a[i]
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        if la != b.byte(i) { return false }
+    }
+    true
+}
+
+/// Scale `delta` by `num / den` accumulating the integer remainder in `carry[0]`.
+@budget(max_heap_allocs: 0)
+pub fn hid_scale_carry(delta: i32, num: i32, den: i32, mut carry: [i32]) -> i32 {
+    if den == 0i32 { return 0i32 }
+    let c0: i32 = if carry.len >= 1u64 { carry[0] } else { 0i32 }
+    let v = delta * num + c0
+    let out = v / den
+    if carry.len >= 1u64 {
+        carry[0] = v - out * den
+    }
+    out
+}
+
+/// Clamp a signed coordinate into the USB HID absolute range `0..=32767`.
+@budget(max_heap_allocs: 0)
+pub fn hid_clamp_abs(v: i32) -> u16 {
+    if v <= 0i32 {
+        0u16
+    } else if v >= 32767i32 {
+        32767u16
+    } else {
+        v.to_u16()
+    }
+}
+
+/// Encode a 20-byte Xbox 360 (XInput) input report from canonical pad state.
+/// `axes` = `[lx, ly, rx, ry]` (0..=255, 128 center). Returns `20` on success.
+@budget(max_heap_allocs: 0)
+pub fn hid_to_xinput(buttons: u16, hat: u8, axes: [u8], mut out: [u8]) -> u32 {
+    if out.len < 20u64 || axes.len < 4u64 { return 0u32 }
+    for i in 0u64..20u64 { out[i] = 0u8 }
+
+    // hat 0..7 clockwise from up -> up 1, down 2, left 4, right 8
+    let b: u16 = match hat {
+        0u8 => 0x0001u16
+        1u8 => 0x0009u16
+        2u8 => 0x0008u16
+        3u8 => 0x000Au16
+        4u8 => 0x0002u16
+        5u8 => 0x0006u16
+        6u8 => 0x0004u16
+        7u8 => 0x0005u16
+        _ => 0u16
+    }
+    if (buttons & PAD_PLUS) != 0u16 { b |= 0x0010u16 }
+    if (buttons & PAD_MINUS) != 0u16 { b |= 0x0020u16 }
+    if (buttons & PAD_LSTICK) != 0u16 { b |= 0x0040u16 }
+    if (buttons & PAD_RSTICK) != 0u16 { b |= 0x0080u16 }
+    if (buttons & PAD_L) != 0u16 { b |= 0x0100u16 }
+    if (buttons & PAD_R) != 0u16 { b |= 0x0200u16 }
+    if (buttons & PAD_HOME) != 0u16 { b |= 0x0400u16 }
+    if (buttons & PAD_B) != 0u16 { b |= 0x1000u16 }
+    if (buttons & PAD_A) != 0u16 { b |= 0x2000u16 }
+    if (buttons & PAD_Y) != 0u16 { b |= 0x4000u16 }
+    if (buttons & PAD_X) != 0u16 { b |= 0x8000u16 }
+
+    out[0] = 0x00u8
+    out[1] = 20u8
+    out[2] = (b & 0xFFu16).to_u8()
+    out[3] = (b >> 8u16).to_u8()
+    out[4] = if (buttons & PAD_ZL) != 0u16 { 255u8 } else { 0u8 }
+    out[5] = if (buttons & PAD_ZR) != 0u16 { 255u8 } else { 0u8 }
+
+    let lx = (axes[0].to_i32() - 128i32) * 256i32
+    let ly = if axes[1] == 0u8 { 32767i32 } else { -((axes[1].to_i32() - 128i32) * 256i32) }
+    let rx = (axes[2].to_i32() - 128i32) * 256i32
+    let ry = if axes[3] == 0u8 { 32767i32 } else { -((axes[3].to_i32() - 128i32) * 256i32) }
+    let avals: [i32; 4] = [lx, ly, rx, ry]
+    for i in 0u64..4u64 {
+        let u = (avals[i] & 0xFFFFi32).to_u32()
+        out[6u64 + 2u64 * i] = (u & 0xFFu32).to_u8()
+        out[7u64 + 2u64 * i] = ((u >> 8u32) & 0xFFu32).to_u8()
+    }
+    20u32
+}
+
+/// Encode a 20-byte original Xbox (XID) input report from canonical pad state.
+@budget(max_heap_allocs: 0)
+pub fn hid_to_xid(buttons: u16, hat: u8, axes: [u8], mut out: [u8]) -> u32 {
+    if out.len < 20u64 || axes.len < 4u64 { return 0u32 }
+    let xi: [u8; 20] = [0u8; 20]
+    let n = hid_to_xinput(buttons, hat, axes, mut xi[..])
+    if n != 20u32 { return 0u32 }
+
+    for i in 0u64..20u64 { out[i] = 0u8 }
+    out[1] = 20u8
+    out[2] = xi[2]
+    out[4] = if (buttons & PAD_B) != 0u16 { 255u8 } else { 0u8 }
+    out[5] = if (buttons & PAD_A) != 0u16 { 255u8 } else { 0u8 }
+    out[6] = if (buttons & PAD_Y) != 0u16 { 255u8 } else { 0u8 }
+    out[7] = if (buttons & PAD_X) != 0u16 { 255u8 } else { 0u8 }
+    out[8] = if (buttons & PAD_R) != 0u16 { 255u8 } else { 0u8 }
+    out[9] = if (buttons & PAD_L) != 0u16 { 255u8 } else { 0u8 }
+    out[10] = if (buttons & PAD_ZL) != 0u16 { 255u8 } else { 0u8 }
+    out[11] = if (buttons & PAD_ZR) != 0u16 { 255u8 } else { 0u8 }
+    for i in 0u64..8u64 {
+        out[12u64 + i] = xi[6u64 + i]
+    }
+    20u32
+}
+
+/// Resolve a gamepad button name (Switch / Xbox / PlayStation aliases) to its bit.
+@budget(max_heap_allocs: 0)
+pub fn hid_pad_button_by_name(name: [u8]) -> u16 {
+    if hr_eq_icase(name, "y") || hr_eq_icase(name, "west") { return PAD_Y }
+    if hr_eq_icase(name, "b") || hr_eq_icase(name, "south") { return PAD_B }
+    if hr_eq_icase(name, "a") || hr_eq_icase(name, "east") { return PAD_A }
+    if hr_eq_icase(name, "x") || hr_eq_icase(name, "north") { return PAD_X }
+    if hr_eq_icase(name, "l") || hr_eq_icase(name, "lb") || hr_eq_icase(name, "l1") { return PAD_L }
+    if hr_eq_icase(name, "r") || hr_eq_icase(name, "rb") || hr_eq_icase(name, "r1") { return PAD_R }
+    if hr_eq_icase(name, "zl") || hr_eq_icase(name, "lt") || hr_eq_icase(name, "l2") { return PAD_ZL }
+    if hr_eq_icase(name, "zr") || hr_eq_icase(name, "rt") || hr_eq_icase(name, "r2") { return PAD_ZR }
+    if hr_eq_icase(name, "minus") || hr_eq_icase(name, "back") || hr_eq_icase(name, "view") { return PAD_MINUS }
+    if hr_eq_icase(name, "plus") || hr_eq_icase(name, "start") || hr_eq_icase(name, "menu") { return PAD_PLUS }
+    if hr_eq_icase(name, "lstick") || hr_eq_icase(name, "ls") { return PAD_LSTICK }
+    if hr_eq_icase(name, "rstick") || hr_eq_icase(name, "rs") { return PAD_RSTICK }
+    if hr_eq_icase(name, "home") || hr_eq_icase(name, "guide") { return PAD_HOME }
+    if hr_eq_icase(name, "capture") { return PAD_CAPTURE }
+    0u16
+}
+
+/// Resolve a d-pad direction name to `0..=7` clockwise from up, or `PAD_HAT_NONE` (8).
+@budget(max_heap_allocs: 0)
+pub fn hid_pad_hat_by_name(name: [u8]) -> u8 {
+    if hr_eq_icase(name, "up") { return 0u8 }
+    if hr_eq_icase(name, "up_right") { return 1u8 }
+    if hr_eq_icase(name, "right") { return 2u8 }
+    if hr_eq_icase(name, "down_right") { return 3u8 }
+    if hr_eq_icase(name, "down") { return 4u8 }
+    if hr_eq_icase(name, "down_left") { return 5u8 }
+    if hr_eq_icase(name, "left") { return 6u8 }
+    if hr_eq_icase(name, "up_left") { return 7u8 }
+    PAD_HAT_NONE
+}
+
+/// Parse a non-zero 16-bit hex USB VID/PID (`"1234"` or `"0x1234"`). Returns `-1` if invalid.
+@budget(max_heap_allocs: 0)
+pub fn hid_parse_usb_id(s: [u8]) -> i32 {
+    let i: u64 = 0u64
+    if s.len >= 2u64 && s[0] == 48u8 && (s[1] == 120u8 || s[1] == 88u8) {
+        i = 2u64
+    }
+    if i >= s.len || (s.len - i) > 4u64 { return -1i32 }
+    let val: u32 = 0u32
+    while i < s.len {
+        let c = s[i]
+        let d: u32 = if c >= 48u8 && c <= 57u8 {
+            (c - 48u8).to_u32()
+        } else if c >= 97u8 && c <= 102u8 {
+            (c - 87u8).to_u32()
+        } else if c >= 65u8 && c <= 70u8 {
+            (c - 55u8).to_u32()
+        } else {
+            return -1i32
+        }
+        val = (val << 4u32) | d
+        i += 1u64
+    }
+    if val == 0u32 || val > 0xFFFFu32 { return -1i32 }
+    val.to_i32()
+}
+
+/// Copy printable ASCII (`0x20..=0x7e`) from `src` into `dst` and strip trailing spaces.
+/// Returns length written (`0` if nothing printable remains).
+@budget(max_heap_allocs: 0)
+pub fn hid_ascii_sanitize(src: [u8], mut dst: [u8]) -> u32 {
+    let n: u64 = 0u64
+    for i in 0u64..src.len {
+        if n >= dst.len { break }
+        let c = src[i]
+        if c >= 0x20u8 && c <= 0x7eu8 {
+            dst[n] = c
+            n += 1u64
+        }
+    }
+    while n > 0u64 && dst[n - 1u64] == 32u8 {
+        n -= 1u64
+    }
+    n.to_u32()
+}

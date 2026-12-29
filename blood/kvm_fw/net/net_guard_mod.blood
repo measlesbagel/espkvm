@@ -1,0 +1,601 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood Ethernet network-change trial and watchdog backoff guard.
+/// Replaces `components/kvm_web/net_guard.c` with zero `cJSON` and zero
+/// dynamic snapshot allocations (`put_snap` lives inside the PSRAM state block).
+namespace kvm_fw;
+
+// PSRAM state block layout anchored at `RT_SLOT_NET_GUARD` (768 bytes total).
+// 0..8:    effect_us: i64 (under RT_CRIT_NET)
+// 8..16:   deadline_us: i64 (under RT_CRIT_NET)
+// 16..24:  seen_us: i64 (under RT_CRIT_NET)
+// 24..28:  awaits_restart: u32 (under RT_CRIT_NET)
+// 28..32:  started: u32 (under RT_CRIT_NET)
+// 32..36:  put_flags: u32 (bit 0 = changes, bit 1 = live, bit 2 = at_restart)
+// 36..40:  put_snap_len: u32
+// 64..224: rev: [u8; 160] (NUL-terminated last revert message; stable pointer)
+// 224..736: put_snap: [u8; 512] (snapshot JSON built in before_put)
+const NG_STATE_BYTES: u64 = 768u64
+const NG_OFF_EFFECT_US: u64 = 0u64
+const NG_OFF_DEADLINE_US: u64 = 8u64
+const NG_OFF_SEEN_US: u64 = 16u64
+const NG_OFF_AWAITS_RESTART: u64 = 24u64
+const NG_OFF_STARTED: u64 = 28u64
+const NG_OFF_PUT_FLAGS: u64 = 32u64
+const NG_OFF_PUT_SNAP_LEN: u64 = 36u64
+const NG_OFF_REV: u64 = 64u64
+const NG_REV_CAP: u64 = 160u64
+const NG_OFF_PUT_SNAP: u64 = 224u64
+const NG_PUT_SNAP_CAP: u64 = 512u64
+
+const NG_PUT_CHANGES: u32 = 1u32
+const NG_PUT_LIVE: u32 = 2u32
+const NG_PUT_AT_RESTART: u32 = 4u32
+
+// RTC-noinit slots 2 (magic) and 3 (step) - slots 0..1 belong to sched_mod.
+const NG_WD_RTC_SLOT: u32 = 2u32
+const NG_WD_MAGIC: u32 = 0x4e475744u32
+const NG_ESP_RST_POWERON: i32 = 1i32
+
+const NG_TRIAL_S: i64 = 600i64
+const NG_SEEN_RECENT_S: i64 = 600i64
+const NG_SETTLE_US: i64 = 15000000i64
+const NG_WD_POLL_US: i64 = 60000000i64
+const NG_WD_POST_RESTART_US: i64 = 3600000000i64
+const NG_TASK_STACK: u32 = 8192u32
+const NG_TASK_PRIO: i32 = 3i32
+
+// ---- Little-endian PSRAM helpers ------------------------------------------
+
+priv fn ng_ensure() -> u64 needs { Rt } {
+    let cur = Rt.slot_get(RT_SLOT_NET_GUARD)
+    if cur != 0u64 {
+        return cur
+    }
+    let fresh = Rt.psram_calloc(NG_STATE_BYTES)
+    if fresh == 0u64 {
+        return 0u64
+    }
+    Rt.crit_enter(RT_CRIT_NET)
+    let raced = Rt.slot_get(RT_SLOT_NET_GUARD)
+    if raced == 0u64 {
+        Rt.slot_set(RT_SLOT_NET_GUARD, fresh)
+    }
+    Rt.crit_exit(RT_CRIT_NET)
+    if raced != 0u64 {
+        Rt.free_mem(fresh)
+        return raced
+    }
+    fresh
+}
+
+// ---- Zero-heap formatting & slice helpers ---------------------------------
+
+priv fn ng_put_byte(mut dst: [u8], pos: u64, b: u8) -> u64 {
+    if dst.len == 0u64 || pos + 1u64 >= dst.len {
+        if dst.len > 0u64 {
+            let end = if pos < dst.len { pos } else { dst.len - 1u64 }
+            dst[end] = 0u8
+            return end
+        }
+        return 0u64
+    }
+    dst[pos] = b
+    dst[pos + 1u64] = 0u8
+    pos + 1u64
+}
+
+priv fn ng_put_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
+    wh_push_bytes(mut dst, pos, src)
+}
+
+priv fn ng_put_str(mut dst: [u8], pos: u64, lit: str) -> u64 {
+    wh_push_str(mut dst, pos, lit)
+}
+
+priv fn ng_put_u64(mut dst: [u8], pos: u64, val: u64) -> u64 {
+    wh_push_u64(mut dst, pos, val)
+}
+
+priv fn ng_put_i64(mut dst: [u8], pos: u64, val: i64) -> u64 {
+    wh_push_i64(mut dst, pos, val)
+}
+
+priv fn ng_psram_append_byte(base: u64, cap: u64, pos: u64, b: u8) -> u64 needs { Rt } {
+    if cap == 0u64 || pos >= cap - 1u64 {
+        return cap
+    }
+    let tmp: [u8; 1] = [b]
+    Rt.write_bytes(base + pos, tmp[..])
+    pos + 1u64
+}
+
+// Append `data` into PSRAM buffer `[base .. base + cap - 1]`.
+// Returns new byte offset, or `cap` on overflow.
+priv fn ng_psram_append(base: u64, cap: u64, pos: u64, data: [u8]) -> u64 needs { Rt } {
+    if cap == 0u64 || pos >= cap - 1u64 {
+        return cap
+    }
+    if data.len > (cap - 1u64) - pos {
+        return cap
+    }
+    if data.len > 0u64 {
+        Rt.write_bytes(base + pos, data)
+    }
+    pos + data.len
+}
+
+// ---- Network reachability & trial primitives ------------------------------
+
+priv fn ng_net_ok() -> bool needs { Rt, SysDeps } {
+    let plan = kvm_core.net_health_probe_plan(0u8)
+    if plan == 0u8 {
+        return false
+    }
+    if plan == 1u8 {
+        return true
+    }
+    let dummy: [u8; 1] = [0u8; 1]
+    if plan == 2u8 {
+        return ipv6_routable_internal(mut dummy[0u64..0u64])
+    }
+    Rt.gw_arp_ok() || ipv6_routable_internal(mut dummy[0u64..0u64])
+}
+
+priv fn ng_trial_arm(hdr: u64) needs { Rt } {
+    let now = Rt.time_us()
+    let deadline = now + NG_TRIAL_S * 1000000i64
+    Rt.crit_enter(RT_CRIT_NET)
+    mem_wr_i64(hdr + NG_OFF_EFFECT_US, now)
+    mem_wr_i64(hdr + NG_OFF_DEADLINE_US, deadline)
+    Rt.crit_exit(RT_CRIT_NET)
+}
+
+priv fn ng_trial_clear(hdr: u64) needs { Rt } {
+    Rt.crit_enter(RT_CRIT_NET)
+    mem_wr_i64(hdr + NG_OFF_EFFECT_US, 0i64)
+    mem_wr_i64(hdr + NG_OFF_DEADLINE_US, 0i64)
+    Rt.crit_exit(RT_CRIT_NET)
+}
+
+priv fn ng_nvs_erase_trial() needs { Rt } {
+    let _ = Rt.nvs_erase_key(b"net_trial", b"snap")
+}
+
+priv fn ng_trial_keep(hdr: u64, why: str) needs { Rt } {
+    Rt.crit_enter(RT_CRIT_NET)
+    let awaits = mem_rd_u32(hdr + NG_OFF_AWAITS_RESTART) != 0u32
+    Rt.crit_exit(RT_CRIT_NET)
+
+    if awaits {
+        ng_trial_clear(hdr)
+        let msg: [u8; 128] = [0u8; 128]
+        let p = ng_put_bytes(mut msg[..], 0u64, b"network change kept for now (")
+        p = ng_put_str(mut msg[..], p, why)
+        p = ng_put_bytes(mut msg[..], p, b"); on trial again after the restart")
+        Rt.log(RT_LOG_WARN, b"net_guard", msg[0u64..p])
+        return
+    }
+
+    net_snap_release_internal()
+    ng_nvs_erase_trial()
+    if mem_rd_u8(hdr + NG_OFF_REV) != 0u8 {
+        let _ = Rt.nvs_erase_key(b"net_trial", b"rev")
+    }
+    mem_wr_u8(hdr + NG_OFF_REV, 0u8)
+    ng_trial_clear(hdr)
+
+    let msg: [u8; 96] = [0u8; 96]
+    let p = ng_put_bytes(mut msg[..], 0u64, b"network change kept: ")
+    p = ng_put_str(mut msg[..], p, why)
+    Rt.log(RT_LOG_WARN, b"net_guard", msg[0u64..p])
+}
+
+priv fn ng_trial_revert(hdr: u64, snap: [u8]) needs { Rt, SysDeps, TaskSyms } {
+    ng_nvs_erase_trial()
+    ng_trial_clear(hdr)
+
+    let put_back = net_snap_put_back_internal(snap)
+
+    let rev: [u8; 160] = [0u8; 160]
+    let rlen = ng_put_bytes(
+        mut rev[..],
+        0u64,
+        b"Old network settings put back: not on the network within ",
+    )
+    rlen = ng_put_i64(mut rev[..], rlen, NG_TRIAL_S / 60i64)
+    rlen = ng_put_bytes(mut rev[..], rlen, b" minutes")
+    Rt.write_bytes(hdr + NG_OFF_REV, rev[0u64..(rlen + 1u64)])
+    let _ = Rt.nvs_set_str(b"net_trial", b"rev", rev[0u64..rlen])
+
+    let msg: [u8; 224] = [0u8; 224]
+    let p = ng_put_bytes(mut msg[..], 0u64, rev[0u64..rlen])
+    p = ng_put_bytes(mut msg[..], p, b" (")
+    p = ng_put_i64(mut msg[..], p, put_back.to_i64())
+    p = ng_put_bytes(mut msg[..], p, b" values); restarting")
+    Rt.log(RT_LOG_ERR, b"net_guard", msg[0u64..p])
+    web_restart_soon_internal(1000u32)
+}
+
+priv fn ng_trial_tick(hdr: u64) needs { Rt, SysDeps, TaskSyms } {
+    Rt.crit_enter(RT_CRIT_NET)
+    let effect = mem_rd_i64(hdr + NG_OFF_EFFECT_US)
+    let deadline = mem_rd_i64(hdr + NG_OFF_DEADLINE_US)
+    Rt.crit_exit(RT_CRIT_NET)
+    if effect == 0i64 {
+        return
+    }
+    let now = Rt.time_us()
+    let snap: [u8; 512] = [0u8; 512]
+    let slen: [u32; 1] = [0u32; 1]
+    if Rt.nvs_get_str(b"net_trial", b"snap", mut snap[..], mut slen[..]) != ESP_OK
+        || slen[0] == 0u32
+    {
+        ng_trial_clear(hdr)
+        return
+    }
+    let ready_net = if (now - effect) >= NG_SETTLE_US { ng_net_ok() } else { false }
+    Rt.crit_enter(RT_CRIT_NET)
+    let seen = mem_rd_i64(hdr + NG_OFF_SEEN_US)
+    Rt.crit_exit(RT_CRIT_NET)
+
+    let act = kvm_core.net_trial_eval(now, effect, deadline, seen, ready_net)
+    if act == kvm_core.NET_TRIAL_KEEP_SEEN {
+        ng_trial_keep(hdr, "the console was opened")
+    } else if act == kvm_core.NET_TRIAL_KEEP_NET {
+        ng_trial_keep(hdr, "the device is back on the network")
+    } else if act == kvm_core.NET_TRIAL_REVERT {
+        ng_trial_revert(hdr, snap[0u64..slen[0].to_u64()])
+    }
+}
+
+// ---- Link-key snapshot & diff helper (zero cJSON) -------------------------
+
+priv fn ng_read_link_cur(idx: u32, mut cur: [u8]) -> u64 needs { Rt } {
+    if idx == 0u32 {
+        let on = cfg_int_internal(b"net_dhcp") != 0i32
+        cur[0] = if on { 49u8 } else { 48u8 }
+        cur[1] = 0u8
+        return 1u64
+    }
+    if idx == 1u32 {
+        return cfg_str_read_internal(b"net_ip", mut cur).to_u64()
+    }
+    if idx == 2u32 {
+        return cfg_str_read_internal(b"net_mask", mut cur).to_u64()
+    }
+    if idx == 3u32 {
+        return cfg_str_read_internal(b"net_gw", mut cur).to_u64()
+    }
+    cfg_str_read_internal(b"net_dns", mut cur).to_u64()
+}
+
+priv fn ng_before_put_key(
+    snap_base: u64,
+    json: [u8],
+    idx: u32,
+    key: [u8],
+    pos_in: u64,
+    mut cur: [u8],
+    mut next: [u8],
+    mut esc: [u8],
+    mut flags: [u32],
+) -> u64 needs { Rt, SysDeps } {
+    let cur_len = ng_read_link_cur(idx, mut cur)
+    let esc_len = kvm_core.mqtt_json_escape(cur[0u64..cur_len], mut esc).to_u64()
+    let pos = pos_in
+    if idx > 0u32 {
+        pos = ng_psram_append_byte(snap_base, NG_PUT_SNAP_CAP, pos, 44u8)
+    }
+    pos = ng_psram_append_byte(snap_base, NG_PUT_SNAP_CAP, pos, 34u8)
+    pos = ng_psram_append(snap_base, NG_PUT_SNAP_CAP, pos, key)
+    pos = ng_psram_append_byte(snap_base, NG_PUT_SNAP_CAP, pos, 34u8)
+    pos = ng_psram_append_byte(snap_base, NG_PUT_SNAP_CAP, pos, 58u8)
+    pos = ng_psram_append_byte(snap_base, NG_PUT_SNAP_CAP, pos, 34u8)
+    pos = ng_psram_append(snap_base, NG_PUT_SNAP_CAP, pos, esc[0u64..esc_len])
+    pos = ng_psram_append_byte(snap_base, NG_PUT_SNAP_CAP, pos, 34u8)
+
+    let nlen = kvm_core.json_obj_scalar_str(json, key, mut next)
+    if nlen >= 0i32 && !mem_bytes_eq(cur[0u64..cur_len], next[0u64..nlen.to_u64()]) {
+        flags[0] = flags[0] | NG_PUT_CHANGES | NG_PUT_AT_RESTART
+    }
+    pos
+}
+
+// ---- Watchdog helpers & background task -----------------------------------
+
+priv fn ng_wd_applies() -> bool needs { Rt } {
+    cfg_bool_internal(b"net_watchdog") && eth_link_up_internal()
+}
+
+priv fn ng_wd_healthy(hdr: u64) -> bool needs { Rt, SysDeps } {
+    let now = Rt.time_us()
+    Rt.crit_enter(RT_CRIT_NET)
+    let seen = mem_rd_i64(hdr + NG_OFF_SEEN_US)
+    Rt.crit_exit(RT_CRIT_NET)
+    if seen != 0i64 && seen >= (now - NG_SEEN_RECENT_S * 1000000i64) {
+        return true
+    }
+    ng_net_ok()
+}
+
+priv fn ng_wd_must_wait() -> bool needs { Rt } {
+    fw_install_busy_internal() || (net_guard_trial_left_ffi() > 0u32)
+}
+
+@c_fn("kvm_blood_net_guard_task")
+pub fn net_guard_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps, TaskSyms } {
+    let hdr = Rt.slot_get(RT_SLOT_NET_GUARD)
+    if hdr == 0u64 {
+        return
+    }
+    let wd_rtc: [u32; 2] = [0u32; 2]
+    Rt.rtc_noinit_read(NG_WD_RTC_SLOT, mut wd_rtc[..])
+    let now0 = Rt.time_us()
+    // [0]=bad_since_us, [1]=good_since_us, [2]=step, [3]=last_wait_min
+    let wd_st: [i64; 4] = [0i64, now0, wd_rtc[1].to_i64(), 0i64]
+    let next_wd = now0 + NG_WD_POLL_US
+
+    while true {
+        Rt.sleep_ms(5000u32)
+        ng_trial_tick(hdr)
+
+        let now = Rt.time_us()
+        if now < next_wd {
+            continue
+        }
+        next_wd = now + NG_WD_POLL_US
+        if !ng_wd_applies() {
+            wd_st[0] = 0i64
+            continue
+        }
+        let prev_bad = wd_st[0]
+        let healthy_flag = if ng_wd_healthy(hdr) { kvm_core.NET_WD_FLAG_HEALTHY } else { 0u32 }
+        let wait_flag = if ng_wd_must_wait() { kvm_core.NET_WD_FLAG_MUST_WAIT } else { 0u32 }
+        let act = kvm_core.net_wd_step(now, healthy_flag | wait_flag, mut wd_st[..])
+
+        let next_rtc: [u32; 2] = [NG_WD_MAGIC, wd_st[2].to_u32()]
+        Rt.rtc_noinit_write(NG_WD_RTC_SLOT, next_rtc[..])
+
+        if (act & kvm_core.NET_WD_ACT_BACK) != 0u32 {
+            let msg: [u8; 64] = [0u8; 64]
+            let p = ng_put_bytes(mut msg[..], 0u64, b"network back after ")
+            p = ng_put_i64(mut msg[..], p, (now - prev_bad) / 1000000i64)
+            p = ng_put_bytes(mut msg[..], p, b" s")
+            Rt.log(RT_LOG_INFO, b"net_guard", msg[0u64..p])
+        }
+        if (act & kvm_core.NET_WD_ACT_LOST) != 0u32 {
+            Rt.log(RT_LOG_WARN, b"net_guard", b"no working network")
+        }
+        if (act & kvm_core.NET_WD_ACT_RESTART) != 0u32 {
+            let msg: [u8; 112] = [0u8; 112]
+            let p = ng_put_bytes(mut msg[..], 0u64, b"no working network for ")
+            p = ng_put_u64(mut msg[..], p, wd_st[3].to_u64())
+            p = ng_put_bytes(mut msg[..], p, b" minutes; restarting (restart ")
+            p = ng_put_u64(mut msg[..], p, wd_st[2].to_u64())
+            p = ng_put_bytes(mut msg[..], p, b" in a row)")
+            Rt.log(RT_LOG_ERR, b"net_guard", msg[0u64..p])
+            web_restart_soon_internal(1000u32)
+            next_wd = now + NG_WD_POST_RESTART_US
+        }
+    }
+}
+
+// ---- Exported FFI entry points --------------------------------------------
+
+pub fn net_guard_start_ffi() needs { Rt, SysDeps, TaskSyms } {
+    let hdr = ng_ensure()
+    if hdr == 0u64 {
+        Rt.log(RT_LOG_ERR, b"net_guard", b"no memory for the network guard")
+        return
+    }
+    Rt.crit_enter(RT_CRIT_NET)
+    let already = mem_rd_u32(hdr + NG_OFF_STARTED) != 0u32
+    if !already {
+        mem_wr_u32(hdr + NG_OFF_STARTED, 1u32)
+    }
+    Rt.crit_exit(RT_CRIT_NET)
+    if already {
+        return
+    }
+
+    let wd_rtc: [u32; 2] = [0u32; 2]
+    Rt.rtc_noinit_read(NG_WD_RTC_SLOT, mut wd_rtc[..])
+    if wd_rtc[0] != NG_WD_MAGIC || Rt.reset_reason() == NG_ESP_RST_POWERON {
+        let init_rtc: [u32; 2] = [NG_WD_MAGIC, 0u32]
+        Rt.rtc_noinit_write(NG_WD_RTC_SLOT, init_rtc[..])
+    }
+
+    let rev_buf: [u8; 160] = [0u8; 160]
+    let rev_len: [u32; 1] = [0u32; 1]
+    if Rt.nvs_get_str(b"net_trial", b"rev", mut rev_buf[..], mut rev_len[..]) == ESP_OK {
+        let rl = rev_len[0].to_u64()
+        let copy_n = if rl < NG_REV_CAP - 1u64 { rl } else { NG_REV_CAP - 1u64 }
+        rev_buf[copy_n] = 0u8
+        Rt.write_bytes(hdr + NG_OFF_REV, rev_buf[0u64..(copy_n + 1u64)])
+    } else {
+        mem_wr_u8(hdr + NG_OFF_REV, 0u8)
+    }
+
+    let snap_buf: [u8; 512] = [0u8; 512]
+    let snap_len: [u32; 1] = [0u32; 1]
+    if Rt.nvs_get_str(b"net_trial", b"snap", mut snap_buf[..], mut snap_len[..]) == ESP_OK
+        && snap_len[0] > 0u32
+    {
+        net_snap_hold_internal(snap_buf[0u64..snap_len[0].to_u64()])
+        if cfg_bool_internal(b"net_trial") {
+            ng_trial_arm(hdr)
+            Rt.log(RT_LOG_WARN, b"net_guard", b"network change on trial for 600 s")
+        } else {
+            net_guard_forget_ffi()
+        }
+    }
+
+    if !Rt.spawn_task_quiet(
+        TaskSyms.net_guard_task().raw(),
+        0u64,
+        b"net_guard",
+        NG_TASK_STACK,
+        NG_TASK_PRIO,
+    ) {
+        Rt.log(RT_LOG_ERR, b"net_guard", b"no memory for the network guard")
+    }
+}
+
+pub fn net_guard_before_put_ffi(json: [u8]) needs { Rt, SysDeps } {
+    let hdr = ng_ensure()
+    if hdr == 0u64 {
+        return
+    }
+    mem_wr_u32(hdr + NG_OFF_PUT_FLAGS, 0u32)
+    mem_wr_u32(hdr + NG_OFF_PUT_SNAP_LEN, 0u32)
+    mem_wr_u8(hdr + NG_OFF_PUT_SNAP, 0u8)
+
+    if json.len == 0u64 || !cfg_bool_internal(b"net_trial") {
+        return
+    }
+
+    let snap_base = hdr + NG_OFF_PUT_SNAP
+    let flags: [u32; 1] = [0u32; 1]
+    let cur: [u8; 160] = [0u8; 160]
+    let next: [u8; 160] = [0u8; 160]
+    let esc: [u8; 192] = [0u8; 192]
+
+    let pos = ng_psram_append_byte(snap_base, NG_PUT_SNAP_CAP, 0u64, 123u8)
+    pos = ng_before_put_key(
+        snap_base, json, 0u32, b"net_dhcp", pos,
+        mut cur[..], mut next[..], mut esc[..], mut flags[..],
+    )
+    pos = ng_before_put_key(
+        snap_base, json, 1u32, b"net_ip", pos,
+        mut cur[..], mut next[..], mut esc[..], mut flags[..],
+    )
+    pos = ng_before_put_key(
+        snap_base, json, 2u32, b"net_mask", pos,
+        mut cur[..], mut next[..], mut esc[..], mut flags[..],
+    )
+    pos = ng_before_put_key(
+        snap_base, json, 3u32, b"net_gw", pos,
+        mut cur[..], mut next[..], mut esc[..], mut flags[..],
+    )
+    pos = ng_before_put_key(
+        snap_base, json, 4u32, b"net_dns", pos,
+        mut cur[..], mut next[..], mut esc[..], mut flags[..],
+    )
+    pos = ng_psram_append_byte(snap_base, NG_PUT_SNAP_CAP, pos, 125u8)
+
+    if (flags[0] & NG_PUT_CHANGES) != 0u32 && pos < NG_PUT_SNAP_CAP {
+        mem_wr_u8(snap_base + pos, 0u8)
+        mem_wr_u32(hdr + NG_OFF_PUT_FLAGS, flags[0])
+        mem_wr_u32(hdr + NG_OFF_PUT_SNAP_LEN, pos.to_u32())
+    } else {
+        mem_wr_u32(hdr + NG_OFF_PUT_FLAGS, 0u32)
+        mem_wr_u32(hdr + NG_OFF_PUT_SNAP_LEN, 0u32)
+        mem_wr_u8(snap_base, 0u8)
+    }
+}
+
+pub fn net_guard_after_put_ffi(applied: bool) needs { Rt } {
+    let hdr = Rt.slot_get(RT_SLOT_NET_GUARD)
+    if hdr == 0u64 {
+        return
+    }
+    let flags = mem_rd_u32(hdr + NG_OFF_PUT_FLAGS)
+    let snap_len = mem_rd_u32(hdr + NG_OFF_PUT_SNAP_LEN).to_u64()
+    if !applied || (flags & NG_PUT_CHANGES) == 0u32 || snap_len == 0u64 || snap_len >= NG_PUT_SNAP_CAP {
+        mem_wr_u32(hdr + NG_OFF_PUT_FLAGS, 0u32)
+        mem_wr_u32(hdr + NG_OFF_PUT_SNAP_LEN, 0u32)
+        mem_wr_u8(hdr + NG_OFF_PUT_SNAP, 0u8)
+        return
+    }
+
+    let buf: [u8; 512] = [0u8; 512]
+    let old_len: [u32; 1] = [0u32; 1]
+    let has_old = Rt.nvs_get_str(b"net_trial", b"snap", mut buf[..], mut old_len[..]) == ESP_OK
+        && old_len[0] > 0u32
+
+    let err: i32 = ESP_OK
+    if !has_old {
+        Rt.read_bytes(hdr + NG_OFF_PUT_SNAP, mut buf[0u64..snap_len])
+        err = Rt.nvs_set_str(b"net_trial", b"snap", buf[0u64..snap_len])
+        if err == ESP_OK {
+            net_snap_hold_internal(buf[0u64..snap_len])
+        }
+    }
+
+    if err != ESP_OK {
+        let ename: [u8; 40] = [0u8; 40]
+        let elen = Rt.err_name(err, mut ename[..]).to_u64()
+        let msg: [u8; 160] = [0u8; 160]
+        let p = ng_put_bytes(mut msg[..], 0u64, b"could not keep the old network settings (")
+        p = ng_put_bytes(mut msg[..], p, ename[0u64..elen])
+        p = ng_put_bytes(mut msg[..], p, b"); this change is not on trial")
+        Rt.log(RT_LOG_ERR, b"net_guard", msg[0u64..p])
+    } else if (flags & NG_PUT_LIVE) != 0u32 {
+        if (flags & NG_PUT_AT_RESTART) != 0u32 {
+            Rt.crit_enter(RT_CRIT_NET)
+            mem_wr_u32(hdr + NG_OFF_AWAITS_RESTART, 1u32)
+            Rt.crit_exit(RT_CRIT_NET)
+        }
+        ng_trial_arm(hdr)
+        Rt.log(RT_LOG_WARN, b"net_guard", b"network change on trial for 600 s")
+    } else {
+        Rt.crit_enter(RT_CRIT_NET)
+        mem_wr_u32(hdr + NG_OFF_AWAITS_RESTART, 1u32)
+        Rt.crit_exit(RT_CRIT_NET)
+        Rt.log(
+            RT_LOG_WARN,
+            b"net_guard",
+            b"network change goes on trial for 600 s after the restart",
+        )
+    }
+
+    mem_wr_u32(hdr + NG_OFF_PUT_FLAGS, 0u32)
+    mem_wr_u32(hdr + NG_OFF_PUT_SNAP_LEN, 0u32)
+    mem_wr_u8(hdr + NG_OFF_PUT_SNAP, 0u8)
+}
+
+pub fn net_guard_seen_ffi() needs { Rt } {
+    let hdr = Rt.slot_get(RT_SLOT_NET_GUARD)
+    if hdr == 0u64 {
+        return
+    }
+    let now = Rt.time_us()
+    Rt.crit_enter(RT_CRIT_NET)
+    mem_wr_i64(hdr + NG_OFF_SEEN_US, now)
+    Rt.crit_exit(RT_CRIT_NET)
+}
+
+pub fn net_guard_forget_ffi() needs { Rt } {
+    let hdr = Rt.slot_get(RT_SLOT_NET_GUARD)
+    if hdr != 0u64 {
+        Rt.crit_enter(RT_CRIT_NET)
+        mem_wr_u32(hdr + NG_OFF_AWAITS_RESTART, 0u32)
+        mem_wr_i64(hdr + NG_OFF_EFFECT_US, 0i64)
+        mem_wr_i64(hdr + NG_OFF_DEADLINE_US, 0i64)
+        Rt.crit_exit(RT_CRIT_NET)
+    }
+    net_snap_release_internal()
+    ng_nvs_erase_trial()
+}
+
+pub fn net_guard_trial_left_ffi() -> u32 needs { Rt } {
+    let hdr = Rt.slot_get(RT_SLOT_NET_GUARD)
+    if hdr == 0u64 {
+        return 0u32
+    }
+    Rt.crit_enter(RT_CRIT_NET)
+    let effect = mem_rd_i64(hdr + NG_OFF_EFFECT_US)
+    let deadline = if effect != 0i64 { mem_rd_i64(hdr + NG_OFF_DEADLINE_US) } else { 0i64 }
+    Rt.crit_exit(RT_CRIT_NET)
+    kvm_core.ota_trial_left_secs(deadline, Rt.time_us())
+}
+
+pub fn net_guard_last_revert_ptr_ffi() -> u64 needs { Rt } {
+    let hdr = Rt.slot_get(RT_SLOT_NET_GUARD)
+    if hdr == 0u64 {
+        return 0u64
+    }
+    hdr + NG_OFF_REV
+}

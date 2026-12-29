@@ -1,0 +1,873 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood WebSocket session manager, per-socket write locks, `/ws` input
+/// and control arbitration handler, session open/close hooks, and
+/// `GET /api/v1/viewers` JSON endpoint.
+/// Replaces `components/kvm_web/ws_server.c`.
+namespace kvm_fw;
+
+priv const WSS_MAX_SOCKETS: u64 = 16u64
+priv const WSS_WS_TYPE_TEXT: u32 = 1u32
+priv const WSS_WS_TYPE_BINARY: u32 = 2u32
+priv const WSS_WS_TYPE_CLOSE: i32 = 8i32
+priv const WSS_VIEWERS_JSON_CAP: u64 = 2048u64
+
+// PSRAM state block layout anchored at `RT_SLOT_WS_SERVER` (768 bytes total).
+// 0..8:     httpd: u64
+// 8..16:    ws_mu: u64 (mutex protecting `ws_fd` and `ctrl_fds`)
+// 16..24:   tx_mu: u64 (recursive mutex protecting `tx_fds` and `tx_gen`)
+// 24..32:   tls_write_turn: u64 (binary semaphore serializing TLS encryption)
+// 32..36:   ws_fd: i32 (controlling socket fd, initialized to -1)
+// 36..37:   ws_buttons: u8 (last mouse button state set by controlling socket)
+// 40..104:  ctrl_fds[16]: i32 (0 = empty)
+// 104..168: tx_fds[16]: i32 (-1 = empty)
+// 168..232: tx_gen[16]: u32 (slot reuse generation counter)
+// 232..296: tx_slot_depth[16]: i32 (recursion depth for owner task)
+// 296..424: tx_slot_mu[16]: u64 (binary semaphores, one per slot)
+// 424..552: tx_slot_owner[16]: u64 (TaskHandle_t of current slot holder)
+priv const WSS_HDR_SIZE: u64 = 768u64
+priv const WSS_OFF_HTTPD: u64 = 0u64
+priv const WSS_OFF_WS_MU: u64 = 8u64
+priv const WSS_OFF_TX_MU: u64 = 16u64
+priv const WSS_OFF_TLS_TURN: u64 = 24u64
+priv const WSS_OFF_WS_FD: u64 = 32u64
+priv const WSS_OFF_WS_BUTTONS: u64 = 36u64
+priv const WSS_OFF_CTRL_FDS: u64 = 40u64
+priv const WSS_OFF_TX_FDS: u64 = 104u64
+priv const WSS_OFF_TX_GEN: u64 = 168u64
+priv const WSS_OFF_TX_SLOT_DEPTH: u64 = 232u64
+priv const WSS_OFF_TX_SLOT_MU: u64 = 296u64
+priv const WSS_OFF_TX_SLOT_OWNER: u64 = 424u64
+
+// ---- Wrapping arithmetic & PSRAM accessors --------------------------------
+
+@overflow(wrap)
+priv fn wss_inc_u32(v: u32) -> u32 {
+    v + 1u32
+}
+
+priv fn wss_hdr() -> u64 needs { Rt } {
+    Rt.slot_get(RT_SLOT_WS_SERVER)
+}
+
+priv fn wss_ctrl_fd_addr(hdr: u64, idx: u64) -> u64 {
+    hdr + WSS_OFF_CTRL_FDS + idx * 4u64
+}
+
+priv fn wss_tx_fd_addr(hdr: u64, idx: u64) -> u64 {
+    hdr + WSS_OFF_TX_FDS + idx * 4u64
+}
+
+priv fn wss_tx_gen_addr(hdr: u64, idx: u64) -> u64 {
+    hdr + WSS_OFF_TX_GEN + idx * 4u64
+}
+
+priv fn wss_tx_depth_addr(hdr: u64, idx: u64) -> u64 {
+    hdr + WSS_OFF_TX_SLOT_DEPTH + idx * 4u64
+}
+
+priv fn wss_tx_mu_addr(hdr: u64, idx: u64) -> u64 {
+    hdr + WSS_OFF_TX_SLOT_MU + idx * 8u64
+}
+
+priv fn wss_tx_owner_addr(hdr: u64, idx: u64) -> u64 {
+    hdr + WSS_OFF_TX_SLOT_OWNER + idx * 8u64
+}
+
+priv fn wss_copy_ctrl_fds(hdr: u64, mut dst: [i32]) needs { Rt } {
+    let i: u64 = 0u64
+    while i < WSS_MAX_SOCKETS && i < dst.len {
+        dst[i] = mem_rd_i32(wss_ctrl_fd_addr(hdr, i))
+        i += 1u64
+    }
+}
+
+priv fn wss_bytes32_eq(a: [u8], b: [u8]) -> bool {
+    if a.len < 32u64 || b.len < 32u64 {
+        return false
+    }
+    let diff: u8 = 0u8
+    let i: u64 = 0u64
+    while i < 32u64 {
+        diff |= a[i] ^ b[i]
+        i += 1u64
+    }
+    diff == 0u8
+}
+
+// ---- Per-socket recursive binary-semaphore write locks --------------------
+//
+// Each socket slot uses a binary semaphore with manual owner-task recursion
+// counting rather than a FreeRTOS mutex. A FreeRTOS mutex would inherit
+// priority from lwIP/Wi-Fi tasks waiting on nested locks and retain the boost
+// across an entire TLS frame send, starving the idle task and tripping the
+// task watchdog.
+
+priv fn wss_tx_slot_take(hdr: u64, slot: u64) needs { Rt } {
+    let me = Rt.task_current_handle()
+    let owner_addr = wss_tx_owner_addr(hdr, slot)
+    let depth_addr = wss_tx_depth_addr(hdr, slot)
+    if me != 0u64 && mem_rd_u64(owner_addr) == me {
+        mem_wr_i32(depth_addr, mem_rd_i32(depth_addr) + 1i32)
+        return
+    }
+    Rt.bsem_take(mem_rd_u64(wss_tx_mu_addr(hdr, slot)))
+    mem_wr_u64(owner_addr, me)
+    mem_wr_i32(depth_addr, 1i32)
+}
+
+priv fn wss_tx_slot_give(hdr: u64, slot: u64) needs { Rt } {
+    let depth_addr = wss_tx_depth_addr(hdr, slot)
+    let next_depth = mem_rd_i32(depth_addr) - 1i32
+    if next_depth <= 0i32 {
+        mem_wr_i32(depth_addr, 0i32)
+        mem_wr_u64(wss_tx_owner_addr(hdr, slot), 0u64)
+        Rt.bsem_give(mem_rd_u64(wss_tx_mu_addr(hdr, slot)))
+    } else {
+        mem_wr_i32(depth_addr, next_depth)
+    }
+}
+
+priv fn wss_i32_le(buf: [u8], off: u64) -> i32 {
+    let v = buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+    v.to_i32()
+}
+
+priv fn wss_tx_lock(fd: i32) -> i32 needs { Rt } {
+    let hdr = wss_hdr()
+    if hdr == 0u64 || fd < 0i32 {
+        return -1i32
+    }
+    let tx_mu = mem_rd_u64(hdr + WSS_OFF_TX_MU)
+    if tx_mu == 0u64 {
+        return -1i32
+    }
+    let slot: i32 = -1i32
+    let gen: u32 = 0u32
+    let fds_raw: [u8; 64] = [0u8; 64]
+    Rt.rmutex_lock(tx_mu)
+    Rt.read_bytes(hdr + WSS_OFF_TX_FDS, mut fds_raw[..])
+    let i: u64 = 0u64
+    while i < WSS_MAX_SOCKETS {
+        if wss_i32_le(fds_raw[..], i * 4u64) == fd {
+            slot = i.to_i32()
+            gen = mem_rd_u32(wss_tx_gen_addr(hdr, i))
+            break
+        }
+        i += 1u64
+    }
+    Rt.rmutex_unlock(tx_mu)
+    if slot < 0i32 {
+        return -1i32
+    }
+    let su = slot.to_u64()
+    wss_tx_slot_take(hdr, su)
+    Rt.rmutex_lock(tx_mu)
+    let same = mem_rd_i32(wss_tx_fd_addr(hdr, su)) == fd
+        && mem_rd_u32(wss_tx_gen_addr(hdr, su)) == gen
+    Rt.rmutex_unlock(tx_mu)
+    if !same {
+        wss_tx_slot_give(hdr, su)
+        return -1i32
+    }
+    slot
+}
+
+priv fn wss_tx_unlock(slot: i32) needs { Rt } {
+    if slot < 0i32 || slot.to_u64() >= WSS_MAX_SOCKETS {
+        return
+    }
+    let hdr = wss_hdr()
+    if hdr == 0u64 {
+        return
+    }
+    wss_tx_slot_give(hdr, slot.to_u64())
+}
+
+priv fn wss_tx_slot_take_fast(hdr: u64, slot: u64) needs { Rt, std.Unsafe } {
+    let me = Rt.task_current_handle()
+    let owner_off = WSS_OFF_TX_SLOT_OWNER + slot * 8u64
+    let depth_off = WSS_OFF_TX_SLOT_DEPTH + slot * 4u64
+    if me != 0u64 && ptr_rd<u64>(hdr, owner_off) == me {
+        ptr_wr<i32>(hdr, depth_off, ptr_rd<i32>(hdr, depth_off) + 1i32)
+        return
+    }
+    Rt.bsem_take(ptr_rd<u64>(hdr, WSS_OFF_TX_SLOT_MU + slot * 8u64))
+    ptr_wr<u64>(hdr, owner_off, me)
+    ptr_wr<i32>(hdr, depth_off, 1i32)
+}
+
+priv fn wss_tx_slot_give_fast(hdr: u64, slot: u64) needs { Rt, std.Unsafe } {
+    let depth_off = WSS_OFF_TX_SLOT_DEPTH + slot * 4u64
+    let next_depth = ptr_rd<i32>(hdr, depth_off) - 1i32
+    if next_depth <= 0i32 {
+        ptr_wr<i32>(hdr, depth_off, 0i32)
+        ptr_wr<u64>(hdr, WSS_OFF_TX_SLOT_OWNER + slot * 8u64, 0u64)
+        Rt.bsem_give(ptr_rd<u64>(hdr, WSS_OFF_TX_SLOT_MU + slot * 8u64))
+    } else {
+        ptr_wr<i32>(hdr, depth_off, next_depth)
+    }
+}
+
+priv fn wss_tx_lock_fast(fd: i32) -> i32 needs { Rt, std.Unsafe } {
+    let hdr = wss_hdr()
+    if hdr == 0u64 || fd < 0i32 {
+        return -1i32
+    }
+    let tx_mu = ptr_rd<u64>(hdr, WSS_OFF_TX_MU)
+    if tx_mu == 0u64 {
+        return -1i32
+    }
+    let slot: i32 = -1i32
+    let gen: u32 = 0u32
+    Rt.rmutex_lock(tx_mu)
+    let i: u64 = 0u64
+    while i < WSS_MAX_SOCKETS {
+        if ptr_rd<i32>(hdr, WSS_OFF_TX_FDS + i * 4u64) == fd {
+            slot = i.to_i32()
+            gen = ptr_rd<u32>(hdr, WSS_OFF_TX_GEN + i * 4u64)
+            break
+        }
+        i += 1u64
+    }
+    Rt.rmutex_unlock(tx_mu)
+    if slot < 0i32 {
+        return -1i32
+    }
+    let su = slot.to_u64()
+    wss_tx_slot_take_fast(hdr, su)
+    Rt.rmutex_lock(tx_mu)
+    let same = ptr_rd<i32>(hdr, WSS_OFF_TX_FDS + su * 4u64) == fd
+        && ptr_rd<u32>(hdr, WSS_OFF_TX_GEN + su * 4u64) == gen
+    Rt.rmutex_unlock(tx_mu)
+    if !same {
+        wss_tx_slot_give_fast(hdr, su)
+        return -1i32
+    }
+    slot
+}
+
+priv fn wss_tx_unlock_fast(slot: i32) needs { Rt, std.Unsafe } {
+    if slot < 0i32 || slot.to_u64() >= WSS_MAX_SOCKETS {
+        return
+    }
+    let hdr = wss_hdr()
+    if hdr == 0u64 {
+        return
+    }
+    wss_tx_slot_give_fast(hdr, slot.to_u64())
+}
+
+// ---- Public internal APIs for sibling Blood modules -----------------------
+
+/// Send a pre-addressed WebSocket frame under the session's write lock.
+/// `ws_type`: `1u32` = TEXT, `2u32` = BINARY.
+pub fn ws_send_frame_raw_internal(
+    server: u64,
+    fd: i32,
+    ws_type: u32,
+    data_addr: u64,
+    data_len: u64,
+) -> i32 needs { Rt, std.Unsafe } {
+    if server == 0u64 || fd < 0i32 {
+        return ESP_FAIL
+    }
+    let hdr = wss_hdr()
+    if hdr == 0u64 || ptr_rd<u64>(hdr, WSS_OFF_TX_MU) == 0u64 {
+        return ESP_FAIL
+    }
+    let slot = wss_tx_lock_fast(fd)
+    if slot < 0i32 {
+        return ESP_ERR_INVALID_STATE
+    }
+    let err = Rt.httpd_ws_send_frame_raw(server, fd, ws_type, data_addr, data_len)
+    wss_tx_unlock_fast(slot)
+    err
+}
+
+/// Send a binary video WebSocket frame (`[ws_hdr | hdr12 | payload]`) under the
+/// session's write lock as one contiguous write when `headroom_bytes` fits.
+pub fn ws_send_video_raw_internal(
+    server: u64,
+    fd: i32,
+    hdr12: [u8],
+    data_addr: u64,
+    data_len: u64,
+    headroom_bytes: u32,
+) -> i32 needs { Rt, std.Unsafe } {
+    if server == 0u64 || fd < 0i32 {
+        return ESP_FAIL
+    }
+    let hdr = wss_hdr()
+    if hdr == 0u64 || ptr_rd<u64>(hdr, WSS_OFF_TX_MU) == 0u64 {
+        return ESP_FAIL
+    }
+    let slot = wss_tx_lock_fast(fd)
+    if slot < 0i32 {
+        return ESP_ERR_INVALID_STATE
+    }
+    let err = Rt.httpd_ws_send_video_raw(server, fd, hdr12, data_addr, data_len, headroom_bytes)
+    wss_tx_unlock_fast(slot)
+    err
+}
+
+/// Send a binary WebSocket frame to `fd` on the active `httpd` handle (zero heap alloc).
+pub fn ws_send_binary_internal(fd: i32, data: [u8]) -> i32 needs { Rt } {
+    let hdr = wss_hdr()
+    if hdr == 0u64 || fd < 0i32 {
+        return ESP_FAIL
+    }
+    let server = mem_rd_u64(hdr + WSS_OFF_HTTPD)
+    if server == 0u64 || mem_rd_u64(hdr + WSS_OFF_TX_MU) == 0u64 {
+        return ESP_FAIL
+    }
+    let slot = wss_tx_lock(fd)
+    if slot < 0i32 {
+        return ESP_ERR_INVALID_STATE
+    }
+    let err = Rt.httpd_ws_send_frame_slice(server, fd, WSS_WS_TYPE_BINARY, data)
+    wss_tx_unlock(slot)
+    err
+}
+
+/// Broadcast a firmware-update status frame to every connected control console.
+pub fn ws_broadcast_update_internal(phase: u8, percent: u8) needs { Rt } {
+    let hdr = wss_hdr()
+    if hdr == 0u64 {
+        return
+    }
+    let ws_mu = mem_rd_u64(hdr + WSS_OFF_WS_MU)
+    if ws_mu == 0u64 || !Rt.mutex_lock_ms(ws_mu, 200u32) {
+        return
+    }
+    let fds: [i32; 16] = [0i32; 16]
+    wss_copy_ctrl_fds(hdr, mut fds[..])
+    Rt.mutex_unlock(ws_mu)
+
+    let msg: [u8; 3] = [0u8; 3]
+    let n = kvm_core.encode_d2c_update(phase, percent, mut msg[..]).to_u64()
+    if n == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < WSS_MAX_SOCKETS {
+        if fds[i] > 0i32 {
+            let _ = ws_send_binary_internal(fds[i], msg[0u64..n])
+        }
+        i += 1u64
+    }
+}
+
+/// Format the peer IP address of socket `fd` into `out` (IPv4-mapped IPv6 unwrapped).
+pub fn ws_peer_ip_internal(fd: i32, mut out: [u8]) -> u32 needs { Rt } {
+    Rt.sock_peer_ip(fd, mut out)
+}
+
+// ---- Control channel & status helpers -------------------------------------
+
+priv fn wss_send_pong(fd: i32) needs { Rt } {
+    let pong: [u8; 1] = [0u8; 1]
+    let n = kvm_core.encode_d2c_pong(mut pong[..]).to_u64()
+    if n > 0u64 {
+        let _ = ws_send_binary_internal(fd, pong[0u64..n])
+    }
+}
+
+priv fn wss_send_control(fd: i32, state: u8) needs { Rt } {
+    let msg: [u8; 2] = [0u8; 2]
+    let n = kvm_core.encode_d2c_control(state, mut msg[..]).to_u64()
+    if n > 0u64 {
+        let _ = ws_send_binary_internal(fd, msg[0u64..n])
+    }
+}
+
+priv fn wss_ctrl_client_add_locked(hdr: u64, fd: i32) needs { Rt } {
+    let fds_raw: [u8; 64] = [0u8; 64]
+    Rt.read_bytes(hdr + WSS_OFF_CTRL_FDS, mut fds_raw[..])
+    let free_slot: i32 = -1i32
+    let i: u64 = 0u64
+    while i < WSS_MAX_SOCKETS {
+        let cur = wss_i32_le(fds_raw[..], i * 4u64)
+        if cur == fd {
+            return
+        }
+        if cur == 0i32 && free_slot < 0i32 {
+            free_slot = i.to_i32()
+        }
+        i += 1u64
+    }
+    if free_slot >= 0i32 {
+        mem_wr_i32(wss_ctrl_fd_addr(hdr, free_slot.to_u64()), fd)
+    }
+}
+
+priv fn wss_ctrl_client_add(fd: i32) -> bool needs { Rt } {
+    let hdr = wss_hdr()
+    if hdr == 0u64 {
+        return false
+    }
+    let ws_mu = mem_rd_u64(hdr + WSS_OFF_WS_MU)
+    if ws_mu == 0u64 || !Rt.mutex_lock_ms(ws_mu, 200u32) {
+        return false
+    }
+    wss_ctrl_client_add_locked(hdr, fd)
+    Rt.mutex_unlock(ws_mu)
+    true
+}
+
+priv fn wss_send_status_to(fd: i32) needs { Rt, SysDeps } {
+    if fd < 0i32 {
+        return
+    }
+    let flags: u8 = 0u8
+    if SysDeps.hid_ready() {
+        flags |= 1u8
+    }
+    if SysDeps.hid_bus_alive() {
+        flags |= 2u8
+    }
+    if Rt.capture_source_is_usb() {
+        flags |= 4u8
+    }
+    let msg: [u8; 3] = [0u8; 3]
+    let n = kvm_core.encode_d2c_status(flags, Rt.usb_leds(), mut msg[..]).to_u64()
+    if n > 0u64 {
+        let _ = ws_send_binary_internal(fd, msg[0u64..n])
+    }
+}
+
+priv fn wss_send_status() needs { Rt, SysDeps } {
+    let hdr = wss_hdr()
+    if hdr == 0u64 {
+        return
+    }
+    let ws_mu = mem_rd_u64(hdr + WSS_OFF_WS_MU)
+    if ws_mu == 0u64 || !Rt.mutex_lock_ms(ws_mu, 200u32) {
+        return
+    }
+    let fds: [i32; 16] = [0i32; 16]
+    wss_copy_ctrl_fds(hdr, mut fds[..])
+    Rt.mutex_unlock(ws_mu)
+
+    let i: u64 = 0u64
+    while i < WSS_MAX_SOCKETS {
+        if fds[i] > 0i32 {
+            wss_send_status_to(fds[i])
+        }
+        i += 1u64
+    }
+}
+
+priv fn wss_log_frame_too_large(frame_len: i32) needs { Rt } {
+    let msg: [u8; 64] = [0u8; 64]
+    let p = wh_push_bytes(mut msg[..], 0u64, b"ws frame too large ")
+    p = wh_push_i64(mut msg[..], p, frame_len.to_i64())
+    p = wh_push_bytes(mut msg[..], p, b": closing")
+    Rt.log(RT_LOG_WARN, b"web", msg[0u64..p])
+}
+
+priv fn wss_dispatch_c2d(hdr: u64, my_fd: i32, payload: [u8]) needs { Rt, SysDeps } {
+    if payload.len == 0u64 {
+        return
+    }
+    match kvm_core.decode_c2d(payload) {
+        Option.Some(kvm_shared.WsC2dMsg.MouseAbs { buttons, x, y, wheel, pan }) => {
+            mem_wr_u8(hdr + WSS_OFF_WS_BUTTONS, buttons)
+            Rt.usb_mouse_abs(buttons, x, y, wheel, pan)
+        }
+        Option.Some(kvm_shared.WsC2dMsg.MouseRel { buttons, dx, dy, wheel, pan }) => {
+            mem_wr_u8(hdr + WSS_OFF_WS_BUTTONS, buttons)
+            Rt.usb_mouse_rel(buttons, dx, dy, wheel, pan)
+        }
+        Option.Some(kvm_shared.WsC2dMsg.Keyboard { modifier, keys }) => {
+            SysDeps.hid_keyboard(modifier, keys[..])
+        }
+        Option.Some(kvm_shared.WsC2dMsg.Consumer { usage }) => {
+            Rt.usb_consumer(usage)
+        }
+        Option.Some(kvm_shared.WsC2dMsg.Pad { buttons, hat, lx, ly, rx, ry }) => {
+            Rt.usb_pad(buttons, hat, lx, ly, rx, ry)
+        }
+        Option.Some(kvm_shared.WsC2dMsg.ReleaseAll) => {
+            Rt.usb_release_console()
+            mem_wr_u8(hdr + WSS_OFF_WS_BUTTONS, 0u8)
+        }
+        Option.Some(kvm_shared.WsC2dMsg.Ping) => {
+            wss_send_pong(my_fd)
+            wss_send_status_to(my_fd)
+        }
+        Option.Some(kvm_shared.WsC2dMsg.Takeover) => {
+            // Control was already transferred before dispatch.
+        }
+        Option.None => {}
+    }
+}
+
+priv fn wss_cleanup_init(hdr: u64, ws_mu: u64, tls_turn: u64) needs { Rt } {
+    if tls_turn != 0u64 {
+        Rt.bsem_delete(tls_turn)
+    }
+    let i: u64 = 0u64
+    while i < WSS_MAX_SOCKETS {
+        let slot_sem = mem_rd_u64(wss_tx_mu_addr(hdr, i))
+        if slot_sem != 0u64 {
+            Rt.bsem_delete(slot_sem)
+        }
+        i += 1u64
+    }
+    if ws_mu != 0u64 {
+        Rt.mutex_delete(ws_mu)
+    }
+    Rt.free_mem(hdr)
+}
+
+// ---- Exported C FFI entrypoints -------------------------------------------
+
+pub fn ws_server_init_ffi() -> bool needs { Rt } {
+    if wss_hdr() != 0u64 {
+        return true
+    }
+    // Keep hot 768 B WS lock/control table in internal DRAM to avoid PSRAM misses.
+    let hdr = Rt.dram_calloc(WSS_HDR_SIZE)
+    if hdr == 0u64 {
+        Rt.log(RT_LOG_ERR, b"web", b"ws mutex")
+        return false
+    }
+    mem_wr_i32(hdr + WSS_OFF_WS_FD, -1i32)
+    let i: u64 = 0u64
+    while i < WSS_MAX_SOCKETS {
+        mem_wr_i32(wss_tx_fd_addr(hdr, i), -1i32)
+        i += 1u64
+    }
+
+    let ws_mu = Rt.mutex_new()
+    if ws_mu == 0u64 {
+        Rt.free_mem(hdr)
+        Rt.log(RT_LOG_ERR, b"web", b"ws mutex")
+        return false
+    }
+    mem_wr_u64(hdr + WSS_OFF_WS_MU, ws_mu)
+
+    let slots_ok = true
+    let j: u64 = 0u64
+    while j < WSS_MAX_SOCKETS {
+        let sem = Rt.bsem_new_given()
+        mem_wr_u64(wss_tx_mu_addr(hdr, j), sem)
+        if sem == 0u64 {
+            slots_ok = false
+        }
+        j += 1u64
+    }
+
+    let tx_mu: u64 = if slots_ok { Rt.rmutex_new() } else { 0u64 }
+    let tls_turn = Rt.bsem_new_given()
+    if tx_mu == 0u64 {
+        wss_cleanup_init(hdr, ws_mu, tls_turn)
+        Rt.log(RT_LOG_ERR, b"web", b"tx mutex")
+        return false
+    }
+
+    mem_wr_u64(hdr + WSS_OFF_TX_MU, tx_mu)
+    mem_wr_u64(hdr + WSS_OFF_TLS_TURN, tls_turn)
+    Rt.slot_set(RT_SLOT_WS_SERVER, hdr)
+    Rt.ws_set_tls_turn_sem(tls_turn)
+    true
+}
+
+pub fn ws_set_httpd_ffi(hd: u64) needs { Rt } {
+    let hdr = wss_hdr()
+    if hdr != 0u64 {
+        mem_wr_u64(hdr + WSS_OFF_HTTPD, hd)
+    }
+}
+
+@export("kvm_blood_ws_tx_lock")
+pub fn ws_tx_lock_ffi(fd: i32) -> i32 {
+    provide { Rt, std.Unsafe } {
+        wss_tx_lock_fast(fd)
+    }
+}
+
+@export("kvm_blood_ws_tx_unlock")
+pub fn ws_tx_unlock_ffi(slot: i32) {
+    provide { Rt, std.Unsafe } {
+        wss_tx_unlock_fast(slot)
+    }
+}
+
+@export("kvm_blood_ws_on_hid_leds")
+pub fn ws_on_hid_leds_ffi(_leds: u8) needs { Rt, SysDeps } {
+    wss_send_status()
+}
+
+@export("kvm_blood_ws_sess_open")
+pub fn ws_sess_open_ffi(hd: u64, fd: i32) -> i32 {
+    provide { Rt, std.Unsafe } {
+        Rt.ws_sess_prep(hd, fd)
+        let hdr = wss_hdr()
+        if hdr == 0u64 || fd < 0i32 {
+            return ESP_OK
+        }
+        let tx_mu = ptr_rd<u64>(hdr, WSS_OFF_TX_MU)
+        if tx_mu == 0u64 {
+            return ESP_OK
+        }
+        Rt.rmutex_lock(tx_mu)
+        Rt.ws_sess_install_io(hd, fd)
+        mem_io_note_ffi(fd)
+
+        let listed = false
+        let i: u64 = 0u64
+        while i < WSS_MAX_SOCKETS {
+            if ptr_rd<i32>(hdr, WSS_OFF_TX_FDS + i * 4u64) == fd {
+                listed = true
+                break
+            }
+            i += 1u64
+        }
+        if !listed {
+            let j: u64 = 0u64
+            while j < WSS_MAX_SOCKETS {
+                if ptr_rd<i32>(hdr, WSS_OFF_TX_FDS + j * 4u64) < 0i32 {
+                    ptr_wr<i32>(hdr, WSS_OFF_TX_FDS + j * 4u64, fd)
+                    let gen_off = WSS_OFF_TX_GEN + j * 4u64
+                    ptr_wr<u32>(hdr, gen_off, wss_inc_u32(ptr_rd<u32>(hdr, gen_off)))
+                    break
+                }
+                j += 1u64
+            }
+        }
+        Rt.rmutex_unlock(tx_mu)
+        ESP_OK
+    }
+}
+
+@export("kvm_blood_ws_sess_close")
+pub fn ws_sess_close_ffi(_hd: u64, fd: i32) {
+    provide { Rt, std.Unsafe } {
+        let was_control = false
+        mem_io_forget_ffi(fd)
+
+        let hdr = wss_hdr()
+        let slot = wss_tx_lock_fast(fd)
+        if slot >= 0i32 {
+            if hdr != 0u64 {
+                let tx_mu = ptr_rd<u64>(hdr, WSS_OFF_TX_MU)
+                if tx_mu != 0u64 {
+                    Rt.rmutex_lock(tx_mu)
+                    ptr_wr<i32>(hdr, WSS_OFF_TX_FDS + slot.to_u64() * 4u64, -1i32)
+                    Rt.rmutex_unlock(tx_mu)
+                }
+            }
+            wss_tx_unlock_fast(slot)
+        }
+
+        // Must block unconditionally: giving up on the lock would leave control
+        // held by a closed fd that the OS can immediately reassign.
+        if hdr != 0u64 {
+            let ws_mu = ptr_rd<u64>(hdr, WSS_OFF_WS_MU)
+            if ws_mu != 0u64 {
+                Rt.mutex_lock(ws_mu)
+                was_control = ptr_rd<i32>(hdr, WSS_OFF_WS_FD) == fd
+                if was_control {
+                    ptr_wr<i32>(hdr, WSS_OFF_WS_FD, -1i32)
+                }
+                let i: u64 = 0u64
+                while i < WSS_MAX_SOCKETS {
+                    if ptr_rd<i32>(hdr, WSS_OFF_CTRL_FDS + i * 4u64) == fd {
+                        ptr_wr<i32>(hdr, WSS_OFF_CTRL_FDS + i * 4u64, 0i32)
+                    }
+                    i += 1u64
+                }
+                Rt.mutex_unlock(ws_mu)
+            }
+        }
+
+        // Always close: httpd hands fd ownership to the registered close callback.
+        Rt.sock_close(fd)
+
+        if was_control {
+            Rt.usb_release_console()
+        }
+        video_remove_client_internal(fd)
+        web_serial_drop_ffi(fd)
+        media_ws_drop_ffi(fd)
+        auth_forget_socket_internal(fd)
+    }
+}
+
+pub fn ws_input_handler_ffi(req: u64) -> i32 needs { Rt, SysDeps } {
+    let my_fd = Rt.http_sockfd(req)
+    if !auth_socket_ok_internal(my_fd) {
+        return auth_reject_ws_internal(req)
+    }
+
+    let buf: [u8; 32] = [0u8; 32]
+    let meta: [i32; 2] = [0i32; 2]
+    let rc = Rt.http_ws_recv(req, mut buf[..], mut meta[..])
+    if rc == -2i32 {
+        wss_log_frame_too_large(meta[1])
+        return ESP_FAIL
+    }
+    if rc != ESP_OK {
+        return rc
+    }
+    if meta[0] == WSS_WS_TYPE_CLOSE {
+        return ESP_OK
+    }
+
+    let pkt_len: u64 = if meta[1] > 0i32 { meta[1].to_u64() } else { 0u64 }
+    if pkt_len > 32u64 {
+        wss_log_frame_too_large(meta[1])
+        return ESP_FAIL
+    }
+
+    let op: u8 = if pkt_len > 0u64 { buf[0] } else { 0u8 }
+
+    if auth_socket_view_only_internal(my_fd) {
+        let _ = wss_ctrl_client_add(my_fd)
+        wss_send_control(my_fd, kvm_shared.CTRL_VIEW_ONLY)
+        if op == kvm_shared.WS_C2D_PING {
+            wss_send_pong(my_fd)
+            wss_send_status_to(my_fd)
+        }
+        return ESP_OK
+    }
+    let is_input = kvm_core.ws_c2d_is_input(op)
+
+    let hdr = wss_hdr()
+    if hdr == 0u64 {
+        return ESP_OK
+    }
+    let ws_mu = mem_rd_u64(hdr + WSS_OFF_WS_MU)
+    if ws_mu == 0u64 || !Rt.mutex_lock_ms(ws_mu, 500u32) {
+        return ESP_OK
+    }
+
+    let demoted: i32 = -1i32
+    let cur_fd = mem_rd_i32(hdr + WSS_OFF_WS_FD)
+    // Fast path: if my_fd already holds control, it is already listed in ctrl_fds.
+    if cur_fd != my_fd {
+        wss_ctrl_client_add_locked(hdr, my_fd)
+    }
+    let ctrl_state: u8 = kvm_shared.CTRL_HELD_OTHER
+    let notify_ctrl = true
+    if op == kvm_shared.WS_C2D_TAKEOVER {
+        if cur_fd >= 0i32 && cur_fd != my_fd {
+            demoted = cur_fd
+        }
+        mem_wr_i32(hdr + WSS_OFF_WS_FD, my_fd)
+        ctrl_state = kvm_shared.CTRL_YOU
+    } else if cur_fd == my_fd {
+        ctrl_state = kvm_shared.CTRL_YOU
+        // Only echo CTRL_YOU on explicit PING or state changes, not on every
+        // 125 Hz mouse move or keystroke.
+        notify_ctrl = op == kvm_shared.WS_C2D_PING
+    } else if cur_fd < 0i32 {
+        if is_input {
+            mem_wr_i32(hdr + WSS_OFF_WS_FD, my_fd)
+            ctrl_state = kvm_shared.CTRL_YOU
+        } else {
+            ctrl_state = kvm_shared.CTRL_FREE
+        }
+    } else {
+        ctrl_state = kvm_shared.CTRL_HELD_OTHER
+    }
+    Rt.mutex_unlock(ws_mu)
+
+    if demoted >= 0i32 {
+        wss_send_control(demoted, kvm_shared.CTRL_HELD_OTHER)
+        Rt.usb_release_console()
+        mem_wr_u8(hdr + WSS_OFF_WS_BUTTONS, 0u8)
+    }
+
+    if ctrl_state != kvm_shared.CTRL_YOU {
+        wss_send_control(my_fd, ctrl_state)
+        if op == kvm_shared.WS_C2D_PING {
+            wss_send_pong(my_fd)
+            wss_send_status_to(my_fd)
+        }
+        return ESP_OK
+    }
+
+    // Dispatch HID immediately before any control-state reply to minimize input lag.
+    wss_dispatch_c2d(hdr, my_fd, buf[0u64..pkt_len])
+    if notify_ctrl {
+        wss_send_control(my_fd, ctrl_state)
+    }
+    ESP_OK
+}
+
+pub fn ws_viewers_get_ffi(req: u64) -> i32 needs { Rt } {
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
+    }
+    let mine: [u8; 32] = [0u8; 32]
+    let know_mine = auth_required_internal() && auth_session_of_internal(req, mut mine[..])
+
+    let hdr = wss_hdr()
+    let ws_mu: u64 = if hdr != 0u64 { mem_rd_u64(hdr + WSS_OFF_WS_MU) } else { 0u64 }
+    if hdr == 0u64 || ws_mu == 0u64 || !Rt.mutex_lock_ms(ws_mu, 200u32) {
+        return wh_send_json_err(req, b"503 Service Unavailable", b"busy")
+    }
+    let fds: [i32; 16] = [0i32; 16]
+    wss_copy_ctrl_fds(hdr, mut fds[..])
+    let holder = mem_rd_i32(hdr + WSS_OFF_WS_FD)
+    Rt.mutex_unlock(ws_mu)
+
+    let buf = Rt.psram_calloc(WSS_VIEWERS_JSON_CAP)
+    if buf == 0u64 {
+        return wh_send_json_err(req, b"500 Internal Server Error", b"out of memory")
+    }
+
+    let p = wh_psram_push_bytes(buf, WSS_VIEWERS_JSON_CAP, 0u64, b"{\"viewers\":[")
+    let first = true
+    let ip: [u8; 48] = [0u8; 48]
+    let theirs: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < WSS_MAX_SOCKETS {
+        let fd = fds[i]
+        if fd > 0i32 {
+            let ip_len = Rt.sock_peer_ip(fd, mut ip[..]).to_u64()
+            if ip_len > 48u64 {
+                ip_len = 48u64
+            }
+            let known = auth_socket_session_internal(fd, mut theirs[..])
+            let is_ctrl = fd == holder
+            let is_vo = known && auth_session_view_only_internal(theirs[..])
+            let is_you = know_mine && known && wss_bytes32_eq(mine[..], theirs[..])
+
+            if !first {
+                p = wh_psram_push_bytes(buf, WSS_VIEWERS_JSON_CAP, p, b",")
+            }
+            first = false
+            p = wh_psram_push_bytes(buf, WSS_VIEWERS_JSON_CAP, p, b"{\"ip\":")
+            p = wh_psram_push_json_str(buf, WSS_VIEWERS_JSON_CAP, p, ip[0u64..ip_len])
+            p = wh_psram_push_bytes(buf, WSS_VIEWERS_JSON_CAP, p, b",\"control\":")
+            p = wh_psram_push_bool(buf, WSS_VIEWERS_JSON_CAP, p, is_ctrl)
+            p = wh_psram_push_bytes(buf, WSS_VIEWERS_JSON_CAP, p, b",\"viewOnly\":")
+            p = wh_psram_push_bool(buf, WSS_VIEWERS_JSON_CAP, p, is_vo)
+            p = wh_psram_push_bytes(buf, WSS_VIEWERS_JSON_CAP, p, b",\"you\":")
+            p = wh_psram_push_bool(buf, WSS_VIEWERS_JSON_CAP, p, is_you)
+            p = wh_psram_push_bytes(buf, WSS_VIEWERS_JSON_CAP, p, b"}")
+        }
+        i += 1u64
+    }
+    p = wh_psram_push_bytes(buf, WSS_VIEWERS_JSON_CAP, p, b"]}")
+
+    let rc = Rt.http_send_resp_raw(
+        req,
+        b"200 OK",
+        b"application/json",
+        HTTP_HDR_NO_STORE,
+        buf,
+        p,
+    )
+    Rt.free_mem(buf)
+    rc
+}
+

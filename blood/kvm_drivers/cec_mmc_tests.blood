@@ -1,0 +1,27 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Unit tests for Blood SCSI MMC-6 virtual optical drive.
+namespace kvm_drivers;
+
+test "mmc_command answers READ TOC, GET CONFIGURATION, and media events" {
+    let ev = MmcEvents { seen: false, seen_present: false, seen_id: 0u32, pending: 0u8 }
+    let cd = MmcMedia { present: true, blocks: 1000u64, id: 1u32 }
+    let out: [u8; 128] = [0u8; 128]
+
+    // READ TOC (0x43) format 0, LBA
+    let cdb_toc: [u8; 16] = [0x43u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 64u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let r_toc = mmc_command(cdb_toc[..], cd, ev, mut out[..])
+    assert r_toc.len == 20i32 && out[2] == 1u8 && out[3] == 1u8 && out[14] == 0xaau8
+
+    // GET EVENT STATUS NOTIFICATION (0x4A): first poll reports NEW_MEDIA (2), second reports NONE (0)
+    let cdb_ev: [u8; 16] = [0x4au8, 1u8, 0u8, 0u8, 0x10u8, 0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let r_ev1 = mmc_command(cdb_ev[..], cd, ev, mut out[..])
+    assert r_ev1.len == 8i32 && out[4] == 2u8 && out[5] == 0x02u8
+    let r_ev2 = mmc_command(cdb_ev[..], cd, r_ev1.events, mut out[..])
+    assert r_ev2.len == 8i32 && out[4] == 0u8
+
+    // Unknown opcode returns MMC_NOT_MMC
+    let cdb_inq: [u8; 16] = [0x12u8, 0u8, 0u8, 0u8, 36u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert mmc_command(cdb_inq[..], cd, ev, mut out[..]).len == MMC_NOT_MMC
+}

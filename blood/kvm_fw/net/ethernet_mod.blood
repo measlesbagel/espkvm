@@ -1,0 +1,456 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood Ethernet lifecycle, static/DHCP policy, Wake-on-LAN, IPv4 TLS
+/// identity recording, and mDNS service advertisement / rename detection.
+/// Hardware EMAC/PHY init and IRAM restart reset remain in `components/kvm_net/ethernet.c`.
+namespace kvm_fw;
+
+// PSRAM state block layout anchored at RT_SLOT_ETHERNET (64 bytes total).
+const ETH_OFF_HANDLE: u64 = 0u64
+const ETH_OFF_NETIF: u64 = 8u64
+const ETH_OFF_UP: u64 = 16u64
+const ETH_OFF_ADVERTISED: u64 = 17u64
+const ETH_OFF_IP4_BUSY: u64 = 18u64 // 3 bytes (MAIN=0, BACKUP=1, USB=2)
+const ETH_OFF_MBPS: u64 = 24u64
+const ETH_HDR_SIZE: u64 = 64u64
+
+const ETH_IP4_MAIN: i32 = 0i32
+const ETH_IP4_LINKS: i32 = 3i32
+
+// IPv4 identity task job layout (32 bytes PSRAM).
+const ETH_JOB_OFF_LINK: u64 = 0u64
+const ETH_JOB_OFF_IP: u64 = 4u64 // 16 bytes
+const ETH_JOB_SIZE: u64 = 32u64
+
+// ---- Small stack-buffer formatting helpers --------------------------------
+
+priv fn eth_put_byte(mut dst: [u8], pos: u64, b: u8) -> u64 {
+    if pos < dst.len {
+        dst[pos] = b
+        return pos + 1u64
+    }
+    pos
+}
+
+priv fn eth_put_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
+    let w = pos
+    let i: u64 = 0u64
+    while i < src.len && w < dst.len {
+        dst[w] = src[i]
+        w += 1u64
+        i += 1u64
+    }
+    w
+}
+
+priv fn eth_put_str(mut dst: [u8], pos: u64, lit: str) -> u64 {
+    let w = pos
+    let i: u64 = 0u64
+    while i < lit.len && w < dst.len {
+        dst[w] = lit.byte(i)
+        w += 1u64
+        i += 1u64
+    }
+    w
+}
+
+priv fn eth_put_i32(mut dst: [u8], pos: u64, val: i32) -> u64 {
+    if val == 0i32 {
+        return eth_put_byte(mut dst, pos, 48u8)
+    }
+    let tmp: [u8; 12] = [0u8; 12]
+    let cur = if val < 0i32 { 0i32 - val } else { val }
+    let w = if val < 0i32 { eth_put_byte(mut dst, pos, 45u8) } else { pos }
+    let k: u64 = 0u64
+    while cur > 0i32 && k < 12u64 {
+        tmp[k] = (48i32 + (cur % 10i32)).to_u8()
+        cur = cur / 10i32
+        k += 1u64
+    }
+    while k > 0u64 {
+        k -= 1u64
+        w = eth_put_byte(mut dst, w, tmp[k])
+    }
+    w
+}
+
+priv fn eth_ensure_hdr() -> u64 needs { Rt } {
+    let cur = Rt.slot_get(RT_SLOT_ETHERNET)
+    if cur != 0u64 {
+        return cur
+    }
+    let fresh = Rt.psram_calloc(ETH_HDR_SIZE)
+    if fresh == 0u64 {
+        return 0u64
+    }
+    if Rt.slot_cas(RT_SLOT_ETHERNET, 0u64, fresh) {
+        return fresh
+    }
+    Rt.free_mem(fresh)
+    Rt.slot_get(RT_SLOT_ETHERNET)
+}
+
+priv fn eth_effective_hostname(mut out: [u8]) -> u64 needs { Rt } {
+    if out.len == 0u64 {
+        return 0u64
+    }
+    let hlen = cfg_str_read_internal(b"net_hostname", mut out).to_u64()
+    if hlen > 0u64 {
+        return hlen
+    }
+    Rt.default_hostname(mut out).to_u64()
+}
+
+priv fn eth_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+// True when `got` is `asked` + "-" + one or more ASCII digits (mDNS clash rename).
+priv fn eth_is_renamed(asked: [u8], got: [u8]) -> bool {
+    if asked.len == 0u64 || got.len <= asked.len + 1u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < asked.len {
+        if eth_ascii_lower(asked[i]) != eth_ascii_lower(got[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    if got[asked.len] != 45u8 {
+        return false
+    }
+    let j = asked.len + 1u64
+    while j < got.len {
+        if got[j] < 48u8 || got[j] > 57u8 {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+// ---- mDNS advertisement & clash detection ---------------------------------
+
+priv fn eth_advertise_internal(hostname: [u8]) needs { Rt } {
+    let hdr = eth_ensure_hdr()
+    if hdr == 0u64 || mem_rd_u8(hdr + ETH_OFF_ADVERTISED) != 0u8 {
+        return
+    }
+    let tls = cfg_bool_internal(b"sec_https")
+    let ident = cfg_bool_internal(b"net_mdns_ident")
+    let flags: u32 = (if tls { 1u32 } else { 0u32 }) | (if ident { 2u32 } else { 0u32 })
+    let bname: [u8; 40] = [0u8; 40]
+    let bid: [u8; 32] = [0u8; 32]
+    let _ = board_info_internal(mut bname[..], mut bid[..])
+    let bid_len = mem_cstr_len(bid[..])
+    let err = Rt.eth_hw_mdns_advertise(hostname, bid[0u64..bid_len], flags)
+    if err == ESP_OK {
+        mem_wr_u8(hdr + ETH_OFF_ADVERTISED, 1u8)
+        let msg: [u8; 128] = [0u8; 128]
+        let n = eth_put_str(mut msg[..], 0u64, "mDNS: ")
+        n = eth_put_str(mut msg[..], n, if tls { "https" } else { "http" })
+        n = eth_put_str(mut msg[..], n, "://")
+        n = eth_put_bytes(mut msg[..], n, hostname)
+        n = eth_put_str(mut msg[..], n, ".local/")
+        Rt.log(RT_LOG_INFO, b"net", msg[0u64..n])
+    }
+}
+
+pub fn eth_name_taken_internal(mut out_lan: [u8]) needs { Rt } {
+    if out_lan.len > 0u64 {
+        out_lan[0] = 0u8
+    }
+    let asked: [u8; 64] = [0u8; 64]
+    let alen = eth_effective_hostname(mut asked[..])
+    let cur: [u8; 64] = [0u8; 64]
+    let clen = Rt.eth_hw_mdns_hostname_get(mut cur[..])
+    if clen <= 0i32 {
+        return
+    }
+    let cl = clen.to_u64()
+    if eth_is_renamed(asked[0u64..alen], cur[0u64..cl]) && out_lan.len > 1u64 {
+        let take = if cl < out_lan.len - 1u64 { cl } else { out_lan.len - 1u64 }
+        let i: u64 = 0u64
+        while i < take {
+            out_lan[i] = cur[i]
+            i += 1u64
+        }
+        out_lan[take] = 0u8
+    }
+}
+
+// ---- Link status & Wake-on-LAN --------------------------------------------
+
+pub fn eth_link_up_internal() -> bool needs { Rt } {
+    let hdr = Rt.slot_get(RT_SLOT_ETHERNET)
+    if hdr == 0u64 {
+        return false
+    }
+    mem_rd_u8(hdr + ETH_OFF_UP) != 0u8
+}
+
+pub fn eth_link_info_internal(mut out2: [i32]) needs { Rt } {
+    if out2.len < 2u64 {
+        return
+    }
+    let hdr = Rt.slot_get(RT_SLOT_ETHERNET)
+    if hdr == 0u64 {
+        out2[0] = 0i32
+        out2[1] = 0i32
+        return
+    }
+    out2[0] = if mem_rd_u8(hdr + ETH_OFF_UP) != 0u8 { 1i32 } else { 0i32 }
+    out2[1] = mem_rd_i32(hdr + ETH_OFF_MBPS)
+}
+
+/// Send a Wake-on-LAN magic packet as an IPv4 UDP broadcast on port 9.
+pub fn eth_wol_send_internal(mac: [u8]) -> i32 needs { Rt } {
+    let pkt: [u8; 102] = [0u8; 102]
+    if mac.len == 0u64 || !kvm_core.net_wol_build_packet(mac, mut pkt[..]) {
+        return ESP_ERR_INVALID_ARG
+    }
+    let err = Rt.eth_hw_wol_bcast(pkt[..])
+    if err == ESP_ERR_INVALID_STATE {
+        cap_report_msg_internal(
+            CAP_WOL,
+            false,
+            b"Wake-on-LAN is an IPv4 broadcast; this device has no IPv4 address",
+        )
+        Rt.log(RT_LOG_WARN, b"net", b"WoL needs an IPv4 address and this device has none")
+        return ESP_ERR_INVALID_STATE
+    }
+    if err != ESP_OK {
+        Rt.log(RT_LOG_WARN, b"net", b"WoL send failed")
+        return ESP_FAIL
+    }
+    let msg: [u8; 64] = [0u8; 64]
+    let n = eth_put_str(mut msg[..], 0u64, "WoL magic packet sent to ")
+    n = eth_put_bytes(mut msg[..], n, mac)
+    Rt.log(RT_LOG_INFO, b"net", msg[0u64..n])
+    ESP_OK
+}
+
+// ---- IPv4 TLS identity background recorder --------------------------------
+
+@c_fn("kvm_blood_eth_ip4_ident_task")
+pub fn eth_ip4_ident_task_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
+    let job = match arg {
+        .Some(p) => p.raw(),
+        .None => 0u64,
+    }
+    if job != 0u64 {
+        let link = mem_rd_i32(job + ETH_JOB_OFF_LINK)
+        let ip: [u8; 16] = [0u8; 16]
+        Rt.read_bytes(job + ETH_JOB_OFF_IP, mut ip[..])
+        let ilen = mem_cstr_len(ip[..])
+        if tls_set_ip4_ffi(ip[0u64..ilen], link) {
+            Rt.log(
+                RT_LOG_INFO,
+                b"net",
+                b"recorded for the certificate; it names this address from the next restart",
+            )
+        }
+        let hdr = Rt.slot_get(RT_SLOT_ETHERNET)
+        if hdr != 0u64 && link >= 0i32 && link < ETH_IP4_LINKS {
+            mem_wr_u8(hdr + ETH_OFF_IP4_BUSY + link.to_u64(), 0u8)
+        }
+        Rt.free_mem(job)
+    }
+}
+
+pub fn eth_record_ip4_internal(ip: [u8], link: i32) needs { Rt, TaskSyms } {
+    let hdr = eth_ensure_hdr()
+    if hdr == 0u64 || link < 0i32 || link >= ETH_IP4_LINKS || ip.len == 0u64 {
+        return
+    }
+    if mem_rd_u8(hdr + ETH_OFF_IP4_BUSY + link.to_u64()) != 0u8 {
+        return
+    }
+    let job = Rt.psram_calloc(ETH_JOB_SIZE)
+    if job == 0u64 {
+        return
+    }
+    mem_wr_i32(job + ETH_JOB_OFF_LINK, link)
+    let copy_len = if ip.len < 15u64 { ip.len } else { 15u64 }
+    Rt.write_bytes(job + ETH_JOB_OFF_IP, ip[0u64..copy_len])
+    mem_wr_u8(job + ETH_JOB_OFF_IP + copy_len, 0u8)
+    mem_wr_u8(hdr + ETH_OFF_IP4_BUSY + link.to_u64(), 1u8)
+    if !Rt.spawn_task(
+        TaskSyms.eth_ip4_ident_task().raw(),
+        job,
+        b"ip4_ident",
+        4096u32,
+        4i32,
+        false,
+    ) {
+        mem_wr_u8(hdr + ETH_OFF_IP4_BUSY + link.to_u64(), 0u8)
+        Rt.free_mem(job)
+    }
+}
+
+// ---- ESP-IDF event callbacks & startup task -------------------------------
+
+@c_fn("kvm_blood_eth_on_event")
+pub fn eth_on_event_cb(connected: u32) needs { Rt, SysDeps, TaskSyms } {
+    let hdr = Rt.slot_get(RT_SLOT_ETHERNET)
+    if hdr == 0u64 {
+        return
+    }
+    if connected != 0u32 {
+        let eh = mem_rd_u64(hdr + ETH_OFF_HANDLE)
+        let mbps = Rt.eth_hw_speed_mbps(eh)
+        mem_wr_i32(hdr + ETH_OFF_MBPS, mbps)
+        mem_wr_u8(hdr + ETH_OFF_UP, 1u8)
+        let msg: [u8; 48] = [0u8; 48]
+        let n = eth_put_str(mut msg[..], 0u64, "Ethernet link up (")
+        n = eth_put_i32(mut msg[..], n, mbps)
+        n = eth_put_str(mut msg[..], n, " Mbps)")
+        Rt.log(RT_LOG_INFO, b"net", msg[0u64..n])
+        let netif = mem_rd_u64(hdr + ETH_OFF_NETIF)
+        if netif != 0u64 {
+            ipv6_start_ffi(netif)
+        }
+    } else {
+        mem_wr_u8(hdr + ETH_OFF_UP, 0u8)
+        mem_wr_i32(hdr + ETH_OFF_MBPS, 0i32)
+        Rt.log(RT_LOG_INFO, b"net", b"Ethernet link down")
+    }
+}
+
+@c_fn("kvm_blood_eth_on_got_ip")
+pub fn eth_on_got_ip_cb(ip_ptr: Option<std.ffi.Ptr<u8>>, ip_len: u32) needs { Rt, TaskSyms } {
+    let addr = match ip_ptr {
+        .Some(p) => p.raw(),
+        .None => 0u64,
+    }
+    if addr == 0u64 || ip_len == 0u32 {
+        return
+    }
+    let ip: [u8; 20] = [0u8; 20]
+    let take = if ip_len.to_u64() < 19u64 { ip_len.to_u64() } else { 19u64 }
+    Rt.read_bytes(addr, mut ip[0u64..take])
+    ip[take] = 0u8
+
+    let msg1: [u8; 40] = [0u8; 40]
+    let n1 = eth_put_str(mut msg1[..], 0u64, "Got IP: ")
+    n1 = eth_put_bytes(mut msg1[..], n1, ip[0u64..take])
+    Rt.log(RT_LOG_INFO, b"net", msg1[0u64..n1])
+
+    let scheme = if cfg_bool_internal(b"sec_https") { "https" } else { "http" }
+    let host: [u8; 64] = [0u8; 64]
+    let hlen = eth_effective_hostname(mut host[..])
+    let msg2: [u8; 160] = [0u8; 160]
+    let n2 = eth_put_str(mut msg2[..], 0u64, "Open ")
+    n2 = eth_put_str(mut msg2[..], n2, scheme)
+    n2 = eth_put_str(mut msg2[..], n2, "://")
+    n2 = eth_put_bytes(mut msg2[..], n2, ip[0u64..take])
+    n2 = eth_put_str(mut msg2[..], n2, "/ or ")
+    n2 = eth_put_str(mut msg2[..], n2, scheme)
+    n2 = eth_put_str(mut msg2[..], n2, "://")
+    n2 = eth_put_bytes(mut msg2[..], n2, host[0u64..hlen])
+    n2 = eth_put_str(mut msg2[..], n2, ".local/")
+    Rt.log(RT_LOG_INFO, b"net", msg2[0u64..n2])
+
+    eth_record_ip4_internal(ip[0u64..take], ETH_IP4_MAIN)
+}
+
+priv fn eth_start_and_advertise() needs { Rt } {
+    let hdr = Rt.slot_get(RT_SLOT_ETHERNET)
+    if hdr == 0u64 {
+        return
+    }
+    let eh = mem_rd_u64(hdr + ETH_OFF_HANDLE)
+    if Rt.eth_hw_start(eh) != ESP_OK {
+        Rt.log(RT_LOG_ERR, b"net", b"eth start failed")
+        return
+    }
+    let host: [u8; 64] = [0u8; 64]
+    let hlen = eth_effective_hostname(mut host[..])
+    eth_advertise_internal(host[0u64..hlen])
+}
+
+@c_fn("kvm_blood_eth_start_task")
+pub fn eth_start_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
+    eth_start_and_advertise()
+}
+
+/// Initialize Ethernet hardware, apply static-IP/DHCP policy, and spawn the
+/// autonegotiation + mDNS advertisement task.
+pub fn eth_init_internal() -> i32 needs { Rt, TaskSyms } {
+    let hdr = eth_ensure_hdr()
+    if hdr == 0u64 {
+        return ESP_ERR_NO_MEM
+    }
+    let host: [u8; 64] = [0u8; 64]
+    let hlen = eth_effective_hostname(mut host[..])
+    let handles: [u64; 2] = [0u64; 2]
+    let err = Rt.eth_hw_install(
+        host[0u64..hlen],
+        TaskSyms.eth_on_event().raw(),
+        TaskSyms.eth_on_got_ip().raw(),
+        mut handles[..],
+    )
+    if err != ESP_OK {
+        return err
+    }
+    if handles[0] == 0u64 {
+        // Ethernet disabled in Kconfig.
+        return ESP_OK
+    }
+    mem_wr_u64(hdr + ETH_OFF_HANDLE, handles[0])
+    mem_wr_u64(hdr + ETH_OFF_NETIF, handles[1])
+
+    if !cfg_bool_internal(b"net_dhcp") {
+        let ip: [u8; 24] = [0u8; 24]
+        let mask: [u8; 24] = [0u8; 24]
+        let gw: [u8; 24] = [0u8; 24]
+        let dns: [u8; 24] = [0u8; 24]
+        let il = cfg_str_read_internal(b"net_ip", mut ip[..]).to_u64()
+        let ml = cfg_str_read_internal(b"net_mask", mut mask[..]).to_u64()
+        let gl = cfg_str_read_internal(b"net_gw", mut gw[..]).to_u64()
+        let dl = cfg_str_read_internal(b"net_dns", mut dns[..]).to_u64()
+        let rc = Rt.eth_hw_set_static_ip(
+            handles[1],
+            ip[0u64..il],
+            mask[0u64..ml],
+            gw[0u64..gl],
+            dns[0u64..dl],
+        )
+        if rc == 0i32 {
+            let scheme = if cfg_bool_internal(b"sec_https") { "https" } else { "http" }
+            let msg: [u8; 160] = [0u8; 160]
+            let n = eth_put_str(mut msg[..], 0u64, "Static IP. Open ")
+            n = eth_put_str(mut msg[..], n, scheme)
+            n = eth_put_str(mut msg[..], n, "://")
+            n = eth_put_bytes(mut msg[..], n, ip[0u64..il])
+            n = eth_put_str(mut msg[..], n, "/ or ")
+            n = eth_put_str(mut msg[..], n, scheme)
+            n = eth_put_str(mut msg[..], n, "://")
+            n = eth_put_bytes(mut msg[..], n, host[0u64..hlen])
+            n = eth_put_str(mut msg[..], n, ".local/")
+            Rt.log(RT_LOG_INFO, b"net", msg[0u64..n])
+        } else if rc == 2i32 {
+            Rt.log(RT_LOG_WARN, b"net", b"could not apply the static address; falling back to DHCP")
+        } else {
+            Rt.log(
+                RT_LOG_WARN,
+                b"net",
+                b"static addressing is on but the address is not valid; using DHCP",
+            )
+        }
+    }
+
+    if !Rt.spawn_task(
+        TaskSyms.eth_start_task().raw(),
+        0u64,
+        b"eth_start",
+        4096u32,
+        5i32,
+        false,
+    ) {
+        eth_start_and_advertise()
+    }
+    ESP_OK
+}

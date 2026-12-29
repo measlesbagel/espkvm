@@ -1,0 +1,328 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood native runbook line parser and KVM switch hotkey tokenizer
+/// (zero heap allocations). Matches `components/kvm_runbook/runbook_script.c`
+/// and `runbook_keys()` in `components/kvm_runbook/runbook.c`.
+namespace kvm_core;
+
+pub const RB_KIND_KEY: u32 = 0u32
+pub const RB_KIND_TYPE: u32 = 1u32
+pub const RB_KIND_DELAY: u32 = 2u32
+pub const RB_KIND_TIMEOUT: u32 = 3u32
+pub const RB_KIND_WAIT: u32 = 4u32
+pub const RB_KIND_GONE: u32 = 5u32
+pub const RB_KIND_RECORD: u32 = 6u32
+pub const RB_KIND_RECORD_STOP: u32 = 7u32
+pub const RB_KIND_SCREENSHOT: u32 = 8u32
+pub const RB_KIND_TIMELAPSE: u32 = 9u32
+pub const RB_KIND_HDMI: u32 = 10u32
+
+pub const RB_NAT_SKIP: i32 = 0i32
+pub const RB_NAT_STEP: i32 = 1i32
+pub const RB_NAT_ERR_TOO_LONG: i32 = -1i32
+pub const RB_NAT_ERR_VERB_LONG: i32 = -2i32
+pub const RB_NAT_ERR_UNKNOWN_VERB: i32 = -3i32
+pub const RB_NAT_ERR_CHORD_LONG: i32 = -4i32
+pub const RB_NAT_ERR_CHORD_MULTI: i32 = -5i32
+pub const RB_NAT_ERR_CHORD_KEY: i32 = -6i32
+pub const RB_NAT_ERR_CHORD_EMPTY: i32 = -7i32
+pub const RB_NAT_ERR_TYPE_EMPTY: i32 = -8i32
+pub const RB_NAT_ERR_TYPE_CHAR: i32 = -9i32
+pub const RB_NAT_ERR_DELAY: i32 = -10i32
+pub const RB_NAT_ERR_TIMEOUT: i32 = -11i32
+pub const RB_NAT_ERR_RECORD: i32 = -12i32
+pub const RB_NAT_ERR_TIMELAPSE: i32 = -13i32
+pub const RB_NAT_ERR_SCREENSHOT: i32 = -14i32
+pub const RB_NAT_ERR_HDMI: i32 = -15i32
+pub const RB_NAT_ERR_PHRASE_EMPTY: i32 = -16i32
+pub const RB_NAT_ERR_PHRASE_LONG: i32 = -17i32
+pub const RB_NAT_ERR_PHRASE_ASCII: i32 = -18i32
+
+@budget(max_heap_allocs: 0)
+priv fn rn_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rn_eq_ci(buf: [u8], s: u64, e: u64, lit: str) -> bool {
+    if e < s || (e - s) != lit.len { return false }
+    for i in 0u64..lit.len {
+        if rn_lower(buf[s + i]) != lit.byte(i) { return false }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rn_eq_exact(buf: [u8], s: u64, e: u64, lit: str) -> bool {
+    if e < s || (e - s) != lit.len { return false }
+    for i in 0u64..lit.len {
+        if buf[s + i] != lit.byte(i) { return false }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rn_starts_ci(buf: [u8], s: u64, e: u64, lit: str) -> bool {
+    if e < s || (e - s) < lit.len { return false }
+    for i in 0u64..lit.len {
+        if rn_lower(buf[s + i]) != lit.byte(i) { return false }
+    }
+    true
+}
+
+/// Parse one native runbook line (without trailing `\n`).
+///
+/// `out_meta` (len >= 6) receives on `RB_NAT_STEP`:
+///   `[kind, mod_bits, code, value, every, arg_len]`
+/// `out_arg` (len >= 160) receives the NUL-terminated argument string (or
+/// lowercased verb on `RB_NAT_ERR_UNKNOWN_VERB`).
+@budget(max_heap_allocs: 0)
+pub fn rb_parse_native_line(line: [u8], mut out_meta: [u32], mut out_arg: [u8]) -> i32 {
+    if out_meta.len < 6u64 || out_arg.len < 160u64 {
+        return RB_NAT_ERR_TOO_LONG
+    }
+    for i in 0u64..6u64 {
+        out_meta[i] = 0u32
+    }
+
+    let ls: u64 = 0u64
+    let le: u64 = line.len
+    while ls < le && (line[ls] == 32u8 || line[ls] == 9u8 || line[ls] == 13u8) {
+        ls += 1u64
+    }
+    while le > ls && (line[le - 1u64] == 32u8 || line[le - 1u64] == 9u8 || line[le - 1u64] == 13u8) {
+        le -= 1u64
+    }
+    let len = le - ls
+    if len == 0u64 || line[ls] == 35u8 { // '#'
+        return RB_NAT_SKIP
+    }
+    if len >= 168u64 {
+        return RB_NAT_ERR_TOO_LONG
+    }
+
+    // Split verb and rest.
+    let ve = ls
+    while ve < le && line[ve] != 32u8 && line[ve] != 9u8 {
+        if (ve - ls) >= 11u64 {
+            return RB_NAT_ERR_VERB_LONG
+        }
+        ve += 1u64
+    }
+    let rs = ve
+    while rs < le && (line[rs] == 32u8 || line[rs] == 9u8) {
+        rs += 1u64
+    }
+    let rlen = le - rs
+    if rlen >= 160u64 {
+        return RB_NAT_ERR_TOO_LONG
+    }
+
+    // Copy arg verbatim + NUL terminator.
+    for i in 0u64..rlen {
+        out_arg[i] = line[rs + i]
+    }
+    out_arg[rlen] = 0u8
+    out_meta[5] = rlen.to_u32()
+
+    if rn_eq_ci(line, ls, ve, "key") {
+        let cr = rb_parse_chord(out_arg)
+        if cr.err_code == RB_CHORD_OK {
+            out_meta[0] = RB_KIND_KEY
+            out_meta[1] = cr.mod_bits.to_u32()
+            out_meta[2] = cr.code.to_u32()
+            return RB_NAT_STEP
+        }
+        if cr.err_code == RB_CHORD_TOO_LONG { return RB_NAT_ERR_CHORD_LONG }
+        if cr.err_code == RB_CHORD_MULTI_KEY { return RB_NAT_ERR_CHORD_MULTI }
+        if cr.err_code == RB_CHORD_UNKNOWN_KEY {
+            out_meta[0] = cr.bad_start
+            out_meta[1] = cr.bad_len
+            return RB_NAT_ERR_CHORD_KEY
+        }
+        return RB_NAT_ERR_CHORD_EMPTY
+    }
+
+    if rn_eq_ci(line, ls, ve, "type") {
+        if rlen == 0u64 { return RB_NAT_ERR_TYPE_EMPTY }
+        for i in 0u64..rlen {
+            let b = line[rs + i]
+            let (usage, _) = hid_usage_from_ascii(b)
+            if usage == 0u8 {
+                out_meta[0] = b.to_u32()
+                return RB_NAT_ERR_TYPE_CHAR
+            }
+        }
+        out_meta[0] = RB_KIND_TYPE
+        return RB_NAT_STEP
+    }
+
+    if rn_eq_ci(line, ls, ve, "delay") {
+        match rb_parse_u32_range(line, rs, le, 1u32, 60000u32) {
+            .Some(v) => {
+                out_meta[0] = RB_KIND_DELAY
+                out_meta[3] = v
+                return RB_NAT_STEP
+            }
+            .None => return RB_NAT_ERR_DELAY
+        }
+    }
+
+    if rn_eq_ci(line, ls, ve, "timeout") {
+        match rb_parse_u32_range(line, rs, le, 1u32, 3600u32) {
+            .Some(v) => {
+                out_meta[0] = RB_KIND_TIMEOUT
+                out_meta[3] = v
+                return RB_NAT_STEP
+            }
+            .None => return RB_NAT_ERR_TIMEOUT
+        }
+    }
+
+    if rn_eq_ci(line, ls, ve, "record") {
+        if rlen == 0u64 {
+            out_meta[0] = RB_KIND_RECORD
+            return RB_NAT_STEP
+        }
+        if rn_eq_exact(line, rs, le, "stop") {
+            out_meta[0] = RB_KIND_RECORD_STOP
+            return RB_NAT_STEP
+        }
+        match rb_parse_u32_range(line, rs, le, 1u32, 86400u32) {
+            .Some(v) => {
+                out_meta[0] = RB_KIND_RECORD
+                out_meta[3] = v
+                return RB_NAT_STEP
+            }
+            .None => return RB_NAT_ERR_RECORD
+        }
+    }
+
+    if rn_eq_ci(line, ls, ve, "timelapse") {
+        let sp = rs
+        while sp < le && line[sp] != 32u8 {
+            sp += 1u64
+        }
+        let first_len = sp - rs
+        if first_len == 0u64 || first_len >= 16u64 {
+            return RB_NAT_ERR_TIMELAPSE
+        }
+        let every: u32 = match rb_parse_u32_range(line, rs, sp, 1u32, 3600u32) {
+            .Some(v) => v
+            .None => return RB_NAT_ERR_TIMELAPSE
+        }
+        let dur: u32 = 0u32
+        if sp < le && (sp + 1u64) < le {
+            dur = match rb_parse_u32_range(line, sp + 1u64, le, 1u32, 604800u32) {
+                .Some(v) => v
+                .None => return RB_NAT_ERR_TIMELAPSE
+            }
+        }
+        out_meta[0] = RB_KIND_TIMELAPSE
+        out_meta[3] = dur
+        out_meta[4] = every
+        return RB_NAT_STEP
+    }
+
+    if rn_eq_ci(line, ls, ve, "screenshot") {
+        if rlen != 0u64 { return RB_NAT_ERR_SCREENSHOT }
+        out_meta[0] = RB_KIND_SCREENSHOT
+        return RB_NAT_STEP
+    }
+
+    if rn_eq_ci(line, ls, ve, "hdmi") {
+        for i in 0u64..rlen {
+            out_arg[i] = rn_lower(line[rs + i])
+        }
+        out_arg[rlen] = 0u8
+        let is_key = rlen > 4u64 && rn_starts_ci(line, rs, le, "key ")
+        if !rn_eq_ci(line, rs, le, "standby") && !rn_eq_ci(line, rs, le, "wake") && !is_key {
+            return RB_NAT_ERR_HDMI
+        }
+        out_meta[0] = RB_KIND_HDMI
+        return RB_NAT_STEP
+    }
+
+    let is_wait = rn_eq_ci(line, ls, ve, "wait")
+    let is_gone = rn_eq_ci(line, ls, ve, "gone")
+    if is_wait || is_gone {
+        if rlen == 0u64 { return RB_NAT_ERR_PHRASE_EMPTY }
+        if rlen >= 64u64 { return RB_NAT_ERR_PHRASE_LONG }
+        let is_area = rlen > 5u64 && rn_starts_ci(line, rs, le, "area ")
+        if !is_area {
+            for i in 0u64..rlen {
+                if line[rs + i] >= 0x80u8 {
+                    return RB_NAT_ERR_PHRASE_ASCII
+                }
+            }
+        }
+        out_meta[0] = if is_wait { RB_KIND_WAIT } else { RB_KIND_GONE }
+        return RB_NAT_STEP
+    }
+
+    // Unknown verb: write lowercased verb into out_arg for error formatting.
+    let vlen = ve - ls
+    for i in 0u64..vlen {
+        out_arg[i] = rn_lower(line[ls + i])
+    }
+    out_arg[vlen] = 0u8
+    out_meta[0] = vlen.to_u32()
+    RB_NAT_ERR_UNKNOWN_VERB
+}
+
+/// Tokenize a space/tab-separated sequence of chords for `runbook_keys()`.
+/// Pure-digit tokens (e.g. `"12"`) expand to one key per digit.
+/// Returns the number of chords written (`>= 1`), or `0` on empty/error.
+@budget(max_heap_allocs: 0)
+pub fn rb_parse_hotkeys(chords: [u8], mut out_mods: [u8], mut out_codes: [u8]) -> i32 {
+    let cap = if out_mods.len < out_codes.len { out_mods.len } else { out_codes.len }
+    if cap == 0u64 { return 0i32 }
+    let slen: u64 = 0u64
+    while slen < chords.len && chords[slen] != 0u8 { slen += 1u64 }
+
+    let tok: [u8; 32] = [0u8; 32]
+    let one: [u8; 2] = [0u8; 2]
+    let n: u64 = 0u64
+    let p: u64 = 0u64
+    while p < slen {
+        while p < slen && (chords[p] == 32u8 || chords[p] == 9u8) { p += 1u64 }
+        if p >= slen { break }
+        let te = p
+        while te < slen && chords[te] != 32u8 && chords[te] != 9u8 { te += 1u64 }
+        let tlen = te - p
+        if tlen >= 32u64 { return 0i32 }
+
+        let all_digits = true
+        for i in 0u64..tlen {
+            let b = chords[p + i]
+            tok[i] = b
+            if b < 48u8 || b > 57u8 {
+                all_digits = false
+            }
+        }
+        tok[tlen] = 0u8
+
+        if all_digits {
+            for i in 0u64..tlen {
+                if n >= cap { return 0i32 }
+                one[0] = tok[i]
+                one[1] = 0u8
+                let cr = rb_parse_chord(one[..])
+                if cr.err_code != RB_CHORD_OK { return 0i32 }
+                out_mods[n] = cr.mod_bits
+                out_codes[n] = cr.code
+                n += 1u64
+            }
+        } else {
+            if n >= cap { return 0i32 }
+            let cr = rb_parse_chord(tok[..])
+            if cr.err_code != RB_CHORD_OK { return 0i32 }
+            out_mods[n] = cr.mod_bits
+            out_codes[n] = cr.code
+            n += 1u64
+        }
+        p = te
+    }
+    n.to_i32()
+}

@@ -1,0 +1,391 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood firmware update and OTA policy helpers (zero heap):
+/// - HTTP redirect classification, status/slot-size verdict, progress bucketing,
+///   read-stall state machine, and release-check gate (`components/kvm_web/fw_install.c`)
+/// - Trial parameter parsing, boot-slot switch verdict, and install status JSON
+///   serializer (`components/kvm_web/update_api.c`)
+namespace kvm_core;
+
+// Trial query bounds matching `KVM_OTA_TRIAL_MIN_S` / `KVM_OTA_TRIAL_MAX_S`.
+pub const FW_TRIAL_MIN_S: u32 = 60u32
+pub const FW_TRIAL_MAX_S: u32 = 3600u32
+
+// `fw_http_status_verdict` return codes.
+pub const FW_HTTP_OK: u8 = 0u8
+pub const FW_HTTP_NOT_FOUND: u8 = 1u8
+pub const FW_HTTP_BAD_STATUS: u8 = 2u8
+pub const FW_HTTP_TOO_LARGE: u8 = 3u8
+
+// `fw_read_stall_action` return codes.
+pub const FW_READ_RETRY: u8 = 0u8
+pub const FW_READ_FATAL: u8 = 1u8
+pub const FW_READ_EOF: u8 = 2u8
+pub const FW_READ_DATA: u8 = 3u8
+
+// `fw_may_check` input flag bits.
+pub const FW_CHECK_FETCH: u32 = 1u32
+pub const FW_CHECK_UPD_CHECK: u32 = 2u32
+pub const FW_CHECK_NOTIFY_RELEASE: u32 = 4u32
+
+// `fw_boot_slot_verdict` input flag bits and return codes.
+pub const FW_SLOT_VALID_OTA: u32 = 1u32
+pub const FW_SLOT_IS_RUNNING: u32 = 2u32
+pub const FW_SLOT_HAS_APP_DESC: u32 = 4u32
+pub const FW_SLOT_MARKED_BAD: u32 = 8u32
+
+pub const FW_SLOT_OK: u8 = 0u8
+pub const FW_SLOT_NOT_FOUND: u8 = 1u8
+pub const FW_SLOT_ALREADY_RUNNING: u8 = 2u8
+pub const FW_SLOT_NO_FIRMWARE: u8 = 3u8
+pub const FW_SLOT_MARKED_BAD_ERR: u8 = 4u8
+
+// `fw_install_status_json` state ordinals matching `fw_install_state_t`.
+pub const FW_STATE_IDLE: u8 = 0u8
+pub const FW_STATE_RUNNING: u8 = 1u8
+pub const FW_STATE_DONE: u8 = 2u8
+pub const FW_STATE_FAILED: u8 = 3u8
+
+/// True for HTTP redirect status codes followed manually during OTA fetches.
+@budget(max_heap_allocs: 0)
+pub fn fw_is_redirect(status: i32) -> bool {
+    status == 301i32
+        || status == 302i32
+        || status == 303i32
+        || status == 307i32
+        || status == 308i32
+}
+
+/// Parse a `?trial=N` query value: empty or `"0"` -> `0`, unsigned integer in
+/// `60..=3600` -> `N`, anything else (non-digits, negative, out-of-range) -> `-1`.
+@budget(max_heap_allocs: 0)
+pub fn fw_parse_trial_param(s: [u8]) -> i32 {
+    if s.len == 0u64 { return 0i32 }
+    let val: u32 = 0u32
+    for i in 0u64..s.len {
+        let c = s[i]
+        if c < 48u8 || c > 57u8 { return -1i32 }
+        val = val * 10u32 + (c - 48u8).to_u32()
+        if val > FW_TRIAL_MAX_S { return -1i32 }
+    }
+    if val == 0u32 || (val >= FW_TRIAL_MIN_S && val <= FW_TRIAL_MAX_S) {
+        val.to_i32()
+    } else {
+        -1i32
+    }
+}
+
+/// Compute a 5%-bucketed download/upload progress update.
+/// Returns `0..=100` when `pct / 5 != last_bucket`, or `-1` when unchanged or `total <= 0`.
+@budget(max_heap_allocs: 0)
+pub fn fw_progress_step(received: i64, total: i64, last_bucket: i32) -> i32 {
+    if total <= 0i64 { return -1i32 }
+    let pct: i32 = if received <= 0i64 {
+        0i32
+    } else if received >= total {
+        100i32
+    } else if received > 92233720368547758i64 {
+        let scaled = received / (total / 100i64)
+        if scaled > 100i64 { 100i32 } else { scaled.to_i32() }
+    } else {
+        ((received * 100i64) / total).to_i32()
+    }
+    if pct / 5i32 != last_bucket { pct } else { -1i32 }
+}
+
+/// Classify the final HTTP response status and content length against the target OTA slot.
+@budget(max_heap_allocs: 0)
+pub fn fw_http_status_verdict(status: i32, content_len: i64, slot_size: u64) -> u8 {
+    if status == 404i32 { return FW_HTTP_NOT_FOUND }
+    if status != 200i32 { return FW_HTTP_BAD_STATUS }
+    if content_len > 0i64 && content_len.to_u64() > slot_size {
+        return FW_HTTP_TOO_LARGE
+    }
+    FW_HTTP_OK
+}
+
+/// Classify one chunk read result (`n`) and update the consecutive stall counter `stalls[0]`.
+/// Returns `0` (retry), `1` (fatal), `2` (EOF), or `3` (data).
+@budget(max_heap_allocs: 0)
+pub fn fw_read_stall_action(n: i32, is_eagain: bool, max_stalls: i32, mut stalls: [i32]) -> u8 {
+    if n < 0i32 {
+        if is_eagain && stalls.len >= 1u64 && stalls[0] < max_stalls {
+            stalls[0] = stalls[0] + 1i32
+            return FW_READ_RETRY
+        }
+        return FW_READ_FATAL
+    }
+    if stalls.len >= 1u64 {
+        stalls[0] = 0i32
+    }
+    if n == 0i32 { FW_READ_EOF } else { FW_READ_DATA }
+}
+
+/// Whether the device may fetch the update manifest itself.
+/// `flags`: bit 0 = `fw_fetch`, bit 1 = `upd_check`, bit 2 = `notify_release`.
+@budget(max_heap_allocs: 0)
+pub fn fw_may_check(flags: u32) -> bool {
+    (flags & FW_CHECK_FETCH) != 0u32
+        || (flags & (FW_CHECK_UPD_CHECK | FW_CHECK_NOTIFY_RELEASE))
+            == (FW_CHECK_UPD_CHECK | FW_CHECK_NOTIFY_RELEASE)
+}
+
+/// Validate a requested OTA boot-slot switch in strict precedence order:
+/// bit 0 clear -> `1` (404), bit 1 set -> `2` (409 running), bit 2 clear -> `3` (409 empty),
+/// bit 3 set -> `4` (409 marked bad), else `0` (OK).
+@budget(max_heap_allocs: 0)
+pub fn fw_boot_slot_verdict(flags: u32) -> u8 {
+    if (flags & FW_SLOT_VALID_OTA) == 0u32 { return FW_SLOT_NOT_FOUND }
+    if (flags & FW_SLOT_IS_RUNNING) != 0u32 { return FW_SLOT_ALREADY_RUNNING }
+    if (flags & FW_SLOT_HAS_APP_DESC) == 0u32 { return FW_SLOT_NO_FIRMWARE }
+    if (flags & FW_SLOT_MARKED_BAD) != 0u32 { return FW_SLOT_MARKED_BAD_ERR }
+    FW_SLOT_OK
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fwp_push_str(mut out: [u8], pos: u64, s: str) -> u64 {
+    if out.len == 0u64 { return 0u64 }
+    let cap = out.len - 1u64
+    let o = pos
+    for i in 0u64..s.len {
+        if o >= cap { break }
+        out[o] = s.byte(i)
+        o += 1u64
+    }
+    o
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fwp_push_i32(mut out: [u8], pos: u64, val: i32) -> u64 {
+    if out.len == 0u64 { return 0u64 }
+    let cap = out.len - 1u64
+    let o = pos
+    let v64 = val.to_i64()
+    let mag: u64 = if v64 < 0i64 {
+        if o < cap {
+            out[o] = 45u8 // '-'
+            o += 1u64
+        }
+        (-v64).to_u64()
+    } else {
+        v64.to_u64()
+    }
+    if mag == 0u64 {
+        if o < cap {
+            out[o] = 48u8 // '0'
+            o += 1u64
+        }
+        return o
+    }
+    let tmp: [u8; 12] = [0u8; 12]
+    let n: u64 = 0u64
+    let cur = mag
+    while cur > 0u64 && n < 12u64 {
+        tmp[n] = (48u64 + (cur % 10u64)).to_u8()
+        cur = cur / 10u64
+        n += 1u64
+    }
+    for i in 0u64..n {
+        if o >= cap { break }
+        out[o] = tmp[n - 1u64 - i]
+        o += 1u64
+    }
+    o
+}
+
+/// Format NUL-terminated JSON install status into `out` using `json_escape_full`:
+/// `{"state":"idle|running|done|failed","percent":<int>,"version":"<esc>","message":"<esc>"}`.
+/// Returns bytes written excluding the trailing NUL; safe against buffer overflow.
+@budget(max_heap_allocs: 0)
+pub fn fw_install_status_json(
+    state: u8,
+    percent: i32,
+    version: [u8],
+    message: [u8],
+    mut out: [u8],
+) -> u32 {
+    let out_len = out.len
+    if out_len == 0u64 { return 0u32 }
+    let st_name = match state {
+        1u8 => "running"
+        2u8 => "done"
+        3u8 => "failed"
+        _ => "idle"
+    }
+    let o: u64 = 0u64
+    o = fwp_push_str(mut out, o, "{\"state\":\"")
+    o = fwp_push_str(mut out, o, st_name)
+    o = fwp_push_str(mut out, o, "\",\"percent\":")
+    o = fwp_push_i32(mut out, o, percent)
+    o = fwp_push_str(mut out, o, ",\"version\":\"")
+    if o < out_len {
+        let n_ver = json_escape_full(version, mut out[o..out_len]).to_u64()
+        o += n_ver
+    }
+    o = fwp_push_str(mut out, o, "\",\"message\":\"")
+    if o < out_len {
+        let n_msg = json_escape_full(message, mut out[o..out_len]).to_u64()
+        o += n_msg
+    }
+    o = fwp_push_str(mut out, o, "\"}")
+    out[o] = 0u8
+    o.to_u32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fwp_starts_with_https(s: [u8]) -> bool {
+    s.len >= 8u64
+        && s[0] == 104u8 // 'h'
+        && s[1] == 116u8 // 't'
+        && s[2] == 116u8 // 't'
+        && s[3] == 112u8 // 'p'
+        && s[4] == 115u8 // 's'
+        && s[5] == 58u8  // ':'
+        && s[6] == 47u8  // '/'
+        && s[7] == 47u8  // '/'
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fwp_all_url_chars(s: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < s.len {
+        let c = s[i]
+        if c < 0x21u8 || c > 0x7eu8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fwp_safe_rel_filename(name: [u8]) -> bool {
+    if name.len == 0u64 {
+        return false
+    }
+    if name.len == 1u64 && name[0] == 46u8 {
+        return false
+    }
+    let prev: u8 = 0u8
+    let i: u64 = 0u64
+    while i < name.len {
+        let c = name[i]
+        if c < 0x21u8 || c > 0x7eu8 || c == 47u8 || c == 92u8 {
+            return false
+        }
+        if prev == 46u8 && c == 46u8 {
+            return false
+        }
+        prev = c
+        i += 1u64
+    }
+    true
+}
+
+/// Resolve a firmware binary reference (`file_or_url`) against `manifest_url`
+/// into NUL-terminated `out`. Returns the length excluding NUL, or `0` on
+/// invalid/unsupported input or overflow (caller falls back to GitHub URL).
+@budget(max_heap_allocs: 0)
+pub fn fw_resolve_bin_url(manifest_url: [u8], file_or_url: [u8], mut out: [u8]) -> u32 {
+    if out.len == 0u64 {
+        return 0u32
+    }
+    out[0] = 0u8
+    if fwp_starts_with_https(file_or_url) {
+        if file_or_url.len <= 8u64
+            || !fwp_all_url_chars(file_or_url)
+            || file_or_url.len + 1u64 > out.len
+        {
+            return 0u32
+        }
+        let i: u64 = 0u64
+        while i < file_or_url.len {
+            out[i] = file_or_url[i]
+            i += 1u64
+        }
+        out[file_or_url.len] = 0u8
+        return file_or_url.len.to_u32()
+    }
+    if !fwp_safe_rel_filename(file_or_url)
+        || !fwp_starts_with_https(manifest_url)
+        || !fwp_all_url_chars(manifest_url)
+    {
+        return 0u32
+    }
+    let last_slash: u64 = 0u64
+    let i: u64 = 8u64
+    while i < manifest_url.len {
+        if manifest_url[i] == 47u8 {
+            last_slash = i
+        }
+        i += 1u64
+    }
+    if last_slash < 8u64 {
+        return 0u32
+    }
+    let prefix_len = last_slash + 1u64
+    let total_len = prefix_len + file_or_url.len
+    if total_len + 1u64 > out.len {
+        return 0u32
+    }
+    let p: u64 = 0u64
+    while p < prefix_len {
+        out[p] = manifest_url[p]
+        p += 1u64
+    }
+    let j: u64 = 0u64
+    while j < file_or_url.len {
+        out[prefix_len + j] = file_or_url[j]
+        j += 1u64
+    }
+    out[total_len] = 0u8
+    total_len.to_u32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fwp_hex_nibble(c: u8) -> i32 {
+    if c >= 48u8 && c <= 57u8 {
+        (c - 48u8).to_i32()
+    } else if c >= 97u8 && c <= 102u8 {
+        (c - 87u8).to_i32()
+    } else if c >= 65u8 && c <= 70u8 {
+        (c - 55u8).to_i32()
+    } else {
+        -1i32
+    }
+}
+
+/// True iff `hex` is exactly 64 ASCII hex characters (`0-9`, `a-f`, `A-F`).
+@budget(max_heap_allocs: 0)
+pub fn fw_sha256_hex_valid(hex: [u8]) -> bool {
+    if hex.len != 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        if fwp_hex_nibble(hex[i]) < 0i32 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Compare 32 raw SHA-256 digest bytes against 64 ASCII hex chars (case-insensitive).
+@budget(max_heap_allocs: 0)
+pub fn fw_sha256_matches_hex(digest32: [u8], hex: [u8]) -> bool {
+    if digest32.len < 32u64 || !fw_sha256_hex_valid(hex) {
+        return false
+    }
+    let diff: u8 = 0u8
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let hi = fwp_hex_nibble(hex[i * 2u64]).to_u8()
+        let lo = fwp_hex_nibble(hex[i * 2u64 + 1u64]).to_u8()
+        let expected = (hi << 4u8) | lo
+        diff = diff | (digest32[i] ^ expected)
+        i += 1u64
+    }
+    diff == 0u8
+}

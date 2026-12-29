@@ -1,0 +1,106 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Blood REST handler for `GET /api/v1/usb`.
+/// Replaces `components/kvm_web/usb_api.c` (zero `cJSON`).
+namespace kvm_fw;
+
+priv const USB_JSON_CAP: u64 = 8192u64
+priv const USB_CHUNK_FLUSH_AT: u64 = 96u64
+
+/// Report target USB functions, endpoint/FIFO budgets for every mask, and USB-net status.
+pub fn web_usb_get(req: u64, enable_usb_net: bool) -> i32 needs { Rt } {
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
+    }
+
+    let buf = Rt.psram_calloc(USB_JSON_CAP)
+    if buf == 0u64 {
+        return wh_send_json_err(req, b"500 Internal Server Error", b"no memory")
+    }
+
+    let chunk: [u8; 128] = [0u8; 128]
+    let p = wh_psram_push_bytes(buf, USB_JSON_CAP, 0u64, b"{\"inMax\":")
+    let cp = wh_push_i64(mut chunk[..], 0u64, kvm_shared.USB_IN_EPS.to_i64())
+    cp = wh_push_bytes(mut chunk[..], cp, b",\"memMax\":")
+    cp = wh_push_i64(mut chunk[..], cp, (4i32 * kvm_shared.USB_FIFO_WORDS).to_i64())
+    p = wh_psram_push_bytes(buf, USB_JSON_CAP, p, chunk[0u64..cp])
+    p = wh_psram_push_bytes(
+        buf,
+        USB_JSON_CAP,
+        p,
+        b",\"functions\":[\"keyboard\",\"mouse\",\"relative mouse\",\"gamepad\",\"virtual media\",\"serial port\",\"speaker\",\"USB screen sharing\",\"USB network\"],\"eps\":[",
+    )
+
+    cp = 0u64
+    let f: u32 = 0u32
+    while f < kvm_shared.USB_FN_COUNT {
+        if f > 0u32 {
+            cp = wh_push_bytes(mut chunk[..], cp, b",")
+        }
+        cp = wh_push_bytes(mut chunk[..], cp, b"[")
+        cp = wh_push_i64(mut chunk[..], cp, kvm_core.usb_fn_in_eps(f).to_i64())
+        cp = wh_push_bytes(mut chunk[..], cp, b",")
+        cp = wh_push_i64(mut chunk[..], cp, kvm_core.usb_fn_out_eps(f).to_i64())
+        cp = wh_push_bytes(mut chunk[..], cp, b"]")
+        f += 1u32
+    }
+    p = wh_psram_push_bytes(buf, USB_JSON_CAP, p, chunk[0u64..cp])
+    p = wh_psram_push_bytes(buf, USB_JSON_CAP, p, b"],\"sets\":[")
+
+    cp = 0u64
+    let mask_count: u32 = 1u32 << kvm_shared.USB_FN_COUNT
+    let m: u32 = 0u32
+    while m < mask_count {
+        if cp >= USB_CHUNK_FLUSH_AT {
+            p = wh_psram_push_bytes(buf, USB_JSON_CAP, p, chunk[0u64..cp])
+            cp = 0u64
+        }
+        if m > 0u32 {
+            cp = wh_push_bytes(mut chunk[..], cp, b",")
+        }
+        let b = kvm_core.compute_usb_budget(m, true)
+        cp = wh_push_bytes(mut chunk[..], cp, b"[")
+        cp = wh_push_i64(mut chunk[..], cp, b.in_used.to_i64())
+        cp = wh_push_bytes(mut chunk[..], cp, b",")
+        cp = wh_push_i64(mut chunk[..], cp, (4i32 * b.fifo_used).to_i64())
+        cp = wh_push_bytes(mut chunk[..], cp, b"]")
+        m += 1u32
+    }
+    if cp > 0u64 {
+        p = wh_psram_push_bytes(buf, USB_JSON_CAP, p, chunk[0u64..cp])
+    }
+
+    let pair: [u32; 2] = [0u32; 2]
+    Rt.usb_functions(mut pair[..])
+    cp = wh_push_bytes(mut chunk[..], 0u64, b"],\"on\":")
+    cp = wh_push_u64(mut chunk[..], cp, pair[0].to_u64())
+    cp = wh_push_bytes(mut chunk[..], cp, b",\"leftOut\":")
+    cp = wh_push_u64(mut chunk[..], cp, pair[1].to_u64())
+    p = wh_psram_push_bytes(buf, USB_JSON_CAP, p, chunk[0u64..cp])
+
+    if enable_usb_net {
+        let blocker: [u8; 48] = [0u8; 48]
+        let _ = profiles_usb_net_blocker_internal(mut blocker[..])
+        p = wh_psram_push_bytes(buf, USB_JSON_CAP, p, b",\"netHeld\":")
+        if net_snap_holds_usb_net_internal() {
+            p = wh_psram_push_bytes(buf, USB_JSON_CAP, p, b"true")
+        } else {
+            p = wh_psram_push_bytes(buf, USB_JSON_CAP, p, b"false")
+        }
+        p = wh_psram_push_bytes(buf, USB_JSON_CAP, p, b",\"netBlockedBy\":")
+        p = wh_psram_push_json_str(buf, USB_JSON_CAP, p, blocker[..])
+        p = wh_psram_push_bytes(buf, USB_JSON_CAP, p, b",\"netProfileMayDrop\":")
+        if profiles_active_internal() != 0u8 {
+            p = wh_psram_push_bytes(buf, USB_JSON_CAP, p, b"true")
+        } else {
+            p = wh_psram_push_bytes(buf, USB_JSON_CAP, p, b"false")
+        }
+    }
+
+    p = wh_psram_push_bytes(buf, USB_JSON_CAP, p, b"}")
+
+    let res = Rt.http_send_resp_raw(req, b"200 OK", b"application/json", 0u32, buf, p)
+    Rt.free_mem(buf)
+    res
+}

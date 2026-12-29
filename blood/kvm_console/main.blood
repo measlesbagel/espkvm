@@ -1,0 +1,334 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// WebAssembly export facade (`kvm_ui_*`) for the ESP-KVM browser console.
+/// Every computation delegates directly to `kvm_shared` and `kvm_core` - zero JS duplication.
+namespace kvm_console;
+
+pub const ABI_VERSION: u32 = 7u32
+
+@export("kvm_ui_abi_version")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_abi_version() -> u32 { ABI_VERSION }
+
+// --- USB DWC2 budget & planner ---------------------------------------------
+
+@export("kvm_ui_usb_fn_count")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_usb_fn_count() -> u32 { kvm_shared.USB_FN_COUNT }
+
+@export("kvm_ui_usb_in_max")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_usb_in_max() -> i32 { kvm_shared.USB_IN_EPS }
+
+@export("kvm_ui_usb_fifo_max_bytes")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_usb_fifo_max_bytes() -> i32 { kvm_shared.USB_FIFO_WORDS * 4i32 }
+
+@export("kvm_ui_usb_fn_in_eps")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_usb_fn_in_eps(fn_id: u32) -> i32 {
+    kvm_core.usb_fn_in_eps(fn_id)
+}
+
+@export("kvm_ui_usb_fn_out_eps")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_usb_fn_out_eps(fn_id: u32) -> i32 {
+    kvm_core.usb_fn_out_eps(fn_id)
+}
+
+@export("kvm_ui_usb_toggle_fn")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_usb_toggle_fn(mask: u32, fn_id: u32) -> u32 {
+    toggle_usb_fn(mask, fn_id)
+}
+
+@export("kvm_ui_usb_in_used")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_usb_in_used(fns: u32, high_speed: bool) -> i32 {
+    plan_usb(fns, high_speed).req_in_used
+}
+
+@export("kvm_ui_usb_fifo_bytes")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_usb_fifo_bytes(fns: u32, high_speed: bool) -> i32 {
+    plan_usb(fns, high_speed).req_fifo_bytes
+}
+
+@export("kvm_ui_usb_fits")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_usb_fits(fns: u32, high_speed: bool) -> bool {
+    plan_usb(fns, high_speed).req_fits
+}
+
+@export("kvm_ui_usb_trim_kept")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_usb_trim_kept(fns: u32, high_speed: bool) -> u32 {
+    plan_usb(fns, high_speed).effective
+}
+
+@export("kvm_ui_usb_trim_dropped")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_usb_trim_dropped(fns: u32, high_speed: bool) -> u32 {
+    plan_usb(fns, high_speed).dropped
+}
+
+@export("kvm_ui_usb_fns_from_settings")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_usb_fns_from_settings(
+    legacy: i32,
+    pad: i32,
+    msc: i32,
+    serial: i32,
+    speaker: i32,
+    video: bool,
+    net: i32,
+    rel: i32,
+) -> u32 {
+    kvm_core.usb_fns_from_settings(legacy, pad, msc, serial, speaker, video, net, rel)
+}
+
+@export("kvm_ui_pct_of")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_pct_of(used: i32, max_val: i32) -> i32 {
+    pct_of(used, max_val)
+}
+
+// --- /ws HID & control binary protocol -------------------------------------
+
+@export("kvm_ui_abs_coord")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_abs_coord(pos: i32, size: i32) -> u16 {
+    kvm_core.abs_coord_from_px(pos, size)
+}
+
+@export("kvm_ui_hid_usage_from_code")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_hid_usage_from_code(code: [u8]) -> u8 {
+    kvm_core.hid_usage_from_dom_code(code)
+}
+
+@export("kvm_ui_kbd_apply")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_kbd_apply(usage: u8, pressed: bool, mut state: [u8]) -> bool {
+    kvm_core.kbd_state_apply(usage, pressed, mut state)
+}
+
+@export("kvm_ui_kbd_clear")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_kbd_clear(mut state: [u8]) {
+    kvm_core.kbd_state_clear(mut state)
+}
+
+@export("kvm_ui_ws_encode_mouse_abs")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_ws_encode_mouse_abs(
+    buttons: u8,
+    x: u16,
+    y: u16,
+    wheel: i8,
+    pan: i8,
+    mut out: [u8],
+) -> u32 {
+    kvm_core.encode_c2d_mouse_abs(buttons, x, y, wheel, pan, mut out)
+}
+
+@export("kvm_ui_ws_encode_mouse_rel")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_ws_encode_mouse_rel(
+    buttons: u8,
+    dx: i16,
+    dy: i16,
+    wheel: i8,
+    pan: i8,
+    mut out: [u8],
+) -> u32 {
+    kvm_core.encode_c2d_mouse_rel(buttons, dx, dy, wheel, pan, mut out)
+}
+
+@export("kvm_ui_ws_encode_keyboard")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_ws_encode_keyboard(modifier: u8, keys: [u8], mut out: [u8]) -> u32 {
+    kvm_core.encode_c2d_keyboard(modifier, keys, mut out)
+}
+
+@export("kvm_ui_ws_encode_consumer")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_ws_encode_consumer(usage: u16, mut out: [u8]) -> u32 {
+    kvm_core.encode_c2d_consumer(usage, mut out)
+}
+
+@export("kvm_ui_ws_encode_release_all")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_ws_encode_release_all(mut out: [u8]) -> u32 {
+    kvm_core.encode_c2d_simple(kvm_shared.WS_C2D_RELEASE_ALL, mut out)
+}
+
+@export("kvm_ui_ws_encode_ping")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_ws_encode_ping(mut out: [u8]) -> u32 {
+    kvm_core.encode_c2d_simple(kvm_shared.WS_C2D_PING, mut out)
+}
+
+@export("kvm_ui_ws_encode_takeover")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_ws_encode_takeover(mut out: [u8]) -> u32 {
+    kvm_core.encode_c2d_simple(kvm_shared.WS_C2D_TAKEOVER, mut out)
+}
+
+@export("kvm_ui_ws_decode_d2c")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_ws_decode_d2c(buf: [u8], mut out_fields: [i32]) -> u8 {
+    match kvm_core.decode_d2c(buf) {
+        Option.Some(kvm_shared.WsD2cMsg.Status { flags, leds }) => {
+            if out_fields.len >= 2u64 {
+                out_fields[0] = flags.to_i32()
+                out_fields[1] = leds.to_i32()
+            }
+            kvm_shared.WS_D2C_STATUS
+        }
+        Option.Some(kvm_shared.WsD2cMsg.Pong) => kvm_shared.WS_D2C_PONG,
+        Option.Some(kvm_shared.WsD2cMsg.Control { state }) => {
+            if out_fields.len >= 1u64 { out_fields[0] = state.to_i32() }
+            kvm_shared.WS_D2C_CONTROL
+        }
+        Option.Some(kvm_shared.WsD2cMsg.Update { phase, percent }) => {
+            if out_fields.len >= 2u64 {
+                out_fields[0] = phase.to_i32()
+                out_fields[1] = percent.to_i32()
+            }
+            kvm_shared.WS_D2C_UPDATE
+        }
+        Option.None => 0u8
+    }
+}
+
+// --- /video binary frame header & H.264 Annex-B helpers --------------------
+
+@export("kvm_ui_video_decode_hdr")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_video_decode_hdr(buf: [u8], mut out_fields: [i32]) -> bool {
+    match kvm_core.decode_video_hdr(buf) {
+        Option.Some(h) => {
+            if out_fields.len >= 5u64 {
+                out_fields[0] = h.payload_type.to_i32()
+                out_fields[1] = h.width.to_i32()
+                out_fields[2] = h.height.to_i32()
+                out_fields[3] = h.seq.to_i32()
+                out_fields[4] = h.pts_ms.to_i32()
+            }
+            true
+        }
+        Option.None => false
+    }
+}
+
+@export("kvm_ui_video_encode_ack")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_video_encode_ack(mut out: [u8]) -> u32 {
+    kvm_core.encode_c2d_simple(kvm_shared.WS_C2D_VIDEO_ACK, mut out)
+}
+
+@export("kvm_ui_h264_is_keyframe")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_h264_is_keyframe(head: [u8]) -> bool {
+    kvm_core.h264_is_keyframe(head)
+}
+
+@export("kvm_ui_h264_sps_avc1")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_h264_sps_avc1(head: [u8]) -> u32 {
+    kvm_core.h264_sps_avc1(head)
+}
+
+// --- Shared firmware validators (cron, runbook, ASCII HID, VNC password) ---
+
+@export("kvm_ui_cron_validate")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_cron_validate(spec: [u8]) -> i32 {
+    kvm_core.cron_parse(spec).err_code
+}
+
+@export("kvm_ui_rb_parse_chord")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_rb_parse_chord(chord: [u8], mut out_mc: [u8]) -> i32 {
+    let r = kvm_core.rb_parse_chord(chord)
+    if out_mc.len >= 2u64 {
+        out_mc[0] = r.mod_bits
+        out_mc[1] = r.code
+    }
+    r.err_code
+}
+
+@export("kvm_ui_rb_is_ducky")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_rb_is_ducky(src: [u8]) -> bool {
+    kvm_core.rb_is_ducky(src)
+}
+
+@export("kvm_ui_hid_ascii_usage")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_hid_ascii_usage(ch: u8, mut out_us: [u8]) -> bool {
+    let (u, sh) = kvm_core.hid_usage_from_ascii(ch)
+    if u == 0u8 { return false }
+    if out_us.len >= 2u64 {
+        out_us[0] = u
+        out_us[1] = if sh { 1u8 } else { 0u8 }
+    }
+    true
+}
+
+@export("kvm_ui_oidc_https_origin_len")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_oidc_https_origin_len(url: [u8]) -> u32 {
+    kvm_core.oidc_https_origin_len(url)
+}
+
+@export("kvm_ui_url_media_shown")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_url_media_shown(url: [u8], mut out: [u8]) -> u32 {
+    kvm_core.url_media_shown(url, mut out)
+}
+
+@export("kvm_ui_totp_code")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_totp_code(secret: [u8], unix_s: u64, digits: i32) -> u32 {
+    kvm_core.totp_code(secret, unix_s / 30u64, digits)
+}
+
+@export("kvm_ui_pin_bus_role")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_pin_bus_role(key: [u8]) -> u8 {
+    kvm_core.pin_bus_role(key)
+}
+
+@export("kvm_ui_pin_conflict")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_pin_conflict(gpios: [i32], flags: [u8], mut out_idx: [i32]) -> u8 {
+    let r = kvm_core.find_pin_conflict(gpios, flags)
+    if out_idx.len >= 2u64 {
+        out_idx[0] = r.mine_idx
+        out_idx[1] = r.theirs_idx
+    }
+    r.kind.to_u8()
+}
+
+@export("kvm_ui_storage_image_name_ok")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_storage_image_name_ok(name: [u8]) -> bool {
+    kvm_core.storage_image_name_ok(name)
+}
+
+@export("kvm_ui_auth_rc_normalize")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_auth_rc_normalize(src: [u8], mut out: [u8]) -> bool {
+    kvm_core.auth_rc_normalize(src, mut out)
+}
+
+@export("kvm_ui_hostname_ok")
+@budget(max_heap_allocs: 0)
+pub fn kvm_ui_hostname_ok(h: [u8]) -> bool {
+    kvm_core.cfg_hostname_ok(h)
+}
+
+pub fn main() -> () {}

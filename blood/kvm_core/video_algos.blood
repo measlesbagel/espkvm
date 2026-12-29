@@ -1,0 +1,478 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood real-time video pipeline algorithms (zero heap allocations):
+/// - Frame rate gate & encoder divisor planner (`components/video_pipeline/fps_gate.h`)
+/// - Flat / BSOD / blanked screen detector (`components/video_pipeline/capture_flat_scan.c`)
+/// - H.264 Annex-B SPS VUI + zero-reorder patcher (`components/video_pipeline/h264_sps.c`)
+namespace kvm_core;
+
+// --- Frame rate gate & planned divisor -------------------------------------
+
+@budget(max_heap_allocs: 0)
+pub fn video_fps_gate_take(
+    next_us: i64,
+    now_us: i64,
+    interval_us: i64,
+    mut out_next: [i64],
+) -> bool {
+    if now_us < next_us - interval_us / 4i64 {
+        if out_next.len >= 1u64 { out_next[0] = next_us }
+        return false
+    }
+    let updated = if now_us - next_us > interval_us {
+        now_us + interval_us
+    } else {
+        next_us + interval_us
+    }
+    if out_next.len >= 1u64 { out_next[0] = updated }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn video_fps_plan_div(div_in: i32, input_hz: i32, made: i32) -> i32 {
+    if input_hz <= 0i32 || made <= 0i32 { return div_in }
+    let r100 = input_hz * 100i32 / made
+    let div = if r100 > div_in * 100i32 + 70i32 || r100 < div_in * 100i32 - 70i32 {
+        (r100 + 50i32) / 100i32
+    } else {
+        div_in
+    }
+    if div < 1i32 { 1i32 } else { div }
+}
+
+// --- Flat-colour & blanked-screen detector ---------------------------------
+
+pub const FLAT_SAMPLES: u64 = 512u64
+pub const FLAT_TOLERANCE: i32 = 12i32
+pub const FLAT_MIN_PERCENT: u32 = 92u32
+pub const FLAT_DARK_MAX: u8 = 40u8
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn flat_sample_at(px: [u8], idx: u32, bpp: u8, luma_off: u8, mut out: [u8]) {
+    if bpp == 3u8 {
+        let base = (idx * 3u32).to_u64()
+        out[0] = px[base]
+        out[1] = px[base + 1u64]
+        out[2] = px[base + 2u64]
+        return
+    }
+    let pair = ((idx & ~1u32) << 1u32).to_u64()
+    let lo = luma_off.to_u64()
+    out[0] = px[pair + lo]
+    out[1] = px[pair + (if luma_off != 0u8 { 0u64 } else { 1u64 })]
+    out[2] = px[pair + (if luma_off != 0u8 { 2u64 } else { 3u64 })]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn i32_abs_diff(a: u8, b: u8) -> i32 {
+    let d = a.to_i32() - b.to_i32()
+    if d < 0i32 { -d } else { d }
+}
+
+/// Returns 0 = not flat, 1 = flat (non-dark, e.g. BSOD), 2 = flat and dark (blanked).
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn video_flat_is_flat(px: [u8], pixels_in: u64, bpp: u8, luma_off: u8) -> u8 {
+    let pixels64 = if bpp == 2u8 { pixels_in & ~1u64 } else { pixels_in }
+    if pixels64 < FLAT_SAMPLES || pixels64 > 0x1000_0000u64 { return 0u8 }
+    if bpp != 2u8 && bpp != 3u8 { return 0u8 }
+    if px.len < pixels64 * bpp.to_u64() { return 0u8 }
+
+    let pixels = pixels64.to_u32()
+    let step = (pixels >> 9u32) | 1u32
+    let sum0: u32 = 0u32
+    let sum1: u32 = 0u32
+    let sum2: u32 = 0u32
+    let c: [u8; 3] = [0u8; 3]
+    let pos: u32 = 0u32
+    let n: u32 = 0u32
+    while n < 512u32 {
+        flat_sample_at(px, pos, bpp, luma_off, mut c[..])
+        pos += step
+        if pos >= pixels { pos -= pixels }
+        sum0 += c[0].to_u32()
+        sum1 += c[1].to_u32()
+        sum2 += c[2].to_u32()
+        n += 1u32
+    }
+    let m0 = (sum0 >> 9u32).to_u8()
+    let m1 = (sum1 >> 9u32).to_u8()
+    let m2 = (sum2 >> 9u32).to_u8()
+
+    let near: u32 = 0u32
+    pos = 0u32
+    n = 0u32
+    while n < 512u32 {
+        flat_sample_at(px, pos, bpp, luma_off, mut c[..])
+        pos += step
+        if pos >= pixels { pos -= pixels }
+        if i32_abs_diff(c[0], m0) <= FLAT_TOLERANCE
+            && i32_abs_diff(c[1], m1) <= FLAT_TOLERANCE
+            && i32_abs_diff(c[2], m2) <= FLAT_TOLERANCE
+        {
+            near += 1u32
+        }
+        n += 1u32
+    }
+    if near * 100u32 < FLAT_SAMPLES.to_u32() * FLAT_MIN_PERCENT {
+        return 0u8
+    }
+    let bright = if bpp == 2u8 {
+        m0
+    } else if m0 > m1 {
+        if m0 > m2 { m0 } else { m2 }
+    } else {
+        if m1 > m2 { m1 } else { m2 }
+    }
+    if bright <= FLAT_DARK_MAX { 2u8 } else { 1u8 }
+}
+
+// --- H.264 Annex-B SPS VUI + bitstream-restriction patcher -----------------
+
+const VSPS_MAX: u32 = 96u32
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn vsps_rd(b: [u8], blen: u32, mut st: [u32], n: u32) -> u32 {
+    // st[0] = bit pos, st[1] = bad (0 or 1)
+    let v: u32 = 0u32
+    let i: u32 = 0u32
+    while i < n {
+        let pos = st[0]
+        let byte_idx = pos >> 3u32
+        if byte_idx >= blen {
+            st[1] = 1u32
+            return 0u32
+        }
+        let bit_shift = (7u32 - (pos & 7u32)).to_u8()
+        let bit = ((b[byte_idx.to_u64()] >> bit_shift) & 1u8).to_u32()
+        v = (v << 1u32) | bit
+        st[0] = pos + 1u32
+        i += 1u32
+    }
+    v
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn vsps_rd_ue(b: [u8], blen: u32, mut st: [u32]) -> u32 {
+    let zeros: u32 = 0u32
+    while st[1] == 0u32 && vsps_rd(b, blen, mut st, 1u32) == 0u32 {
+        zeros += 1u32
+        if zeros > 31u32 {
+            st[1] = 1u32
+            return 0u32
+        }
+    }
+    if zeros == 0u32 {
+        0u32
+    } else {
+        ((1u32 << zeros) - 1u32) + vsps_rd(b, blen, mut st, zeros)
+    }
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn vsps_wr(mut b: [u8], mut pos_arr: [u32], n: u32, v: u32) {
+    let i: i32 = n.to_i32() - 1i32
+    while i >= 0i32 {
+        let pos = pos_arr[0]
+        let byte_idx = (pos >> 3u32).to_u64()
+        if byte_idx < b.len && (((v >> i.to_u32()) & 1u32) != 0u32) {
+            let mask = 0x80u8 >> (pos & 7u32).to_u8()
+            b[byte_idx] = b[byte_idx] | mask
+        }
+        pos_arr[0] = pos + 1u32
+        i -= 1i32
+    }
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn vsps_wr_ue(mut b: [u8], mut pos_arr: [u32], v: u32) {
+    let v1 = v + 1u32
+    let len: u32 = 0u32
+    while (v1 >> (len + 1u32)) != 0u32 {
+        len += 1u32
+    }
+    vsps_wr(mut b, mut pos_arr, len, 0u32)
+    vsps_wr(mut b, mut pos_arr, len + 1u32, v1)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vsps_unescape(src: [u8], mut out: [u8]) -> u32 {
+    let o: u64 = 0u64
+    let zeros: u32 = 0u32
+    for i in 0u64..src.len {
+        if o >= out.len { break }
+        if zeros >= 2u32 && src[i] == 3u8 {
+            zeros = 0u32
+            continue
+        }
+        out[o] = src[i]
+        o += 1u64
+        zeros = if src[i] == 0u8 { zeros + 1u32 } else { 0u32 }
+    }
+    o.to_u32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vsps_escape(src: [u8], mut out: [u8]) -> u64 {
+    let o: u64 = 0u64
+    let zeros: u32 = 0u32
+    for i in 0u64..src.len {
+        if zeros >= 2u32 && src[i] <= 3u8 {
+            if o >= out.len { return 0u64 }
+            out[o] = 3u8
+            o += 1u64
+            zeros = 0u32
+        }
+        if o >= out.len { return 0u64 }
+        out[o] = src[i]
+        o += 1u64
+        zeros = if src[i] == 0u8 { zeros + 1u32 } else { 0u32 }
+    }
+    o
+}
+
+/// Patch a single raw SPS NAL payload (excluding start code and NAL header byte).
+/// Returns patched byte length in `out`, or 0 if unchanged / unsupported.
+@budget(max_heap_allocs: 0)
+pub fn video_h264_sps_patch_nal(nal: [u8], mut out: [u8], full_range: bool) -> u64 {
+    let rbsp: [u8; 96] = [0u8; 96]
+    let rlen = vsps_unescape(nal, mut rbsp[..])
+    let r: [u32; 2] = [0u32, 0u32]
+    let profile = vsps_rd(rbsp[..], rlen, mut r[..], 8u32)
+    let _ = vsps_rd(rbsp[..], rlen, mut r[..], 16u32)
+    let _ = vsps_rd_ue(rbsp[..], rlen, mut r[..])
+    if profile != 66u32 && profile != 77u32 && profile != 88u32 { return 0u64 }
+    let _ = vsps_rd_ue(rbsp[..], rlen, mut r[..])
+    let poc = vsps_rd_ue(rbsp[..], rlen, mut r[..])
+    if poc == 0u32 {
+        let _ = vsps_rd_ue(rbsp[..], rlen, mut r[..])
+    } else if poc == 1u32 {
+        return 0u64
+    }
+    let _ = vsps_rd_ue(rbsp[..], rlen, mut r[..])
+    let _ = vsps_rd(rbsp[..], rlen, mut r[..], 1u32)
+    let _ = vsps_rd_ue(rbsp[..], rlen, mut r[..])
+    let _ = vsps_rd_ue(rbsp[..], rlen, mut r[..])
+    if vsps_rd(rbsp[..], rlen, mut r[..], 1u32) == 0u32 {
+        let _ = vsps_rd(rbsp[..], rlen, mut r[..], 1u32)
+    }
+    let _ = vsps_rd(rbsp[..], rlen, mut r[..], 1u32)
+    if vsps_rd(rbsp[..], rlen, mut r[..], 1u32) != 0u32 {
+        let _ = vsps_rd_ue(rbsp[..], rlen, mut r[..])
+        let _ = vsps_rd_ue(rbsp[..], rlen, mut r[..])
+        let _ = vsps_rd_ue(rbsp[..], rlen, mut r[..])
+        let _ = vsps_rd_ue(rbsp[..], rlen, mut r[..])
+    }
+    if vsps_rd(rbsp[..], rlen, mut r[..], 1u32) == 0u32 { return 0u64 }
+    if vsps_rd(rbsp[..], rlen, mut r[..], 1u32) != 0u32
+        && vsps_rd(rbsp[..], rlen, mut r[..], 8u32) == 255u32
+    {
+        let _ = vsps_rd(rbsp[..], rlen, mut r[..], 32u32)
+    }
+    if vsps_rd(rbsp[..], rlen, mut r[..], 1u32) != 0u32 {
+        let _ = vsps_rd(rbsp[..], rlen, mut r[..], 1u32)
+    }
+    let signal_at = r[0]
+    if vsps_rd(rbsp[..], rlen, mut r[..], 1u32) != 0u32 {
+        let _ = vsps_rd(rbsp[..], rlen, mut r[..], 4u32)
+        if vsps_rd(rbsp[..], rlen, mut r[..], 1u32) != 0u32 {
+            let _ = vsps_rd(rbsp[..], rlen, mut r[..], 24u32)
+        }
+    }
+    let signal_end = r[0]
+    if vsps_rd(rbsp[..], rlen, mut r[..], 1u32) != 0u32 {
+        let _ = vsps_rd_ue(rbsp[..], rlen, mut r[..])
+        let _ = vsps_rd_ue(rbsp[..], rlen, mut r[..])
+    }
+    if vsps_rd(rbsp[..], rlen, mut r[..], 1u32) != 0u32 {
+        let _ = vsps_rd(rbsp[..], rlen, mut r[..], 32u32)
+        let _ = vsps_rd(rbsp[..], rlen, mut r[..], 32u32)
+        let _ = vsps_rd(rbsp[..], rlen, mut r[..], 1u32)
+    }
+    if vsps_rd(rbsp[..], rlen, mut r[..], 1u32) != 0u32
+        || vsps_rd(rbsp[..], rlen, mut r[..], 1u32) != 0u32
+    {
+        return 0u64
+    }
+    let _ = vsps_rd(rbsp[..], rlen, mut r[..], 1u32)
+    let flag_at = r[0]
+    if vsps_rd(rbsp[..], rlen, mut r[..], 1u32) != 0u32 || r[1] != 0u32 {
+        return 0u64
+    }
+
+    let wb: [u8; 96] = [0u8; 96]
+    let wpos: [u32; 1] = [0u32]
+    let c: [u32; 2] = [0u32, 0u32]
+    let bi: u32 = 0u32
+    while bi < signal_at {
+        vsps_wr(mut wb[..], mut wpos[..], 1u32, vsps_rd(rbsp[..], rlen, mut c[..], 1u32))
+        bi += 1u32
+    }
+    vsps_wr(mut wb[..], mut wpos[..], 1u32, 1u32)
+    vsps_wr(mut wb[..], mut wpos[..], 3u32, 5u32)
+    vsps_wr(mut wb[..], mut wpos[..], 1u32, if full_range { 1u32 } else { 0u32 })
+    vsps_wr(mut wb[..], mut wpos[..], 1u32, 1u32)
+    vsps_wr(mut wb[..], mut wpos[..], 8u32, 1u32)
+    vsps_wr(mut wb[..], mut wpos[..], 8u32, 13u32)
+    vsps_wr(mut wb[..], mut wpos[..], 8u32, 6u32)
+    bi = signal_at
+    while bi < signal_end {
+        let _ = vsps_rd(rbsp[..], rlen, mut c[..], 1u32)
+        bi += 1u32
+    }
+    bi = signal_end
+    while bi < flag_at {
+        vsps_wr(mut wb[..], mut wpos[..], 1u32, vsps_rd(rbsp[..], rlen, mut c[..], 1u32))
+        bi += 1u32
+    }
+    vsps_wr(mut wb[..], mut wpos[..], 1u32, 1u32)
+    vsps_wr(mut wb[..], mut wpos[..], 1u32, 1u32)
+    vsps_wr_ue(mut wb[..], mut wpos[..], 0u32)
+    vsps_wr_ue(mut wb[..], mut wpos[..], 0u32)
+    vsps_wr_ue(mut wb[..], mut wpos[..], 16u32)
+    vsps_wr_ue(mut wb[..], mut wpos[..], 16u32)
+    vsps_wr_ue(mut wb[..], mut wpos[..], 0u32)
+    vsps_wr_ue(mut wb[..], mut wpos[..], 1u32)
+    vsps_wr(mut wb[..], mut wpos[..], 1u32, 1u32)
+    let wbytes = (wpos[0] + 7u32) >> 3u32
+    if wbytes > VSPS_MAX { return 0u64 }
+    vsps_escape(wb[0u64..wbytes.to_u64()], mut out)
+}
+
+/// Patch the SPS NAL inside an Annex-B access unit in place.
+/// `buf.len` is the total buffer capacity; `len` is the valid AU length.
+@budget(max_heap_allocs: 0)
+pub fn video_h264_sps_patch(mut buf: [u8], len: u64, full_range: bool) -> u64 {
+    let cap = buf.len
+    if len > cap || len < 4u64 { return len }
+    let begin: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 3u64 < len {
+        if buf[i] == 0u8 && buf[i + 1u64] == 0u8 && buf[i + 2u64] == 1u8
+            && (buf[i + 3u64] & 0x1fu8) == 7u8
+        {
+            begin = i + 4u64
+            break
+        }
+        i += 1u64
+    }
+    if begin == 0u64 { return len }
+    let end = len
+    let j = begin
+    while j + 2u64 < len {
+        if buf[j] == 0u8 && buf[j + 1u64] == 0u8
+            && (buf[j + 2u64] == 1u8
+                || (buf[j + 2u64] == 0u8 && j + 3u64 < len && buf[j + 3u64] == 1u8))
+        {
+            end = j
+            break
+        }
+        j += 1u64
+    }
+    let fixed: [u8; 96] = [0u8; 96]
+    let n = video_h264_sps_patch_nal(buf[begin..end], mut fixed[..], full_range)
+    if n == 0u64 { return len }
+    let old = end - begin
+    if len - old + n > cap { return len }
+    let tail_len = len - end
+    if n > old {
+        // Shift tail backward
+        let k = tail_len
+        while k > 0u64 {
+            k -= 1u64
+            buf[begin + n + k] = buf[end + k]
+        }
+    } else if n < old {
+        // Shift tail forward
+        for k in 0u64..tail_len {
+            buf[begin + n + k] = buf[end + k]
+        }
+    }
+    for k in 0u64..n { buf[begin + k] = fixed[k] }
+    len - old + n
+}
+
+// --- Capture link-quality controller & rolling 1s window math -------------
+
+pub const CAP_LINK_MIN_PCT: u32 = 25u32
+pub const CAP_LINK_CLEAN_US: i64 = 3_000_000i64
+
+/// Step the adaptive link-quality percentage for one rolling 1-second window.
+@budget(max_heap_allocs: 0)
+pub fn capture_link_step(
+    cur_pct: u32,
+    misses: u32,
+    now_us: i64,
+    last_miss_us: i64,
+    last_step_us: i64,
+    mut out_last_step_us: [i64],
+) -> u32 {
+    let pct = cur_pct
+    let next_step = last_step_us
+    if misses >= 2u32 {
+        let n = cur_pct * 7u32 / 10u32
+        pct = if n < CAP_LINK_MIN_PCT { CAP_LINK_MIN_PCT } else { n }
+        next_step = now_us
+    } else if cur_pct < 100u32
+        && (now_us - last_miss_us) > CAP_LINK_CLEAN_US
+        && (now_us - last_step_us) > CAP_LINK_CLEAN_US
+    {
+        let n = cur_pct * 125u32 / 100u32 + 1u32
+        pct = if n > 100u32 { 100u32 } else { n }
+        next_step = now_us
+    }
+    if out_last_step_us.len >= 1u64 {
+        out_last_step_us[0] = next_step
+    }
+    pct
+}
+
+/// Compute rolling 1-second capture telemetry metrics from window accumulators.
+/// `counts`: [frames, skipped, encodes, waits, sends, total_max_us]
+/// `sums`:   [bytes, encode_us, ppa_us, wait_us, send_us, total_us]
+/// `out`:    [fps_x100, kbps, skipped_fps_x100, encode_us, ppa_us,
+///            encoder_busy_pct, lag_wait_ms, lag_send_ms, lag_total_ms,
+///            lag_total_max_ms]
+@budget(max_heap_allocs: 0)
+pub fn capture_window_compute(
+    elapsed_us: i64,
+    counts: [u32],
+    sums: [u64],
+    mut out: [u32],
+) {
+    if elapsed_us <= 0i64 || counts.len < 6u64 || sums.len < 6u64 || out.len < 10u64 {
+        return
+    }
+    let el = elapsed_us.to_u64()
+    let frames = counts[0]
+    let skipped = counts[1]
+    let encodes = counts[2]
+    let waits = counts[3]
+    let sends = counts[4]
+    let total_max_us = counts[5]
+
+    let bytes = sums[0]
+    let encode_us = sums[1]
+    let ppa_us = sums[2]
+    let wait_us = sums[3]
+    let send_us = sums[4]
+    let total_us = sums[5]
+
+    out[0] = (frames.to_u64() * 100_000_000u64 / el).to_u32()
+    out[1] = (bytes * 8000u64 / el).to_u32()
+    out[2] = (skipped.to_u64() * 100_000_000u64 / el).to_u32()
+    out[3] = if encodes > 0u32 { (encode_us / encodes.to_u64()).to_u32() } else { 0u32 }
+    out[4] = if encodes > 0u32 { (ppa_us / encodes.to_u64()).to_u32() } else { 0u32 }
+    let busy = (encode_us + ppa_us) * 100u64 / el
+    out[5] = (if busy > 100u64 { 100u64 } else { busy }).to_u32()
+    out[6] = if waits > 0u32 { (wait_us / waits.to_u64() / 1000u64).to_u32() } else { 0u32 }
+    out[7] = if sends > 0u32 { (send_us / sends.to_u64() / 1000u64).to_u32() } else { 0u32 }
+    out[8] = if sends > 0u32 { (total_us / sends.to_u64() / 1000u64).to_u32() } else { 0u32 }
+    out[9] = total_max_us / 1000u32
+}

@@ -20,10 +20,11 @@
 #include "capture_priv.h"
 #include "capture.h"
 #include "fps_gate.h"
-#include "capture_dirty.h"
 
 #include <inttypes.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 
 #include "driver/ppa.h"
 #include "esp_cache.h"
@@ -59,14 +60,53 @@
  * itself comes from the active pixel profile. */
 
 /**
- * Two output slots, not three: unlike MJPEG these are small, and a second slot
- * is already enough for an encode to proceed while a viewer sends the previous
- * frame.
+ * Output slot count. On rev 3.x direct encode (`CAPTURE_DIRECT_ENCODE`) there
+ * are no intermediate 3 MB YUV buffers, so 3 output slots fit free inside the
+ * existing 7.4 MB codec arena and match VIDEO_SLOT_COUNT: a single viewer can
+ * send directly from a pinned slot zero-copy while the other two ping-pong
+ * cleanly for the encoder, even if that viewer stalls on a slow link.
  */
+#if CAPTURE_DIRECT_ENCODE
+#define H264_SLOTS 3
+#else
 #define H264_SLOTS 2
+#endif
 
 /** Room for the largest frame worth sending; an IDR at 1080p is far below it. */
 #define H264_SLOT_CAP ((size_t)CAPTURE_MAX_H_RES * CAPTURE_MAX_V_RES / 2u)
+
+void __real_esp_h264_cache_check_and_writeback(uint8_t *addr, uint32_t length);
+void __real_esp_h264_cache_check_and_invalidate(uint8_t *addr, uint32_t length);
+
+/* Guarded by the single active esp_h264_enc_process() call. */
+static const void *s_h264_direct_in;
+static uint8_t *s_h264_active_out;
+static uint32_t s_h264_active_out_cap;
+static bool s_h264_out_invalidated_partial;
+
+void __wrap_esp_h264_cache_check_and_writeback(uint8_t *addr, uint32_t length)
+{
+    /* On rev 3.x direct encode, CSI DMA writes c->fb[] and CPU only reads it
+     * after the initial boot flush in capture_hw.c. Skip the 4.18 MB C2M sync. */
+    if (addr && addr == s_h264_direct_in) {
+        return;
+    }
+    __real_esp_h264_cache_check_and_writeback(addr, length);
+}
+
+void __wrap_esp_h264_cache_check_and_invalidate(uint8_t *addr, uint32_t length)
+{
+    /* esp_h264_enc_single_hw invalidates the entire 1 MB out_frame_size even
+     * for a 400 B P-frame. Invalidate only the first 256 B here (covering
+     * SPS/PPS and slice_start_code patched inside enc_process); h264_encode()
+     * invalidates [256 .. out.length] immediately after enc_process returns. */
+    if (addr && addr == s_h264_active_out && length == s_h264_active_out_cap && length > 256u) {
+        s_h264_out_invalidated_partial = true;
+        __real_esp_h264_cache_check_and_invalidate(addr, 256u);
+        return;
+    }
+    __real_esp_h264_cache_check_and_invalidate(addr, length);
+}
 
 static esp_h264_enc_handle_t s_enc;
 static esp_h264_enc_param_hw_handle_t s_param;
@@ -103,21 +143,8 @@ typedef struct {
     uint32_t vres;
 } h264_job_t;
 
-/*
- * rev < 3.0 with the PPA: convert only what changed. A full RGB->YUV pass at
- * 1080p takes 120-135 ms whoever does it (PSRAM bound), which held these boards
- * at 7 fps. The YUV buffers keep their picture between frames, and each one gets
- * only the rectangles that changed since it was last filled (capture_dirty.c).
- * A whole pass every H264_FULL_EVERY_US anyway, so nothing missed stays.
- */
-#define H264_PARTIAL (!CAPTURE_YUV_SWAP)
-#if H264_PARTIAL
-#define H264_FULL_EVERY_US 2000000
-#define H264_MAX_RECTS 8
-_Static_assert(H264_YUV_BUFS == DIRTY_MAX_SLOTS, "one dirty map per YUV buffer");
-static dirty_t s_dirty;       /* zeroed: tracks nothing until its memory is there */
-static void *s_dirty_mem;     /* PSRAM, made once and kept */
-static int64_t s_full_at[H264_YUV_BUFS];
+#if !CAPTURE_YUV_SWAP
+#error "exp/blood-p4-slim targets ESP32-P4 rev 3.x UYVY422 (CAPTURE_YUV_SWAP=1)"
 #endif
 
 static QueueHandle_t s_free_slots; /* YUV buffers the PPA may write */
@@ -653,7 +680,7 @@ static bool wedge_rebuild_if_needed(uint32_t w, uint32_t h)
 
 static size_t h264_slot_bytes(void)
 {
-    return capture_arena_round(H264_SLOT_CAP);
+    return capture_arena_round(H264_SLOT_CAP + VIDEO_SLOT_HEADROOM);
 }
 
 #if !CAPTURE_DIRECT_ENCODE
@@ -762,22 +789,29 @@ static esp_err_t h264_open(void)
 
 static esp_err_t h264_open_once(void)
 {
-    size_t align = 64;
+    size_t align = VIDEO_SLOT_HEADROOM;
     (void)esp_cache_get_alignment(MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA, &align);
+    if (align < VIDEO_SLOT_HEADROOM) {
+        align = VIDEO_SLOT_HEADROOM;
+    }
 
     const bool arena = capture_arena_active();
     if (arena && !h264_take_arena()) {
         return ESP_ERR_NO_MEM;
     }
     /* The encoded Annex-B output slots are needed on both paths. */
+    const size_t slot_want = h264_slot_bytes();
     for (int i = 0; !arena && i < H264_SLOTS; i++) {
-        s_buf[i] = esp_h264_aligned_calloc(align, 1, H264_SLOT_CAP, &s_buf_alloc[i],
+        s_buf[i] = esp_h264_aligned_calloc(align, 1, slot_want, &s_buf_alloc[i],
                                            ESP_H264_MEM_SPIRAM);
         if (!s_buf[i]) {
             ESP_LOGW(CAPTURE_LOG_TAG, "not enough PSRAM for the H.264 output buffers");
             h264_free_buffers();
             return ESP_ERR_NO_MEM;
         }
+        /* Flush initial calloc zeroes once so stale dirty lines cannot land on DMA output. */
+        (void)esp_cache_msync(s_buf[i], s_buf_alloc[i],
+                              ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_INVALIDATE);
     }
 
 #if !CAPTURE_DIRECT_ENCODE
@@ -823,19 +857,7 @@ static esp_err_t h264_open_once(void)
     for (int i = 0; i < H264_YUV_BUFS; i++) {
         xQueueSend(s_free_slots, &i, 0);
     }
-#if H264_PARTIAL
-    /* The buffers may hold anything now (the region is shared): whole fills
-     * first. Without the memory every fill is a whole one, as before. */
-    if (!s_dirty_mem) {
-        const size_t bytes = dirty_mem_bytes(CAPTURE_MAX_H_RES, CAPTURE_MAX_V_RES);
-        s_dirty_mem = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
-        if (s_dirty_mem) {
-            dirty_init(&s_dirty, s_dirty_mem, CAPTURE_MAX_H_RES, CAPTURE_MAX_V_RES);
-        }
-    }
-    (void)dirty_reset(&s_dirty, 0, 0);
-#endif
-    if (xTaskCreatePinnedToCore(h264_encode_task, "h264enc", 4096, NULL, 5, &s_enc_task, 1) !=
+    if (xTaskCreatePinnedToCore(h264_encode_task, "h264enc", 8192, NULL, 5, &s_enc_task, 1) !=
         pdPASS) {
         ESP_LOGE(CAPTURE_LOG_TAG, "h264 encode task could not start");
         s_enc_task = NULL;
@@ -844,12 +866,17 @@ static esp_err_t h264_open_once(void)
 #endif
 
     size_t cap = H264_SLOT_CAP;
+    uint8_t *payload_bufs[H264_SLOTS];
     for (int i = 0; i < H264_SLOTS; i++) {
-        if (s_buf_alloc[i] < cap) {
-            cap = s_buf_alloc[i];
+        payload_bufs[i] = s_buf[i] + VIDEO_SLOT_HEADROOM;
+        const size_t avail = s_buf_alloc[i] > VIDEO_SLOT_HEADROOM
+                                 ? (size_t)s_buf_alloc[i] - VIDEO_SLOT_HEADROOM
+                                 : 0u;
+        if (avail < cap) {
+            cap = avail;
         }
     }
-    video_frame_install(VIDEO_PAYLOAD_H264, s_buf, H264_SLOTS, cap);
+    video_frame_install(VIDEO_PAYLOAD_H264, payload_bufs, H264_SLOTS, cap);
     return ESP_OK;
 
 #if !CAPTURE_DIRECT_ENCODE
@@ -1025,7 +1052,16 @@ static void h264_encode_job(const h264_job_t *job)
         .pts = (uint32_t)(esp_timer_get_time() / 1000),
     };
     esp_h264_enc_out_frame_t out = {.raw_data = {.buffer = dst, .len = (uint32_t)cap}};
+    s_h264_active_out = dst;
+    s_h264_active_out_cap = (uint32_t)cap;
+    s_h264_out_invalidated_partial = false;
     esp_h264_err_t herr = esp_h264_enc_process(s_enc, &in, &out);
+    s_h264_active_out = NULL;
+    s_h264_active_out_cap = 0;
+    if (herr == ESP_H264_ERR_OK && s_h264_out_invalidated_partial && out.length > 256u) {
+        const uint32_t inv_end = out.length < (uint32_t)cap ? out.length : (uint32_t)cap;
+        __real_esp_h264_cache_check_and_invalidate(dst + 256u, inv_end - 256u);
+    }
     capture_status_add_encode_time((uint32_t)(esp_timer_get_time() - enc_started_us));
     if (herr != ESP_H264_ERR_OK) {
         ESP_LOGW(CAPTURE_LOG_TAG, "h264 encode: %s", h264_err_name(herr));
@@ -1135,7 +1171,18 @@ static esp_err_t h264_encode(capture_ctx_t *c, const void *src, bool force_publi
         .pts = (uint32_t)(esp_timer_get_time() / 1000),
     };
     esp_h264_enc_out_frame_t out = {.raw_data = {.buffer = dst, .len = (uint32_t)cap}};
+    s_h264_direct_in = src;
+    s_h264_active_out = dst;
+    s_h264_active_out_cap = (uint32_t)cap;
+    s_h264_out_invalidated_partial = false;
     esp_h264_err_t herr = esp_h264_enc_process(s_enc, &in, &out);
+    s_h264_direct_in = NULL;
+    s_h264_active_out = NULL;
+    s_h264_active_out_cap = 0;
+    if (herr == ESP_H264_ERR_OK && s_h264_out_invalidated_partial && out.length > 256u) {
+        const uint32_t inv_end = out.length < (uint32_t)cap ? out.length : (uint32_t)cap;
+        __real_esp_h264_cache_check_and_invalidate(dst + 256u, inv_end - 256u);
+    }
     capture_status_add_encode_time((uint32_t)(esp_timer_get_time() - enc_started_us));
     if (herr != ESP_H264_ERR_OK) {
         ESP_LOGW(CAPTURE_LOG_TAG, "h264 encode: %s", h264_err_name(herr));
@@ -1205,60 +1252,6 @@ static esp_err_t h264_encode(capture_ctx_t *c, const void *src, bool force_publi
      * the task watchdog reboots the device. Measured, twice.
      */
     vTaskDelay(1);
-#else
-    /* Only what changed since this buffer was last filled (see H264_PARTIAL). */
-    if (s_dirty.w != c->hres || s_dirty.h != c->vres) {
-        (void)dirty_reset(&s_dirty, c->hres, c->vres);
-    }
-    dirty_scan(&s_dirty, src, c->hres * capture_pixfmt_bytes(), capture_pixfmt_bytes());
-    if (ppa_started_us - s_full_at[slot] > H264_FULL_EVERY_US) {
-        dirty_mark_all(&s_dirty, slot);
-    }
-    dirty_rect_t rects[H264_MAX_RECTS];
-    int n = dirty_take(&s_dirty, slot, rects, H264_MAX_RECTS);
-    if (n < 0) {
-        rects[0] = (dirty_rect_t){0, 0, (uint16_t)c->hres, (uint16_t)c->vres};
-        n = 1;
-    }
-    if (n == 1 && rects[0].w == c->hres && rects[0].h == c->vres) {
-        s_full_at[slot] = ppa_started_us;
-    }
-    esp_err_t err = ESP_OK;
-    for (int i = 0; i < n && err == ESP_OK; i++) {
-        const dirty_rect_t *r = &rects[i];
-        ppa_srm_oper_config_t srm = {
-            .in = {.buffer = (void *)src,
-                   .pic_w = c->hres,
-                   .pic_h = c->vres,
-                   .block_w = r->w,
-                   .block_h = r->h,
-                   .block_offset_x = r->x,
-                   .block_offset_y = r->y,
-                   .srm_cm = PPA_SRM_COLOR_MODE_RGB888},
-            .out = {.buffer = s_yuv[slot],
-                    .buffer_size = s_yuv_alloc[slot],
-                    .pic_w = padded_w,
-                    .pic_h = padded_h,
-                    .block_offset_x = r->x,
-                    .block_offset_y = r->y,
-                    .srm_cm = PPA_SRM_COLOR_MODE_YUV420,
-                    /* Full range, as the SPS says (h264_sps.c). */
-                    .yuv_range = PPA_COLOR_RANGE_FULL,
-                    .yuv_std = PPA_COLOR_CONV_STD_RGB_YUV_BT601},
-            .scale_x = 1.0f,
-            .scale_y = 1.0f,
-            .rotation_angle = PPA_SRM_ROTATION_ANGLE_0,
-            .mode = PPA_TRANS_MODE_BLOCKING,
-        };
-        err = ppa_do_scale_rotate_mirror(s_ppa, &srm);
-    }
-    capture_status_add_ppa_time((uint32_t)(esp_timer_get_time() - ppa_started_us));
-    if (err != ESP_OK) {
-        ESP_LOGW(CAPTURE_LOG_TAG, "ppa rgb->yuv: %s", esp_err_to_name(err));
-        dirty_mark_all(&s_dirty, slot); /* part of it may be from this frame */
-        xQueueSend(s_free_slots, &slot, 0); /* return the unused buffer */
-        return err;
-    }
 #endif
 
     const h264_job_t job = {.slot = slot, .hres = c->hres, .vres = c->vres};
@@ -1281,4 +1274,167 @@ static const capture_codec_t s_h264 = {
 const capture_codec_t *capture_codec_h264(void)
 {
     return &s_h264;
+}
+
+#define H264_PROBE_W 640u
+#define H264_PROBE_H 480u
+#define H264_PROBE_ITERATIONS 4
+
+static void h264_probe_fail(const char *msg)
+{
+    kvm_blood_h264_probe_fail((const uint8_t *)msg, strlen(msg));
+}
+
+void capture_h264_probe(void)
+{
+#if CAPTURE_YUV_SWAP
+    const size_t rgb_bytes = (size_t)H264_PROBE_W * H264_PROBE_H * 2u;
+#else
+    const size_t rgb_bytes = (size_t)H264_PROBE_W * H264_PROBE_H * 3u;
+#endif
+    const size_t yuv_bytes = (size_t)H264_PROBE_W * H264_PROBE_H * 3u / 2u;
+
+    ppa_client_handle_t ppa = NULL;
+    esp_h264_enc_handle_t enc = NULL;
+    uint8_t *rgb = NULL;
+    uint8_t *yuv = NULL;
+    uint8_t *out_buf = NULL;
+    uint32_t yuv_alloc = 0;
+    uint32_t out_alloc = 0;
+    char msg[96];
+
+    esp_err_t err __attribute__((unused)) = ESP_OK;
+#if !CAPTURE_YUV_SWAP
+    const ppa_client_config_t ppa_cfg = {
+        .oper_type = PPA_OPERATION_SRM,
+        .max_pending_trans_num = 1,
+    };
+    err = ppa_register_client(&ppa_cfg, &ppa);
+    if (err != ESP_OK) {
+        snprintf(msg, sizeof(msg), "PPA unavailable for colour conversion (%s)",
+                 esp_err_to_name(err));
+        h264_probe_fail(msg);
+        return;
+    }
+#endif
+
+    size_t align = 64;
+    (void)esp_cache_get_alignment(MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA, &align);
+    const uint32_t caps = MALLOC_CAP_DMA | MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    rgb = heap_caps_aligned_calloc(align, 1, rgb_bytes, caps);
+    yuv = esp_h264_aligned_calloc(align, 1, yuv_bytes, &yuv_alloc, ESP_H264_MEM_SPIRAM);
+    out_buf = esp_h264_aligned_calloc(align, 1, yuv_bytes, &out_alloc, ESP_H264_MEM_SPIRAM);
+    if (!rgb || !yuv || !out_buf) {
+        h264_probe_fail("not enough PSRAM to probe the H.264 path");
+        goto cleanup;
+    }
+#if CAPTURE_YUV_SWAP
+    for (size_t i = 0; i < rgb_bytes; i += 4u) {
+        rgb[i] = (uint8_t)(i * 7u);
+        rgb[i + 1] = (uint8_t)(i * 3u);
+        rgb[i + 2] = (uint8_t)(i * 11u);
+        rgb[i + 3] = (uint8_t)(i * 5u);
+    }
+#else
+    for (uint32_t y = 0; y < H264_PROBE_H; y++) {
+        uint8_t *row = rgb + (size_t)y * H264_PROBE_W * 3u;
+        for (uint32_t x = 0; x < H264_PROBE_W; x++) {
+            row[x * 3 + 0] = (uint8_t)(x + y);
+            row[x * 3 + 1] = (uint8_t)(x ^ y);
+            row[x * 3 + 2] = (uint8_t)(x * 3 + y * 7);
+        }
+    }
+#endif
+    (void)esp_cache_msync(rgb, rgb_bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+
+    int64_t ppa_total_us = 0;
+#if CAPTURE_YUV_SWAP
+    for (int i = 0; i < H264_PROBE_ITERATIONS; i++) {
+        const int64_t t0 = esp_timer_get_time();
+        capture_yuv422_to_h264(rgb, yuv, H264_PROBE_W, H264_PROBE_H, H264_PROBE_W);
+        (void)esp_cache_msync(yuv, yuv_alloc, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+        ppa_total_us += esp_timer_get_time() - t0;
+    }
+#else
+    ppa_srm_oper_config_t srm = {
+        .in = {.buffer = rgb,
+               .pic_w = H264_PROBE_W,
+               .pic_h = H264_PROBE_H,
+               .block_w = H264_PROBE_W,
+               .block_h = H264_PROBE_H,
+               .srm_cm = PPA_SRM_COLOR_MODE_RGB888},
+        .out = {.buffer = yuv,
+                .buffer_size = yuv_alloc,
+                .pic_w = H264_PROBE_W,
+                .pic_h = H264_PROBE_H,
+                .srm_cm = PPA_SRM_COLOR_MODE_YUV420,
+                .yuv_range = PPA_COLOR_RANGE_LIMIT,
+                .yuv_std = PPA_COLOR_CONV_STD_RGB_YUV_BT601},
+        .scale_x = 1.0f,
+        .scale_y = 1.0f,
+        .rotation_angle = PPA_SRM_ROTATION_ANGLE_0,
+        .mode = PPA_TRANS_MODE_BLOCKING,
+    };
+    for (int i = 0; i < H264_PROBE_ITERATIONS; i++) {
+        const int64_t t0 = esp_timer_get_time();
+        err = ppa_do_scale_rotate_mirror(ppa, &srm);
+        ppa_total_us += esp_timer_get_time() - t0;
+        if (err != ESP_OK) {
+            snprintf(msg, sizeof(msg), "PPA cannot convert RGB888 to YUV420 (%s)",
+                     esp_err_to_name(err));
+            h264_probe_fail(msg);
+            goto cleanup;
+        }
+    }
+#endif
+
+    esp_h264_enc_cfg_hw_t cfg = {
+        .pic_type = ESP_H264_RAW_FMT_O_UYY_E_VYY,
+        .gop = 30,
+        .fps = 30,
+        .res = {.width = H264_PROBE_W, .height = H264_PROBE_H},
+        .rc = {.bitrate = 4 * 1000 * 1000, .qp_min = 25, .qp_max = 45},
+    };
+    esp_h264_err_t herr = esp_h264_enc_hw_new(&cfg, &enc);
+    if (herr != ESP_H264_ERR_OK || !enc) {
+        snprintf(msg, sizeof(msg), "hardware encoder unavailable: %s", h264_err_name(herr));
+        h264_probe_fail(msg);
+        goto cleanup;
+    }
+    herr = esp_h264_enc_open(enc);
+    if (herr != ESP_H264_ERR_OK) {
+        snprintf(msg, sizeof(msg), "hardware encoder refused to open: %s", h264_err_name(herr));
+        h264_probe_fail(msg);
+        goto cleanup;
+    }
+
+    int64_t enc_total_us = 0;
+    for (int i = 0; i < H264_PROBE_ITERATIONS; i++) {
+        esp_h264_enc_in_frame_t in = {.raw_data = {.buffer = yuv, .len = (uint32_t)yuv_bytes},
+                                      .pts = (uint32_t)(i * 33)};
+        esp_h264_enc_out_frame_t out = {.raw_data = {.buffer = out_buf, .len = out_alloc}};
+        const int64_t t0 = esp_timer_get_time();
+        herr = esp_h264_enc_process(enc, &in, &out);
+        enc_total_us += esp_timer_get_time() - t0;
+        if (herr != ESP_H264_ERR_OK) {
+            snprintf(msg, sizeof(msg), "encode failed: %s", h264_err_name(herr));
+            h264_probe_fail(msg);
+            goto cleanup;
+        }
+    }
+
+    kvm_blood_h264_probe_record(ppa_total_us / H264_PROBE_ITERATIONS,
+                                enc_total_us / H264_PROBE_ITERATIONS, H264_PROBE_W, H264_PROBE_H);
+
+cleanup:
+    if (enc) {
+        esp_h264_enc_close(enc);
+        esp_h264_enc_del(enc);
+    }
+    if (ppa) {
+        (void)ppa_unregister_client(ppa);
+    }
+    heap_caps_free(rgb);
+    esp_h264_free(yuv);
+    esp_h264_free(out_buf);
 }

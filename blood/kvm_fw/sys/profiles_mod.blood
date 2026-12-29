@@ -1,0 +1,2580 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood, zero-cJSON device profile engine backed by a PSRAM state block
+/// anchored at RT_SLOT_PROFILES and NVS namespace "kvm_prof".
+/// Replaces components/kvm_config/kvm_profiles.c.
+namespace kvm_fw;
+
+// ---- Constants & PSRAM state block layout ---------------------------------
+
+const PM_PROFILE_DEFAULT: u8 = 0u8
+const PM_PROFILES_MAX: u8 = 8u8
+const PM_N_PRESETS: u32 = 4u32
+
+const PM_NAME_CAP: u64 = 32u64
+const PM_CEC_NAME_CAP: u64 = 16u64
+const PM_CEC_VENDOR_CAP: u64 = 8u64
+const PM_USB_OS_CAP: u64 = 12u64
+const PM_FP_CAP: u64 = 48u64
+const PM_TOUR_VER_CAP: u64 = 24u64
+const PM_OV_MAX: u32 = 16u32
+
+const PM_NVS_BUF_CAP: u64 = 4096u64
+const PM_JSON_CAP: u64 = 8192u64
+const PM_VAL_STR_CAP: u64 = 512u64
+
+// Header fields inside PSRAM block (0..128):
+const PM_OFF_MU: u64 = 0u64
+const PM_OFF_ACTIVE: u64 = 8u64
+const PM_OFF_MANUAL: u64 = 9u64
+const PM_OFF_WELCOME: u64 = 10u64
+const PM_OFF_DECLINED: u64 = 11u64
+const PM_OFF_SEEN_NAME: u64 = 12u64
+const PM_OFF_SEEN_VENDOR: u64 = 28u64
+const PM_OFF_SEEN_OS: u64 = 36u64
+const PM_OFF_SEEN_FP: u64 = 48u64
+const PM_OFF_TOUR_VER: u64 = 96u64
+const PM_SLOTS_OFF: u64 = 128u64
+
+// Per-profile slot layout (336 bytes, 8-byte aligned):
+//   0:       used: u8
+//   4..8:    ov_count: u32
+//   8..40:   name[32]
+//   40..56:  cec_name[16]
+//   56..64:  cec_vendor[8]
+//   64..76:  usb_os[12]
+//   80..336: overrides[16] (16 * 16 = 256 bytes)
+const PM_S_OFF_USED: u64 = 0u64
+const PM_S_OFF_OV_COUNT: u64 = 4u64
+const PM_S_OFF_NAME: u64 = 8u64
+const PM_S_OFF_CEC_NAME: u64 = 40u64
+const PM_S_OFF_CEC_VENDOR: u64 = 56u64
+const PM_S_OFF_USB_OS: u64 = 64u64
+const PM_S_OFF_OVS: u64 = 80u64
+const PM_SLOT_SIZE: u64 = 336u64
+
+// Per-override entry layout (16 bytes, 8-byte aligned):
+//   0..2:  row_idx: u16
+//   2:     is_str: u8
+//   4..8:  val_i: i32 (numeric value or string length)
+//   8..16: str_ptr: u64 (PSRAM NUL-terminated copy when is_str == 1)
+const PM_OV_OFF_ROW: u64 = 0u64
+const PM_OV_OFF_IS_STR: u64 = 2u64
+const PM_OV_OFF_VAL_I: u64 = 4u64
+const PM_OV_OFF_STR_PTR: u64 = 8u64
+const PM_OV_SIZE: u64 = 16u64
+
+const PM_STATE_SIZE: u64 = 128u64 + 9u64 * 336u64
+
+// ---- Built-in presets (verbatim from kvm_profiles.c) ----------------------
+
+priv fn pm_preset_id(i: u32) -> [u8] {
+    if i == 0u32 { return b"steamdeck" }
+    if i == 1u32 { return b"switch" }
+    if i == 2u32 { return b"androidtv" }
+    if i == 3u32 { return b"mitvstick" }
+    b""
+}
+
+priv fn pm_preset_name(i: u32) -> [u8] {
+    if i == 0u32 { return b"Steam Deck" }
+    if i == 1u32 { return b"Nintendo Switch" }
+    if i == 2u32 { return b"Android TV" }
+    if i == 3u32 { return b"Mi TV Stick" }
+    b""
+}
+
+priv fn pm_preset_cec_name(i: u32) -> [u8] {
+    if i == 0u32 { return b"Steam Deck" }
+    if i == 1u32 { return b"Nintendo" }
+    if i == 2u32 { return b"" }
+    if i == 3u32 { return b"Mi TV Stick" }
+    b""
+}
+
+priv fn pm_preset_cec_vendor(i: u32) -> [u8] {
+    if i == 0u32 { return b"e0319e" }
+    if i == 1u32 { return b"0009bf" }
+    b""
+}
+
+priv fn pm_preset_usb_os(i: u32) -> [u8] {
+    if i == 2u32 { return b"android" }
+    b""
+}
+
+priv fn pm_preset_set_json(i: u32) -> [u8] {
+    if i == 0u32 { return b"{\"mouse_mode\":\"relative\",\"vid_codec\":\"h264\"}" }
+    if i == 1u32 { return b"{\"usb_pad\":\"switch_alone\"}" }
+    if i == 2u32 { return b"{\"mouse_mode\":\"relative\"}" }
+    if i == 3u32 { return b"{\"mouse_mode\":\"relative\"}" }
+    b"{}"
+}
+
+priv fn pm_find_preset(id: [u8]) -> i32 {
+    let i: u32 = 0u32
+    while i < PM_N_PRESETS {
+        if mem_bytes_eq(id, pm_preset_id(i)) {
+            return i.to_i32()
+        }
+        i += 1u32
+    }
+    -1i32
+}
+
+// ---- Little-endian PSRAM accessors ----------------------------------------
+
+// ---- Byte-slice & formatting helpers --------------------------------------
+
+priv fn pm_copy_cstr(mut dst: [u8], src: [u8]) -> u32 {
+    if dst.len == 0u64 {
+        return 0u32
+    }
+    let slen = mem_cstr_len(src)
+    let lim = dst.len - 1u64
+    let n = if slen < lim { slen } else { lim }
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = src[i]
+        i += 1u64
+    }
+    dst[n] = 0u8
+    n.to_u32()
+}
+
+priv fn pm_set_err(mut out_err: [u8], msg: [u8]) {
+    let _ = pm_copy_cstr(mut out_err, msg)
+}
+
+priv fn pm_clear_err(mut out_err: [u8]) {
+    if out_err.len > 0u64 {
+        out_err[0] = 0u8
+    }
+}
+
+priv fn pm_alloc_cstr(src: [u8]) -> u64 needs { Rt } {
+    let n = mem_cstr_len(src)
+    let p = Rt.psram_calloc(n + 1u64)
+    if p == 0u64 {
+        return 0u64
+    }
+    if n > 0u64 {
+        Rt.write_bytes(p, src[0u64..n])
+    }
+    p
+}
+
+// ---- State header & slot addressing ---------------------------------------
+
+priv fn pm_hdr() -> u64 needs { Rt } {
+    Rt.slot_get(RT_SLOT_PROFILES)
+}
+
+priv fn pm_slot_addr(hdr: u64, id: u8) -> u64 {
+    hdr + PM_SLOTS_OFF + id.to_u64() * PM_SLOT_SIZE
+}
+
+priv fn pm_ov_addr(slot_addr: u64, idx: u32) -> u64 {
+    slot_addr + PM_S_OFF_OVS + idx.to_u64() * PM_OV_SIZE
+}
+
+priv fn pm_slot_used(hdr: u64, id: u8) -> bool needs { Rt } {
+    if id > PM_PROFILES_MAX {
+        return false
+    }
+    mem_rd_u8(pm_slot_addr(hdr, id) + PM_S_OFF_USED) != 0u8
+}
+
+priv fn pm_used_mask_locked(hdr: u64) -> u32 needs { Rt } {
+    let mask: u32 = 0u32
+    let i: u8 = 0u8
+    while i <= PM_PROFILES_MAX {
+        if pm_slot_used(hdr, i) {
+            mask = mask | (1u32 << i.to_u32())
+        }
+        i += 1u8
+    }
+    mask
+}
+
+// ---- Locking (exact order: settings_apply_lock THEN profiles.mu) ----------
+
+priv fn pm_lock(hdr: u64) needs { Rt } {
+    let mu = mem_rd_u64(hdr + PM_OFF_MU)
+    if mu != 0u64 {
+        Rt.mutex_lock(mu)
+    }
+}
+
+priv fn pm_unlock(hdr: u64) needs { Rt } {
+    let mu = mem_rd_u64(hdr + PM_OFF_MU)
+    if mu != 0u64 {
+        Rt.mutex_unlock(mu)
+    }
+}
+
+priv fn pm_switch_lock(hdr: u64) needs { Rt } {
+    cfg_apply_lock_internal()
+    pm_lock(hdr)
+}
+
+priv fn pm_switch_unlock(hdr: u64) needs { Rt } {
+    pm_unlock(hdr)
+    cfg_apply_unlock_internal()
+}
+
+// ---- Override table management (on any PSRAM slot block) ------------------
+
+priv fn pm_slot_free_strs(slot_addr: u64) needs { Rt } {
+    let count = mem_rd_u32(slot_addr + PM_S_OFF_OV_COUNT)
+    let lim = if count > PM_OV_MAX { PM_OV_MAX } else { count }
+    let i: u32 = 0u32
+    while i < lim {
+        let oaddr = pm_ov_addr(slot_addr, i)
+        if mem_rd_u8(oaddr + PM_OV_OFF_IS_STR) != 0u8 {
+            let p = mem_rd_u64(oaddr + PM_OV_OFF_STR_PTR)
+            if p != 0u64 {
+                Rt.free_mem(p)
+                mem_wr_u64(oaddr + PM_OV_OFF_STR_PTR, 0u64)
+            }
+        }
+        i += 1u32
+    }
+}
+
+priv fn pm_slot_clear_overrides(slot_addr: u64) needs { Rt } {
+    pm_slot_free_strs(slot_addr)
+    Rt.memset_raw(slot_addr + PM_S_OFF_OVS, 0u8, PM_OV_MAX.to_u64() * PM_OV_SIZE)
+    mem_wr_u32(slot_addr + PM_S_OFF_OV_COUNT, 0u32)
+}
+
+/// Set or overwrite an override taking ownership of `str_ptr` (when `is_str != 0`).
+/// Returns `true` on success; frees `str_ptr` on failure.
+priv fn pm_slot_set_owned(
+    slot_addr: u64,
+    row_idx: u32,
+    is_str: u8,
+    val_i: i32,
+    str_ptr: u64,
+) -> bool needs { Rt } {
+    let count = mem_rd_u32(slot_addr + PM_S_OFF_OV_COUNT)
+    let i: u32 = 0u32
+    while i < count {
+        let oaddr = pm_ov_addr(slot_addr, i)
+        if mem_rd_u16(oaddr + PM_OV_OFF_ROW).to_u32() == row_idx {
+            if mem_rd_u8(oaddr + PM_OV_OFF_IS_STR) != 0u8 {
+                let old_p = mem_rd_u64(oaddr + PM_OV_OFF_STR_PTR)
+                if old_p != 0u64 {
+                    Rt.free_mem(old_p)
+                }
+            }
+            mem_wr_u8(oaddr + PM_OV_OFF_IS_STR, is_str)
+            mem_wr_i32(oaddr + PM_OV_OFF_VAL_I, val_i)
+            mem_wr_u64(oaddr + PM_OV_OFF_STR_PTR, str_ptr)
+            return true
+        }
+        i += 1u32
+    }
+    if count >= PM_OV_MAX {
+        if is_str != 0u8 && str_ptr != 0u64 {
+            Rt.free_mem(str_ptr)
+        }
+        return false
+    }
+    let oaddr = pm_ov_addr(slot_addr, count)
+    mem_wr_u16(oaddr + PM_OV_OFF_ROW, row_idx.to_u16())
+    mem_wr_u8(oaddr + PM_OV_OFF_IS_STR, is_str)
+    mem_wr_u8(oaddr + 3u64, 0u8)
+    mem_wr_i32(oaddr + PM_OV_OFF_VAL_I, val_i)
+    mem_wr_u64(oaddr + PM_OV_OFF_STR_PTR, str_ptr)
+    mem_wr_u32(slot_addr + PM_S_OFF_OV_COUNT, count + 1u32)
+    true
+}
+
+priv fn pm_slot_set_int(slot_addr: u64, row_idx: u32, val: i32) -> bool needs { Rt } {
+    pm_slot_set_owned(slot_addr, row_idx, 0u8, val, 0u64)
+}
+
+priv fn pm_slot_set_str(slot_addr: u64, row_idx: u32, val: [u8]) -> bool needs { Rt } {
+    let n = mem_cstr_len(val)
+    let p = pm_alloc_cstr(val[0u64..n])
+    if p == 0u64 {
+        return false
+    }
+    pm_slot_set_owned(slot_addr, row_idx, 1u8, n.to_i32(), p)
+}
+
+priv fn pm_slot_delete_key(slot_addr: u64, key: [u8]) needs { Rt } {
+    let count = mem_rd_u32(slot_addr + PM_S_OFF_OV_COUNT)
+    let i: u32 = 0u32
+    while i < count {
+        let oaddr = pm_ov_addr(slot_addr, i)
+        let row_idx = mem_rd_u16(oaddr + PM_OV_OFF_ROW).to_u32()
+        let rkey = kvm_core.cfg_row_key(row_idx)
+        if mem_bytes_eq(rkey, key) {
+            if mem_rd_u8(oaddr + PM_OV_OFF_IS_STR) != 0u8 {
+                let p = mem_rd_u64(oaddr + PM_OV_OFF_STR_PTR)
+                if p != 0u64 {
+                    Rt.free_mem(p)
+                }
+            }
+            let j = i
+            while j + 1u32 < count {
+                Rt.memcpy_raw(pm_ov_addr(slot_addr, j), pm_ov_addr(slot_addr, j + 1u32), PM_OV_SIZE)
+                j += 1u32
+            }
+            Rt.memset_raw(pm_ov_addr(slot_addr, count - 1u32), 0u8, PM_OV_SIZE)
+            mem_wr_u32(slot_addr + PM_S_OFF_OV_COUNT, count - 1u32)
+            return
+        }
+        i += 1u32
+    }
+}
+
+/// Deep-clone all overrides from `src_slot` into `dst_slot` (replacing `dst_slot`'s overrides).
+priv fn pm_slot_clone_overrides(dst_slot: u64, src_slot: u64) -> bool needs { Rt } {
+    pm_slot_clear_overrides(dst_slot)
+    let count = mem_rd_u32(src_slot + PM_S_OFF_OV_COUNT)
+    let lim = if count > PM_OV_MAX { PM_OV_MAX } else { count }
+    let i: u32 = 0u32
+    while i < lim {
+        let s_ov = pm_ov_addr(src_slot, i)
+        let row_idx = mem_rd_u16(s_ov + PM_OV_OFF_ROW).to_u32()
+        let is_str = mem_rd_u8(s_ov + PM_OV_OFF_IS_STR)
+        let val_i = mem_rd_i32(s_ov + PM_OV_OFF_VAL_I)
+        let new_p: u64 = 0u64
+        if is_str != 0u8 {
+            let old_p = mem_rd_u64(s_ov + PM_OV_OFF_STR_PTR)
+            let slen = if old_p != 0u64 { Rt.cstr_len(old_p) } else { 0u64 }
+            new_p = Rt.psram_calloc(slen + 1u64)
+            if new_p == 0u64 {
+                pm_slot_clear_overrides(dst_slot)
+                return false
+            }
+            if old_p != 0u64 && slen > 0u64 {
+                Rt.memcpy_raw(new_p, old_p, slen)
+            }
+        }
+        if !pm_slot_set_owned(dst_slot, row_idx, is_str, val_i, new_p) {
+            pm_slot_clear_overrides(dst_slot)
+            return false
+        }
+        i += 1u32
+    }
+    true
+}
+
+/// Deep-clone an entire profile slot (metadata + overrides).
+priv fn pm_slot_clone(dst_slot: u64, src_slot: u64) -> bool needs { Rt } {
+    Rt.memcpy_raw(dst_slot, src_slot, PM_S_OFF_OVS)
+    mem_wr_u32(dst_slot + PM_S_OFF_OV_COUNT, 0u32)
+    Rt.memset_raw(dst_slot + PM_S_OFF_OVS, 0u8, PM_OV_MAX.to_u64() * PM_OV_SIZE)
+    pm_slot_clone_overrides(dst_slot, src_slot)
+}
+
+/// Move all overrides from `src_slot` into `dst_slot`, transferring string ownership.
+priv fn pm_slot_move_overrides(dst_slot: u64, src_slot: u64) needs { Rt } {
+    let count = mem_rd_u32(src_slot + PM_S_OFF_OV_COUNT)
+    let lim = if count > PM_OV_MAX { PM_OV_MAX } else { count }
+    let i: u32 = 0u32
+    while i < lim {
+        let s_ov = pm_ov_addr(src_slot, i)
+        let row_idx = mem_rd_u16(s_ov + PM_OV_OFF_ROW).to_u32()
+        let is_str = mem_rd_u8(s_ov + PM_OV_OFF_IS_STR)
+        let val_i = mem_rd_i32(s_ov + PM_OV_OFF_VAL_I)
+        let sptr = mem_rd_u64(s_ov + PM_OV_OFF_STR_PTR)
+        mem_wr_u64(s_ov + PM_OV_OFF_STR_PTR, 0u64)
+        let _ = pm_slot_set_owned(dst_slot, row_idx, is_str, val_i, sptr)
+        i += 1u32
+    }
+    mem_wr_u32(src_slot + PM_S_OFF_OV_COUNT, 0u32)
+}
+
+// ---- Pure-Blood zero-cJSON JSON scanner/parser ----------------------------
+
+priv fn pm_js_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn pm_js_skip_ws(s: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos
+    while i < end && pm_js_is_ws(s[i]) {
+        i += 1u64
+    }
+    i
+}
+
+/// Skip a JSON string starting at opening `"` at `pos`.
+/// Returns index after closing `"`, or `-1` if malformed/unterminated.
+priv fn pm_js_skip_str(s: [u8], pos: u64, end: u64) -> i64 {
+    if pos >= end || s[pos] != 34u8 {
+        return -1i64
+    }
+    let i = pos + 1u64
+    while i < end {
+        let c = s[i]
+        if c == 92u8 {
+            if i + 1u64 >= end {
+                return -1i64
+            }
+            let esc = s[i + 1u64]
+            if esc == 117u8 {
+                if i + 5u64 >= end {
+                    return -1i64
+                }
+                if kvm_core.hex_nibble_i32(s[i + 2u64]) < 0i32
+                    || kvm_core.hex_nibble_i32(s[i + 3u64]) < 0i32
+                    || kvm_core.hex_nibble_i32(s[i + 4u64]) < 0i32
+                    || kvm_core.hex_nibble_i32(s[i + 5u64]) < 0i32
+                {
+                    return -1i64
+                }
+                i += 6u64
+                continue
+            }
+            i += 2u64
+            continue
+        }
+        if c == 34u8 {
+            return (i + 1u64).to_i64()
+        }
+        if c < 32u8 {
+            return -1i64
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+/// Skip a JSON value starting at `pos` (after whitespace).
+/// Returns index after value, or `-1` if malformed.
+priv fn pm_js_skip_val(s: [u8], pos: u64, end: u64) -> i64 {
+    if pos >= end {
+        return -1i64
+    }
+    let c = s[pos]
+    if c == 34u8 {
+        return pm_js_skip_str(s, pos, end)
+    }
+    if c == 123u8 || c == 91u8 {
+        let depth: i32 = 0i32
+        let i = pos
+        while i < end {
+            let b = s[i]
+            if b == 34u8 {
+                let next_i = pm_js_skip_str(s, i, end)
+                if next_i < 0i64 {
+                    return -1i64
+                }
+                i = next_i.to_u64()
+                continue
+            }
+            if b == 123u8 || b == 91u8 {
+                depth += 1i32
+            } else if b == 125u8 || b == 93u8 {
+                depth -= 1i32
+                if depth == 0i32 {
+                    return (i + 1u64).to_i64()
+                }
+            }
+            i += 1u64
+        }
+        return -1i64
+    }
+    if c == 116u8 {
+        if pos + 4u64 <= end
+            && s[pos + 1u64] == 114u8
+            && s[pos + 2u64] == 117u8
+            && s[pos + 3u64] == 101u8
+        {
+            return (pos + 4u64).to_i64()
+        }
+        return -1i64
+    }
+    if c == 102u8 {
+        if pos + 5u64 <= end
+            && s[pos + 1u64] == 97u8
+            && s[pos + 2u64] == 108u8
+            && s[pos + 3u64] == 115u8
+            && s[pos + 4u64] == 101u8
+        {
+            return (pos + 5u64).to_i64()
+        }
+        return -1i64
+    }
+    if c == 110u8 {
+        if pos + 4u64 <= end
+            && s[pos + 1u64] == 117u8
+            && s[pos + 2u64] == 108u8
+            && s[pos + 3u64] == 108u8
+        {
+            return (pos + 4u64).to_i64()
+        }
+        return -1i64
+    }
+    if c == 45u8 || (c >= 48u8 && c <= 57u8) {
+        let i = pos
+        if s[i] == 45u8 {
+            i += 1u64
+        }
+        if i >= end || s[i] < 48u8 || s[i] > 57u8 {
+            return -1i64
+        }
+        while i < end && s[i] >= 48u8 && s[i] <= 57u8 {
+            i += 1u64
+        }
+        if i < end && s[i] == 46u8 {
+            i += 1u64
+            if i >= end || s[i] < 48u8 || s[i] > 57u8 {
+                return -1i64
+            }
+            while i < end && s[i] >= 48u8 && s[i] <= 57u8 {
+                i += 1u64
+            }
+        }
+        if i < end && (s[i] == 101u8 || s[i] == 69u8) {
+            i += 1u64
+            if i < end && (s[i] == 43u8 || s[i] == 45u8) {
+                i += 1u64
+            }
+            if i >= end || s[i] < 48u8 || s[i] > 57u8 {
+                return -1i64
+            }
+            while i < end && s[i] >= 48u8 && s[i] <= 57u8 {
+                i += 1u64
+            }
+        }
+        return i.to_i64()
+    }
+    -1i64
+}
+
+/// Iterate members inside a JSON object `{ ... }` where `pos` starts at `obj_s + 1`
+/// and `end` is `obj_e - 1` (the index of the closing `}`).
+/// Returns:
+/// - `> 0`: next `pos` for the following call, with `out_spans = [ks, ke, vs, ve]`
+/// - `0`: end of object (no more members)
+/// - `-1`: syntax error
+priv fn pm_js_next_member(src: [u8], pos: u64, end: u64, mut out_spans: [u32]) -> i64 {
+    let i = pm_js_skip_ws(src, pos, end)
+    if i >= end {
+        return 0i64
+    }
+    if src[i] != 34u8 {
+        return -1i64
+    }
+    let ke_i = pm_js_skip_str(src, i, end)
+    if ke_i < 0i64 {
+        return -1i64
+    }
+    let ke = ke_i.to_u64()
+    let ks = i + 1u64
+    let ki_end = ke - 1u64
+    i = pm_js_skip_ws(src, ke, end)
+    if i >= end || src[i] != 58u8 {
+        return -1i64
+    }
+    i = pm_js_skip_ws(src, i + 1u64, end)
+    let vs = i
+    let ve_i = pm_js_skip_val(src, vs, end)
+    if ve_i < 0i64 {
+        return -1i64
+    }
+    let ve = ve_i.to_u64()
+    out_spans[0] = ks.to_u32()
+    out_spans[1] = ki_end.to_u32()
+    out_spans[2] = vs.to_u32()
+    out_spans[3] = ve.to_u32()
+    let next = pm_js_skip_ws(src, ve, end)
+    if next >= end {
+        return end.to_i64()
+    }
+    if src[next] == 44u8 {
+        let after_comma = pm_js_skip_ws(src, next + 1u64, end)
+        if after_comma >= end {
+            return -1i64 // trailing comma
+        }
+        return after_comma.to_i64()
+    }
+    -1i64
+}
+
+/// Validate and locate the outer `{ ... }` bounds of a JSON object string.
+priv fn pm_js_parse_object(src: [u8], mut out_bounds: [u32]) -> bool {
+    let n = mem_cstr_len(src)
+    if !kvm_core.oidc_json_valid_object(src[0u64..n]) {
+        return false
+    }
+    let s = pm_js_skip_ws(src, 0u64, n)
+    if s >= n || src[s] != 123u8 {
+        return false
+    }
+    let e_i = pm_js_skip_val(src, s, n)
+    if e_i < 0i64 {
+        return false
+    }
+    let e = e_i.to_u64()
+    if e < s + 2u64 || src[e - 1u64] != 125u8 {
+        return false
+    }
+    let trail = pm_js_skip_ws(src, e, n)
+    if trail != n {
+        return false
+    }
+    // Validate top-level member syntax.
+    let pos = s + 1u64
+    let end = e - 1u64
+    let sp: [u32; 4] = [0u32; 4]
+    while pos < end {
+        let nxt = pm_js_next_member(src, pos, end, mut sp[..])
+        if nxt < 0i64 {
+            return false
+        }
+        if nxt == 0i64 {
+            break
+        }
+        pos = nxt.to_u64()
+    }
+    out_bounds[0] = s.to_u32()
+    out_bounds[1] = e.to_u32()
+    true
+}
+
+priv fn pm_js_validate_span_object(src: [u8], obj_s: u64, obj_e: u64) -> bool {
+    if obj_e < obj_s + 2u64 || src[obj_s] != 123u8 || src[obj_e - 1u64] != 125u8 {
+        return false
+    }
+    let pos = obj_s + 1u64
+    let end = obj_e - 1u64
+    let sp: [u32; 4] = [0u32; 4]
+    while pos < end {
+        let nxt = pm_js_next_member(src, pos, end, mut sp[..])
+        if nxt < 0i64 {
+            return false
+        }
+        if nxt == 0i64 {
+            break
+        }
+        pos = nxt.to_u64()
+    }
+    true
+}
+
+/// Unescape JSON string body `src[qs..qe)` into NUL-terminated `out`.
+/// When `trunc` is true, truncates cleanly like `strlcpy`; when false, returns `-1` on overflow.
+priv fn pm_js_unescape_str(
+    src: [u8],
+    qs: u64,
+    qe: u64,
+    mut out: [u8],
+    trunc: bool,
+) -> i32 {
+    if out.len == 0u64 {
+        if trunc {
+            return 0i32
+        }
+        return -1i32
+    }
+    let max_w = out.len - 1u64
+    let i = qs
+    let w: u64 = 0u64
+    while i < qe {
+        let c = src[i]
+        if c == 92u8 {
+            if i + 1u64 >= qe {
+                out[0] = 0u8
+                return -1i32
+            }
+            let esc = src[i + 1u64]
+            if esc == 117u8 {
+                if i + 5u64 >= qe {
+                    out[0] = 0u8
+                    return -1i32
+                }
+                let h0 = kvm_core.hex_nibble_i32(src[i + 2u64])
+                let h1 = kvm_core.hex_nibble_i32(src[i + 3u64])
+                let h2 = kvm_core.hex_nibble_i32(src[i + 4u64])
+                let h3 = kvm_core.hex_nibble_i32(src[i + 5u64])
+                if h0 < 0i32 || h1 < 0i32 || h2 < 0i32 || h3 < 0i32 {
+                    out[0] = 0u8
+                    return -1i32
+                }
+                let cp = ((h0 << 12i32) | (h1 << 8i32) | (h2 << 4i32) | h3).to_u32()
+                let step: u64 = 6u64
+                if cp >= 0xd800u32 && cp <= 0xdbffu32
+                    && i + 11u64 < qe
+                    && src[i + 6u64] == 92u8
+                    && src[i + 7u64] == 117u8
+                {
+                    let l0 = kvm_core.hex_nibble_i32(src[i + 8u64])
+                    let l1 = kvm_core.hex_nibble_i32(src[i + 9u64])
+                    let l2 = kvm_core.hex_nibble_i32(src[i + 10u64])
+                    let l3 = kvm_core.hex_nibble_i32(src[i + 11u64])
+                    if l0 >= 0i32 && l1 >= 0i32 && l2 >= 0i32 && l3 >= 0i32 {
+                        let lo = ((l0 << 12i32) | (l1 << 8i32) | (l2 << 4i32) | l3).to_u32()
+                        if lo >= 0xdc00u32 && lo <= 0xdfffu32 {
+                            cp = 0x10000u32 + ((cp - 0xd800u32) << 10u32) + (lo - 0xdc00u32)
+                            step = 12u64
+                        }
+                    }
+                }
+                if cp < 0x80u32 {
+                    if w + 1u64 > max_w {
+                        if trunc { out[w] = 0u8; return w.to_i32() }
+                        out[0] = 0u8; return -1i32
+                    }
+                    out[w] = cp.to_u8()
+                    w += 1u64
+                } else if cp < 0x800u32 {
+                    if w + 2u64 > max_w {
+                        if trunc { out[w] = 0u8; return w.to_i32() }
+                        out[0] = 0u8; return -1i32
+                    }
+                    out[w] = (0xc0u32 | (cp >> 6u32)).to_u8()
+                    out[w + 1u64] = (0x80u32 | (cp & 0x3fu32)).to_u8()
+                    w += 2u64
+                } else if cp < 0x10000u32 {
+                    if w + 3u64 > max_w {
+                        if trunc { out[w] = 0u8; return w.to_i32() }
+                        out[0] = 0u8; return -1i32
+                    }
+                    out[w] = (0xe0u32 | (cp >> 12u32)).to_u8()
+                    out[w + 1u64] = (0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8()
+                    out[w + 2u64] = (0x80u32 | (cp & 0x3fu32)).to_u8()
+                    w += 3u64
+                } else {
+                    if w + 4u64 > max_w {
+                        if trunc { out[w] = 0u8; return w.to_i32() }
+                        out[0] = 0u8; return -1i32
+                    }
+                    out[w] = (0xf0u32 | (cp >> 18u32)).to_u8()
+                    out[w + 1u64] = (0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8()
+                    out[w + 2u64] = (0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8()
+                    out[w + 3u64] = (0x80u32 | (cp & 0x3fu32)).to_u8()
+                    w += 4u64
+                }
+                i += step
+                continue
+            }
+            let ob: u8 = if esc == 34u8 { 34u8 }
+                else if esc == 92u8 { 92u8 }
+                else if esc == 47u8 { 47u8 }
+                else if esc == 98u8 { 8u8 }
+                else if esc == 102u8 { 12u8 }
+                else if esc == 110u8 { 10u8 }
+                else if esc == 114u8 { 13u8 }
+                else if esc == 116u8 { 9u8 }
+                else { esc }
+            if w + 1u64 > max_w {
+                if trunc { out[w] = 0u8; return w.to_i32() }
+                out[0] = 0u8; return -1i32
+            }
+            out[w] = ob
+            w += 1u64
+            i += 2u64
+        } else {
+            if w + 1u64 > max_w {
+                if trunc { out[w] = 0u8; return w.to_i32() }
+                out[0] = 0u8; return -1i32
+            }
+            out[w] = c
+            w += 1u64
+            i += 1u64
+        }
+    }
+    out[w] = 0u8
+    w.to_i32()
+}
+
+priv fn pm_js_key_eq(src: [u8], ks: u64, ke: u64, want: [u8]) -> bool {
+    let kbuf: [u8; 64] = [0u8; 64]
+    let klen = pm_js_unescape_str(src, ks, ke, mut kbuf[..], false)
+    if klen < 0i32 {
+        return false
+    }
+    mem_bytes_eq(kbuf[0u64..klen.to_u64()], want)
+}
+
+/// Find top-level member `key` inside object span `src[obj_s..obj_e)`.
+/// Writes `[val_start, val_end]` into `out_val[0..2]` and returns `true` if found.
+priv fn pm_js_find_member(
+    src: [u8],
+    obj_s: u64,
+    obj_e: u64,
+    key: [u8],
+    mut out_val: [u32],
+) -> bool {
+    if obj_e < obj_s + 2u64 || src[obj_s] != 123u8 || src[obj_e - 1u64] != 125u8 {
+        return false
+    }
+    let pos = obj_s + 1u64
+    let end = obj_e - 1u64
+    let sp: [u32; 4] = [0u32; 4]
+    while pos < end {
+        let nxt = pm_js_next_member(src, pos, end, mut sp[..])
+        if nxt <= 0i64 {
+            return false
+        }
+        if pm_js_key_eq(src, sp[0].to_u64(), sp[1].to_u64(), key) {
+            out_val[0] = sp[2]
+            out_val[1] = sp[3]
+            return true
+        }
+        pos = nxt.to_u64()
+    }
+    false
+}
+
+priv fn pm_js_val_is_str(src: [u8], vs: u64, ve: u64) -> bool {
+    ve >= vs + 2u64 && src[vs] == 34u8 && src[ve - 1u64] == 34u8
+}
+
+priv fn pm_js_val_is_null(src: [u8], vs: u64, ve: u64) -> bool {
+    (ve - vs) == 4u64
+        && src[vs] == 110u8
+        && src[vs + 1u64] == 117u8
+        && src[vs + 2u64] == 108u8
+        && src[vs + 3u64] == 108u8
+}
+
+priv fn pm_js_val_is_true(src: [u8], vs: u64, ve: u64) -> bool {
+    (ve - vs) == 4u64
+        && src[vs] == 116u8
+        && src[vs + 1u64] == 114u8
+        && src[vs + 2u64] == 117u8
+        && src[vs + 3u64] == 101u8
+}
+
+priv fn pm_js_val_is_false(src: [u8], vs: u64, ve: u64) -> bool {
+    (ve - vs) == 5u64
+        && src[vs] == 102u8
+        && src[vs + 1u64] == 97u8
+        && src[vs + 2u64] == 108u8
+        && src[vs + 3u64] == 115u8
+        && src[vs + 4u64] == 101u8
+}
+
+priv fn pm_js_val_is_array(src: [u8], vs: u64, ve: u64) -> bool {
+    ve >= vs + 2u64 && src[vs] == 91u8 && src[ve - 1u64] == 93u8
+}
+
+priv fn pm_js_parse_i32(src: [u8], vs: u64, ve: u64, mut out: [i32]) -> bool {
+    if ve <= vs || out.len == 0u64 {
+        return false
+    }
+    let i = vs
+    let neg = src[i] == 45u8
+    if neg {
+        i += 1u64
+    }
+    if i >= ve || src[i] < 48u8 || src[i] > 57u8 {
+        return false
+    }
+    let acc: i64 = 0i64
+    while i < ve && src[i] >= 48u8 && src[i] <= 57u8 {
+        let d = (src[i] - 48u8).to_i64()
+        if acc > 922337203685477580i64 || (acc == 922337203685477580i64 && d > 7i64) {
+            return false
+        }
+        acc = acc * 10i64 + d
+        i += 1u64
+    }
+    if i < ve {
+        if src[i] == 46u8 {
+            i += 1u64
+            if i >= ve || src[i] < 48u8 || src[i] > 57u8 {
+                return false
+            }
+            while i < ve && src[i] >= 48u8 && src[i] <= 57u8 {
+                i += 1u64
+            }
+        }
+        if i < ve {
+            return false
+        }
+    }
+    let val = if neg { 0i64 - acc } else { acc }
+    if val < -2147483648i64 || val > 2147483647i64 {
+        return false
+    }
+    out[0] = val.to_i32()
+    true
+}
+
+// ---- Profile field reading & validation helpers ---------------------------
+
+priv fn pm_copy_json_field_trunc(
+    dst_addr: u64,
+    dst_cap: u64,
+    src: [u8],
+    obj_s: u64,
+    obj_e: u64,
+    key: [u8],
+) needs { Rt } {
+    let sp: [u32; 2] = [0u32; 2]
+    let tmp: [u8; 64] = [0u8; 64]
+    let cap = if dst_cap < 64u64 { dst_cap } else { 64u64 }
+    if pm_js_find_member(src, obj_s, obj_e, key, mut sp[..])
+        && pm_js_val_is_str(src, sp[0].to_u64(), sp[1].to_u64())
+    {
+        let n = pm_js_unescape_str(
+            src,
+            sp[0].to_u64() + 1u64,
+            sp[1].to_u64() - 1u64,
+            mut tmp[0u64..cap],
+            true,
+        )
+        if n >= 0i32 {
+            Rt.cstr_write(dst_addr, dst_cap, tmp[0u64..n.to_u64()])
+            return
+        }
+    }
+    Rt.cstr_write(dst_addr, dst_cap, b"")
+}
+
+priv fn pm_read_match(slot_addr: u64, src: [u8], m_s: u64, m_e: u64) needs { Rt } {
+    if pm_js_validate_span_object(src, m_s, m_e) {
+        pm_copy_json_field_trunc(slot_addr + PM_S_OFF_CEC_NAME, PM_CEC_NAME_CAP, src, m_s, m_e, b"cecName")
+        pm_copy_json_field_trunc(slot_addr + PM_S_OFF_CEC_VENDOR, PM_CEC_VENDOR_CAP, src, m_s, m_e, b"cecVendor")
+        pm_copy_json_field_trunc(slot_addr + PM_S_OFF_USB_OS, PM_USB_OS_CAP, src, m_s, m_e, b"usbOs")
+    } else {
+        Rt.cstr_write(slot_addr + PM_S_OFF_CEC_NAME, PM_CEC_NAME_CAP, b"")
+        Rt.cstr_write(slot_addr + PM_S_OFF_CEC_VENDOR, PM_CEC_VENDOR_CAP, b"")
+        Rt.cstr_write(slot_addr + PM_S_OFF_USB_OS, PM_USB_OS_CAP, b"")
+    }
+}
+
+priv fn pm_take_name(
+    slot_addr: u64,
+    src: [u8],
+    obj_s: u64,
+    obj_e: u64,
+    mut out_err: [u8],
+) -> i32 needs { Rt } {
+    let sp: [u32; 2] = [0u32; 2]
+    if !pm_js_find_member(src, obj_s, obj_e, b"name", mut sp[..]) {
+        return ESP_OK
+    }
+    let vs = sp[0].to_u64()
+    let ve = sp[1].to_u64()
+    let nbuf: [u8; 64] = [0u8; 64]
+    if !pm_js_val_is_str(src, vs, ve) {
+        pm_set_err(mut out_err, b"\"name\" must be 1 to 31 characters")
+        return ESP_ERR_INVALID_ARG
+    }
+    let nlen = pm_js_unescape_str(src, vs + 1u64, ve - 1u64, mut nbuf[..], false)
+    if nlen < 0i32 || !kvm_core.prof_name_ok(nbuf[0u64..nlen.to_u64()]) {
+        pm_set_err(mut out_err, b"\"name\" must be 1 to 31 characters")
+        return ESP_ERR_INVALID_ARG
+    }
+    Rt.cstr_write(slot_addr + PM_S_OFF_NAME, PM_NAME_CAP, nbuf[0u64..nlen.to_u64()])
+    ESP_OK
+}
+
+/// Validate and merge JSON object `src[val_s..val_e)` into `dst_slot`.
+/// Nothing changes in `dst_slot` on error. A `null` value deletes the key.
+priv fn pm_merge_set(
+    dst_slot: u64,
+    src: [u8],
+    val_s: u64,
+    val_e: u64,
+    mut out_err: [u8],
+) -> i32 needs { Rt } {
+    if !pm_js_validate_span_object(src, val_s, val_e) {
+        pm_set_err(mut out_err, b"\"set\" must be an object")
+        return ESP_ERR_INVALID_ARG
+    }
+    let stg = Rt.psram_calloc(PM_SLOT_SIZE)
+    if stg == 0u64 {
+        return ESP_ERR_NO_MEM
+    }
+    let val_str = std.bytes.Bytes.zeroed(PM_VAL_STR_CAP)
+    let key_buf: [u8; 64] = [0u8; 64]
+    let err_tmp: [u8; 192] = [0u8; 192]
+    let meta: [i32; 4] = [0i32; 4]
+    let sp: [u32; 4] = [0u32; 4]
+
+    // Pass 1: validate all non-null entries into `stg`.
+    let pos = val_s + 1u64
+    let end = val_e - 1u64
+    while pos < end {
+        let nxt = pm_js_next_member(src, pos, end, mut sp[..])
+        if nxt <= 0i64 {
+            break
+        }
+        let vs = sp[2].to_u64()
+        let ve = sp[3].to_u64()
+        if !pm_js_val_is_null(src, vs, ve) {
+            let klen = pm_js_unescape_str(src, sp[0].to_u64(), sp[1].to_u64(), mut key_buf[..], false)
+            if klen < 0i32 {
+                pm_set_err(mut out_err, b"invalid setting key")
+                pm_slot_free_strs(stg)
+                Rt.free_mem(stg)
+                return ESP_ERR_INVALID_ARG
+            }
+            err_tmp[0] = 0u8
+            let ok = false
+            {
+                let sd = val_str.slice_mut(0u64, PM_VAL_STR_CAP)
+                ok = cfg_validate_profile_val_internal(
+                    key_buf[0u64..klen.to_u64()],
+                    src[vs..ve],
+                    mut meta[..],
+                    mut sd,
+                    mut err_tmp[..],
+                )
+            }
+            if !ok {
+                pm_set_err(mut out_err, err_tmp[..])
+                pm_slot_free_strs(stg)
+                Rt.free_mem(stg)
+                return ESP_ERR_INVALID_ARG
+            }
+            let row_idx = meta[0].to_u32()
+            let is_str = meta[1] != 0i32
+            let stored = if is_str {
+                let slen = if meta[2] < 0i32 { 0u64 } else { meta[2].to_u64() }
+                pm_slot_set_str(stg, row_idx, val_str.view_range(0u64, slen))
+            } else {
+                pm_slot_set_int(stg, row_idx, meta[2])
+            }
+            if !stored {
+                pm_slot_free_strs(stg)
+                Rt.free_mem(stg)
+                return ESP_ERR_NO_MEM
+            }
+        }
+        pos = nxt.to_u64()
+    }
+
+    // Pass 2: delete every mentioned key (null or non-null) from `dst_slot`.
+    pos = val_s + 1u64
+    while pos < end {
+        let nxt = pm_js_next_member(src, pos, end, mut sp[..])
+        if nxt <= 0i64 {
+            break
+        }
+        let klen = pm_js_unescape_str(src, sp[0].to_u64(), sp[1].to_u64(), mut key_buf[..], false)
+        if klen >= 0i32 {
+            pm_slot_delete_key(dst_slot, key_buf[0u64..klen.to_u64()])
+        }
+        pos = nxt.to_u64()
+    }
+
+    // Pass 3: move validated overrides from `stg` into `dst_slot`.
+    pm_slot_move_overrides(dst_slot, stg)
+    Rt.free_mem(stg)
+    ESP_OK
+}
+
+// ---- JSON serialization helpers (PSRAM + Bytes) ---------------------------
+
+priv fn pm_push_match_buf(
+    mut buf: [u8],
+    pos: u64,
+    cec_name: [u8],
+    cec_vendor: [u8],
+    usb_os: [u8],
+) -> u64 {
+    let p = wh_push_bytes(mut buf, pos, b"{\"cecName\":")
+    p = wh_push_json_str(mut buf, p, cec_name)
+    p = wh_push_bytes(mut buf, p, b",\"cecVendor\":")
+    p = wh_push_json_str(mut buf, p, cec_vendor)
+    p = wh_push_bytes(mut buf, p, b",\"usbOs\":")
+    p = wh_push_json_str(mut buf, p, usb_os)
+    wh_push_bytes(mut buf, p, b"}")
+}
+
+priv fn pm_push_slot_set_buf(mut buf: [u8], pos: u64, slot_addr: u64) -> u64 needs { Rt } {
+    let p = wh_push_bytes(mut buf, pos, b"{")
+    let count = mem_rd_u32(slot_addr + PM_S_OFF_OV_COUNT)
+    let lim = if count > PM_OV_MAX { PM_OV_MAX } else { count }
+    let sval = std.bytes.Bytes.zeroed(PM_VAL_STR_CAP)
+    let i: u32 = 0u32
+    while i < lim {
+        if i > 0u32 {
+            p = wh_push_bytes(mut buf, p, b",")
+        }
+        let oaddr = pm_ov_addr(slot_addr, i)
+        let row_idx = mem_rd_u16(oaddr + PM_OV_OFF_ROW).to_u32()
+        let key = kvm_core.cfg_row_key(row_idx)
+        p = wh_push_json_str(mut buf, p, key)
+        p = wh_push_bytes(mut buf, p, b":")
+        if mem_rd_u8(oaddr + PM_OV_OFF_IS_STR) != 0u8 {
+            let sptr = mem_rd_u64(oaddr + PM_OV_OFF_STR_PTR)
+            let slen: u64 = 0u64
+            {
+                let dst = sval.slice_mut(0u64, PM_VAL_STR_CAP)
+                slen = Rt.cstr_read(sptr, mut dst).to_u64()
+            }
+            p = wh_push_json_str(mut buf, p, sval.view_range(0u64, slen))
+        } else {
+            let v = mem_rd_i32(oaddr + PM_OV_OFF_VAL_I)
+            p = wh_push_i64(mut buf, p, v.to_i64())
+        }
+        i += 1u32
+    }
+    wh_push_bytes(mut buf, p, b"}")
+}
+
+priv fn pm_psram_push_match(
+    base: u64,
+    cap: u64,
+    pos: u64,
+    cec_name: [u8],
+    cec_vendor: [u8],
+    usb_os: [u8],
+) -> u64 needs { Rt } {
+    let p = wh_psram_push_bytes(base, cap, pos, b"{\"cecName\":")
+    p = wh_psram_push_json_str(base, cap, p, cec_name)
+    p = wh_psram_push_bytes(base, cap, p, b",\"cecVendor\":")
+    p = wh_psram_push_json_str(base, cap, p, cec_vendor)
+    p = wh_psram_push_bytes(base, cap, p, b",\"usbOs\":")
+    p = wh_psram_push_json_str(base, cap, p, usb_os)
+    wh_psram_push_bytes(base, cap, p, b"}")
+}
+
+priv fn pm_psram_push_slot_profile(
+    base: u64,
+    cap: u64,
+    pos: u64,
+    id: u8,
+    slot_addr: u64,
+) -> u64 needs { Rt } {
+    let name: [u8; 32] = [0u8; 32]
+    let nlen = Rt.cstr_read(slot_addr + PM_S_OFF_NAME, mut name[..]).to_u64()
+    let p = wh_psram_push_bytes(base, cap, pos, b"{\"id\":")
+    p = wh_psram_push_u64(base, cap, p, id.to_u64())
+    p = wh_psram_push_bytes(base, cap, p, b",\"name\":")
+    p = wh_psram_push_json_str(base, cap, p, name[0u64..nlen])
+    if id != PM_PROFILE_DEFAULT {
+        let cn: [u8; 16] = [0u8; 16]
+        let cv: [u8; 8] = [0u8; 8]
+        let uo: [u8; 12] = [0u8; 12]
+        let cn_len = Rt.cstr_read(slot_addr + PM_S_OFF_CEC_NAME, mut cn[..]).to_u64()
+        let cv_len = Rt.cstr_read(slot_addr + PM_S_OFF_CEC_VENDOR, mut cv[..]).to_u64()
+        let uo_len = Rt.cstr_read(slot_addr + PM_S_OFF_USB_OS, mut uo[..]).to_u64()
+        p = wh_psram_push_bytes(base, cap, p, b",\"match\":")
+        p = pm_psram_push_match(base, cap, p, cn[0u64..cn_len], cv[0u64..cv_len], uo[0u64..uo_len])
+        p = wh_psram_push_bytes(base, cap, p, b",\"set\":{")
+        let count = mem_rd_u32(slot_addr + PM_S_OFF_OV_COUNT)
+        let lim = if count > PM_OV_MAX { PM_OV_MAX } else { count }
+        let sval = std.bytes.Bytes.zeroed(PM_VAL_STR_CAP)
+        let i: u32 = 0u32
+        while i < lim {
+            if i > 0u32 {
+                p = wh_psram_push_bytes(base, cap, p, b",")
+            }
+            let oaddr = pm_ov_addr(slot_addr, i)
+            let row_idx = mem_rd_u16(oaddr + PM_OV_OFF_ROW).to_u32()
+            let key = kvm_core.cfg_row_key(row_idx)
+            p = wh_psram_push_json_str(base, cap, p, key)
+            p = wh_psram_push_bytes(base, cap, p, b":")
+            if mem_rd_u8(oaddr + PM_OV_OFF_IS_STR) != 0u8 {
+                let sptr = mem_rd_u64(oaddr + PM_OV_OFF_STR_PTR)
+                let slen: u64 = 0u64
+                {
+                    let dst = sval.slice_mut(0u64, PM_VAL_STR_CAP)
+                    slen = Rt.cstr_read(sptr, mut dst).to_u64()
+                }
+                p = wh_psram_push_json_str(base, cap, p, sval.view_range(0u64, slen))
+            } else {
+                let v = mem_rd_i32(oaddr + PM_OV_OFF_VAL_I)
+                p = wh_psram_push_i64(base, cap, p, v.to_i64())
+            }
+            i += 1u32
+        }
+        p = wh_psram_push_bytes(base, cap, p, b"}")
+    }
+    wh_psram_push_bytes(base, cap, p, b"}")
+}
+
+// ---- NVS persistence ("kvm_prof") -----------------------------------------
+
+priv fn pm_save_profile(hdr: u64, id: u8) -> i32 needs { Rt } {
+    let key: [u8; 2] = [112u8, 48u8 + id]
+    if !pm_slot_used(hdr, id) {
+        let _ = Rt.nvs_erase_key(b"kvm_prof", key[..])
+        return ESP_OK
+    }
+    let saddr = pm_slot_addr(hdr, id)
+    let name: [u8; 32] = [0u8; 32]
+    let cn: [u8; 16] = [0u8; 16]
+    let cv: [u8; 8] = [0u8; 8]
+    let uo: [u8; 12] = [0u8; 12]
+    let nlen = Rt.cstr_read(saddr + PM_S_OFF_NAME, mut name[..]).to_u64()
+    let cn_len = Rt.cstr_read(saddr + PM_S_OFF_CEC_NAME, mut cn[..]).to_u64()
+    let cv_len = Rt.cstr_read(saddr + PM_S_OFF_CEC_VENDOR, mut cv[..]).to_u64()
+    let uo_len = Rt.cstr_read(saddr + PM_S_OFF_USB_OS, mut uo[..]).to_u64()
+
+    let buf = std.bytes.Bytes.zeroed(PM_NVS_BUF_CAP)
+    let pos: u64 = 0u64
+    {
+        let dst = buf.slice_mut(0u64, PM_NVS_BUF_CAP)
+        pos = wh_push_bytes(mut dst, 0u64, b"{\"name\":")
+        pos = wh_push_json_str(mut dst, pos, name[0u64..nlen])
+        pos = wh_push_bytes(mut dst, pos, b",\"match\":")
+        pos = pm_push_match_buf(mut dst, pos, cn[0u64..cn_len], cv[0u64..cv_len], uo[0u64..uo_len])
+        pos = wh_push_bytes(mut dst, pos, b",\"set\":")
+        pos = pm_push_slot_set_buf(mut dst, pos, saddr)
+        pos = wh_push_bytes(mut dst, pos, b"}")
+    }
+    let err = Rt.nvs_set_str(b"kvm_prof", key[..], buf.view_range(0u64, pos))
+    if err != ESP_OK {
+        let log_b: [u8; 96] = [0u8; 96]
+        let en: [u8; 48] = [0u8; 48]
+        let elen = Rt.err_name(err, mut en[..]).to_u64()
+        let lp = wh_push_bytes(mut log_b[..], 0u64, b"save ")
+        lp = wh_push_bytes(mut log_b[..], lp, key[..])
+        lp = wh_push_bytes(mut log_b[..], lp, b": ")
+        lp = wh_push_bytes(mut log_b[..], lp, en[0u64..elen])
+        Rt.log(RT_LOG_WARN, b"kvm_prof", log_b[0u64..lp])
+    }
+    err
+}
+
+priv fn pm_save_active(hdr: u64) -> i32 needs { Rt } {
+    let e1 = Rt.nvs_set_u8(b"kvm_prof", b"active", mem_rd_u8(hdr + PM_OFF_ACTIVE))
+    let e2 = Rt.nvs_set_u8(b"kvm_prof", b"manual", mem_rd_u8(hdr + PM_OFF_MANUAL))
+    if e1 != ESP_OK { e1 } else { e2 }
+}
+
+priv fn pm_write_asks(hdr: u64) -> i32 needs { Rt } {
+    let e1 = Rt.nvs_set_u8(b"kvm_prof", b"welcome", mem_rd_u8(hdr + PM_OFF_WELCOME))
+    let tour: [u8; 24] = [0u8; 24]
+    let tlen = Rt.cstr_read(hdr + PM_OFF_TOUR_VER, mut tour[..]).to_u64()
+    let e2 = Rt.nvs_set_str(b"kvm_prof", b"tour_ver", tour[0u64..tlen])
+    let e3 = Rt.nvs_set_u8(b"kvm_prof", b"declined", mem_rd_u8(hdr + PM_OFF_DECLINED))
+    if e1 != ESP_OK { return e1 }
+    if e2 != ESP_OK { return e2 }
+    e3
+}
+
+priv fn pm_hold_for_this_device(hdr: u64) needs { Rt } {
+    let fp: [u8; 48] = [0u8; 48]
+    let flen = Rt.cstr_read(hdr + PM_OFF_SEEN_FP, mut fp[..]).to_u64()
+    if flen > 0u64 {
+        let _ = Rt.nvs_set_str(b"kvm_prof", b"seen", fp[0u64..flen])
+    }
+}
+
+priv fn pm_read_restarts() -> u8 needs { Rt } {
+    let v: [u8; 1] = [0u8; 1]
+    if Rt.nvs_get_u8(b"kvm_prof", b"restarts", mut v[..]) == ESP_OK {
+        return v[0]
+    }
+    0u8
+}
+
+priv fn pm_restarts_new_source(fp: [u8]) needs { Rt } {
+    let cec_len = kvm_core.prof_cec_part_len(fp).to_u64()
+    if cec_len == 0u64 {
+        return
+    }
+    let lim = if cec_len >= PM_FP_CAP { PM_FP_CAP - 1u64 } else { cec_len }
+    let cec: [u8; 48] = [0u8; 48]
+    let i: u64 = 0u64
+    while i < lim {
+        cec[i] = fp[i]
+        i += 1u64
+    }
+    cec[lim] = 0u8
+    let was: [u8; 48] = [0u8; 48]
+    let wlen_arr: [u32; 1] = [0u32; 1]
+    let wlen: u64 = 0u64
+    if Rt.nvs_get_str(b"kvm_prof", b"rst_cec", mut was[..], mut wlen_arr[..]) == ESP_OK {
+        wlen = wlen_arr[0].to_u64()
+    }
+    if kvm_core.prof_restart_should_reset(was[0u64..wlen], cec[0u64..lim]) {
+        let _ = Rt.nvs_set_u8(b"kvm_prof", b"restarts", 0u8)
+    }
+}
+
+// ---- Overlay switch & suggestion helpers ----------------------------------
+
+priv fn pm_switch_to(hdr: u64, id: u8, mut changed: [u8]) -> bool needs { Rt } {
+    mem_wr_u8(hdr + PM_OFF_ACTIVE, id)
+    cfg_overlay_load_internal(id, mut changed)
+}
+
+/// Returns preset index `0..3` to suggest under the lock, or `-1` for none.
+priv fn pm_suggestion_locked(hdr: u64) -> i32 needs { Rt } {
+    let sn: [u8; 16] = [0u8; 16]
+    let sv: [u8; 8] = [0u8; 8]
+    let so: [u8; 12] = [0u8; 12]
+    let sn_len = Rt.cstr_read(hdr + PM_OFF_SEEN_NAME, mut sn[..]).to_u64()
+    let sv_len = Rt.cstr_read(hdr + PM_OFF_SEEN_VENDOR, mut sv[..]).to_u64()
+    let so_len = Rt.cstr_read(hdr + PM_OFF_SEEN_OS, mut so[..]).to_u64()
+    if sn_len == 0u64 && sv_len == 0u64 {
+        return -1i32
+    }
+    let manual = mem_rd_u8(hdr + PM_OFF_MANUAL) != 0u8
+    let active = mem_rd_u8(hdr + PM_OFF_ACTIVE)
+    if manual && active != PM_PROFILE_DEFAULT {
+        return -1i32
+    }
+    let rn: [u8; 16] = [0u8; 16]
+    let rv: [u8; 8] = [0u8; 8]
+    let ro: [u8; 12] = [0u8; 12]
+    let id: u8 = 1u8
+    while id <= PM_PROFILES_MAX {
+        if pm_slot_used(hdr, id) {
+            let saddr = pm_slot_addr(hdr, id)
+            let rn_len = Rt.cstr_read(saddr + PM_S_OFF_CEC_NAME, mut rn[..]).to_u64()
+            let rv_len = Rt.cstr_read(saddr + PM_S_OFF_CEC_VENDOR, mut rv[..]).to_u64()
+            let ro_len = Rt.cstr_read(saddr + PM_S_OFF_USB_OS, mut ro[..]).to_u64()
+            let sc = kvm_core.prof_rule_score(
+                rn[0u64..rn_len],
+                rv[0u64..rv_len],
+                ro[0u64..ro_len],
+                sn[0u64..sn_len],
+                sv[0u64..sv_len],
+                so[0u64..so_len],
+            )
+            if sc >= 0i32 {
+                return -1i32
+            }
+        }
+        id += 1u8
+    }
+    let declined = mem_rd_u8(hdr + PM_OFF_DECLINED)
+    let i: u32 = 0u32
+    while i < PM_N_PRESETS {
+        let bit = (1u32 << i).to_u8()
+        if (declined & bit) == 0u8 {
+            let sc = kvm_core.prof_rule_score(
+                pm_preset_cec_name(i),
+                pm_preset_cec_vendor(i),
+                pm_preset_usb_os(i),
+                sn[0u64..sn_len],
+                sv[0u64..sv_len],
+                so[0u64..so_len],
+            )
+            if sc >= 2i32 {
+                return i.to_i32()
+            }
+        }
+        i += 1u32
+    }
+    -1i32
+}
+
+// ---- Internal pure-Blood API (called by settings_mod & sibling modules) ---
+
+pub fn profiles_init_internal() needs { Rt } {
+    let hdr = Rt.slot_get(RT_SLOT_PROFILES)
+    if hdr == 0u64 {
+        hdr = Rt.psram_calloc(PM_STATE_SIZE)
+        if hdr == 0u64 {
+            return
+        }
+        let mu = Rt.mutex_new()
+        mem_wr_u64(hdr + PM_OFF_MU, mu)
+        Rt.slot_set(RT_SLOT_PROFILES, hdr)
+    } else {
+        // Clear any pre-existing custom slot strings on re-init.
+        let cid: u8 = 1u8
+        while cid <= PM_PROFILES_MAX {
+            pm_slot_free_strs(pm_slot_addr(hdr, cid))
+            Rt.memset_raw(pm_slot_addr(hdr, cid), 0u8, PM_SLOT_SIZE)
+            cid += 1u8
+        }
+        mem_wr_u8(hdr + PM_OFF_ACTIVE, PM_PROFILE_DEFAULT)
+        mem_wr_u8(hdr + PM_OFF_MANUAL, 0u8)
+        mem_wr_u8(hdr + PM_OFF_WELCOME, 0u8)
+        mem_wr_u8(hdr + PM_OFF_DECLINED, 0u8)
+        Rt.cstr_write(hdr + PM_OFF_TOUR_VER, PM_TOUR_VER_CAP, b"")
+    }
+    // Slot 0 is always Default.
+    let s0 = pm_slot_addr(hdr, PM_PROFILE_DEFAULT)
+    mem_wr_u8(s0 + PM_S_OFF_USED, 1u8)
+    mem_wr_u32(s0 + PM_S_OFF_OV_COUNT, 0u32)
+    Rt.cstr_write(s0 + PM_S_OFF_NAME, PM_NAME_CAP, b"Default")
+
+    // Do not create or touch NVS namespace "kvm_prof" if it has never been written.
+    if !Rt.nvs_ns_exists(b"kvm_prof") {
+        return
+    }
+
+    let nvs_buf = std.bytes.Bytes.zeroed(PM_NVS_BUF_CAP)
+    let val_str = std.bytes.Bytes.zeroed(PM_VAL_STR_CAP)
+    let out_len: [u32; 1] = [0u32; 1]
+    let bounds: [u32; 2] = [0u32; 2]
+    let sp2: [u32; 2] = [0u32; 2]
+    let sp4: [u32; 4] = [0u32; 4]
+    let key_buf: [u8; 64] = [0u8; 64]
+    let err_buf: [u8; 128] = [0u8; 128]
+    let meta: [i32; 4] = [0i32; 4]
+
+    let id: u8 = 1u8
+    while id <= PM_PROFILES_MAX {
+        let pkey: [u8; 2] = [112u8, 48u8 + id]
+        out_len[0] = 0u32
+        let rc: i32 = 0i32
+        {
+            let dst = nvs_buf.slice_mut(0u64, PM_NVS_BUF_CAP)
+            rc = Rt.nvs_get_str(b"kvm_prof", pkey[..], mut dst, mut out_len[..])
+        }
+        if rc != ESP_OK || out_len[0] == 0u32 {
+            id += 1u8
+            continue
+        }
+        let view = nvs_buf.view_range(0u64, out_len[0].to_u64())
+        if !pm_js_parse_object(view, mut bounds[..]) {
+            let log_b: [u8; 64] = [0u8; 64]
+            let lp = wh_push_bytes(mut log_b[..], 0u64, pkey[..])
+            lp = wh_push_bytes(mut log_b[..], lp, b" is not a profile; skipped")
+            Rt.log(RT_LOG_WARN, b"kvm_prof", log_b[0u64..lp])
+            id += 1u8
+            continue
+        }
+        let obj_s = bounds[0].to_u64()
+        let obj_e = bounds[1].to_u64()
+        let saddr = pm_slot_addr(hdr, id)
+        Rt.memset_raw(saddr, 0u8, PM_SLOT_SIZE)
+        pm_copy_json_field_trunc(saddr + PM_S_OFF_NAME, PM_NAME_CAP, view, obj_s, obj_e, b"name")
+        if pm_js_find_member(view, obj_s, obj_e, b"match", mut sp2[..]) {
+            pm_read_match(saddr, view, sp2[0].to_u64(), sp2[1].to_u64())
+        }
+        if pm_js_find_member(view, obj_s, obj_e, b"set", mut sp2[..]) {
+            let set_s = sp2[0].to_u64()
+            let set_e = sp2[1].to_u64()
+            if pm_js_validate_span_object(view, set_s, set_e) {
+                let pos = set_s + 1u64
+                let end = set_e - 1u64
+                while pos < end {
+                    let nxt = pm_js_next_member(view, pos, end, mut sp4[..])
+                    if nxt <= 0i64 {
+                        break
+                    }
+                    let vs = sp4[2].to_u64()
+                    let ve = sp4[3].to_u64()
+                    if !pm_js_val_is_null(view, vs, ve) {
+                        let klen = pm_js_unescape_str(
+                            view,
+                            sp4[0].to_u64(),
+                            sp4[1].to_u64(),
+                            mut key_buf[..],
+                            false,
+                        )
+                        if klen >= 0i32 {
+                            err_buf[0] = 0u8
+                            let ok = false
+                            {
+                                let sd = val_str.slice_mut(0u64, PM_VAL_STR_CAP)
+                                ok = cfg_validate_profile_val_internal(
+                                    key_buf[0u64..klen.to_u64()],
+                                    view[vs..ve],
+                                    mut meta[..],
+                                    mut sd,
+                                    mut err_buf[..],
+                                )
+                            }
+                            if ok {
+                                let row_idx = meta[0].to_u32()
+                                if meta[1] != 0i32 {
+                                    let slen = if meta[2] < 0i32 { 0u64 } else { meta[2].to_u64() }
+                                    let _ = pm_slot_set_str(saddr, row_idx, val_str.view_range(0u64, slen))
+                                } else {
+                                    let _ = pm_slot_set_int(saddr, row_idx, meta[2])
+                                }
+                            } else {
+                                let log_b: [u8; 160] = [0u8; 160]
+                                let lp = wh_push_bytes(mut log_b[..], 0u64, pkey[..])
+                                lp = wh_push_bytes(mut log_b[..], lp, b" skipped '")
+                                lp = wh_push_bytes(mut log_b[..], lp, key_buf[0u64..klen.to_u64()])
+                                lp = wh_push_bytes(mut log_b[..], lp, b"': ")
+                                lp = wh_push_cstr(mut log_b[..], lp, err_buf[..])
+                                Rt.log(RT_LOG_WARN, b"kvm_prof", log_b[0u64..lp])
+                            }
+                        }
+                    }
+                    pos = nxt.to_u64()
+                }
+            }
+        }
+        mem_wr_u8(saddr + PM_S_OFF_USED, 1u8)
+        id += 1u8
+    }
+
+    let u8_tmp: [u8; 1] = [0u8; 1]
+    let active: u8 = 0u8
+    if Rt.nvs_get_u8(b"kvm_prof", b"active", mut u8_tmp[..]) == ESP_OK {
+        active = u8_tmp[0]
+    }
+    let manual: u8 = 0u8
+    if Rt.nvs_get_u8(b"kvm_prof", b"manual", mut u8_tmp[..]) == ESP_OK {
+        manual = u8_tmp[0]
+    }
+    let welcome: u8 = 0u8
+    if Rt.nvs_get_u8(b"kvm_prof", b"welcome", mut u8_tmp[..]) == ESP_OK {
+        welcome = u8_tmp[0]
+    }
+    let declined: u8 = 0u8
+    if Rt.nvs_get_u8(b"kvm_prof", b"declined", mut u8_tmp[..]) == ESP_OK {
+        declined = u8_tmp[0]
+    }
+    let tour: [u8; 24] = [0u8; 24]
+    let tour_len: [u32; 1] = [0u32; 1]
+    if Rt.nvs_get_str(b"kvm_prof", b"tour_ver", mut tour[..], mut tour_len[..]) == ESP_OK {
+        Rt.cstr_write(hdr + PM_OFF_TOUR_VER, PM_TOUR_VER_CAP, tour[0u64..tour_len[0].to_u64()])
+    } else {
+        Rt.cstr_write(hdr + PM_OFF_TOUR_VER, PM_TOUR_VER_CAP, b"")
+    }
+    mem_wr_u8(hdr + PM_OFF_WELCOME, if welcome != 0u8 { 1u8 } else { 0u8 })
+    mem_wr_u8(hdr + PM_OFF_DECLINED, declined)
+
+    if active <= PM_PROFILES_MAX && pm_slot_used(hdr, active) && active != PM_PROFILE_DEFAULT {
+        let changed: [u8; 128] = [0u8; 128]
+        let _ = pm_switch_to(hdr, active, mut changed[..])
+        mem_wr_u8(hdr + PM_OFF_MANUAL, if manual != 0u8 { 1u8 } else { 0u8 })
+        let pname: [u8; 32] = [0u8; 32]
+        let pn_len = Rt.cstr_read(pm_slot_addr(hdr, active) + PM_S_OFF_NAME, mut pname[..]).to_u64()
+        let log_b: [u8; 96] = [0u8; 96]
+        let lp = wh_push_bytes(mut log_b[..], 0u64, b"profile ")
+        lp = wh_push_u64(mut log_b[..], lp, active.to_u64())
+        lp = wh_push_bytes(mut log_b[..], lp, b" \"")
+        lp = wh_push_bytes(mut log_b[..], lp, pname[0u64..pn_len])
+        lp = wh_push_bytes(mut log_b[..], lp, b"\"")
+        if manual != 0u8 {
+            lp = wh_push_bytes(mut log_b[..], lp, b" (by hand)")
+        }
+        Rt.log(RT_LOG_INFO, b"kvm_prof", log_b[0u64..lp])
+    }
+}
+
+pub fn profiles_custom_active_internal() -> bool needs { Rt } {
+    profiles_active_internal() != PM_PROFILE_DEFAULT
+}
+
+/// Read an override directly from the in-memory profile table WITHOUT acquiring
+/// `profiles.mu` (called by `cfg_overlay_load_internal` under the caller's lock).
+pub fn profiles_get_override_internal(
+    prof_id: u8,
+    row_idx: u32,
+    mut out_meta: [i32],
+    mut out_str: [u8],
+) -> bool needs { Rt } {
+    let hdr = pm_hdr()
+    if hdr == 0u64 || prof_id == PM_PROFILE_DEFAULT || prof_id > PM_PROFILES_MAX {
+        return false
+    }
+    let saddr = pm_slot_addr(hdr, prof_id)
+    if mem_rd_u8(saddr + PM_S_OFF_USED) == 0u8 {
+        return false
+    }
+    let count = mem_rd_u32(saddr + PM_S_OFF_OV_COUNT)
+    let lim = if count > PM_OV_MAX { PM_OV_MAX } else { count }
+    let i: u32 = 0u32
+    while i < lim {
+        let oaddr = pm_ov_addr(saddr, i)
+        if mem_rd_u16(oaddr + PM_OV_OFF_ROW).to_u32() == row_idx {
+            let is_str = mem_rd_u8(oaddr + PM_OV_OFF_IS_STR)
+            if is_str != 0u8 {
+                let sptr = mem_rd_u64(oaddr + PM_OV_OFF_STR_PTR)
+                let slen: u32 = if out_str.len > 0u64 {
+                    Rt.cstr_read(sptr, mut out_str)
+                } else {
+                    0u32
+                }
+                if out_meta.len >= 2u64 {
+                    out_meta[0] = 1i32
+                    out_meta[1] = slen.to_i32()
+                }
+            } else {
+                let val_i = mem_rd_i32(oaddr + PM_OV_OFF_VAL_I)
+                if out_meta.len >= 2u64 {
+                    out_meta[0] = 0i32
+                    out_meta[1] = val_i
+                }
+            }
+            return true
+        }
+        i += 1u32
+    }
+    false
+}
+
+pub fn profiles_store_int_internal(row_idx: u32, val: i32) -> i32 needs { Rt } {
+    let hdr = pm_hdr()
+    if hdr == 0u64 {
+        return ESP_ERR_INVALID_STATE
+    }
+    pm_lock(hdr)
+    let err = ESP_ERR_INVALID_STATE
+    let active = mem_rd_u8(hdr + PM_OFF_ACTIVE)
+    if active != PM_PROFILE_DEFAULT && active <= PM_PROFILES_MAX && pm_slot_used(hdr, active) {
+        if pm_slot_set_int(pm_slot_addr(hdr, active), row_idx, val) {
+            err = pm_save_profile(hdr, active)
+        } else {
+            err = ESP_ERR_NO_MEM
+        }
+    }
+    pm_unlock(hdr)
+    err
+}
+
+pub fn profiles_store_str_internal(row_idx: u32, val: [u8]) -> i32 needs { Rt } {
+    let hdr = pm_hdr()
+    if hdr == 0u64 {
+        return ESP_ERR_INVALID_STATE
+    }
+    pm_lock(hdr)
+    let err = ESP_ERR_INVALID_STATE
+    let active = mem_rd_u8(hdr + PM_OFF_ACTIVE)
+    if active != PM_PROFILE_DEFAULT && active <= PM_PROFILES_MAX && pm_slot_used(hdr, active) {
+        if pm_slot_set_str(pm_slot_addr(hdr, active), row_idx, val) {
+            err = pm_save_profile(hdr, active)
+        } else {
+            err = ESP_ERR_NO_MEM
+        }
+    }
+    pm_unlock(hdr)
+    err
+}
+
+pub fn profiles_reset_internal() needs { Rt } {
+    let hdr = pm_hdr()
+    if hdr == 0u64 {
+        return
+    }
+    pm_lock(hdr)
+    let id: u8 = 1u8
+    while id <= PM_PROFILES_MAX {
+        let saddr = pm_slot_addr(hdr, id)
+        pm_slot_free_strs(saddr)
+        Rt.memset_raw(saddr, 0u8, PM_SLOT_SIZE)
+        id += 1u8
+    }
+    mem_wr_u8(hdr + PM_OFF_ACTIVE, PM_PROFILE_DEFAULT)
+    mem_wr_u8(hdr + PM_OFF_MANUAL, 0u8)
+    mem_wr_u8(hdr + PM_OFF_WELCOME, 0u8)
+    Rt.cstr_write(hdr + PM_OFF_TOUR_VER, PM_TOUR_VER_CAP, b"")
+    mem_wr_u8(hdr + PM_OFF_DECLINED, 0u8)
+    if Rt.nvs_ns_exists(b"kvm_prof") {
+        let _ = Rt.nvs_erase_all(b"kvm_prof")
+    }
+    pm_unlock(hdr)
+}
+
+pub fn profiles_active_internal() -> u8 needs { Rt } {
+    let hdr = pm_hdr()
+    if hdr == 0u64 {
+        return PM_PROFILE_DEFAULT
+    }
+    mem_rd_u8(hdr + PM_OFF_ACTIVE)
+}
+
+pub fn profiles_active_name_internal(mut out: [u8]) -> u32 needs { Rt } {
+    if out.len == 0u64 {
+        return 0u32
+    }
+    let hdr = pm_hdr()
+    if hdr == 0u64 {
+        return pm_copy_cstr(mut out, b"Default")
+    }
+    pm_lock(hdr)
+    let active = mem_rd_u8(hdr + PM_OFF_ACTIVE)
+    let written = if active == PM_PROFILE_DEFAULT || !pm_slot_used(hdr, active) {
+        pm_copy_cstr(mut out, b"Default")
+    } else {
+        Rt.cstr_read(pm_slot_addr(hdr, active) + PM_S_OFF_NAME, mut out)
+    }
+    pm_unlock(hdr)
+    written
+}
+
+pub fn profiles_manual_internal() -> bool needs { Rt } {
+    let hdr = pm_hdr()
+    if hdr == 0u64 {
+        return false
+    }
+    mem_rd_u8(hdr + PM_OFF_MANUAL) != 0u8
+}
+
+pub fn profiles_any_internal() -> bool needs { Rt } {
+    let hdr = pm_hdr()
+    if hdr == 0u64 {
+        return false
+    }
+    let id: u8 = 1u8
+    while id <= PM_PROFILES_MAX {
+        if pm_slot_used(hdr, id) {
+            return true
+        }
+        id += 1u8
+    }
+    false
+}
+
+pub fn profiles_json_alloc_internal() -> u64 needs { Rt } {
+    let hdr = pm_hdr()
+    if hdr == 0u64 {
+        return 0u64
+    }
+    let out = Rt.psram_calloc(PM_JSON_CAP)
+    if out == 0u64 {
+        return 0u64
+    }
+    let pos: u64 = 0u64
+
+    pm_lock(hdr)
+    let active = mem_rd_u8(hdr + PM_OFF_ACTIVE)
+    let manual = mem_rd_u8(hdr + PM_OFF_MANUAL) != 0u8
+    let welcome = mem_rd_u8(hdr + PM_OFF_WELCOME) != 0u8
+    let sn: [u8; 16] = [0u8; 16]
+    let sv: [u8; 8] = [0u8; 8]
+    let so: [u8; 12] = [0u8; 12]
+    let tour: [u8; 24] = [0u8; 24]
+    let sn_len = Rt.cstr_read(hdr + PM_OFF_SEEN_NAME, mut sn[..]).to_u64()
+    let sv_len = Rt.cstr_read(hdr + PM_OFF_SEEN_VENDOR, mut sv[..]).to_u64()
+    let so_len = Rt.cstr_read(hdr + PM_OFF_SEEN_OS, mut so[..]).to_u64()
+    let tlen = Rt.cstr_read(hdr + PM_OFF_TOUR_VER, mut tour[..]).to_u64()
+    let sug = pm_suggestion_locked(hdr)
+
+    pos = wh_psram_push_bytes(out, PM_JSON_CAP, pos, b"{\"active\":")
+    pos = wh_psram_push_u64(out, PM_JSON_CAP, pos, active.to_u64())
+    pos = wh_psram_push_bytes(out, PM_JSON_CAP, pos, b",\"manual\":")
+    pos = wh_psram_push_bool(out, PM_JSON_CAP, pos, manual)
+    pos = wh_psram_push_bytes(out, PM_JSON_CAP, pos, b",\"max\":")
+    pos = wh_psram_push_u64(out, PM_JSON_CAP, pos, PM_PROFILES_MAX.to_u64())
+    pos = wh_psram_push_bytes(out, PM_JSON_CAP, pos, b",\"seen\":")
+    pos = pm_psram_push_match(out, PM_JSON_CAP, pos, sn[0u64..sn_len], sv[0u64..sv_len], so[0u64..so_len])
+    pos = wh_psram_push_bytes(out, PM_JSON_CAP, pos, b",\"welcome\":")
+    pos = wh_psram_push_bool(out, PM_JSON_CAP, pos, welcome)
+    pos = wh_psram_push_bytes(out, PM_JSON_CAP, pos, b",\"tourSeen\":")
+    pos = wh_psram_push_json_str(out, PM_JSON_CAP, pos, tour[0u64..tlen])
+    if sug >= 0i32 {
+        pos = wh_psram_push_bytes(out, PM_JSON_CAP, pos, b",\"suggest\":")
+        pos = wh_psram_push_json_str(out, PM_JSON_CAP, pos, pm_preset_id(sug.to_u32()))
+    }
+    pos = wh_psram_push_bytes(out, PM_JSON_CAP, pos, b",\"profiles\":[")
+    let first_prof = true
+    let id: u8 = 0u8
+    while id <= PM_PROFILES_MAX {
+        if pm_slot_used(hdr, id) {
+            if !first_prof {
+                pos = wh_psram_push_bytes(out, PM_JSON_CAP, pos, b",")
+            }
+            pos = pm_psram_push_slot_profile(out, PM_JSON_CAP, pos, id, pm_slot_addr(hdr, id))
+            first_prof = false
+        }
+        id += 1u8
+    }
+    pm_unlock(hdr)
+
+    pos = wh_psram_push_bytes(out, PM_JSON_CAP, pos, b"],\"presets\":[")
+    let val_str = std.bytes.Bytes.zeroed(PM_VAL_STR_CAP)
+    let key_buf: [u8; 64] = [0u8; 64]
+    let err_buf: [u8; 128] = [0u8; 128]
+    let meta: [i32; 4] = [0i32; 4]
+    let sp4: [u32; 4] = [0u32; 4]
+
+    let pi: u32 = 0u32
+    while pi < PM_N_PRESETS {
+        if pi > 0u32 {
+            pos = wh_psram_push_bytes(out, PM_JSON_CAP, pos, b",")
+        }
+        pos = wh_psram_push_bytes(out, PM_JSON_CAP, pos, b"{\"id\":")
+        pos = wh_psram_push_json_str(out, PM_JSON_CAP, pos, pm_preset_id(pi))
+        pos = wh_psram_push_bytes(out, PM_JSON_CAP, pos, b",\"name\":")
+        pos = wh_psram_push_json_str(out, PM_JSON_CAP, pos, pm_preset_name(pi))
+        pos = wh_psram_push_bytes(out, PM_JSON_CAP, pos, b",\"match\":")
+        pos = pm_psram_push_match(
+            out,
+            PM_JSON_CAP,
+            pos,
+            pm_preset_cec_name(pi),
+            pm_preset_cec_vendor(pi),
+            pm_preset_usb_os(pi),
+        )
+        pos = wh_psram_push_bytes(out, PM_JSON_CAP, pos, b",\"set\":{")
+        let pset = pm_preset_set_json(pi)
+        if pset.len >= 2u64 {
+            let mpos: u64 = 1u64
+            let mend = pset.len - 1u64
+            let first_k = true
+            while mpos < mend {
+                let nxt = pm_js_next_member(pset, mpos, mend, mut sp4[..])
+                if nxt <= 0i64 {
+                    break
+                }
+                let klen = pm_js_unescape_str(pset, sp4[0].to_u64(), sp4[1].to_u64(), mut key_buf[..], false)
+                let vs = sp4[2].to_u64()
+                let ve = sp4[3].to_u64()
+                if klen >= 0i32 && !pm_js_val_is_null(pset, vs, ve) {
+                    err_buf[0] = 0u8
+                    let ok = false
+                    {
+                        let sd = val_str.slice_mut(0u64, PM_VAL_STR_CAP)
+                        ok = cfg_validate_profile_val_internal(
+                            key_buf[0u64..klen.to_u64()],
+                            pset[vs..ve],
+                            mut meta[..],
+                            mut sd,
+                            mut err_buf[..],
+                        )
+                    }
+                    if ok {
+                        if !first_k {
+                            pos = wh_psram_push_bytes(out, PM_JSON_CAP, pos, b",")
+                        }
+                        pos = wh_psram_push_json_str(out, PM_JSON_CAP, pos, key_buf[0u64..klen.to_u64()])
+                        pos = wh_psram_push_bytes(out, PM_JSON_CAP, pos, b":")
+                        if meta[1] != 0i32 {
+                            let slen = if meta[2] < 0i32 { 0u64 } else { meta[2].to_u64() }
+                            pos = wh_psram_push_json_str(out, PM_JSON_CAP, pos, val_str.view_range(0u64, slen))
+                        } else {
+                            pos = wh_psram_push_i64(out, PM_JSON_CAP, pos, meta[2].to_i64())
+                        }
+                        first_k = false
+                    } else {
+                        let log_b: [u8; 160] = [0u8; 160]
+                        let lp = wh_push_bytes(mut log_b[..], 0u64, b"preset ")
+                        lp = wh_push_bytes(mut log_b[..], lp, pm_preset_id(pi))
+                        lp = wh_push_bytes(mut log_b[..], lp, b": ")
+                        lp = wh_push_cstr(mut log_b[..], lp, err_buf[..])
+                        Rt.log(RT_LOG_ERR, b"kvm_prof", log_b[0u64..lp])
+                    }
+                }
+                mpos = nxt.to_u64()
+            }
+        }
+        pos = wh_psram_push_bytes(out, PM_JSON_CAP, pos, b"}}")
+        pi += 1u32
+    }
+    let _ = wh_psram_push_bytes(out, PM_JSON_CAP, pos, b"]}")
+    out
+}
+
+pub fn profiles_create_internal(
+    json: [u8],
+    mut out_id: [u8],
+    mut out_reboot: [u8],
+    mut out_err: [u8],
+) -> i32 needs { Rt } {
+    if out_reboot.len > 0u64 {
+        out_reboot[0] = 0u8
+    }
+    pm_clear_err(mut out_err)
+    let hdr = pm_hdr()
+    if hdr == 0u64 {
+        return ESP_ERR_INVALID_STATE
+    }
+    let bounds: [u32; 2] = [0u32; 2]
+    if !pm_js_parse_object(json, mut bounds[..]) {
+        pm_set_err(mut out_err, b"body must be a JSON object")
+        return ESP_ERR_INVALID_ARG
+    }
+    let obj_s = bounds[0].to_u64()
+    let obj_e = bounds[1].to_u64()
+
+    let sp: [u32; 2] = [0u32; 2]
+    let from_buf: [u8; 48] = [0u8; 48]
+    let from_len: u64 = 0u64
+    if pm_js_find_member(json, obj_s, obj_e, b"from", mut sp[..])
+        && pm_js_val_is_str(json, sp[0].to_u64(), sp[1].to_u64())
+    {
+        let n = pm_js_unescape_str(
+            json,
+            sp[0].to_u64() + 1u64,
+            sp[1].to_u64() - 1u64,
+            mut from_buf[..],
+            true,
+        )
+        if n >= 0i32 {
+            from_len = n.to_u64()
+        }
+    } else {
+        from_len = pm_copy_cstr(mut from_buf[..], b"current").to_u64()
+    }
+    let from_slice = from_buf[0u64..from_len]
+    let is_current = mem_bytes_eq(from_slice, b"current")
+    let is_empty = mem_bytes_eq(from_slice, b"empty")
+    let preset: i32 = -1i32
+    if !is_current && !is_empty {
+        preset = pm_find_preset(from_slice)
+        if preset < 0i32 {
+            let ebuf: [u8; 96] = [0u8; 96]
+            let ep = wh_push_bytes(mut ebuf[..], 0u64, b"no preset '")
+            ep = wh_push_bytes(mut ebuf[..], ep, from_slice)
+            ep = wh_push_bytes(mut ebuf[..], ep, b"'")
+            pm_set_err(mut out_err, ebuf[0u64..ep])
+            return ESP_ERR_NOT_FOUND
+        }
+    }
+
+    let tmp = Rt.psram_calloc(PM_SLOT_SIZE)
+    let extra = Rt.psram_calloc(PM_SLOT_SIZE)
+    if tmp == 0u64 || extra == 0u64 {
+        if tmp != 0u64 { Rt.free_mem(tmp) }
+        if extra != 0u64 { Rt.free_mem(extra) }
+        return ESP_ERR_NO_MEM
+    }
+    mem_wr_u8(tmp + PM_S_OFF_USED, 1u8)
+    let res = ESP_OK
+    if preset >= 0i32 {
+        let pidx = preset.to_u32()
+        Rt.cstr_write(tmp + PM_S_OFF_NAME, PM_NAME_CAP, pm_preset_name(pidx))
+        Rt.cstr_write(tmp + PM_S_OFF_CEC_NAME, PM_CEC_NAME_CAP, pm_preset_cec_name(pidx))
+        Rt.cstr_write(tmp + PM_S_OFF_CEC_VENDOR, PM_CEC_VENDOR_CAP, pm_preset_cec_vendor(pidx))
+        Rt.cstr_write(tmp + PM_S_OFF_USB_OS, PM_USB_OS_CAP, pm_preset_usb_os(pidx))
+        let pset = pm_preset_set_json(pidx)
+        res = pm_merge_set(tmp, pset, 0u64, pset.len, mut out_err)
+    } else {
+        Rt.cstr_write(tmp + PM_S_OFF_NAME, PM_NAME_CAP, b"New profile")
+    }
+    if res == ESP_OK {
+        res = pm_take_name(tmp, json, obj_s, obj_e, mut out_err)
+    }
+    if res == ESP_OK && pm_js_find_member(json, obj_s, obj_e, b"match", mut sp[..]) {
+        pm_read_match(tmp, json, sp[0].to_u64(), sp[1].to_u64())
+    }
+    if res == ESP_OK && pm_js_find_member(json, obj_s, obj_e, b"set", mut sp[..]) {
+        res = pm_merge_set(extra, json, sp[0].to_u64(), sp[1].to_u64(), mut out_err)
+    }
+    let select = true
+    if pm_js_find_member(json, obj_s, obj_e, b"select", mut sp[..])
+        && pm_js_val_is_false(json, sp[0].to_u64(), sp[1].to_u64())
+    {
+        select = false
+    }
+    if res != ESP_OK {
+        pm_slot_free_strs(tmp)
+        pm_slot_free_strs(extra)
+        Rt.free_mem(tmp)
+        Rt.free_mem(extra)
+        return res
+    }
+
+    pm_switch_lock(hdr)
+    let free_id = kvm_core.prof_pick_free_slot(pm_used_mask_locked(hdr), PM_PROFILES_MAX)
+    if free_id == 0u8 {
+        pm_switch_unlock(hdr)
+        pm_slot_free_strs(tmp)
+        pm_slot_free_strs(extra)
+        Rt.free_mem(tmp)
+        Rt.free_mem(extra)
+        pm_set_err(mut out_err, b"there are already 8 profiles")
+        return ESP_ERR_NO_MEM
+    }
+    let cur_active = mem_rd_u8(hdr + PM_OFF_ACTIVE)
+    if is_current && cur_active != PM_PROFILE_DEFAULT && pm_slot_used(hdr, cur_active) {
+        if !pm_slot_clone_overrides(tmp, pm_slot_addr(hdr, cur_active)) {
+            pm_switch_unlock(hdr)
+            pm_slot_free_strs(tmp)
+            pm_slot_free_strs(extra)
+            Rt.free_mem(tmp)
+            Rt.free_mem(extra)
+            return ESP_ERR_NO_MEM
+        }
+    }
+    pm_slot_move_overrides(tmp, extra)
+    Rt.free_mem(extra)
+
+    let dst_slot = pm_slot_addr(hdr, free_id)
+    pm_slot_free_strs(dst_slot)
+    Rt.memcpy_raw(dst_slot, tmp, PM_SLOT_SIZE)
+    Rt.free_mem(tmp)
+
+    res = pm_save_profile(hdr, free_id)
+    let changed: [u8; 128] = [0u8; 128]
+    let did_switch = false
+    if select {
+        let rb = pm_switch_to(hdr, free_id, mut changed[..])
+        if out_reboot.len > 0u64 {
+            out_reboot[0] = if rb { 1u8 } else { 0u8 }
+        }
+        did_switch = true
+        mem_wr_u8(hdr + PM_OFF_MANUAL, 1u8)
+        let _ = pm_save_active(hdr)
+        pm_hold_for_this_device(hdr)
+    }
+    let pname: [u8; 32] = [0u8; 32]
+    let pn_len = Rt.cstr_read(dst_slot + PM_S_OFF_NAME, mut pname[..]).to_u64()
+    pm_switch_unlock(hdr)
+
+    if did_switch {
+        cfg_overlay_notify_internal(changed[..])
+    }
+    if out_id.len > 0u64 {
+        out_id[0] = free_id
+    }
+    let log_b: [u8; 96] = [0u8; 96]
+    let lp = wh_push_bytes(mut log_b[..], 0u64, b"made profile ")
+    lp = wh_push_u64(mut log_b[..], lp, free_id.to_u64())
+    lp = wh_push_bytes(mut log_b[..], lp, b" \"")
+    lp = wh_push_bytes(mut log_b[..], lp, pname[0u64..pn_len])
+    lp = wh_push_bytes(mut log_b[..], lp, b"\"")
+    Rt.log(RT_LOG_INFO, b"kvm_prof", log_b[0u64..lp])
+    res
+}
+
+pub fn profiles_update_internal(
+    json: [u8],
+    mut out_reboot: [u8],
+    mut out_err: [u8],
+) -> i32 needs { Rt } {
+    if out_reboot.len > 0u64 {
+        out_reboot[0] = 0u8
+    }
+    pm_clear_err(mut out_err)
+    let hdr = pm_hdr()
+    if hdr == 0u64 {
+        return ESP_ERR_INVALID_STATE
+    }
+    let bounds: [u32; 2] = [0u32; 2]
+    if !pm_js_parse_object(json, mut bounds[..]) {
+        pm_set_err(mut out_err, b"body must be a JSON object")
+        return ESP_ERR_INVALID_ARG
+    }
+    let obj_s = bounds[0].to_u64()
+    let obj_e = bounds[1].to_u64()
+
+    let sp: [u32; 2] = [0u32; 2]
+    let id_arr: [i32; 1] = [0i32; 1]
+    let id: i32 = -1i32
+    if pm_js_find_member(json, obj_s, obj_e, b"id", mut sp[..])
+        && pm_js_parse_i32(json, sp[0].to_u64(), sp[1].to_u64(), mut id_arr[..])
+    {
+        id = id_arr[0]
+    }
+
+    pm_switch_lock(hdr)
+    let edit = kvm_core.prof_id_editable(id, PM_PROFILES_MAX, pm_used_mask_locked(hdr))
+    if edit == kvm_core.PROF_EDIT_DEFAULT {
+        pm_switch_unlock(hdr)
+        pm_set_err(mut out_err, b"Default is changed through /api/v1/settings")
+        return ESP_ERR_NOT_ALLOWED
+    }
+    if edit != kvm_core.PROF_EDIT_OK {
+        pm_switch_unlock(hdr)
+        let ebuf: [u8; 48] = [0u8; 48]
+        let ep = wh_push_bytes(mut ebuf[..], 0u64, b"no profile ")
+        ep = wh_push_i64(mut ebuf[..], ep, id.to_i64())
+        pm_set_err(mut out_err, ebuf[0u64..ep])
+        return ESP_ERR_NOT_FOUND
+    }
+    let uid = id.to_u8()
+    let src_slot = pm_slot_addr(hdr, uid)
+    let tmp = Rt.psram_calloc(PM_SLOT_SIZE)
+    if tmp == 0u64 || !pm_slot_clone(tmp, src_slot) {
+        if tmp != 0u64 {
+            pm_slot_free_strs(tmp)
+            Rt.free_mem(tmp)
+        }
+        pm_switch_unlock(hdr)
+        return ESP_ERR_NO_MEM
+    }
+
+    let res = pm_take_name(tmp, json, obj_s, obj_e, mut out_err)
+    if res == ESP_OK && pm_js_find_member(json, obj_s, obj_e, b"match", mut sp[..]) {
+        pm_read_match(tmp, json, sp[0].to_u64(), sp[1].to_u64())
+    }
+    if res == ESP_OK && pm_js_find_member(json, obj_s, obj_e, b"set", mut sp[..]) {
+        res = pm_merge_set(tmp, json, sp[0].to_u64(), sp[1].to_u64(), mut out_err)
+    }
+    if res == ESP_OK && pm_js_find_member(json, obj_s, obj_e, b"unset", mut sp[..]) {
+        let us = sp[0].to_u64()
+        let ue = sp[1].to_u64()
+        if !pm_js_val_is_array(json, us, ue) {
+            pm_set_err(mut out_err, b"\"unset\" must be a list of keys")
+            res = ESP_ERR_INVALID_ARG
+        } else {
+            let kbuf: [u8; 64] = [0u8; 64]
+            let ai = us + 1u64
+            let aend = ue - 1u64
+            while ai < aend {
+                ai = pm_js_skip_ws(json, ai, aend)
+                if ai < aend && json[ai] == 44u8 {
+                    ai = pm_js_skip_ws(json, ai + 1u64, aend)
+                }
+                if ai >= aend {
+                    break
+                }
+                let el_end_i = pm_js_skip_val(json, ai, aend)
+                if el_end_i < 0i64 {
+                    break
+                }
+                let el_end = el_end_i.to_u64()
+                if pm_js_val_is_str(json, ai, el_end) {
+                    let klen = pm_js_unescape_str(json, ai + 1u64, el_end - 1u64, mut kbuf[..], false)
+                    if klen >= 0i32 {
+                        pm_slot_delete_key(tmp, kbuf[0u64..klen.to_u64()])
+                    }
+                }
+                ai = el_end
+            }
+        }
+    }
+    if res != ESP_OK {
+        pm_switch_unlock(hdr)
+        pm_slot_free_strs(tmp)
+        Rt.free_mem(tmp)
+        return res
+    }
+
+    pm_slot_free_strs(src_slot)
+    Rt.memcpy_raw(src_slot, tmp, PM_SLOT_SIZE)
+    Rt.free_mem(tmp)
+    res = pm_save_profile(hdr, uid)
+    let changed: [u8; 128] = [0u8; 128]
+    let did_switch = false
+    if uid == mem_rd_u8(hdr + PM_OFF_ACTIVE) {
+        let rb = pm_switch_to(hdr, uid, mut changed[..])
+        if out_reboot.len > 0u64 {
+            out_reboot[0] = if rb { 1u8 } else { 0u8 }
+        }
+        did_switch = true
+    }
+    pm_switch_unlock(hdr)
+    if did_switch {
+        cfg_overlay_notify_internal(changed[..])
+    }
+    res
+}
+
+pub fn profiles_delete_internal(id: u8, mut out_reboot: [u8]) -> i32 needs { Rt } {
+    if out_reboot.len > 0u64 {
+        out_reboot[0] = 0u8
+    }
+    let hdr = pm_hdr()
+    if hdr == 0u64 {
+        return ESP_ERR_INVALID_STATE
+    }
+    pm_switch_lock(hdr)
+    let edit = kvm_core.prof_id_editable(id.to_i32(), PM_PROFILES_MAX, pm_used_mask_locked(hdr))
+    if edit == kvm_core.PROF_EDIT_DEFAULT {
+        pm_switch_unlock(hdr)
+        return ESP_ERR_NOT_ALLOWED
+    }
+    if edit != kvm_core.PROF_EDIT_OK {
+        pm_switch_unlock(hdr)
+        return ESP_ERR_NOT_FOUND
+    }
+    let changed: [u8; 128] = [0u8; 128]
+    let did_switch = false
+    if id == mem_rd_u8(hdr + PM_OFF_ACTIVE) {
+        let rb = pm_switch_to(hdr, PM_PROFILE_DEFAULT, mut changed[..])
+        if out_reboot.len > 0u64 {
+            out_reboot[0] = if rb { 1u8 } else { 0u8 }
+        }
+        did_switch = true
+        mem_wr_u8(hdr + PM_OFF_MANUAL, 0u8)
+        let _ = pm_save_active(hdr)
+    }
+    let saddr = pm_slot_addr(hdr, id)
+    pm_slot_free_strs(saddr)
+    Rt.memset_raw(saddr, 0u8, PM_SLOT_SIZE)
+    let res = pm_save_profile(hdr, id)
+    pm_switch_unlock(hdr)
+    if did_switch {
+        cfg_overlay_notify_internal(changed[..])
+    }
+    res
+}
+
+pub fn profiles_select_internal(id: u8, manual: bool, mut out_reboot: [u8]) -> i32 needs { Rt } {
+    if out_reboot.len > 0u64 {
+        out_reboot[0] = 0u8
+    }
+    let hdr = pm_hdr()
+    if hdr == 0u64 {
+        return ESP_ERR_INVALID_STATE
+    }
+    pm_switch_lock(hdr)
+    if id > PM_PROFILES_MAX || !pm_slot_used(hdr, id) {
+        pm_switch_unlock(hdr)
+        return ESP_ERR_NOT_FOUND
+    }
+    let changed: [u8; 128] = [0u8; 128]
+    let did_switch = false
+    let cur_active = mem_rd_u8(hdr + PM_OFF_ACTIVE)
+    let cur_manual = mem_rd_u8(hdr + PM_OFF_MANUAL) != 0u8
+    let should_log = false
+    let pname: [u8; 32] = [0u8; 32]
+    let pn_len: u64 = 0u64
+    if id != cur_active || manual != cur_manual {
+        if id != cur_active {
+            let rb = pm_switch_to(hdr, id, mut changed[..])
+            if out_reboot.len > 0u64 {
+                out_reboot[0] = if rb { 1u8 } else { 0u8 }
+            }
+            did_switch = true
+        }
+        mem_wr_u8(hdr + PM_OFF_MANUAL, if manual { 1u8 } else { 0u8 })
+        let _ = pm_save_active(hdr)
+        if manual {
+            pm_hold_for_this_device(hdr)
+        }
+        pn_len = Rt.cstr_read(pm_slot_addr(hdr, id) + PM_S_OFF_NAME, mut pname[..]).to_u64()
+        should_log = true
+    }
+    pm_switch_unlock(hdr)
+    if should_log {
+        let log_b: [u8; 96] = [0u8; 96]
+        let lp = wh_push_bytes(mut log_b[..], 0u64, b"profile ")
+        lp = wh_push_u64(mut log_b[..], lp, id.to_u64())
+        lp = wh_push_bytes(mut log_b[..], lp, b" \"")
+        lp = wh_push_bytes(mut log_b[..], lp, pname[0u64..pn_len])
+        lp = wh_push_bytes(mut log_b[..], lp, if manual { b"\" (by hand)"[..] } else { b"\" (auto)"[..] })
+        Rt.log(RT_LOG_INFO, b"kvm_prof", log_b[0u64..lp])
+    }
+    if did_switch {
+        cfg_overlay_notify_internal(changed[..])
+    }
+    ESP_OK
+}
+
+pub fn profiles_pick_internal(cec_name: [u8], cec_vendor: [u8], usb_os: [u8]) -> u8 needs { Rt } {
+    let hdr = pm_hdr()
+    if hdr == 0u64 {
+        return PM_PROFILE_DEFAULT
+    }
+    let sn = cec_name[0u64..mem_cstr_len(cec_name)]
+    let sv = cec_vendor[0u64..mem_cstr_len(cec_vendor)]
+    let so = usb_os[0u64..mem_cstr_len(usb_os)]
+    let rn: [u8; 16] = [0u8; 16]
+    let rv: [u8; 8] = [0u8; 8]
+    let ro: [u8; 12] = [0u8; 12]
+
+    let best_id = PM_PROFILE_DEFAULT
+    let best_score: i32 = -1i32
+
+    pm_lock(hdr)
+    let id: u8 = 1u8
+    while id <= PM_PROFILES_MAX {
+        if pm_slot_used(hdr, id) {
+            let saddr = pm_slot_addr(hdr, id)
+            let rn_len = Rt.cstr_read(saddr + PM_S_OFF_CEC_NAME, mut rn[..]).to_u64()
+            let rv_len = Rt.cstr_read(saddr + PM_S_OFF_CEC_VENDOR, mut rv[..]).to_u64()
+            let ro_len = Rt.cstr_read(saddr + PM_S_OFF_USB_OS, mut ro[..]).to_u64()
+            let sc = kvm_core.prof_rule_score(
+                rn[0u64..rn_len],
+                rv[0u64..rv_len],
+                ro[0u64..ro_len],
+                sn,
+                sv,
+                so,
+            )
+            if sc > best_score {
+                best_score = sc
+                best_id = id
+            }
+        }
+        id += 1u8
+    }
+    pm_unlock(hdr)
+    best_id
+}
+
+pub fn profiles_welcome_internal() needs { Rt } {
+    let hdr = pm_hdr()
+    if hdr == 0u64 {
+        return
+    }
+    pm_lock(hdr)
+    mem_wr_u8(hdr + PM_OFF_WELCOME, 1u8)
+    let _ = pm_write_asks(hdr)
+    pm_unlock(hdr)
+}
+
+pub fn profiles_dismiss_internal(json: [u8], mut out_err: [u8]) -> i32 needs { Rt } {
+    pm_clear_err(mut out_err)
+    let hdr = pm_hdr()
+    if hdr == 0u64 {
+        return ESP_ERR_INVALID_STATE
+    }
+    let bounds: [u32; 2] = [0u32; 2]
+    if !pm_js_parse_object(json, mut bounds[..]) {
+        pm_set_err(mut out_err, b"body must be a JSON object")
+        return ESP_ERR_INVALID_ARG
+    }
+    let obj_s = bounds[0].to_u64()
+    let obj_e = bounds[1].to_u64()
+
+    let sp: [u32; 2] = [0u32; 2]
+    let preset_idx: i32 = -1i32
+    if pm_js_find_member(json, obj_s, obj_e, b"preset", mut sp[..]) {
+        let pbuf: [u8; 32] = [0u8; 32]
+        let ok = false
+        if pm_js_val_is_str(json, sp[0].to_u64(), sp[1].to_u64()) {
+            let plen = pm_js_unescape_str(
+                json,
+                sp[0].to_u64() + 1u64,
+                sp[1].to_u64() - 1u64,
+                mut pbuf[..],
+                false,
+            )
+            if plen >= 0i32 {
+                preset_idx = pm_find_preset(pbuf[0u64..plen.to_u64()])
+                ok = preset_idx >= 0i32
+            }
+        }
+        if !ok {
+            pm_set_err(mut out_err, b"no such preset")
+            return ESP_ERR_INVALID_ARG
+        }
+    }
+
+    let has_tour = false
+    let tour_buf: [u8; 24] = [0u8; 24]
+    let tour_len: u64 = 0u64
+    if pm_js_find_member(json, obj_s, obj_e, b"tour", mut sp[..]) {
+        let ok = false
+        if pm_js_val_is_str(json, sp[0].to_u64(), sp[1].to_u64()) {
+            let tlen = pm_js_unescape_str(
+                json,
+                sp[0].to_u64() + 1u64,
+                sp[1].to_u64() - 1u64,
+                mut tour_buf[..],
+                false,
+            )
+            if tlen >= 0i32 && kvm_core.prof_tour_ver_ok(tour_buf[0u64..tlen.to_u64()]) {
+                tour_len = tlen.to_u64()
+                has_tour = true
+                ok = true
+            }
+        }
+        if !ok {
+            pm_set_err(mut out_err, b"tour: a version string")
+            return ESP_ERR_INVALID_ARG
+        }
+    }
+
+    let welcome_true = pm_js_find_member(json, obj_s, obj_e, b"welcome", mut sp[..])
+        && pm_js_val_is_true(json, sp[0].to_u64(), sp[1].to_u64())
+
+    pm_lock(hdr)
+    if welcome_true {
+        mem_wr_u8(hdr + PM_OFF_WELCOME, 0u8)
+    }
+    if has_tour {
+        Rt.cstr_write(hdr + PM_OFF_TOUR_VER, PM_TOUR_VER_CAP, tour_buf[0u64..tour_len])
+    }
+    if preset_idx >= 0i32 {
+        let dec = mem_rd_u8(hdr + PM_OFF_DECLINED)
+        let bit = (1u32 << preset_idx.to_u32()).to_u8()
+        mem_wr_u8(hdr + PM_OFF_DECLINED, dec | bit)
+    }
+    let res = pm_write_asks(hdr)
+    pm_unlock(hdr)
+    res
+}
+
+pub fn profiles_usb_net_blocker_internal(mut out_name: [u8]) -> bool needs { Rt } {
+    let legacy = cfg_default_int_internal(b"usb_legacy")
+    let pad = cfg_default_int_internal(b"usb_pad")
+    if !kvm_core.usb_net_fits(legacy, pad) {
+        let _ = pm_copy_cstr(mut out_name, b"Default")
+        return true
+    }
+    if out_name.len > 0u64 {
+        out_name[0] = 0u8
+    }
+    false
+}
+
+pub fn profiles_note_seen_internal(
+    cec_name: [u8],
+    cec_vendor: [u8],
+    usb_os: [u8],
+    fp: [u8],
+) needs { Rt } {
+    let hdr = pm_hdr()
+    if hdr == 0u64 {
+        return
+    }
+    pm_lock(hdr)
+    Rt.cstr_write(hdr + PM_OFF_SEEN_FP, PM_FP_CAP, fp)
+    Rt.cstr_write(hdr + PM_OFF_SEEN_NAME, PM_CEC_NAME_CAP, cec_name)
+    Rt.cstr_write(hdr + PM_OFF_SEEN_VENDOR, PM_CEC_VENDOR_CAP, cec_vendor)
+    Rt.cstr_write(hdr + PM_OFF_SEEN_OS, PM_USB_OS_CAP, usb_os)
+    pm_unlock(hdr)
+}
+
+pub fn profiles_device_settled_internal(
+    cec_name: [u8],
+    cec_vendor: [u8],
+    usb_os: [u8],
+    fp: [u8],
+) -> bool needs { Rt } {
+    let hdr = pm_hdr()
+    if hdr == 0u64 {
+        return false
+    }
+    let fp_len = mem_cstr_len(fp)
+    let fp_clean = fp[0u64..fp_len]
+    pm_restarts_new_source(fp_clean)
+
+    let last: [u8; 48] = [0u8; 48]
+    let last_len_arr: [u32; 1] = [0u32; 1]
+    let last_len: u64 = 0u64
+    if Rt.nvs_get_str(b"kvm_prof", b"seen", mut last[..], mut last_len_arr[..]) == ESP_OK {
+        last_len = last_len_arr[0].to_u64()
+    }
+    let same = mem_bytes_eq(last[0u64..last_len], fp_clean)
+    let manual = mem_rd_u8(hdr + PM_OFF_MANUAL) != 0u8
+    let was = mem_rd_u8(hdr + PM_OFF_ACTIVE)
+    let id = if same && manual {
+        was
+    } else {
+        profiles_pick_internal(cec_name, cec_vendor, usb_os)
+    }
+    let flags: u32 = (if same { kvm_core.PROF_SETTLED_SAME_FP } else { 0u32 })
+        | (if manual { kvm_core.PROF_SETTLED_MANUAL } else { 0u32 })
+    let act = kvm_core.prof_settled_action(flags, was, id)
+    if act == kvm_core.PROF_ACT_NOOP {
+        return false
+    }
+    if act == kvm_core.PROF_ACT_SAVE_ONLY
+        || act == kvm_core.PROF_ACT_SAVE_AND_SELECT
+        || act == kvm_core.PROF_ACT_SAVE_AND_CLEAR_MANUAL
+    {
+        let _ = Rt.nvs_set_str(b"kvm_prof", b"seen", fp_clean)
+    }
+    let log_b: [u8; 128] = [0u8; 128]
+    let lp = wh_push_bytes(mut log_b[..], 0u64, if same { b"same device \""[..] } else { b"new device \""[..] })
+    lp = wh_push_bytes(mut log_b[..], lp, fp_clean)
+    lp = wh_push_bytes(mut log_b[..], lp, b"\": profile ")
+    lp = wh_push_u64(mut log_b[..], lp, id.to_u64())
+    Rt.log(RT_LOG_INFO, b"kvm_prof", log_b[0u64..lp])
+
+    let rb: [u8; 1] = [0u8; 1]
+    if act == kvm_core.PROF_ACT_SAVE_AND_SELECT || act == kvm_core.PROF_ACT_SELECT_ONLY {
+        let _ = profiles_select_internal(id, false, mut rb[..])
+        return true
+    }
+    if act == kvm_core.PROF_ACT_SAVE_AND_CLEAR_MANUAL {
+        let _ = profiles_select_internal(id, false, mut rb[..])
+    }
+    false
+}
+
+pub fn profiles_restart_allowed_internal() -> bool needs { Rt } {
+    let hdr = pm_hdr()
+    let n = pm_read_restarts()
+    if !kvm_core.prof_restart_allowed(n) {
+        let log_b: [u8; 128] = [0u8; 128]
+        let lp = wh_push_bytes(mut log_b[..], 0u64, b"restarted for a profile ")
+        lp = wh_push_u64(mut log_b[..], lp, n.to_u64())
+        lp = wh_push_bytes(mut log_b[..], lp, b" times in a row; not again until it settles")
+        Rt.log(RT_LOG_WARN, b"kvm_prof", log_b[0u64..lp])
+        return false
+    }
+    let _ = Rt.nvs_set_u8(b"kvm_prof", b"restarts", n + 1u8)
+    let fp: [u8; 48] = [0u8; 48]
+    let cec_len: u64 = 0u64
+    if hdr != 0u64 {
+        pm_lock(hdr)
+        let _ = Rt.cstr_read(hdr + PM_OFF_SEEN_FP, mut fp[..])
+        pm_unlock(hdr)
+        let cl = kvm_core.prof_cec_part_len(fp[..]).to_u64()
+        cec_len = if cl >= PM_FP_CAP { PM_FP_CAP - 1u64 } else { cl }
+    }
+    let _ = Rt.nvs_set_str(b"kvm_prof", b"rst_cec", fp[0u64..cec_len])
+    true
+}
+
+pub fn profiles_uptime_ok_internal() needs { Rt } {
+    if pm_read_restarts() != 0u8 {
+        let _ = Rt.nvs_set_u8(b"kvm_prof", b"restarts", 0u8)
+    }
+}
+
+// ---- Public C FFI exports (`kvm_blood_prof_svc_*`) ------------------------
+
+@export("kvm_blood_prof_svc_active")
+pub fn prof_svc_active_ffi() -> u8 needs { Rt } {
+    profiles_active_internal()
+}
+
+@export("kvm_blood_prof_svc_manual")
+pub fn prof_svc_manual_ffi() -> bool needs { Rt } {
+    profiles_manual_internal()
+}
+
+@export("kvm_blood_prof_svc_json_alloc")
+pub fn prof_svc_json_alloc_ffi() -> u64 needs { Rt } {
+    profiles_json_alloc_internal()
+}
+
+@export("kvm_blood_prof_svc_create")
+pub fn prof_svc_create_ffi(
+    json: [u8],
+    mut out_id: [u8],
+    mut out_reboot: [u8],
+    mut out_err: [u8],
+) -> i32 needs { Rt } {
+    profiles_create_internal(json, mut out_id, mut out_reboot, mut out_err)
+}
+
+@export("kvm_blood_prof_svc_update")
+pub fn prof_svc_update_ffi(
+    json: [u8],
+    mut out_reboot: [u8],
+    mut out_err: [u8],
+) -> i32 needs { Rt } {
+    profiles_update_internal(json, mut out_reboot, mut out_err)
+}
+
+@export("kvm_blood_prof_svc_delete")
+pub fn prof_svc_delete_ffi(id: u8, mut out_reboot: [u8]) -> i32 needs { Rt } {
+    profiles_delete_internal(id, mut out_reboot)
+}
+
+@export("kvm_blood_prof_svc_select")
+pub fn prof_svc_select_ffi(id: u8, manual: bool, mut out_reboot: [u8]) -> i32 needs { Rt } {
+    profiles_select_internal(id, manual, mut out_reboot)
+}
+
+@export("kvm_blood_prof_svc_pick")
+pub fn prof_svc_pick_ffi(cec_name: [u8], cec_vendor: [u8], usb_os: [u8]) -> u8 needs { Rt } {
+    profiles_pick_internal(cec_name, cec_vendor, usb_os)
+}
+
+@export("kvm_blood_prof_svc_welcome")
+pub fn prof_svc_welcome_ffi() needs { Rt } {
+    profiles_welcome_internal()
+}
+
+@export("kvm_blood_prof_svc_dismiss")
+pub fn prof_svc_dismiss_ffi(json: [u8], mut out_err: [u8]) -> i32 needs { Rt } {
+    profiles_dismiss_internal(json, mut out_err)
+}
+
+@export("kvm_blood_prof_svc_usb_net_blocker")
+pub fn prof_svc_usb_net_blocker_ffi(mut out_name: [u8]) -> bool needs { Rt } {
+    profiles_usb_net_blocker_internal(mut out_name)
+}
+
+@export("kvm_blood_prof_svc_note_seen")
+pub fn prof_svc_note_seen_ffi(
+    cec_name: [u8],
+    cec_vendor: [u8],
+    usb_os: [u8],
+    fp: [u8],
+) needs { Rt } {
+    profiles_note_seen_internal(cec_name, cec_vendor, usb_os, fp)
+}
+
+@export("kvm_blood_prof_svc_device_settled")
+pub fn prof_svc_device_settled_ffi(
+    cec_name: [u8],
+    cec_vendor: [u8],
+    usb_os: [u8],
+    fp: [u8],
+) -> bool needs { Rt } {
+    profiles_device_settled_internal(cec_name, cec_vendor, usb_os, fp)
+}
+
+@export("kvm_blood_prof_svc_restart_allowed")
+pub fn prof_svc_restart_allowed_ffi() -> bool needs { Rt } {
+    profiles_restart_allowed_internal()
+}
+
+@export("kvm_blood_prof_svc_uptime_ok")
+pub fn prof_svc_uptime_ok_ffi() needs { Rt } {
+    profiles_uptime_ok_internal()
+}

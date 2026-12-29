@@ -1,0 +1,297 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// C FFI entry points exported by the consolidated ESP-KVM Blood archive (`kvm_blood.h`).
+namespace kvm_fw;
+
+// --- USB endpoint / FIFO budget --------------------------------------------
+
+@export("kvm_blood_usb_fns_from_settings")
+@budget(max_heap_allocs: 0)
+pub fn usb_fns_from_settings(
+    legacy: i32,
+    pad: i32,
+    msc: i32,
+    serial: i32,
+    speaker: i32,
+    video: bool,
+    net: i32,
+    rel: i32,
+) -> u32 {
+    kvm_core.usb_fns_from_settings(legacy, pad, msc, serial, speaker, video, net, rel)
+}
+
+@export("kvm_blood_usb_net_fits")
+@budget(max_heap_allocs: 0)
+pub fn usb_net_fits(legacy: i32, pad: i32) -> bool {
+    kvm_core.usb_net_fits(legacy, pad)
+}
+
+@export("kvm_blood_usb_budget_trim")
+@budget(max_heap_allocs: 0)
+pub fn usb_budget_trim(fns: u32, high_speed: bool, mut dropped: [u32]) -> u32 {
+    let (kept, gone) = kvm_core.usb_budget_trim(fns, high_speed)
+    if dropped.len >= 1u64 {
+        dropped[0] = gone
+    }
+    kept
+}
+
+// --- HDMI bridge EDID & timing validation ----------------------------------
+
+@export("kvm_blood_bridge_timings_valid")
+@budget(max_heap_allocs: 0)
+pub fn bridge_timings_valid(
+    lock_flags: u8,
+    hact: u16,
+    vact: u16,
+    htotal: u16,
+    vtotal: u16,
+) -> bool {
+    let lock = kvm_drivers.BridgeLock {
+        tmds: (lock_flags & 1u8) != 0u8,
+        sync: (lock_flags & 2u8) != 0u8,
+    }
+    kvm_drivers.bridge_timings_valid(lock, hact, vact, htotal, vtotal)
+}
+
+// --- SCSI MMC-6 virtual optical drive responder ----------------------------
+
+@export("kvm_blood_mmc_command")
+@budget(max_heap_allocs: 0)
+pub fn mmc_command(
+    cdb: [u8],
+    media_present: bool,
+    media_blocks: u64,
+    media_id: u32,
+    mut ev_state: [u32],
+    mut out: [u8],
+    mut sense_out: [u8],
+) -> i32 {
+    let m = kvm_drivers.MmcMedia { present: media_present, blocks: media_blocks, id: media_id }
+    let ev_in = if ev_state.len >= 3u64 {
+        kvm_drivers.MmcEvents {
+            seen: (ev_state[0] & 1u32) != 0u32,
+            seen_present: (ev_state[0] & 2u32) != 0u32,
+            seen_id: ev_state[1],
+            pending: (ev_state[2] & 0xffu32).to_u8(),
+        }
+    } else {
+        kvm_drivers.MmcEvents { seen: false, seen_present: false, seen_id: 0u32, pending: 0u8 }
+    }
+    let rep = kvm_drivers.mmc_command(cdb, m, ev_in, mut out)
+    if ev_state.len >= 3u64 {
+        ev_state[0] = (if rep.events.seen { 1u32 } else { 0u32 })
+            | (if rep.events.seen_present { 2u32 } else { 0u32 })
+        ev_state[1] = rep.events.seen_id
+        ev_state[2] = rep.events.pending.to_u32()
+    }
+    if rep.len == -1i32 && sense_out.len >= 3u64 {
+        sense_out[0] = rep.sense.key
+        sense_out[1] = rep.sense.asc
+        sense_out[2] = rep.sense.ascq
+    }
+    rep.len
+}
+
+// --- US-ASCII HID keymap & mouse jiggler state machine ---------------------
+
+// --- Five-field cron scheduler matcher -------------------------------------
+
+// --- Runbook chord/key parser ----------------------------------------------
+
+// --- Screen text OCR (kvm_screentext) --------------------------------------
+
+@export("kvm_blood_screentext_mode_ok")
+@budget(max_heap_allocs: 0)
+pub fn screentext_mode_ok(width: u32, height: u32, max_cols: u16) -> bool {
+    kvm_core.screentext_mode_ok(width, height, max_cols)
+}
+
+@export("kvm_blood_screentext_to_utf8")
+@budget(max_heap_allocs: 0)
+pub fn screentext_to_utf8(cells: [u16], cols: u16, rows: u16, mut buf: [u8]) -> u32 {
+    kvm_core.screentext_to_utf8(cells, cols, rows, mut buf)
+}
+
+@export("kvm_blood_screentext_row_contains")
+@budget(max_heap_allocs: 0)
+pub fn screentext_row_contains(cells: [u16], cols: u16, row: u16, needle: [u8]) -> bool {
+    kvm_core.screentext_row_contains(cells, cols, row, needle)
+}
+
+// --- TOTP (RFC 6238 / HMAC-SHA1 / Base32), fw_version & audio resampler ----
+
+// --- OIDC / MCP security primitives & FIPS 180-4 SHA-256 -------------------
+
+// --- URL virtual media & MCP JSON-RPC 2.0 helpers --------------------------
+
+@export("kvm_blood_url_media_parse_content_range")
+@budget(max_heap_allocs: 0)
+pub fn url_media_parse_content_range(header: [u8], mut out_ft: [i64]) {
+    let (first, total) = kvm_core.url_media_parse_content_range(header)
+    if out_ft.len >= 2u64 {
+        out_ft[0] = first
+        out_ft[1] = total
+    }
+}
+
+@export("kvm_blood_url_media_shown")
+@budget(max_heap_allocs: 0)
+pub fn url_media_shown(url: [u8], mut out: [u8]) -> u32 {
+    kvm_core.url_media_shown(url, mut out)
+}
+
+@export("kvm_blood_mcp_contains_nocase")
+@budget(max_heap_allocs: 0)
+pub fn mcp_contains_nocase(text: [u8], want: [u8]) -> bool {
+    kvm_core.mcp_contains_nocase(text, want)
+}
+
+// --- USB XInput/XID descriptors, control responder, NCM retry & frame_ring -
+
+@export("kvm_blood_xid_iface_desc")
+@budget(max_heap_allocs: 0)
+pub fn xid_iface_desc(ep_in: u8, ep_out: u8, mut out: [u8]) -> u32 {
+    kvm_drivers.xid_iface_desc(ep_in, ep_out, mut out)
+}
+
+@export("kvm_blood_xinput_iface_desc")
+@budget(max_heap_allocs: 0)
+pub fn xinput_iface_desc(itf: u8, ep_in: u8, ep_out: u8, mut out: [u8]) -> u32 {
+    kvm_drivers.xinput_iface_desc(itf, ep_in, ep_out, mut out)
+}
+
+@export("kvm_blood_xid_control_reply")
+@budget(max_heap_allocs: 0)
+pub fn xid_control_reply(
+    bm_req_type: u8,
+    b_req: u8,
+    w_value: u16,
+    w_length: u16,
+    last_report: [u8],
+    mut out: [u8],
+) -> i32 {
+    kvm_drivers.xid_control_reply(bm_req_type, b_req, w_value, w_length, last_report, mut out)
+}
+
+// --- WebDAV URL segment encoder --------------------------------------------
+
+// --- Ethernet network-trial & watchdog backoff state machines --------------
+
+// --- Auth crypto (HMAC/HKDF/PBKDF2-SHA256), HTTP auth guards & storage -----
+
+// --- Video pipeline real-time algorithms (fps_gate, flat, SPS, dirty) ------
+
+@export("kvm_blood_video_fps_gate_take")
+@budget(max_heap_allocs: 0)
+pub fn video_fps_gate_take(
+    next_us: i64,
+    now_us: i64,
+    interval_us: i64,
+    mut out_next: [i64],
+) -> bool {
+    kvm_core.video_fps_gate_take(next_us, now_us, interval_us, mut out_next)
+}
+
+@export("kvm_blood_video_fps_plan_div")
+@budget(max_heap_allocs: 0)
+pub fn video_fps_plan_div(div_in: i32, input_hz: i32, made: i32) -> i32 {
+    kvm_core.video_fps_plan_div(div_in, input_hz, made)
+}
+
+@export("kvm_blood_video_h264_sps_patch_nal")
+@budget(max_heap_allocs: 0)
+pub fn video_h264_sps_patch_nal(nal: [u8], mut out: [u8], full_range: bool) -> u64 {
+    kvm_core.video_h264_sps_patch_nal(nal, mut out, full_range)
+}
+
+// --- USB Video H.264/JSON, Media LRU Cache, VPN Wake & Net Health ----------
+
+// --- Notify, Web Push (RFC 8291/8292), USB HID OS fingerprint & WoL --------
+
+@export("kvm_blood_hid_os_fingerprint")
+@budget(max_heap_allocs: 0)
+pub fn hid_os_fingerprint(probes: [u16]) -> u8 {
+    kvm_core.hid_os_fingerprint(probes)
+}
+
+@export("kvm_blood_hid_probe_trace_fmt")
+@budget(max_heap_allocs: 0)
+pub fn hid_probe_trace_fmt(probes: [u16], mut out: [u8]) -> u32 {
+    kvm_core.hid_probe_trace_fmt(probes, mut out)
+}
+
+// --- System/config/HTTP validators & Gregorian calendar --------------------
+
+// --- Thermal guard state machine -------------------------------------------
+
+@export("kvm_blood_thermal_fps_limit")
+@budget(max_heap_allocs: 0)
+pub fn thermal_fps_limit(state: i32, configured_fps: i32) -> i32 {
+    kvm_core.thermal_fps_limit(state, configured_fps)
+}
+
+// --- HTTP / TLS / OTA / RAM runtime guards ---------------------------------
+
+// --- USB HID report encoders, pointer math, and gamepad resolvers ----------
+
+@export("kvm_blood_hid_scale_carry")
+@budget(max_heap_allocs: 0)
+pub fn hid_scale_carry(delta: i32, num: i32, den: i32, mut carry: [i32]) -> i32 {
+    kvm_core.hid_scale_carry(delta, num, den, mut carry)
+}
+
+@export("kvm_blood_hid_clamp_abs")
+@budget(max_heap_allocs: 0)
+pub fn hid_clamp_abs(v: i32) -> u16 {
+    kvm_core.hid_clamp_abs(v)
+}
+
+@export("kvm_blood_hid_to_xinput")
+@budget(max_heap_allocs: 0)
+pub fn hid_to_xinput(buttons: u16, hat: u8, axes: [u8], mut out: [u8]) -> u32 {
+    kvm_core.hid_to_xinput(buttons, hat, axes, mut out)
+}
+
+@export("kvm_blood_hid_to_xid")
+@budget(max_heap_allocs: 0)
+pub fn hid_to_xid(buttons: u16, hat: u8, axes: [u8], mut out: [u8]) -> u32 {
+    kvm_core.hid_to_xid(buttons, hat, axes, mut out)
+}
+
+@export("kvm_blood_hid_pad_button")
+@budget(max_heap_allocs: 0)
+pub fn hid_pad_button(name: [u8]) -> u16 {
+    kvm_core.hid_pad_button_by_name(name)
+}
+
+@export("kvm_blood_hid_pad_hat")
+@budget(max_heap_allocs: 0)
+pub fn hid_pad_hat(name: [u8]) -> u8 {
+    kvm_core.hid_pad_hat_by_name(name)
+}
+
+@export("kvm_blood_hid_parse_usb_id")
+@budget(max_heap_allocs: 0)
+pub fn hid_parse_usb_id(s: [u8]) -> i32 {
+    kvm_core.hid_parse_usb_id(s)
+}
+
+@export("kvm_blood_hid_ascii_sanitize")
+@budget(max_heap_allocs: 0)
+pub fn hid_ascii_sanitize(src: [u8], mut dst: [u8]) -> u32 {
+    kvm_core.hid_ascii_sanitize(src, mut dst)
+}
+
+// --- Runbook hotkeys parser ------------------------------------------------
+
+// --- Settings policy, visibility rules, and RFC 8259 JSON escaper ----------
+
+// --- Device profile policy helpers -----------------------------------------
+
+// --- Firmware update & OTA policy (fw_install.c / update_api.c) ------------
+
+// --- Video WebSocket flow control, demand, screentext diff & hello dispatch -
+
+pub fn main() {}

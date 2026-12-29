@@ -64,6 +64,85 @@ typedef enum {
     KVM_CAP_COUNT,
 } kvm_cap_t;
 
+#ifdef ESP_PLATFORM
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#include "kvm_blood.h"
+#include "sdkconfig.h"
+
+#ifndef __cplusplus
+_Static_assert(KVM_CAP_WOL == 6 && KVM_CAP_RUNBOOK == 15 && KVM_CAP_SCHED == 16 &&
+                   KVM_CAP_NOTIFY == 17 && KVM_CAP_SERIAL == 19 && KVM_CAP_COUNT == 28,
+               "KVM_CAP_* ordinals must match blood/kvm_fw/caps_mod.blood");
+#endif
+
+/**
+ * Record the outcome of a hardware probe.
+ * @param reason_fmt printf format explaining why it is unavailable; pass NULL
+ *                   when @p available is true.
+ */
+static inline void kvm_cap_report(kvm_cap_t cap, bool available, const char *reason_fmt, ...)
+    __attribute__((format(printf, 3, 4)));
+static inline void kvm_cap_report(kvm_cap_t cap, bool available, const char *reason_fmt, ...)
+{
+    if (available || !reason_fmt) {
+        static const uint8_t empty[1] = {0};
+        kvm_blood_caps_report((uint32_t)cap, available, empty, 0u);
+        return;
+    }
+    char buf[96];
+    va_list ap;
+    va_start(ap, reason_fmt);
+    int n = vsnprintf(buf, sizeof(buf), reason_fmt, ap);
+    va_end(ap);
+    size_t len = (n <= 0) ? 0u : ((size_t)n >= sizeof(buf) ? sizeof(buf) - 1u : (size_t)n);
+    kvm_blood_caps_report((uint32_t)cap, false, (const uint8_t *)buf, len);
+}
+
+static inline bool kvm_cap_available(kvm_cap_t cap)
+{
+    return kvm_blood_caps_available((uint32_t)cap);
+}
+
+/** Stable identifier used in the REST API and in log lines ("video", "h264", ...). */
+static inline const char *kvm_cap_key(kvm_cap_t cap)
+{
+    switch (cap) {
+    case KVM_CAP_VIDEO: return "video";
+    case KVM_CAP_MJPEG: return "mjpeg";
+    case KVM_CAP_H264: return "h264";
+    case KVM_CAP_HID: return "hid";
+    case KVM_CAP_MSC: return "msc";
+    case KVM_CAP_ATX: return "atx";
+    case KVM_CAP_WOL: return "wol";
+    case KVM_CAP_AUDIO: return "audio";
+    case KVM_CAP_HTTPS: return "https";
+    case KVM_CAP_OTA: return "ota";
+    case KVM_CAP_NET_STATIC: return "net_static";
+    case KVM_CAP_WG: return "wireguard";
+    case KVM_CAP_TS: return "tailscale";
+    case KVM_CAP_WIFI: return "wifi";
+    case KVM_CAP_DISPLAY: return "display";
+    case KVM_CAP_RUNBOOK: return "runbooks";
+    case KVM_CAP_SCHED: return "scheduler";
+    case KVM_CAP_NOTIFY: return "notify";
+    case KVM_CAP_CEC: return "cec";
+    case KVM_CAP_SERIAL: return "serial";
+    case KVM_CAP_NETLOG: return "netlog";
+    case KVM_CAP_EDID: return "edid";
+    case KVM_CAP_WEBRTC: return "webrtc";
+    case KVM_CAP_GPIO: return "gpio_header";
+    case KVM_CAP_SPEAKER: return "speaker";
+    case KVM_CAP_USB_VIDEO: return "usb_video";
+    case KVM_CAP_LOCAL_FRAMES: return "local_frames";
+    case KVM_CAP_OIDC: return "oidc";
+    default: return "?";
+    }
+}
+
+#else
 /** Reset every capability to "compiled per Kconfig, not yet probed". */
 void kvm_caps_init(void);
 
@@ -98,6 +177,7 @@ void kvm_caps_log(void);
  * @return malloc'd JSON string the caller must free(), or NULL on allocation failure.
  */
 char *kvm_caps_to_json(void);
+#endif
 
 #ifdef __cplusplus
 }

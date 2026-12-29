@@ -1,0 +1,90 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Deterministic in-memory I2C device register simulator for host `blood test`.
+namespace kvm_drivers;
+
+pub struct SimI2cState {
+    pub regs: Vec<u8>,
+    pub fail_reads: bool,
+    pub fail_writes: bool,
+    pub read_ops: u32,
+    pub write_ops: u32,
+}
+
+pub fn SimI2cState.new() -> SimI2cState {
+    SimI2cState {
+        regs: Vec.filled(256u64, 0u8),
+        fail_reads: false,
+        fail_writes: false,
+        read_ops: 0u32,
+        write_ops: 0u32,
+    }
+}
+
+pub service SimI2cCtl {
+    fn set_reg(reg: u8, val: u8);
+    fn get_reg(reg: u8) -> u8;
+    fn set_faults(fail_reads: bool, fail_writes: bool);
+    fn reset();
+    fn counts() -> (u32, u32);
+}
+
+pub layer SimI2c: I2cBus, SimI2cCtl {
+    let state: Shared<Mutex<SimI2cState>> = Shared.new_mutex(SimI2cState.new())
+
+    fn read_regs(reg: u8, mut dst: [u8]) fails { I2cError } {
+        let ok: bool = state.with_mutex { mut s =>
+            s.read_ops += 1u32
+            if s.fail_reads { return false }
+            let base: u64 = reg.to_u64()
+            for i in 0u64..dst.len {
+                dst[i] = s.regs[(base + i) & 255u64]
+            }
+            true
+        }
+        if !ok { fail I2cError.Io }
+    }
+
+    fn write_regs(reg: u8, data: [u8]) fails { I2cError } {
+        let ok: bool = state.with_mutex { mut s =>
+            s.write_ops += 1u32
+            if s.fail_writes { return false }
+            let base: u64 = reg.to_u64()
+            for i in 0u64..data.len {
+                s.regs[(base + i) & 255u64] = data[i]
+            }
+            true
+        }
+        if !ok { fail I2cError.Io }
+    }
+
+    fn set_reg(reg: u8, val: u8) {
+        state.with_mutex { mut s => s.regs[reg.to_u64()] = val }
+    }
+
+    fn get_reg(reg: u8) -> u8 {
+        state.with_mutex { s => s.regs[reg.to_u64()] }
+    }
+
+    fn set_faults(fail_reads: bool, fail_writes: bool) {
+        state.with_mutex { mut s =>
+            s.fail_reads = fail_reads
+            s.fail_writes = fail_writes
+        }
+    }
+
+    fn reset() {
+        state.with_mutex { mut s =>
+            for i in 0u64..256u64 { s.regs[i] = 0u8 }
+            s.fail_reads = false
+            s.fail_writes = false
+            s.read_ops = 0u32
+            s.write_ops = 0u32
+        }
+    }
+
+    fn counts() -> (u32, u32) {
+        state.with_mutex { s => (s.read_ops, s.write_ops) }
+    }
+}

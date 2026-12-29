@@ -30,6 +30,8 @@ CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n
 CONFIG_ESP32P4_REV_MIN_300=y
 # rev 3.x: in-package PSRAM at 250 MHz, faster H.264 (see funcev_p4.defaults).
 CONFIG_SPIRAM_SPEED_250M=y
+# Blood native tasks and deeper boot frames need 12 KB on main task.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=12288
 
 # --- updates ----------------------------------------------------------------
 # Its own slug, so a device that runs this image is offered this image again.

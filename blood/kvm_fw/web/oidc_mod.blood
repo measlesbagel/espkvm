@@ -1,0 +1,786 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Blood-native OIDC & MCP Bearer client, PSRAM discovery/JWKS cache, RS256
+/// signature verification, and C FFI shims (`kvm_blood_oidc_svc_*`).
+/// Replaces components/kvm_web/oidc.c, oidc_client.c, oidc_crypto.c, oidc_http.c.
+namespace kvm_fw;
+
+// PSRAM cache state block layout anchored at RT_SLOT_OIDC_CLIENT (1552 bytes).
+priv const OC_OFF_DISC_ISSUER: u64 = 0u64       // [u8; 193] NUL-terminated
+priv const OC_OFF_DISC_EP: u64 = 196u64         // [u8; 976] packed oidc_endpoints_t
+priv const OC_OFF_DISC_UNTIL_US: u64 = 1176u64  // i64 LE
+priv const OC_OFF_JWKS_URI: u64 = 1184u64       // [u8; 321] NUL-terminated
+priv const OC_OFF_KEYS_PTR: u64 = 1512u64       // u64 LE (PSRAM ptr to JWKS JSON)
+priv const OC_OFF_KEYS_LEN: u64 = 1520u64       // u32 LE
+priv const OC_OFF_KEYS_UNTIL_US: u64 = 1528u64  // i64 LE
+priv const OC_OFF_ROTATE_AFTER_US: u64 = 1536u64 // i64 LE
+priv const OC_STATE_BYTES: u64 = 1552u64
+
+priv const OC_CACHE_US: i64 = 300_000_000i64
+priv const OC_ROTATE_COOLDOWN_US: i64 = 30_000_000i64
+priv const OC_HTTP_BUF_CAP: u64 = 16385u64
+
+// ---- Low-level byte & PSRAM scalar helpers ---------------------------------
+
+priv fn oc_zero(mut buf: [u8]) needs { Rt } {
+    Rt.zeroize_slice(mut buf)
+}
+
+priv fn oc_field_len(buf: [u8], off: u64, cap: u64) -> u64 {
+    let n: u64 = 0u64
+    while n < cap && (off + n) < buf.len && buf[off + n] != 0u8 {
+        n += 1u64
+    }
+    n
+}
+
+priv fn oc_put_i64_le(mut buf: [u8], off: u64, val: i64) {
+    let u = val.to_u64()
+    buf[off] = (u & 0xffu64).to_u8()
+    buf[off + 1u64] = ((u >> 8u64) & 0xffu64).to_u8()
+    buf[off + 2u64] = ((u >> 16u64) & 0xffu64).to_u8()
+    buf[off + 3u64] = ((u >> 24u64) & 0xffu64).to_u8()
+    buf[off + 4u64] = ((u >> 32u64) & 0xffu64).to_u8()
+    buf[off + 5u64] = ((u >> 40u64) & 0xffu64).to_u8()
+    buf[off + 6u64] = ((u >> 48u64) & 0xffu64).to_u8()
+    buf[off + 7u64] = ((u >> 56u64) & 0xffu64).to_u8()
+}
+
+priv fn oc_ensure_state() -> u64 needs { Rt } {
+    let st = Rt.slot_get(RT_SLOT_OIDC_CLIENT)
+    if st != 0u64 {
+        return st
+    }
+    let fresh = Rt.psram_calloc(OC_STATE_BYTES)
+    if fresh == 0u64 {
+        return 0u64
+    }
+    if Rt.slot_cas(RT_SLOT_OIDC_CLIENT, 0u64, fresh) {
+        return fresh
+    }
+    Rt.free_mem(fresh)
+    Rt.slot_get(RT_SLOT_OIDC_CLIENT)
+}
+
+/// Replace cached JWKS PSRAM buffer in `st` with a right-sized copy of `raw[0..raw_len]`.
+priv fn oc_cache_jwks(
+    st: u64,
+    jwks_uri: [u8],
+    raw: u64,
+    raw_len: u64,
+    now_us: i64,
+    update_rotate: bool,
+) needs { Rt } {
+    let copy = Rt.psram_calloc(raw_len + 1u64)
+    if copy == 0u64 {
+        return
+    }
+    Rt.memcpy_raw(copy, raw, raw_len)
+    let old_ptr = mem_rd_u64(st + OC_OFF_KEYS_PTR)
+    if old_ptr != 0u64 {
+        Rt.free_mem(old_ptr)
+    }
+    mem_wr_u64(st + OC_OFF_KEYS_PTR, copy)
+    mem_wr_u32(st + OC_OFF_KEYS_LEN, raw_len.to_u32())
+    Rt.memset_raw(st + OC_OFF_JWKS_URI, 0u8, kvm_core.OIDC_EP_CAP)
+    let ulen = mem_cstr_len(jwks_uri)
+    let lim = if ulen < kvm_core.OIDC_EP_CAP - 1u64 { ulen } else { kvm_core.OIDC_EP_CAP - 1u64 }
+    if lim > 0u64 {
+        Rt.write_bytes(st + OC_OFF_JWKS_URI, jwks_uri[0u64..lim])
+    }
+    mem_wr_i64(st + OC_OFF_KEYS_UNTIL_US, now_us + OC_CACHE_US)
+    if update_rotate {
+        mem_wr_i64(st + OC_OFF_ROTATE_AFTER_US, now_us + OC_ROTATE_COOLDOWN_US)
+    }
+}
+
+priv fn oc_cached_jwks_matches(st: u64, jwks_uri: [u8], now_us: i64) -> bool needs { Rt } {
+    let ptr = mem_rd_u64(st + OC_OFF_KEYS_PTR)
+    let klen = mem_rd_u32(st + OC_OFF_KEYS_LEN)
+    let until = mem_rd_i64(st + OC_OFF_KEYS_UNTIL_US)
+    if ptr == 0u64 || klen == 0u32 || now_us >= until {
+        return false
+    }
+    let cached_uri: [u8; 321] = [0u8; 321]
+    Rt.read_bytes(st + OC_OFF_JWKS_URI, mut cached_uri[..])
+    let clen = mem_cstr_len(cached_uri[..])
+    let ulen = mem_cstr_len(jwks_uri)
+    mem_bytes_eq(cached_uri[0u64..clen], jwks_uri[0u64..ulen])
+}
+
+// ---- Shared Internal Blood APIs (contract with web_oidc_api.blood) ---------
+
+/// Begin a new OIDC login flow: generate independent state, binding, PKCE verifier, and nonce.
+pub fn oidc_begin_internal(mut flow: [u8], now_us: i64) -> bool needs { Rt } {
+    if flow.len < kvm_core.OIDC_FLOW_BYTES {
+        return false
+    }
+    oc_zero(mut flow[0u64..kvm_core.OIDC_FLOW_BYTES])
+    let raw: [u8; 128] = [0u8; 128]
+    if !Rt.random_bytes(mut raw[..]) {
+        oc_zero(mut raw[..])
+        return false
+    }
+    let ok = kvm_core.oidc_b64url_encode32(
+        raw[0u64..32u64],
+        mut flow[kvm_core.OIDC_FLOW_OFF_STATE..(kvm_core.OIDC_FLOW_OFF_STATE + 44u64)],
+    )
+    if ok {
+        ok = kvm_core.oidc_b64url_encode32(
+            raw[32u64..64u64],
+            mut flow[kvm_core.OIDC_FLOW_OFF_BINDING..(kvm_core.OIDC_FLOW_OFF_BINDING + 44u64)],
+        )
+    }
+    if ok {
+        ok = kvm_core.oidc_b64url_encode32(
+            raw[64u64..96u64],
+            mut flow[kvm_core.OIDC_FLOW_OFF_VERIFIER..(kvm_core.OIDC_FLOW_OFF_VERIFIER + 44u64)],
+        )
+    }
+    if ok {
+        ok = kvm_core.oidc_b64url_encode32(
+            raw[96u64..128u64],
+            mut flow[kvm_core.OIDC_FLOW_OFF_NONCE..(kvm_core.OIDC_FLOW_OFF_NONCE + 44u64)],
+        )
+    }
+    oc_zero(mut raw[..])
+    if !ok {
+        return false
+    }
+    let deadline = now_us + kvm_core.OIDC_TRANSACTION_S * 1_000_000i64
+    oc_put_i64_le(mut flow, kvm_core.OIDC_FLOW_OFF_DEADLINE_US, deadline)
+    true
+}
+
+/// Verify an OIDC compact RS256 ID token against JWKS JSON.
+pub fn oidc_verify_id_internal(
+    cfg: [u8],
+    flow: [u8],
+    jwt: [u8],
+    keys_json: [u8],
+    now_s: i64,
+    mut out_id: [u8],
+    mut out_groups_json: [u8],
+    want_groups: bool,
+) -> i32 needs { Rt } {
+    if out_id.len >= kvm_core.OIDC_ID_BYTES {
+        oc_zero(mut out_id[0u64..kvm_core.OIDC_ID_BYTES])
+    }
+    if want_groups && out_groups_json.len > 0u64 {
+        out_groups_json[0] = 0u8
+    }
+
+    let n_box = std.bytes.Bytes.zeroed(512u64)
+    let e_buf: [u8; 4] = [0u8; 4]
+    let sig_box = std.bytes.Bytes.zeroed(512u64)
+    let meta: [u32; 5] = [0u32; 5]
+
+    let prep: i32 = {
+        let nb = n_box.slice_mut(0u64, 512u64)
+        let sb = sig_box.slice_mut(0u64, 512u64)
+        kvm_core.oidc_jwt_extract_key_and_sig(
+            jwt,
+            keys_json,
+            false,
+            mut nb,
+            mut e_buf[..],
+            mut sb,
+            mut meta[..],
+        )
+    }
+    if prep != kvm_core.OIDC_RES_VERIFIED {
+        return prep
+    }
+
+    let nlen = meta[0].to_u64()
+    let elen = meta[1].to_u64()
+    let slen = meta[2].to_u64()
+    let first = meta[3].to_u64()
+    let last = meta[4].to_u64()
+
+    let sig_ok = Rt.oidc_rs256(
+        n_box.view_range(0u64, nlen),
+        e_buf[0u64..elen],
+        jwt[0u64..last],
+        sig_box.view_range(0u64, slen),
+    )
+    if !sig_ok {
+        return kvm_core.OIDC_RES_INVALID
+    }
+
+    let seg_len = last - first - 1u64
+    if seg_len == 0u64 {
+        return kvm_core.OIDC_RES_INVALID
+    }
+    let cap = (seg_len * 3u64) / 4u64 + 1u64
+    let claims_buf = std.bytes.Bytes.zeroed(cap)
+    let plen: u64 = {
+        let dst = claims_buf.slice_mut(0u64, cap)
+        kvm_core.oidc_b64url_decode(jwt[(first + 1u64)..last], mut dst).to_u64()
+    }
+    let ok = if plen > 0u64 {
+        let view = claims_buf.view_range(0u64, plen)
+        kvm_core.oidc_verify_id_claims(
+            cfg,
+            flow,
+            view,
+            now_s,
+            mut out_id,
+            mut out_groups_json,
+            want_groups,
+        )
+    } else {
+        false
+    }
+    {
+        let z = claims_buf.slice_mut(0u64, cap)
+        oc_zero(mut z)
+    }
+    if ok { kvm_core.OIDC_RES_VERIFIED } else { kvm_core.OIDC_RES_INVALID }
+}
+
+/// Verify an RFC 9068 MCP RS256 access token against JWKS JSON.
+pub fn oidc_verify_access_internal(
+    cfg: [u8],
+    jwt: [u8],
+    keys_json: [u8],
+    now_s: i64,
+    mut out_scopes: [u8],
+) -> i32 needs { Rt } {
+    if out_scopes.len > 0u64 {
+        out_scopes[0] = 0u8
+    }
+
+    let n_box = std.bytes.Bytes.zeroed(512u64)
+    let e_buf: [u8; 4] = [0u8; 4]
+    let sig_box = std.bytes.Bytes.zeroed(512u64)
+    let meta: [u32; 5] = [0u32; 5]
+
+    let prep: i32 = {
+        let nb = n_box.slice_mut(0u64, 512u64)
+        let sb = sig_box.slice_mut(0u64, 512u64)
+        kvm_core.oidc_jwt_extract_key_and_sig(
+            jwt,
+            keys_json,
+            true,
+            mut nb,
+            mut e_buf[..],
+            mut sb,
+            mut meta[..],
+        )
+    }
+    if prep != kvm_core.OIDC_RES_VERIFIED {
+        return prep
+    }
+
+    let nlen = meta[0].to_u64()
+    let elen = meta[1].to_u64()
+    let slen = meta[2].to_u64()
+    let first = meta[3].to_u64()
+    let last = meta[4].to_u64()
+
+    let sig_ok = Rt.oidc_rs256(
+        n_box.view_range(0u64, nlen),
+        e_buf[0u64..elen],
+        jwt[0u64..last],
+        sig_box.view_range(0u64, slen),
+    )
+    if !sig_ok {
+        return kvm_core.OIDC_RES_INVALID
+    }
+
+    let seg_len = last - first - 1u64
+    if seg_len == 0u64 {
+        return kvm_core.OIDC_RES_INVALID
+    }
+    let cap = (seg_len * 3u64) / 4u64 + 1u64
+    let claims_buf = std.bytes.Bytes.zeroed(cap)
+    let plen: u64 = {
+        let dst = claims_buf.slice_mut(0u64, cap)
+        kvm_core.oidc_b64url_decode(jwt[(first + 1u64)..last], mut dst).to_u64()
+    }
+    let res: i32 = if plen > 0u64 {
+        let view = claims_buf.view_range(0u64, plen)
+        kvm_core.oidc_verify_access_claims(cfg, view, now_s, mut out_scopes)
+    } else {
+        kvm_core.OIDC_RES_INVALID
+    }
+    {
+        let z = claims_buf.slice_mut(0u64, cap)
+        oc_zero(mut z)
+    }
+    res
+}
+
+/// Fetch and validate OIDC discovery metadata (with 5-minute PSRAM cache unless `fresh`).
+pub fn oidc_discover_internal(
+    cfg: [u8],
+    mut ep: [u8],
+    now_us: i64,
+    fresh: bool,
+) -> bool needs { Rt } {
+    if cfg.len < kvm_core.OIDC_CFG_BYTES || ep.len < kvm_core.OIDC_EP_BYTES {
+        return false
+    }
+    let st = oc_ensure_state()
+    let iss_len = oc_field_len(cfg, kvm_core.OIDC_CFG_OFF_ISSUER, kvm_core.OIDC_CFG_CAP_ISSUER)
+    let cfg_iss = cfg[kvm_core.OIDC_CFG_OFF_ISSUER..(kvm_core.OIDC_CFG_OFF_ISSUER + iss_len)]
+
+    if !fresh && st != 0u64 {
+        let until = mem_rd_i64(st + OC_OFF_DISC_UNTIL_US)
+        if now_us < until {
+            let ciss: [u8; 193] = [0u8; 193]
+            Rt.read_bytes(st + OC_OFF_DISC_ISSUER, mut ciss[..])
+            let clen = mem_cstr_len(ciss[..])
+            if mem_bytes_eq(ciss[0u64..clen], cfg_iss) {
+                Rt.read_bytes(st + OC_OFF_DISC_EP, mut ep[0u64..kvm_core.OIDC_EP_BYTES])
+                return true
+            }
+        }
+    }
+
+    let url: [u8; 256] = [0u8; 256]
+    let ulen = kvm_core.oidc_discovery_url_fmt(cfg, mut url[..])
+    if ulen <= 0i32 {
+        return false
+    }
+
+    let raw = Rt.psram_calloc(OC_HTTP_BUF_CAP)
+    if raw == 0u64 {
+        return false
+    }
+    let got = Rt.oidc_https_raw(
+        url[0u64..ulen.to_u64()],
+        b"",
+        false,
+        raw,
+        OC_HTTP_BUF_CAP.to_u32(),
+    )
+    let ok = false
+    if got > 0i32 && got.to_u64() < OC_HTTP_BUF_CAP {
+        let g64 = got.to_u64()
+        let doc = std.bytes.Bytes.zeroed(g64)
+        {
+            let dst = doc.slice_mut(0u64, g64)
+            Rt.read_bytes(raw, mut dst)
+        }
+        let view = doc.view_range(0u64, g64)
+        ok = kvm_core.oidc_discovery_read(cfg, view, mut ep)
+    }
+    Rt.zeroize_raw(raw, OC_HTTP_BUF_CAP)
+    Rt.free_mem(raw)
+
+    if ok && !fresh && st != 0u64 {
+        Rt.memset_raw(st + OC_OFF_DISC_ISSUER, 0u8, kvm_core.OIDC_CFG_CAP_ISSUER)
+        if iss_len > 0u64 {
+            Rt.write_bytes(st + OC_OFF_DISC_ISSUER, cfg_iss)
+        }
+        Rt.write_bytes(st + OC_OFF_DISC_EP, ep[0u64..kvm_core.OIDC_EP_BYTES])
+        mem_wr_i64(st + OC_OFF_DISC_UNTIL_US, now_us + OC_CACHE_US)
+    }
+    ok
+}
+
+/// Exchange an authorization code at `ep.token` and verify the returned `id_token`
+/// using the cached or refreshed JWKS.
+pub fn oidc_exchange_internal(
+    cfg: [u8],
+    ep: [u8],
+    flow: [u8],
+    code: [u8],
+    now_us: i64,
+    mut out_id: [u8],
+    mut out_groups_json: [u8],
+    want_groups: bool,
+) -> bool needs { Rt } {
+    if cfg.len < kvm_core.OIDC_CFG_BYTES
+        || ep.len < kvm_core.OIDC_EP_BYTES
+        || flow.len < kvm_core.OIDC_FLOW_BYTES
+        || out_id.len < kvm_core.OIDC_ID_BYTES
+    {
+        return false
+    }
+
+    let code_len = mem_cstr_len(code)
+    let form_cap = 1024u64 + code_len * 3u64
+    let form_buf = std.bytes.Bytes.zeroed(form_cap)
+    let flen: i32 = {
+        let dst = form_buf.slice_mut(0u64, form_cap)
+        kvm_core.oidc_token_form_fmt(cfg, flow, code[0u64..code_len], mut dst)
+    }
+    if flen <= 0i32 {
+        {
+            let z = form_buf.slice_mut(0u64, form_cap)
+            oc_zero(mut z)
+        }
+        return false
+    }
+
+    let flen64 = flen.to_u64()
+    let reply_raw = Rt.psram_calloc(OC_HTTP_BUF_CAP)
+    if reply_raw == 0u64 {
+        {
+            let z = form_buf.slice_mut(0u64, form_cap)
+            oc_zero(mut z)
+        }
+        return false
+    }
+
+    let tok_len = oc_field_len(ep, kvm_core.OIDC_EP_OFF_TOKEN, kvm_core.OIDC_EP_CAP)
+    let tok_url = ep[kvm_core.OIDC_EP_OFF_TOKEN..(kvm_core.OIDC_EP_OFF_TOKEN + tok_len)]
+    let rlen: i32 = {
+        let fv = form_buf.view_range(0u64, flen64)
+        Rt.oidc_https_raw(tok_url, fv, true, reply_raw, OC_HTTP_BUF_CAP.to_u32())
+    }
+    {
+        let z = form_buf.slice_mut(0u64, form_cap)
+        oc_zero(mut z)
+    }
+
+    if rlen <= 0i32 || rlen.to_u64() >= OC_HTTP_BUF_CAP {
+        Rt.zeroize_raw(reply_raw, OC_HTTP_BUF_CAP)
+        Rt.free_mem(reply_raw)
+        return false
+    }
+
+    let r64 = rlen.to_u64()
+    let reply_buf = std.bytes.Bytes.zeroed(r64)
+    {
+        let dst = reply_buf.slice_mut(0u64, r64)
+        Rt.read_bytes(reply_raw, mut dst)
+    }
+    Rt.zeroize_raw(reply_raw, OC_HTTP_BUF_CAP)
+    Rt.free_mem(reply_raw)
+
+    let jwt_cap = r64 + 1u64
+    let jwt_buf = std.bytes.Bytes.zeroed(jwt_cap)
+    let jlen: i32 = {
+        let rview = reply_buf.view_range(0u64, r64)
+        let jdst = jwt_buf.slice_mut(0u64, jwt_cap)
+        kvm_core.oidc_token_reply_id_token(rview, mut jdst)
+    }
+    {
+        let z = reply_buf.slice_mut(0u64, r64)
+        oc_zero(mut z)
+    }
+    if jlen <= 0i32 {
+        {
+            let z = jwt_buf.slice_mut(0u64, jwt_cap)
+            oc_zero(mut z)
+        }
+        return false
+    }
+
+    let jlen64 = jlen.to_u64()
+    let st = oc_ensure_state()
+    let jwks_len = oc_field_len(ep, kvm_core.OIDC_EP_OFF_JWKS, kvm_core.OIDC_EP_CAP)
+    let jwks_uri = ep[kvm_core.OIDC_EP_OFF_JWKS..(kvm_core.OIDC_EP_OFF_JWKS + jwks_len)]
+
+    let done = false
+    let ok = false
+
+    // Try cached JWKS when not running the live test flow (want_groups == false).
+    if !want_groups && st != 0u64 && oc_cached_jwks_matches(st, jwks_uri, now_us) {
+        let kptr = mem_rd_u64(st + OC_OFF_KEYS_PTR)
+        let klen = mem_rd_u32(st + OC_OFF_KEYS_LEN).to_u64()
+        let kbuf = std.bytes.Bytes.zeroed(klen)
+        {
+            let dst = kbuf.slice_mut(0u64, klen)
+            Rt.read_bytes(kptr, mut dst)
+        }
+        let r: i32 = {
+            let jv = jwt_buf.view_range(0u64, jlen64)
+            let kv = kbuf.view_range(0u64, klen)
+            oidc_verify_id_internal(
+                cfg,
+                flow,
+                jv,
+                kv,
+                Rt.unix_sec(),
+                mut out_id,
+                mut out_groups_json,
+                want_groups,
+            )
+        }
+        if r != kvm_core.OIDC_RES_UNKNOWN_KEY {
+            ok = r == kvm_core.OIDC_RES_VERIFIED
+            done = true
+        }
+    }
+
+    if !done {
+        let fresh_raw = Rt.psram_calloc(OC_HTTP_BUF_CAP)
+        if fresh_raw != 0u64 {
+            let fn_len = Rt.oidc_https_raw(jwks_uri, b"", false, fresh_raw, OC_HTTP_BUF_CAP.to_u32())
+            if fn_len > 0i32 && fn_len.to_u64() < OC_HTTP_BUF_CAP {
+                let f64 = fn_len.to_u64()
+                let fbuf = std.bytes.Bytes.zeroed(f64)
+                {
+                    let dst = fbuf.slice_mut(0u64, f64)
+                    Rt.read_bytes(fresh_raw, mut dst)
+                }
+                let r: i32 = {
+                    let jv = jwt_buf.view_range(0u64, jlen64)
+                    let fv = fbuf.view_range(0u64, f64)
+                    oidc_verify_id_internal(
+                        cfg,
+                        flow,
+                        jv,
+                        fv,
+                        Rt.unix_sec(),
+                        mut out_id,
+                        mut out_groups_json,
+                        want_groups,
+                    )
+                }
+                ok = r == kvm_core.OIDC_RES_VERIFIED
+                if ok && !want_groups && st != 0u64 {
+                    oc_cache_jwks(st, jwks_uri, fresh_raw, f64, now_us, true)
+                }
+            }
+            Rt.zeroize_raw(fresh_raw, OC_HTTP_BUF_CAP)
+            Rt.free_mem(fresh_raw)
+        }
+    }
+
+    {
+        let z = jwt_buf.slice_mut(0u64, jwt_cap)
+        oc_zero(mut z)
+    }
+    ok
+}
+
+/// Verify an MCP Bearer access token using the shared discovery & JWKS cache,
+/// refreshing JWKS at most once per 30s cooldown on an unknown kid.
+pub fn oidc_verify_bearer_internal(
+    cfg: [u8],
+    jwt: [u8],
+    now_us: i64,
+    mut out_scopes: [u8],
+) -> i32 needs { Rt } {
+    if out_scopes.len > 0u64 {
+        out_scopes[0] = 0u8
+    }
+    if cfg.len < kvm_core.OIDC_CFG_BYTES {
+        return kvm_core.OIDC_RES_INVALID
+    }
+    let ep_box = std.bytes.Bytes.zeroed(kvm_core.OIDC_EP_BYTES)
+    let disc_ok: bool = {
+        let ep_dst = ep_box.slice_mut(0u64, kvm_core.OIDC_EP_BYTES)
+        oidc_discover_internal(cfg, mut ep_dst, now_us, false)
+    }
+    if !disc_ok {
+        return kvm_core.OIDC_RES_INVALID
+    }
+    let st = oc_ensure_state()
+    let ep_view = ep_box.view_range(0u64, kvm_core.OIDC_EP_BYTES)
+    let jwks_len = oc_field_len(ep_view, kvm_core.OIDC_EP_OFF_JWKS, kvm_core.OIDC_EP_CAP)
+    let jwks_uri = ep_view[kvm_core.OIDC_EP_OFF_JWKS..(kvm_core.OIDC_EP_OFF_JWKS + jwks_len)]
+
+    if st != 0u64 && oc_cached_jwks_matches(st, jwks_uri, now_us) {
+        let kptr = mem_rd_u64(st + OC_OFF_KEYS_PTR)
+        let klen = mem_rd_u32(st + OC_OFF_KEYS_LEN).to_u64()
+        let kbuf = std.bytes.Bytes.zeroed(klen)
+        {
+            let dst = kbuf.slice_mut(0u64, klen)
+            Rt.read_bytes(kptr, mut dst)
+        }
+        let kv = kbuf.view_range(0u64, klen)
+        let r = oidc_verify_access_internal(cfg, jwt, kv, Rt.unix_sec(), mut out_scopes)
+        let rotate_after = mem_rd_i64(st + OC_OFF_ROTATE_AFTER_US)
+        if r != kvm_core.OIDC_RES_UNKNOWN_KEY || now_us < rotate_after {
+            return r
+        }
+    }
+
+    if st != 0u64 {
+        mem_wr_i64(st + OC_OFF_ROTATE_AFTER_US, now_us + OC_ROTATE_COOLDOWN_US)
+    }
+
+    let fresh_raw = Rt.psram_calloc(OC_HTTP_BUF_CAP)
+    if fresh_raw == 0u64 {
+        return kvm_core.OIDC_RES_INVALID
+    }
+    let fn_len = Rt.oidc_https_raw(jwks_uri, b"", false, fresh_raw, OC_HTTP_BUF_CAP.to_u32())
+    if fn_len <= 0i32 || fn_len.to_u64() >= OC_HTTP_BUF_CAP {
+        Rt.zeroize_raw(fresh_raw, OC_HTTP_BUF_CAP)
+        Rt.free_mem(fresh_raw)
+        return kvm_core.OIDC_RES_INVALID
+    }
+    let f64 = fn_len.to_u64()
+    let fbuf = std.bytes.Bytes.zeroed(f64)
+    {
+        let dst = fbuf.slice_mut(0u64, f64)
+        Rt.read_bytes(fresh_raw, mut dst)
+    }
+    let fv = fbuf.view_range(0u64, f64)
+    let r = oidc_verify_access_internal(cfg, jwt, fv, Rt.unix_sec(), mut out_scopes)
+    if (r == kvm_core.OIDC_RES_VERIFIED || r == kvm_core.OIDC_RES_INSUFFICIENT_SCOPE) && st != 0u64 {
+        oc_cache_jwks(st, jwks_uri, fresh_raw, f64, now_us, false)
+    }
+    Rt.zeroize_raw(fresh_raw, OC_HTTP_BUF_CAP)
+    Rt.free_mem(fresh_raw)
+    r
+}
+
+// ---- C FFI Exports (`kvm_blood_oidc_svc_*`) for oidc.h & oidc_client.h -----
+
+@export("kvm_blood_oidc_svc_json_valid_object")
+@budget(max_heap_allocs: 0)
+pub fn oidc_svc_json_valid_object(json: [u8]) -> bool {
+    kvm_core.oidc_json_valid_object(json)
+}
+
+@export("kvm_blood_oidc_svc_cfg_read")
+@budget(max_heap_allocs: 0)
+pub fn oidc_svc_cfg_read(json: [u8], mut out_cfg: [u8]) -> bool {
+    kvm_core.oidc_cfg_read(json, mut out_cfg)
+}
+
+@export("kvm_blood_oidc_svc_cfg_to_json")
+@budget(max_heap_allocs: 0)
+pub fn oidc_svc_cfg_to_json(cfg: [u8], mut out: [u8]) -> i32 {
+    kvm_core.oidc_cfg_to_json(cfg, mut out)
+}
+
+@export("kvm_blood_oidc_svc_resource_metadata")
+@budget(max_heap_allocs: 0)
+pub fn oidc_svc_resource_metadata(cfg: [u8], mut out: [u8]) -> i32 {
+    kvm_core.oidc_resource_metadata_json(cfg, mut out)
+}
+
+@export("kvm_blood_oidc_svc_www_authenticate")
+@budget(max_heap_allocs: 0)
+pub fn oidc_svc_www_authenticate(cfg: [u8], err: [u8], scope: [u8], mut out: [u8]) -> i32 {
+    kvm_core.oidc_www_authenticate_fmt(cfg, err, scope, mut out)
+}
+
+@export("kvm_blood_oidc_svc_origin_matches")
+@budget(max_heap_allocs: 0)
+pub fn oidc_svc_origin_matches(
+    cfg: [u8],
+    host: [u8],
+    origin: [u8],
+    has_origin: bool,
+) -> bool {
+    kvm_core.oidc_origin_matches_cfg(cfg, host, origin, has_origin)
+}
+
+@export("kvm_blood_oidc_svc_discovery")
+@budget(max_heap_allocs: 0)
+pub fn oidc_svc_discovery(cfg: [u8], json: [u8], mut out_ep: [u8]) -> bool {
+    kvm_core.oidc_discovery_read(cfg, json, mut out_ep)
+}
+
+@export("kvm_blood_oidc_svc_begin")
+pub fn oidc_svc_begin(mut flow: [u8], now_us: i64) -> bool needs { Rt } {
+    oidc_begin_internal(mut flow, now_us)
+}
+
+@export("kvm_blood_oidc_svc_authorize_url")
+@budget(max_heap_allocs: 0)
+pub fn oidc_svc_authorize_url(cfg: [u8], ep: [u8], flow: [u8], mut out: [u8]) -> i32 {
+    kvm_core.oidc_authorize_url_fmt(cfg, ep, flow, mut out)
+}
+
+@export("kvm_blood_oidc_svc_token_form")
+@budget(max_heap_allocs: 0)
+pub fn oidc_svc_token_form(cfg: [u8], flow: [u8], code: [u8], mut out: [u8]) -> i32 {
+    kvm_core.oidc_token_form_fmt(cfg, flow, code, mut out)
+}
+
+@export("kvm_blood_oidc_svc_bound")
+@budget(max_heap_allocs: 0)
+pub fn oidc_svc_bound(flow: [u8], state: [u8], binding: [u8], now_us: i64) -> bool {
+    kvm_core.oidc_flow_bound(flow, state, binding, now_us)
+}
+
+@export("kvm_blood_oidc_svc_callback_query")
+@budget(max_heap_allocs: 0)
+pub fn oidc_svc_callback_query(
+    query: [u8],
+    mut out_code: [u8],
+    mut out_state: [u8],
+    mut out_iss: [u8],
+    mut out_flags: [u8],
+) -> bool {
+    kvm_core.oidc_callback_query_parse(query, mut out_code, mut out_state, mut out_iss, mut out_flags)
+}
+
+@export("kvm_blood_oidc_svc_verify_id")
+pub fn oidc_svc_verify_id(
+    cfg: [u8],
+    flow: [u8],
+    jwt: [u8],
+    keys_json: [u8],
+    now_s: i64,
+    mut out_id: [u8],
+    mut out_groups_json: [u8],
+    want_groups: bool,
+) -> i32 needs { Rt } {
+    oidc_verify_id_internal(
+        cfg,
+        flow,
+        jwt,
+        keys_json,
+        now_s,
+        mut out_id,
+        mut out_groups_json,
+        want_groups,
+    )
+}
+
+@export("kvm_blood_oidc_svc_verify_access")
+pub fn oidc_svc_verify_access(
+    cfg: [u8],
+    jwt: [u8],
+    keys_json: [u8],
+    now_s: i64,
+    mut out_scopes: [u8],
+) -> i32 needs { Rt } {
+    oidc_verify_access_internal(cfg, jwt, keys_json, now_s, mut out_scopes)
+}
+
+@export("kvm_blood_oidc_svc_discover")
+pub fn oidc_svc_discover(
+    cfg: [u8],
+    mut ep: [u8],
+    now_us: i64,
+    fresh: bool,
+) -> bool needs { Rt } {
+    oidc_discover_internal(cfg, mut ep, now_us, fresh)
+}
+
+@export("kvm_blood_oidc_svc_exchange")
+pub fn oidc_svc_exchange(
+    cfg: [u8],
+    ep: [u8],
+    flow: [u8],
+    code: [u8],
+    now_us: i64,
+    mut out_id: [u8],
+    mut out_groups_json: [u8],
+    want_groups: bool,
+) -> bool needs { Rt } {
+    oidc_exchange_internal(
+        cfg,
+        ep,
+        flow,
+        code,
+        now_us,
+        mut out_id,
+        mut out_groups_json,
+        want_groups,
+    )
+}
+
+@export("kvm_blood_oidc_svc_verify_bearer")
+pub fn oidc_svc_verify_bearer(
+    cfg: [u8],
+    jwt: [u8],
+    now_us: i64,
+    mut out_scopes: [u8],
+) -> i32 needs { Rt } {
+    oidc_verify_bearer_internal(cfg, jwt, now_us, mut out_scopes)
+}

@@ -1,0 +1,40 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+namespace kvm_core;
+
+test "settings policy: json escape, legacy url, showIf, usb_net rules, and range check" {
+    let out: [u8; 32] = [0u8; 32]
+    let n = json_escape_full(std.bytes.of_str("a\"b\\c\x01").view_of(), mut out[..])
+    assert(n == 13u32 && out[1] == 92u8 && out[2] == 34u8 && out[7] == 92u8 && out[8] == 117u8 && out[12] == 49u8)
+    assert(out[13] == 0u8)
+
+    assert(cfg_is_legacy_update_url(std.bytes.of_str("https://espkvm.github.io/espkvm/manifest.json").view_of()))
+    assert(!cfg_is_legacy_update_url(std.bytes.of_str("https://fw.espkvm.io/manifest.json").view_of()))
+
+    assert(cfg_show_if_matches(1i32, 1i32, 0u32))
+    assert(!cfg_show_if_matches(1i32, 1i32, CFG_SHOW_NE))
+    assert(cfg_show_if_matches(2i32, 0b10100i32, CFG_SHOW_IN))
+    assert(!cfg_show_if_matches(2i32, 0b10100i32, CFG_SHOW_IN | CFG_SHOW_NE))
+
+    // usb_net off and not previously on -> OK even with legacy BIOS keyboard
+    assert(cfg_usb_net_verdict(0u32, 1i32, 0i32) == CFG_NET_OK)
+    // turning usb_net on while Default has legacy BIOS keyboard -> DEFAULT_BLOCKS
+    assert(cfg_usb_net_verdict(CFG_NET_RESULT, 1i32, 0i32) == CFG_NET_ERR_DEFAULT_BLOCKS)
+    // usb_net already on and turning legacy BIOS keyboard on -> NET_BLOCKS
+    assert(cfg_usb_net_verdict(CFG_NET_RESULT | CFG_NET_WAS, 1i32, 0i32) == CFG_NET_ERR_NET_BLOCKS)
+    // turning usb_net off + legacy on in same save -> HELD
+    assert(cfg_usb_net_verdict(CFG_NET_WAS, 1i32, 0i32) == CFG_NET_ERR_HELD)
+    // usb_net on with normal HID -> OK
+    assert(cfg_usb_net_verdict(CFG_NET_RESULT, 0i32, 0i32) == CFG_NET_OK)
+
+    assert(cfg_usb_net_auth_ok(CFG_AUTH_NET | CFG_AUTH_LOGIN))
+    assert(!cfg_usb_net_auth_ok(CFG_AUTH_NET))
+    assert(!cfg_usb_net_auth_ok(CFG_AUTH_TRIAL))
+    assert(cfg_usb_net_auth_ok(0u32))
+
+    assert(cfg_int_in_range(1i32, true, -5i32, 5i32))
+    assert(!cfg_int_in_range(2i32, true, 0i32, 10i32))
+    assert(cfg_int_in_range(50i32, false, 1i32, 100i32))
+    assert(!cfg_int_in_range(101i32, false, 1i32, 100i32))
+}

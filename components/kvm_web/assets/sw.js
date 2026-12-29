@@ -7,10 +7,8 @@
  * blip and shows the UI (which then reports the device as unreachable) instead
  * of the browser's dinosaur.
  */
-/* v2: the copy is refreshed on every load (v1 kept the one from install day,
- * which could be months older than the firmware). Renaming it also makes the
- * browser reinstall this worker and drop the old copy. */
-const CACHE = "espkvm-shell-v2";
+/* v3: Blood WASM console promoted to "/" (invalidates legacy Vue shell cache). */
+const CACHE = "espkvm-shell-v3";
 
 self.addEventListener("install", (e) => {
   e.waitUntil(

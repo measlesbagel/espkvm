@@ -64,48 +64,18 @@ typedef struct {
     const char *use;  /**< what holds it, in the words the console shows */
 } kvm_board_reserved_t;
 
-/**
- * Every pin a fixed peripheral holds on this board.
- *
- * Entries with a negative @c gpio are peripherals this build does not have -
- * skip them. The list is compiled per board out of the same Kconfig values the
- * drivers use, so it cannot drift from what is actually claimed.
- *
- * @param[out] count how many entries there are
- */
-const kvm_board_reserved_t *kvm_board_reserved(size_t *count);
-
 /** @return what holds @p gpio, or NULL when nothing fixed does. */
 const char *kvm_board_reserved_by(int gpio);
-
-/** What to call this board in the interface. */
-const char *kvm_board_name(void);
 
 /**
  * The id this board's published firmware image carries, e.g. "funcev" or
  * "p4-eth-rev3". Matches the release workflow's board matrix, so it names the
  * asset "espkvm-<version>-<id>.bin" in a GitHub release.
  */
-const char *kvm_board_id(void);
-
-/**
- * The image id of the same board with the other Wi-Fi chip, e.g. "p4-poe-db"
- * on the PoE board's C6 image, or NULL when the board has no such twin.
- */
-const char *kvm_board_twin_id(void);
-
-/**
- * Whether the header layout below was checked against the board in front of us
- * rather than only read off the vendor's diagram. The console says so, because
- * a pinout nobody has confirmed is a wire in the wrong place.
- */
-bool kvm_board_header_verified(void);
-
-/**
- * The board's headers, or NULL when this board has no description here.
- * @param[out] count how many there are
- */
-const kvm_board_header_t *kvm_board_headers(size_t *count);
+static inline const char *kvm_board_id(void)
+{
+    return "p4-eth-rev3";
+}
 
 #ifdef __cplusplus
 }

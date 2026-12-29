@@ -1,0 +1,1608 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood USB HID service module: boot planning, device/configuration
+/// descriptor assembly, reconnect and enumeration watchdog timers, dynamic
+/// mouse_mode switching, host OS enumeration probe trace, mouse coordinate
+/// conversion/coalescing, gamepad report encoding, and virtual-media
+/// MSC/SCSI/MMC state.
+namespace kvm_fw;
+
+// Internal-DRAM state block layout anchored at `RT_SLOT_USB_HID` (1248 bytes).
+priv const UH_STATE_SIZE: u64 = 1248u64
+
+// 8-byte aligned handles, timestamps, and pointers (0..72).
+priv const UH_OFF_RECONN_MU: u64 = 0u64
+priv const UH_OFF_RECONN_TMR: u64 = 8u64
+priv const UH_OFF_WD_TMR: u64 = 16u64
+priv const UH_OFF_RECONN_AT_US: u64 = 24u64
+priv const UH_OFF_LAST_INPUT_US: u64 = 32u64
+priv const UH_OFF_MSC_EP_ADDR: u64 = 40u64
+priv const UH_OFF_MSC_BUF0: u64 = 48u64
+priv const UH_OFF_MSC_BUF1: u64 = 56u64
+priv const UH_OFF_MSC_SEEN_BC: u64 = 64u64
+
+// 4-byte aligned scalars (72..128).
+priv const UH_OFF_FNS_ON: u64 = 72u64
+priv const UH_OFF_FNS_LEFT_OUT: u64 = 76u64
+priv const UH_OFF_USB_NAME: u64 = 80u64
+priv const UH_OFF_HID_EP_SIZE: u64 = 84u64
+priv const UH_OFF_MSC_EP_BUFSIZE: u64 = 88u64
+priv const UH_OFF_PROBE_N: u64 = 92u64
+priv const UH_OFF_WD_TRY: u64 = 96u64
+priv const UH_OFF_WD_PROBE: u64 = 100u64
+priv const UH_OFF_CARRY_X: u64 = 104u64
+priv const UH_OFF_CARRY_Y: u64 = 108u64
+priv const UH_OFF_MSC_SEQ: u64 = 112u64
+priv const UH_OFF_MSC_WANT: u64 = 116u64
+priv const UH_OFF_MSC_SEEN_BS: u64 = 120u64
+priv const UH_OFF_MMC_EV_ID: u64 = 124u64
+
+// 2-byte aligned scalars (128..144).
+priv const UH_OFF_RDESC_KBD: u64 = 128u64
+priv const UH_OFF_RDESC_PTR_ABS: u64 = 130u64
+priv const UH_OFF_RDESC_PTR_REL: u64 = 132u64
+priv const UH_OFF_RDESC_PAD: u64 = 134u64
+priv const UH_OFF_LAST_ABS_X: u64 = 136u64
+priv const UH_OFF_LAST_ABS_Y: u64 = 138u64
+
+// 1-byte flags and compact arrays (144..180).
+priv const UH_OFF_INST: u64 = 144u64
+priv const UH_OFF_PAD_MODE: u64 = 148u64
+priv const UH_OFF_PAD_KIND: u64 = 149u64
+priv const UH_OFF_KBD_ONLY: u64 = 150u64
+priv const UH_OFF_REL_MODE: u64 = 151u64
+priv const UH_OFF_CDC_PRESENT: u64 = 152u64
+priv const UH_OFF_MSC_PRESENT: u64 = 153u64
+priv const UH_OFF_MSC_CDROM: u64 = 154u64
+priv const UH_OFF_LEDS: u64 = 155u64
+priv const UH_OFF_REPLUGGING: u64 = 156u64
+priv const UH_OFF_PREPARING_RESTART: u64 = 157u64
+priv const UH_OFF_DRIVER_INSTALLED: u64 = 158u64
+priv const UH_OFF_NO_BUS_SAID: u64 = 159u64
+priv const UH_OFF_MSC_SEEN_VALID: u64 = 161u64
+priv const UH_OFF_MSC_SEEN_PRESENT: u64 = 162u64
+priv const UH_OFF_MSC_SEEN_CDROM: u64 = 163u64
+priv const UH_OFF_MSC_OWN_SENSE: u64 = 164u64
+priv const UH_OFF_MSC_SENSE: u64 = 165u64
+priv const UH_OFF_MMC_EV_SEEN: u64 = 168u64
+priv const UH_OFF_MMC_EV_PRESENT: u64 = 169u64
+priv const UH_OFF_MMC_EV_PENDING: u64 = 170u64
+priv const UH_OFF_PAD_LAST: u64 = 172u64
+
+// Fixed DRAM buffers (192..1224).
+priv const UH_OFF_MSC_SEEN_NAME: u64 = 192u64
+priv const UH_OFF_PROBES: u64 = 256u64
+priv const UH_OFF_DEV_DESC: u64 = 416u64
+priv const UH_OFF_FS_DESC: u64 = 448u64
+priv const UH_OFF_HS_DESC: u64 = 768u64
+priv const UH_OFF_CUST_MFR: u64 = 1088u64
+priv const UH_OFF_CUST_PROD: u64 = 1128u64
+priv const UH_OFF_CUST_SN: u64 = 1168u64
+priv const UH_OFF_USB_SERIAL: u64 = 1208u64
+
+// Report IDs on ITF_POINTER.
+priv const UH_RID_ABS_MOUSE: u8 = 1u8
+priv const UH_RID_REL_MOUSE: u8 = 2u8
+
+// SCSI sense / command constants matching TinyUSB `msc.h` and `msc_device.h`.
+priv const UH_SCSI_SENSE_NOT_READY: u8 = 2u8
+priv const UH_SCSI_SENSE_ILLEGAL_REQUEST: u8 = 5u8
+priv const UH_SCSI_SENSE_UNIT_ATTENTION: u8 = 6u8
+priv const UH_SCSI_SENSE_DATA_PROTECT: u8 = 7u8
+priv const UH_SCSI_CMD_PREVENT_ALLOW_REMOVAL: u8 = 0x1Eu8
+priv const UH_MSC_RET_ERROR: i32 = -1i32
+priv const UH_MSC_RET_ASYNC: i32 = -2i32
+
+@overflow(wrap)
+priv fn uh_inc_u32_wrap(v: u32) -> u32 {
+    v + 1u32
+}
+
+priv fn uh_hex_upper(nibble: u8) -> u8 {
+    let d = nibble & 0x0Fu8
+    if d < 10u8 { 48u8 + d } else { 55u8 + d }
+}
+
+priv fn uh_inst_encode(v: i32) -> u8 {
+    if v < 0i32 || v > 127i32 { 0xFFu8 } else { v.to_u8() }
+}
+
+priv fn uh_inst_decode(b: u8) -> i8 {
+    if b == 0xFFu8 || b >= 128u8 { -1i8 } else { b.to_i8() }
+}
+
+priv fn uh_state_get() -> u64 needs { Rt } {
+    Rt.slot_get(RT_SLOT_USB_HID)
+}
+
+priv fn uh_state_get_or_init() -> u64 needs { Rt } {
+    let cur = Rt.slot_get(RT_SLOT_USB_HID)
+    if cur != 0u64 {
+        return cur
+    }
+    let fresh = Rt.dram_calloc(UH_STATE_SIZE)
+    if fresh == 0u64 {
+        return 0u64
+    }
+    mem_wr_u8(fresh + UH_OFF_INST + 0u64, 0u8)
+    mem_wr_u8(fresh + UH_OFF_INST + 1u64, 1u8)
+    mem_wr_u8(fresh + UH_OFF_INST + 2u64, 0xFFu8)
+    mem_wr_u8(fresh + UH_OFF_INST + 3u64, 0xFFu8)
+    mem_wr_u16(fresh + UH_OFF_LAST_ABS_X, 16384u16)
+    mem_wr_u16(fresh + UH_OFF_LAST_ABS_Y, 16384u16)
+    let pad_init: [u8; 8] = [0u8, 0u8, 8u8, 128u8, 128u8, 128u8, 128u8, 0u8]
+    Rt.write_bytes(fresh + UH_OFF_PAD_LAST, pad_init[..])
+    if Rt.slot_cas(RT_SLOT_USB_HID, 0u64, fresh) {
+        return fresh
+    }
+    Rt.free_mem(fresh)
+    Rt.slot_get(RT_SLOT_USB_HID)
+}
+
+priv fn uh_fn_name(fn_id: u32) -> [u8] {
+    match fn_id {
+        0u32 => b"keyboard",
+        1u32 => b"mouse",
+        2u32 => b"relative mouse",
+        3u32 => b"gamepad",
+        4u32 => b"virtual media",
+        5u32 => b"serial port",
+        6u32 => b"speaker",
+        7u32 => b"USB screen sharing",
+        8u32 => b"USB network",
+        _ => b"?",
+    }
+}
+
+priv fn uh_sanitize_cstr_to_dram(src: [u8], def: [u8], dst_addr: u64) needs { Rt } {
+    let buf: [u8; 33] = [0u8; 33]
+    let n = kvm_core.hid_ascii_sanitize(src, mut buf[0u64..32u64]).to_u64()
+    if n == 0u64 {
+        let i: u64 = 0u64
+        let lim = if def.len < 32u64 { def.len } else { 32u64 }
+        while i < lim {
+            buf[i] = def[i]
+            i += 1u64
+        }
+        buf[lim] = 0u8
+    } else {
+        buf[n] = 0u8
+    }
+    Rt.write_bytes(dst_addr, buf[..])
+}
+
+priv fn uh_log_bad_id(id_str: [u8]) needs { Rt } {
+    let msg: [u8; 96] = [0u8; 96]
+    let p = wh_push_bytes(mut msg[..], 0u64, b"USB ID '")
+    p = wh_push_bytes(mut msg[..], p, id_str)
+    p = wh_push_bytes(mut msg[..], p, b"' is not 4 hex digits, keeping the default")
+    Rt.log(RT_LOG_WARN, b"usb_hid", msg[0u64..p])
+}
+
+priv fn uh_rebuild_descs(st: u64) needs { Rt } {
+    let rlens: [u16; 4] = [
+        mem_rd_u16(st + UH_OFF_RDESC_KBD),
+        mem_rd_u16(st + UH_OFF_RDESC_PTR_ABS),
+        mem_rd_u16(st + UH_OFF_RDESC_PTR_REL),
+        mem_rd_u16(st + UH_OFF_RDESC_PAD),
+    ]
+    let pad_mode = mem_rd_u8(st + UH_OFF_PAD_MODE)
+    let pad_kind = mem_rd_u8(st + UH_OFF_PAD_KIND)
+    let kbd_bit: u32 = if mem_rd_u8(st + UH_OFF_KBD_ONLY) != 0u8 { 2u32 } else { 0u32 }
+    let rel_bit: u32 = if mem_rd_u8(st + UH_OFF_REL_MODE) != 0u8 { 4u32 } else { 0u32 }
+    let fns_on = mem_rd_u32(st + UH_OFF_FNS_ON)
+    let hid_ep = mem_rd_u32(st + UH_OFF_HID_EP_SIZE).to_u16()
+
+    let desc: [u8; 320] = [0u8; 320]
+    let _ = kvm_core.usb_build_config_desc(
+        1u32 | kbd_bit | rel_bit,
+        pad_mode,
+        pad_kind,
+        fns_on,
+        hid_ep,
+        rlens[..],
+        mut desc[..],
+    )
+    Rt.write_bytes(st + UH_OFF_FS_DESC, desc[..])
+
+    let i: u64 = 0u64
+    while i < 320u64 {
+        desc[i] = 0u8
+        i += 1u64
+    }
+    let _ = kvm_core.usb_build_config_desc(
+        kbd_bit | rel_bit,
+        pad_mode,
+        pad_kind,
+        fns_on,
+        hid_ep,
+        rlens[..],
+        mut desc[..],
+    )
+    Rt.write_bytes(st + UH_OFF_HS_DESC, desc[..])
+}
+
+// ---- Boot planning and descriptor assembly --------------------------------
+
+@export("kvm_blood_usb_init_plan")
+pub fn usb_init_plan(
+    rdesc_lens: [u16],
+    hw_params: [u32],
+    mac6: [u8],
+    mut out_ptrs: [u64],
+    mut out_info: [i32],
+) -> bool needs { Rt } {
+    if rdesc_lens.len < 4u64 || hw_params.len < 4u64 || out_ptrs.len < 7u64 || out_info.len < 9u64 {
+        return false
+    }
+    let st = uh_state_get_or_init()
+    if st == 0u64 {
+        return false
+    }
+
+    mem_wr_u16(st + UH_OFF_RDESC_KBD, rdesc_lens[0])
+    mem_wr_u16(st + UH_OFF_RDESC_PTR_ABS, rdesc_lens[1])
+    mem_wr_u16(st + UH_OFF_RDESC_PTR_REL, rdesc_lens[2])
+    mem_wr_u16(st + UH_OFF_RDESC_PAD, rdesc_lens[3])
+    mem_wr_u32(st + UH_OFF_HID_EP_SIZE, hw_params[0])
+    mem_wr_u32(st + UH_OFF_MSC_EP_BUFSIZE, hw_params[3])
+
+    let pad_setting = cfg_int_internal(b"usb_pad")
+    let legacy = cfg_bool_internal(b"usb_legacy")
+    let msc_en = cfg_bool_internal(b"msc_enable")
+    let serial_mode = cfg_int_internal(b"usb_serial")
+    let mouse_mode = cfg_int_internal(b"mouse_mode")
+    let usb_name = cfg_int_internal(b"usb_name")
+
+    let plan_flags: u32 = (if legacy { 1u32 } else { 0u32 })
+        | (if msc_en { 2u32 } else { 0u32 })
+    let plan: [i32; 13] = [0i32; 13]
+    kvm_core.usb_plan_init(pad_setting, plan_flags, serial_mode, mouse_mode, mut plan[..])
+
+    let pad_mode = plan[0].to_u8()
+    let pad_kind = plan[1].to_u8()
+    let kbd_only = plan[2] != 0i32
+    let rel_mode = plan[3] != 0i32
+    let xinput_en = plan[8] != 0i32
+    let xinput_is_xid = plan[9] != 0i32
+    let fns_on = plan[10].to_u32()
+    let dropped = plan[11].to_u32()
+    let with_msc = (plan[12] & 1i32) != 0i32
+    let with_cdc = (plan[12] & 2i32) != 0i32
+
+    mem_wr_u8(st + UH_OFF_PAD_MODE, pad_mode)
+    mem_wr_u8(st + UH_OFF_PAD_KIND, pad_kind)
+    mem_wr_u8(st + UH_OFF_KBD_ONLY, if kbd_only { 1u8 } else { 0u8 })
+    mem_wr_u8(st + UH_OFF_REL_MODE, if rel_mode { 1u8 } else { 0u8 })
+    mem_wr_u8(st + UH_OFF_INST + 0u64, uh_inst_encode(plan[4]))
+    mem_wr_u8(st + UH_OFF_INST + 1u64, uh_inst_encode(plan[5]))
+    mem_wr_u8(st + UH_OFF_INST + 2u64, uh_inst_encode(plan[6]))
+    mem_wr_u8(st + UH_OFF_INST + 3u64, uh_inst_encode(plan[7]))
+    mem_wr_u32(st + UH_OFF_FNS_ON, fns_on)
+    mem_wr_u32(st + UH_OFF_FNS_LEFT_OUT, dropped)
+    mem_wr_u8(st + UH_OFF_MSC_PRESENT, if with_msc { 1u8 } else { 0u8 })
+    mem_wr_u8(st + UH_OFF_CDC_PRESENT, if with_cdc { 1u8 } else { 0u8 })
+    mem_wr_i32(st + UH_OFF_USB_NAME, usb_name)
+
+    let f: u32 = 0u32
+    while f < kvm_shared.USB_FN_COUNT {
+        if (dropped & kvm_shared.usb_fn_bit(f)) != 0u32 && f != kvm_shared.USB_FN_VIDEO {
+            let msg: [u8; 96] = [0u8; 96]
+            let p = wh_push_bytes(mut msg[..], 0u64, uh_fn_name(f))
+            p = wh_push_bytes(
+                mut msg[..],
+                p,
+                b" left out: the USB port has no room for it next to the rest",
+            )
+            Rt.log(RT_LOG_WARN, b"usb_hid", msg[0u64..p])
+        }
+        f += 1u32
+    }
+
+    // Custom manufacturer / product / serial strings.
+    Rt.memset_raw(st + UH_OFF_CUST_MFR, 0u8, 33u64)
+    Rt.memset_raw(st + UH_OFF_CUST_PROD, 0u8, 33u64)
+    Rt.memset_raw(st + UH_OFF_CUST_SN, 0u8, 33u64)
+    if usb_name == kvm_core.USB_NAME_CUSTOM {
+        let tmp: [u8; 64] = [0u8; 64]
+        let n1 = cfg_str_read_internal(b"usb_mfr", mut tmp[..]).to_u64()
+        uh_sanitize_cstr_to_dram(tmp[0u64..n1], b"ESP-KVM", st + UH_OFF_CUST_MFR)
+        let n2 = cfg_str_read_internal(b"usb_product", mut tmp[..]).to_u64()
+        uh_sanitize_cstr_to_dram(tmp[0u64..n2], b"ESP-KVM", st + UH_OFF_CUST_PROD)
+        let n3 = cfg_str_read_internal(b"usb_sn", mut tmp[..]).to_u64()
+        uh_sanitize_cstr_to_dram(tmp[0u64..n3], b"", st + UH_OFF_CUST_SN)
+    }
+
+    // Default 12-char uppercase hex MAC serial string.
+    let ser: [u8; 13] = [0u8; 13]
+    if mac6.len >= 6u64 {
+        let mi: u64 = 0u64
+        while mi < 6u64 {
+            let b = mac6[mi]
+            ser[mi * 2u64] = uh_hex_upper(b >> 4u8)
+            ser[mi * 2u64 + 1u64] = uh_hex_upper(b)
+            mi += 1u64
+        }
+        ser[12] = 0u8
+    }
+    Rt.write_bytes(st + UH_OFF_USB_SERIAL, ser[..])
+
+    // Build device descriptor and validate custom VID/PID.
+    let vid_buf: [u8; 16] = [0u8; 16]
+    let pid_buf: [u8; 16] = [0u8; 16]
+    let vid_len = cfg_str_read_internal(b"usb_vid", mut vid_buf[..]).to_u64()
+    let pid_len = cfg_str_read_internal(b"usb_pid", mut pid_buf[..]).to_u64()
+    let dev_desc: [u8; 18] = [0u8; 18]
+    let dev_flags: u32 = if with_cdc { 1u32 } else { 0u32 }
+    let dret = kvm_core.usb_build_device_desc(
+        pad_mode,
+        pad_kind,
+        dev_flags,
+        usb_name,
+        hw_params[1].to_u16(),
+        hw_params[2].to_u8(),
+        vid_buf[0u64..vid_len],
+        pid_buf[0u64..pid_len],
+        mut dev_desc[..],
+    )
+    if (dret & kvm_core.USB_DESC_BAD_VID) != 0u8 {
+        uh_log_bad_id(vid_buf[0u64..vid_len])
+    }
+    if (dret & kvm_core.USB_DESC_BAD_PID) != 0u8 {
+        uh_log_bad_id(pid_buf[0u64..pid_len])
+    }
+    let str_preset: i32 = (dret & 0x3Fu8).to_i32()
+    Rt.write_bytes(st + UH_OFF_DEV_DESC, dev_desc[..])
+
+    // Build both FS and HS configuration descriptors.
+    uh_rebuild_descs(st)
+
+    // Log active USB function summary matching usb_hid.c.
+    if kbd_only {
+        Rt.log(RT_LOG_INFO, b"usb_hid", b"USB functions: old BIOS mode - keyboard only, full speed")
+    } else if pad_mode == kvm_core.USB_PAD_ALONE {
+        if pad_kind == kvm_core.USB_PAD_XINPUT {
+            Rt.log(RT_LOG_INFO, b"usb_hid", b"USB functions: XInput gamepad only, full speed")
+        } else if pad_kind == kvm_core.USB_PAD_XID {
+            Rt.log(RT_LOG_INFO, b"usb_hid", b"USB functions: original Xbox gamepad only, full speed")
+        } else {
+            Rt.log(RT_LOG_INFO, b"usb_hid", b"USB functions: HORI gamepad only, full speed")
+        }
+    } else {
+        let msg: [u8; 128] = [0u8; 128]
+        let p = wh_push_bytes(mut msg[..], 0u64, b"USB functions: HID")
+        if pad_mode == kvm_core.USB_PAD_ADDED {
+            if pad_kind == kvm_core.USB_PAD_XINPUT {
+                p = wh_push_bytes(mut msg[..], p, b" + XInput gamepad")
+            } else {
+                p = wh_push_bytes(mut msg[..], p, b" + HORI gamepad")
+            }
+        }
+        if with_msc {
+            p = wh_push_bytes(mut msg[..], p, b" + mass storage")
+        }
+        if with_cdc {
+            p = wh_push_bytes(mut msg[..], p, b" + serial port")
+        }
+        Rt.log(RT_LOG_INFO, b"usb_hid", msg[0u64..p])
+    }
+
+    // Create and publish reconnect_mu serialized with prepare_restart.
+    Rt.crit_enter(RT_CRIT_USB_HID)
+    let existing_mu = mem_rd_u64(st + UH_OFF_RECONN_MU)
+    Rt.crit_exit(RT_CRIT_USB_HID)
+    if existing_mu == 0u64 {
+        let mu = Rt.mutex_new()
+        if mu == 0u64 {
+            return false
+        }
+        let dup_mu = false
+        Rt.crit_enter(RT_CRIT_USB_HID)
+        if mem_rd_u64(st + UH_OFF_RECONN_MU) == 0u64 {
+            mem_wr_u64(st + UH_OFF_RECONN_MU, mu)
+        } else {
+            dup_mu = true
+        }
+        Rt.crit_exit(RT_CRIT_USB_HID)
+        if dup_mu {
+            Rt.mutex_delete(mu)
+        }
+    }
+
+    out_ptrs[0] = st + UH_OFF_DEV_DESC
+    out_ptrs[1] = st + UH_OFF_FS_DESC
+    out_ptrs[2] = st + UH_OFF_HS_DESC
+    out_ptrs[3] = st + UH_OFF_CUST_MFR
+    out_ptrs[4] = st + UH_OFF_CUST_PROD
+    out_ptrs[5] = st + UH_OFF_CUST_SN
+    out_ptrs[6] = st + UH_OFF_USB_SERIAL
+
+    out_info[0] = pad_mode.to_i32()
+    out_info[1] = pad_kind.to_i32()
+    out_info[2] = if kbd_only { 1i32 } else { 0i32 }
+    out_info[3] = if xinput_en { 1i32 } else { 0i32 }
+    out_info[4] = if xinput_is_xid { 1i32 } else { 0i32 }
+    out_info[5] = if with_msc { 1i32 } else { 0i32 }
+    out_info[6] = if with_cdc { 1i32 } else { 0i32 }
+    out_info[7] = str_preset
+    out_info[8] = serial_mode
+    if out_info.len >= 10u64 {
+        out_info[9] = usb_name
+    }
+    true
+}
+
+// ---- Driver install, reconnect, watchdog, and restart lifecycle -----------
+
+@export("kvm_blood_usb_install_begin")
+pub fn usb_install_begin() -> bool needs { Rt } {
+    let st = uh_state_get()
+    if st == 0u64 {
+        return false
+    }
+    Rt.crit_enter(RT_CRIT_USB_HID)
+    let mu = mem_rd_u64(st + UH_OFF_RECONN_MU)
+    Rt.crit_exit(RT_CRIT_USB_HID)
+    if mu == 0u64 {
+        return false
+    }
+    Rt.mutex_lock(mu)
+    Rt.crit_enter(RT_CRIT_USB_HID)
+    let prep = mem_rd_u8(st + UH_OFF_PREPARING_RESTART) != 0u8
+    Rt.crit_exit(RT_CRIT_USB_HID)
+    if prep {
+        Rt.mutex_unlock(mu)
+        return false
+    }
+    true
+}
+
+@export("kvm_blood_usb_install_end")
+pub fn usb_install_end(ok: bool) needs { Rt } {
+    let st = uh_state_get()
+    if st == 0u64 {
+        return
+    }
+    let mu = mem_rd_u64(st + UH_OFF_RECONN_MU)
+    if mu == 0u64 {
+        return
+    }
+    mem_wr_u8(st + UH_OFF_DRIVER_INSTALLED, if ok { 1u8 } else { 0u8 })
+    Rt.mutex_unlock(mu)
+}
+
+@export("kvm_blood_usb_set_cdc_present")
+pub fn usb_set_cdc_present(on: bool) needs { Rt } {
+    let st = uh_state_get()
+    if st == 0u64 {
+        return
+    }
+    mem_wr_u8(st + UH_OFF_CDC_PRESENT, if on { 1u8 } else { 0u8 })
+}
+
+@export("kvm_blood_usb_timers_init")
+pub fn usb_timers_init() -> bool needs { Rt, TaskSyms } {
+    let st = uh_state_get()
+    if st == 0u64 {
+        return false
+    }
+    let mu = mem_rd_u64(st + UH_OFF_RECONN_MU)
+    if mu == 0u64 {
+        return false
+    }
+    Rt.mutex_lock(mu)
+    Rt.crit_enter(RT_CRIT_USB_HID)
+    let prep = mem_rd_u8(st + UH_OFF_PREPARING_RESTART) != 0u8
+    Rt.crit_exit(RT_CRIT_USB_HID)
+    if prep {
+        Rt.mutex_unlock(mu)
+        return false
+    }
+    let t_reconn = Rt.timer_new(TaskSyms.usb_reconnect_cb().raw(), 0u64, b"usb_reconn")
+    let t_wd = Rt.timer_new(TaskSyms.usb_watchdog_cb().raw(), 0u64, b"usb_watch")
+    mem_wr_u64(st + UH_OFF_RECONN_TMR, t_reconn)
+    mem_wr_u64(st + UH_OFF_WD_TMR, t_wd)
+    Rt.mutex_unlock(mu)
+    true
+}
+
+priv fn uh_reattach_locked(st: u64, off_ms: u32) needs { Rt, SysDeps } {
+    Rt.crit_enter(RT_CRIT_USB_HID)
+    let prep = mem_rd_u8(st + UH_OFF_PREPARING_RESTART) != 0u8
+    if !prep {
+        mem_wr_u8(st + UH_OFF_REPLUGGING, 1u8)
+    }
+    Rt.crit_exit(RT_CRIT_USB_HID)
+    if prep {
+        return
+    }
+    SysDeps.usb_hw_disconnect()
+    let off_us: i64 = off_ms.to_i64() * 1000i64
+    mem_wr_i64(st + UH_OFF_RECONN_AT_US, Rt.time_us() + off_us)
+    let tmr = mem_rd_u64(st + UH_OFF_RECONN_TMR)
+    if tmr != 0u64 {
+        Rt.timer_stop(tmr)
+        let _ = Rt.timer_start_once(tmr, off_us.to_u64())
+    }
+}
+
+priv fn uh_reattach(st: u64, off_ms: u32) needs { Rt, SysDeps } {
+    Rt.crit_enter(RT_CRIT_USB_HID)
+    let mu = mem_rd_u64(st + UH_OFF_RECONN_MU)
+    Rt.crit_exit(RT_CRIT_USB_HID)
+    if mu == 0u64 {
+        return
+    }
+    Rt.mutex_lock(mu)
+    if mem_rd_u64(st + UH_OFF_RECONN_TMR) != 0u64 {
+        uh_reattach_locked(st, off_ms)
+    }
+    Rt.mutex_unlock(mu)
+}
+
+@c_fn("kvm_blood_usb_reconnect_cb")
+pub fn usb_reconnect_cb(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps } {
+    let st = uh_state_get()
+    if st == 0u64 {
+        return
+    }
+    let mu = mem_rd_u64(st + UH_OFF_RECONN_MU)
+    if mu == 0u64 {
+        return
+    }
+    Rt.mutex_lock(mu)
+    Rt.crit_enter(RT_CRIT_USB_HID)
+    let prep = mem_rd_u8(st + UH_OFF_PREPARING_RESTART) != 0u8
+    let replug = mem_rd_u8(st + UH_OFF_REPLUGGING) != 0u8
+    Rt.crit_exit(RT_CRIT_USB_HID)
+    if !prep && replug && Rt.time_us() >= mem_rd_i64(st + UH_OFF_RECONN_AT_US) {
+        let _ = SysDeps.usb_hw_connect()
+        Rt.crit_enter(RT_CRIT_USB_HID)
+        mem_wr_u8(st + UH_OFF_REPLUGGING, 0u8)
+        Rt.crit_exit(RT_CRIT_USB_HID)
+    }
+    Rt.mutex_unlock(mu)
+}
+
+priv fn uh_log_wd_retry(try_num: i32) needs { Rt } {
+    let msg: [u8; 72] = [0u8; 72]
+    let p = wh_push_bytes(mut msg[..], 0u64, b"no host enumeration yet; re-attaching (try ")
+    p = wh_push_i64(mut msg[..], p, try_num.to_i64())
+    p = wh_push_bytes(mut msg[..], p, b" of ")
+    p = wh_push_i64(mut msg[..], p, kvm_core.USB_WD_MAX_TRIES.to_i64())
+    p = wh_push_bytes(mut msg[..], p, b")")
+    Rt.log(RT_LOG_WARN, b"usb_hid", msg[0u64..p])
+}
+
+@c_fn("kvm_blood_usb_watchdog_cb")
+pub fn usb_watchdog_cb(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps } {
+    let st = uh_state_get()
+    if st == 0u64 {
+        return
+    }
+    let hw = SysDeps.usb_hw_state()
+    let no_bus_bit: u32 = if mem_rd_u8(st + UH_OFF_NO_BUS_SAID) != 0u8 { 4u32 } else { 0u32 }
+    let tries = mem_rd_i32(st + UH_OFF_WD_TRY)
+    let last_probe = mem_rd_u32(st + UH_OFF_WD_PROBE)
+    Rt.crit_enter(RT_CRIT_USB_HID)
+    let cur_probe = mem_rd_u32(st + UH_OFF_PROBE_N)
+    Rt.crit_exit(RT_CRIT_USB_HID)
+
+    let out_st: [i64; 4] = [0i64; 4]
+    let act = kvm_core.usb_watchdog_step(
+        (hw & 3u32) | no_bus_bit,
+        tries,
+        last_probe,
+        cur_probe,
+        mut out_st[..],
+    )
+    mem_wr_i32(st + UH_OFF_WD_TRY, out_st[0].to_i32())
+    mem_wr_u8(st + UH_OFF_NO_BUS_SAID, if out_st[1] != 0i64 { 1u8 } else { 0u8 })
+    mem_wr_u32(st + UH_OFF_WD_PROBE, out_st[2].to_u32())
+
+    if (act & kvm_core.USB_WD_ACT_LOG_NO_BUS) != 0u32 {
+        Rt.log(
+            RT_LOG_WARN,
+            b"usb_hid",
+            b"no live bus on the target's port - a re-plug from here cannot help",
+        )
+    }
+    if (act & kvm_core.USB_WD_ACT_LOG_BUS_BACK) != 0u32 {
+        Rt.log(RT_LOG_INFO, b"usb_hid", b"the target's port is live again")
+    }
+    if (act & kvm_core.USB_WD_ACT_LOG_RETRY) != 0u32 {
+        uh_log_wd_retry(tries)
+    }
+    if (act & kvm_core.USB_WD_ACT_REATTACH) != 0u32 {
+        uh_reattach(st, kvm_core.USB_REATTACH_LONG_MS)
+    }
+    if (act & kvm_core.USB_WD_ACT_ARM_TIMER) != 0u32 && out_st[3] > 0i64 {
+        Rt.crit_enter(RT_CRIT_USB_HID)
+        let prep = mem_rd_u8(st + UH_OFF_PREPARING_RESTART) != 0u8
+        Rt.crit_exit(RT_CRIT_USB_HID)
+        let tmr = mem_rd_u64(st + UH_OFF_WD_TMR)
+        if !prep && tmr != 0u64 {
+            let _ = Rt.timer_start_once(tmr, out_st[3].to_u64())
+        }
+    }
+}
+
+@export("kvm_blood_usb_watchdog_arm")
+pub fn usb_watchdog_arm() needs { Rt } {
+    let st = uh_state_get()
+    if st == 0u64 {
+        return
+    }
+    Rt.crit_enter(RT_CRIT_USB_HID)
+    let prep = mem_rd_u8(st + UH_OFF_PREPARING_RESTART) != 0u8
+    let cur_probe = mem_rd_u32(st + UH_OFF_PROBE_N)
+    Rt.crit_exit(RT_CRIT_USB_HID)
+    if prep {
+        return
+    }
+    let tmr = mem_rd_u64(st + UH_OFF_WD_TMR)
+    if tmr == 0u64 {
+        return
+    }
+    let tries = mem_rd_i32(st + UH_OFF_WD_TRY)
+    let delay_us = kvm_core.usb_watchdog_arm_delay(tries)
+    if delay_us <= 0i64 {
+        return
+    }
+    mem_wr_u32(st + UH_OFF_WD_PROBE, cur_probe)
+    mem_wr_i32(st + UH_OFF_WD_TRY, tries + 1i32)
+    let _ = Rt.timer_start_once(tmr, delay_us.to_u64())
+}
+
+@export("kvm_blood_usb_finish_initial_reattach")
+pub fn usb_finish_initial_reattach() -> bool needs { Rt, SysDeps } {
+    let st = uh_state_get()
+    if st == 0u64 {
+        return false
+    }
+    let mu = mem_rd_u64(st + UH_OFF_RECONN_MU)
+    if mu == 0u64 {
+        return false
+    }
+    Rt.mutex_lock(mu)
+    Rt.crit_enter(RT_CRIT_USB_HID)
+    let prep = mem_rd_u8(st + UH_OFF_PREPARING_RESTART) != 0u8
+    let replug = mem_rd_u8(st + UH_OFF_REPLUGGING) != 0u8
+    Rt.crit_exit(RT_CRIT_USB_HID)
+    let connected = false
+    if !prep && !replug {
+        connected = SysDeps.usb_hw_connect()
+    }
+    Rt.mutex_unlock(mu)
+    connected
+}
+
+@export("kvm_blood_usb_reattach")
+pub fn usb_reattach_req() needs { Rt, SysDeps } {
+    Rt.log(RT_LOG_INFO, b"usb_hid", b"re-attaching to the target on request (1000 ms off the bus)")
+    let st = uh_state_get()
+    if st != 0u64 {
+        uh_reattach(st, kvm_core.USB_REATTACH_LONG_MS)
+    }
+}
+
+@export("kvm_blood_usb_prepare_restart")
+pub fn usb_prepare_restart() needs { Rt, SysDeps } {
+    let st = uh_state_get_or_init()
+    if st == 0u64 {
+        return
+    }
+    Rt.crit_enter(RT_CRIT_USB_HID)
+    mem_wr_u8(st + UH_OFF_PREPARING_RESTART, 1u8)
+    let mu = mem_rd_u64(st + UH_OFF_RECONN_MU)
+    Rt.crit_exit(RT_CRIT_USB_HID)
+    if mu == 0u64 {
+        return
+    }
+    Rt.mutex_lock(mu)
+    if mem_rd_u8(st + UH_OFF_DRIVER_INSTALLED) == 0u8 {
+        Rt.mutex_unlock(mu)
+        return
+    }
+    Rt.crit_enter(RT_CRIT_USB_HID)
+    mem_wr_u8(st + UH_OFF_REPLUGGING, 1u8)
+    Rt.crit_exit(RT_CRIT_USB_HID)
+    let t_reconn = mem_rd_u64(st + UH_OFF_RECONN_TMR)
+    if t_reconn != 0u64 {
+        Rt.timer_stop(t_reconn)
+    }
+    let t_wd = mem_rd_u64(st + UH_OFF_WD_TMR)
+    if t_wd != 0u64 {
+        Rt.timer_stop(t_wd)
+    }
+    SysDeps.usb_hw_disconnect()
+    Rt.mutex_unlock(mu)
+    Rt.sleep_ms(kvm_core.USB_REATTACH_LONG_MS)
+}
+
+// ---- Dynamic mouse_mode setting subscription ------------------------------
+
+pub fn usb_hid_on_setting_internal(key: [u8]) needs { Rt, SysDeps } {
+    if !mem_bytes_eq(key, b"mouse_mode") && !mem_bytes_eq(key, b"*") {
+        return
+    }
+    let st = uh_state_get()
+    if st == 0u64 {
+        return
+    }
+    Rt.crit_enter(RT_CRIT_USB_HID)
+    let mu = mem_rd_u64(st + UH_OFF_RECONN_MU)
+    Rt.crit_exit(RT_CRIT_USB_HID)
+    if mu == 0u64 {
+        return
+    }
+    Rt.mutex_lock(mu)
+    if mem_rd_u8(st + UH_OFF_KBD_ONLY) != 0u8
+        || mem_rd_u8(st + UH_OFF_PAD_MODE) == kvm_core.USB_PAD_ALONE
+        || mem_rd_u8(st + UH_OFF_DRIVER_INSTALLED) == 0u8
+        || mem_rd_u64(st + UH_OFF_RECONN_TMR) == 0u64
+    {
+        Rt.mutex_unlock(mu)
+        return
+    }
+    let rel = cfg_int_internal(b"mouse_mode") == 1i32
+    let cur_rel = mem_rd_u8(st + UH_OFF_REL_MODE) != 0u8
+    if cur_rel == rel {
+        Rt.mutex_unlock(mu)
+        return
+    }
+    uh_reattach_locked(st, kvm_core.USB_REATTACH_LONG_MS)
+    let ptr_bits = kvm_shared.usb_fn_bit(kvm_shared.USB_FN_POINTER)
+        | kvm_shared.usb_fn_bit(kvm_shared.USB_FN_REL_MOUSE)
+    let new_bit = kvm_shared.usb_fn_bit(
+        if rel { kvm_shared.USB_FN_REL_MOUSE } else { kvm_shared.USB_FN_POINTER },
+    )
+    Rt.crit_enter(RT_CRIT_USB_HID)
+    mem_wr_u8(st + UH_OFF_REL_MODE, if rel { 1u8 } else { 0u8 })
+    mem_wr_i32(st + UH_OFF_CARRY_X, 0i32)
+    mem_wr_i32(st + UH_OFF_CARRY_Y, 0i32)
+    let fns = (mem_rd_u32(st + UH_OFF_FNS_ON) & ~ptr_bits) | new_bit
+    mem_wr_u32(st + UH_OFF_FNS_ON, fns)
+    Rt.crit_exit(RT_CRIT_USB_HID)
+    uh_rebuild_descs(st)
+    Rt.mutex_unlock(mu)
+    if rel {
+        Rt.log(
+            RT_LOG_INFO,
+            b"usb_hid",
+            b"pointer mode now relative: re-attaching with the relative mouse",
+        )
+    } else {
+        Rt.log(
+            RT_LOG_INFO,
+            b"usb_hid",
+            b"pointer mode now absolute: re-attaching with the absolute mouse",
+        )
+    }
+}
+
+// ---- Host OS enumeration probe trace and TinyUSB event handler ------------
+
+priv fn uh_probes_snapshot(st: u64, mut dst: [u16]) -> u32 needs { Rt } {
+    Rt.crit_enter(RT_CRIT_USB_HID)
+    let n = mem_rd_u32(st + UH_OFF_PROBE_N)
+    let cap: u32 = if dst.len < kvm_core.USB_PROBE_MAX {
+        dst.len.to_u32()
+    } else {
+        kvm_core.USB_PROBE_MAX.to_u32()
+    }
+    let take: u32 = if n < cap { n } else { cap }
+    let i: u64 = 0u64
+    while i < take.to_u64() {
+        dst[i] = mem_rd_u16(st + UH_OFF_PROBES + i * 2u64)
+        i += 1u64
+    }
+    Rt.crit_exit(RT_CRIT_USB_HID)
+    take
+}
+
+@export("kvm_blood_usb_host_probe")
+pub fn usb_host_probe(kind: i32, index: u16) needs { Rt } {
+    let st = uh_state_get()
+    if st == 0u64 {
+        return
+    }
+    let pbuf: [u16; 80] = [0u16; 80]
+    Rt.crit_enter(RT_CRIT_USB_HID)
+    let n = mem_rd_u32(st + UH_OFF_PROBE_N)
+    let lim: u64 = if n.to_u64() < 80u64 { n.to_u64() } else { 80u64 }
+    let i: u64 = 0u64
+    while i < lim {
+        pbuf[i] = mem_rd_u16(st + UH_OFF_PROBES + i * 2u64)
+        i += 1u64
+    }
+    let new_n = kvm_core.usb_probe_record(mut pbuf[..], n, kind.to_u32(), index)
+    if new_n > 0u32 && new_n.to_u64() <= 80u64 {
+        let last = (new_n - 1u32).to_u64()
+        mem_wr_u16(st + UH_OFF_PROBES + last * 2u64, pbuf[last])
+    }
+    mem_wr_u32(st + UH_OFF_PROBE_N, new_n)
+    Rt.crit_exit(RT_CRIT_USB_HID)
+}
+
+@export("kvm_blood_usb_target_os_code")
+pub fn usb_target_os_code() -> u8 needs { Rt } {
+    let st = uh_state_get()
+    if st == 0u64 {
+        return 0u8
+    }
+    let pbuf: [u16; 80] = [0u16; 80]
+    let n = uh_probes_snapshot(st, mut pbuf[..])
+    if n == 0u32 {
+        return 0u8
+    }
+    kvm_core.hid_os_fingerprint(pbuf[0u64..n.to_u64()])
+}
+
+@export("kvm_blood_usb_probe_trace")
+pub fn usb_probe_trace(mut out: [u8]) -> u32 needs { Rt } {
+    if out.len == 0u64 {
+        return 0u32
+    }
+    let st = uh_state_get()
+    if st == 0u64 {
+        out[0] = 0u8
+        return 0u32
+    }
+    let pbuf: [u16; 80] = [0u16; 80]
+    let n = uh_probes_snapshot(st, mut pbuf[..])
+    if n == 0u32 {
+        out[0] = 0u8
+        return 0u32
+    }
+    kvm_core.hid_probe_trace_fmt(pbuf[0u64..n.to_u64()], mut out)
+}
+
+@export("kvm_blood_usb_on_event")
+pub fn usb_on_event(event_id: u32, remote_wakeup: bool) needs { Rt } {
+    let st = uh_state_get()
+    if event_id == 0u32 {
+        Rt.log(RT_LOG_INFO, b"usb_hid", b"target attached")
+    } else if event_id == 1u32 {
+        if st != 0u64 {
+            uh_msc_forget_request(st)
+            Rt.crit_enter(RT_CRIT_USB_HID)
+            mem_wr_u8(st + UH_OFF_LEDS, 0u8)
+            mem_wr_u32(st + UH_OFF_PROBE_N, 0u32)
+            Rt.crit_exit(RT_CRIT_USB_HID)
+        }
+        Rt.log(RT_LOG_INFO, b"usb_hid", b"target detached")
+    } else if event_id == 2u32 {
+        let replug = false
+        if st != 0u64 {
+            Rt.crit_enter(RT_CRIT_USB_HID)
+            replug = mem_rd_u8(st + UH_OFF_REPLUGGING) != 0u8
+            Rt.crit_exit(RT_CRIT_USB_HID)
+        }
+        if !replug {
+            if remote_wakeup {
+                Rt.log(
+                    RT_LOG_WARN,
+                    b"usb_hid",
+                    b"host suspended the bus (remote wakeup enabled)",
+                )
+            } else {
+                Rt.log(
+                    RT_LOG_WARN,
+                    b"usb_hid",
+                    b"host suspended the bus (remote wakeup disabled)",
+                )
+            }
+        }
+    } else if event_id == 3u32 {
+        Rt.log(RT_LOG_INFO, b"usb_hid", b"host resumed the bus")
+    }
+}
+
+// ---- MSC / SCSI / MMC virtual media callbacks -----------------------------
+
+priv fn uh_msc_forget_request(st: u64) needs { Rt } {
+    Rt.crit_enter(RT_CRIT_USB_MSC)
+    mem_wr_u32(st + UH_OFF_MSC_WANT, 0u32)
+    Rt.crit_exit(RT_CRIT_USB_MSC)
+}
+
+priv fn uh_msc_fail(st: u64, lun: u8, key: u8, asc: u8, ascq: u8) needs { Rt, SysDeps } {
+    SysDeps.usb_hw_msc_set_sense(lun, key, asc, ascq)
+    mem_wr_u8(st + UH_OFF_MSC_SENSE + 0u64, key)
+    mem_wr_u8(st + UH_OFF_MSC_SENSE + 1u64, asc)
+    mem_wr_u8(st + UH_OFF_MSC_SENSE + 2u64, ascq)
+    mem_wr_u8(st + UH_OFF_MSC_OWN_SENSE, 1u8)
+}
+
+priv fn uh_msc_block_size(st: u64) -> u64 needs { Rt } {
+    if mem_rd_u8(st + UH_OFF_MSC_CDROM) != 0u8 { 2048u64 } else { 512u64 }
+}
+
+priv fn uh_msc_begin(st: u64, ep_addr: u64, len: u32) -> u32 needs { Rt } {
+    mem_wr_u8(st + UH_OFF_MSC_OWN_SENSE, 0u8)
+    let cap = mem_rd_u32(st + UH_OFF_MSC_EP_BUFSIZE)
+    if cap == 0u32 || len > cap {
+        return 0u32
+    }
+    let b0 = mem_rd_u64(st + UH_OFF_MSC_BUF0)
+    if b0 == 0u64 {
+        b0 = Rt.psram_calloc(cap.to_u64())
+        mem_wr_u64(st + UH_OFF_MSC_BUF0, b0)
+    }
+    if b0 == 0u64 {
+        return 0u32
+    }
+    let b1 = mem_rd_u64(st + UH_OFF_MSC_BUF1)
+    if b1 == 0u64 {
+        b1 = Rt.psram_calloc(cap.to_u64())
+        mem_wr_u64(st + UH_OFF_MSC_BUF1, b1)
+    }
+    if b1 == 0u64 {
+        return 0u32
+    }
+    Rt.crit_enter(RT_CRIT_USB_MSC)
+    let id = uh_inc_u32_wrap(mem_rd_u32(st + UH_OFF_MSC_SEQ))
+    if id == 0u32 {
+        id = 1u32
+    }
+    mem_wr_u32(st + UH_OFF_MSC_SEQ, id)
+    mem_wr_u32(st + UH_OFF_MSC_WANT, id)
+    mem_wr_u64(st + UH_OFF_MSC_EP_ADDR, ep_addr)
+    Rt.crit_exit(RT_CRIT_USB_MSC)
+    id
+}
+
+priv fn uh_msc_done(result: i32, arg: Option<std.ffi.Ptr<u8>>, is_write: bool) needs { Rt, SysDeps } {
+    let raw_id: u64 = match arg {
+        Option.Some(p) => p.raw(),
+        Option.None => 0u64,
+    }
+    let id = raw_id.to_u32()
+    let st = uh_state_get()
+    if st == 0u64 {
+        return
+    }
+    Rt.crit_enter(RT_CRIT_USB_MSC)
+    let want = mem_rd_u32(st + UH_OFF_MSC_WANT)
+    let current = id != 0u32 && id == want
+    if current {
+        mem_wr_u32(st + UH_OFF_MSC_WANT, 0u32)
+    }
+    let ep_addr = mem_rd_u64(st + UH_OFF_MSC_EP_ADDR)
+    Rt.crit_exit(RT_CRIT_USB_MSC)
+    if !current {
+        return
+    }
+    let sense: [u8; 3] = [0u8; 3]
+    if kvm_core.usb_msc_done_sense(result, is_write, MEDIA_ERR_NO_MEDIUM, mut sense[..]) {
+        uh_msc_fail(st, 0u8, sense[0], sense[1], sense[2])
+    } else if !is_write && result > 0i32 && ep_addr != 0u64 {
+        let buf_off = if (id & 1u32) != 0u32 { UH_OFF_MSC_BUF1 } else { UH_OFF_MSC_BUF0 }
+        let buf_ptr = mem_rd_u64(st + buf_off)
+        if buf_ptr != 0u64 {
+            Rt.memcpy_raw(ep_addr, buf_ptr, result.to_u64())
+        }
+    }
+    SysDeps.usb_hw_msc_async_done(if result < 0i32 { UH_MSC_RET_ERROR } else { result })
+}
+
+@c_fn("kvm_blood_usb_msc_read_done")
+pub fn usb_msc_read_done_cb(result: i32, arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps } {
+    uh_msc_done(result, arg, false)
+}
+
+@c_fn("kvm_blood_usb_msc_write_done")
+pub fn usb_msc_write_done_cb(result: i32, arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps } {
+    uh_msc_done(result, arg, true)
+}
+
+@export("kvm_blood_usb_msc_inquiry")
+pub fn usb_msc_inquiry(mut vendor8: [u8], mut prod16: [u8], mut rev4: [u8]) needs { Rt } {
+    let st = uh_state_get()
+    let usb_name: i32 = if st != 0u64 { mem_rd_i32(st + UH_OFF_USB_NAME) } else { 0i32 }
+    let cdrom = st != 0u64 && mem_rd_u8(st + UH_OFF_MSC_CDROM) != 0u8
+    let mfr: [u8; 33] = [0u8; 33]
+    let prod: [u8; 33] = [0u8; 33]
+    if st != 0u64 && usb_name == kvm_core.USB_NAME_CUSTOM {
+        Rt.read_bytes(st + UH_OFF_CUST_MFR, mut mfr[..])
+        Rt.read_bytes(st + UH_OFF_CUST_PROD, mut prod[..])
+    }
+    kvm_core.usb_msc_names(usb_name, cdrom, mfr[..], prod[..], mut vendor8, mut prod16)
+    if rev4.len >= 4u64 {
+        rev4[0] = 49u8 // '1'
+        rev4[1] = 46u8 // '.'
+        rev4[2] = 48u8 // '0'
+        rev4[3] = 32u8 // ' '
+    }
+}
+
+@export("kvm_blood_usb_msc_is_cdrom")
+pub fn usb_msc_is_cdrom() -> bool needs { Rt } {
+    let st = uh_state_get()
+    st != 0u64 && mem_rd_u8(st + UH_OFF_MSC_CDROM) != 0u8
+}
+
+@export("kvm_blood_usb_msc_tur")
+pub fn usb_msc_tur(lun: u8) -> bool needs { Rt, SysDeps } {
+    let st = uh_state_get()
+    if st == 0u64 {
+        return false
+    }
+    uh_msc_forget_request(st)
+    let m_u32: [u32; 4] = [0u32; 4]
+    let m_u64: [u64; 1] = [0u64; 1]
+    let cur_name: [u8; 64] = [0u8; 64]
+    media_info(mut m_u32[..], mut m_u64[..], mut cur_name[..])
+
+    let prev_name: [u8; 64] = [0u8; 64]
+    Rt.read_bytes(st + UH_OFF_MSC_SEEN_NAME, mut prev_name[..])
+    let prev_bs = mem_rd_u32(st + UH_OFF_MSC_SEEN_BS)
+    let prev_bc = mem_rd_u64(st + UH_OFF_MSC_SEEN_BC)
+
+    let flags: u32 = (if mem_rd_u8(st + UH_OFF_MSC_SEEN_VALID) != 0u8 { 1u32 } else { 0u32 })
+        | (if mem_rd_u8(st + UH_OFF_MSC_SEEN_PRESENT) != 0u8 { 2u32 } else { 0u32 })
+        | (if mem_rd_u8(st + UH_OFF_MSC_SEEN_CDROM) != 0u8 { 4u32 } else { 0u32 })
+        | (if m_u32[0] != 0u32 { 8u32 } else { 0u32 })
+        | (if m_u32[2] != 0u32 { 16u32 } else { 0u32 })
+
+    let act = kvm_core.usb_msc_tur_action(
+        flags,
+        prev_bs,
+        m_u32[3],
+        prev_bc,
+        m_u64[0],
+        prev_name[..],
+        cur_name[..],
+    )
+
+    mem_wr_u8(st + UH_OFF_MSC_SEEN_VALID, 1u8)
+    mem_wr_u8(st + UH_OFF_MSC_SEEN_PRESENT, if m_u32[0] != 0u32 { 1u8 } else { 0u8 })
+    mem_wr_u8(st + UH_OFF_MSC_SEEN_CDROM, if m_u32[2] != 0u32 { 1u8 } else { 0u8 })
+    mem_wr_u32(st + UH_OFF_MSC_SEEN_BS, m_u32[3])
+    mem_wr_u64(st + UH_OFF_MSC_SEEN_BC, m_u64[0])
+    Rt.write_bytes(st + UH_OFF_MSC_SEEN_NAME, cur_name[..])
+
+    if act == kvm_core.USB_MSC_TUR_CHANGED {
+        SysDeps.usb_hw_msc_set_sense(lun, UH_SCSI_SENSE_UNIT_ATTENTION, 0x28u8, 0x00u8)
+        return false
+    }
+    if act == kvm_core.USB_MSC_TUR_NO_MEDIUM {
+        SysDeps.usb_hw_msc_set_sense(lun, UH_SCSI_SENSE_NOT_READY, 0x3Au8, 0x00u8)
+        return false
+    }
+    true
+}
+
+@export("kvm_blood_usb_msc_capacity")
+pub fn usb_msc_capacity(mut out_bc: [u32], mut out_bs: [u16]) needs { Rt } {
+    let m_u32: [u32; 4] = [0u32; 4]
+    let m_u64: [u64; 1] = [0u64; 1]
+    let dummy: [u8; 1] = [0u8; 1]
+    media_info(mut m_u32[..], mut m_u64[..], mut dummy[0u64..0u64])
+    if out_bc.len >= 1u64 {
+        out_bc[0] = m_u64[0].to_u32()
+    }
+    if out_bs.len >= 1u64 {
+        out_bs[0] = m_u32[3].to_u16()
+    }
+}
+
+/// `flags`: bit 0 = `start`, bit 1 = `load_eject`.
+@export("kvm_blood_usb_msc_start_stop")
+pub fn usb_msc_start_stop(flags: u32) needs { Rt } {
+    let start = (flags & 1u32) != 0u32
+    let load_eject = (flags & 2u32) != 0u32
+    if load_eject && !start {
+        Rt.log(RT_LOG_INFO, b"usb_hid", b"the target ejected the drive")
+        media_eject()
+    }
+}
+
+@export("kvm_blood_usb_msc_is_writable")
+pub fn usb_msc_is_writable() -> bool needs { Rt } {
+    let m_u32: [u32; 4] = [0u32; 4]
+    let m_u64: [u64; 1] = [0u64; 1]
+    let dummy: [u8; 1] = [0u8; 1]
+    media_info(mut m_u32[..], mut m_u64[..], mut dummy[0u64..0u64])
+    m_u32[1] != 0u32
+}
+
+@export("kvm_blood_usb_msc_request_sense")
+pub fn usb_msc_request_sense(mut buf: [u8]) -> i32 needs { Rt } {
+    let st = uh_state_get()
+    if st != 0u64 {
+        let own = mem_rd_u8(st + UH_OFF_MSC_OWN_SENSE) != 0u8
+        let sense: [u8; 3] = [
+            mem_rd_u8(st + UH_OFF_MSC_SENSE + 0u64),
+            mem_rd_u8(st + UH_OFF_MSC_SENSE + 1u64),
+            mem_rd_u8(st + UH_OFF_MSC_SENSE + 2u64),
+        ]
+        kvm_core.usb_msc_patch_sense(own, sense[..], mut buf)
+        mem_wr_u8(st + UH_OFF_MSC_OWN_SENSE, 0u8)
+    }
+    18i32
+}
+
+@export("kvm_blood_usb_msc_read10")
+pub fn usb_msc_read10(
+    lun: u8,
+    lba: u32,
+    offset: u32,
+    ep_addr: u64,
+    bufsize: u32,
+) -> i32 needs { Rt, SysDeps, TaskSyms } {
+    let st = uh_state_get()
+    if st == 0u64 {
+        return UH_MSC_RET_ERROR
+    }
+    let addr: u64 = lba.to_u64() * uh_msc_block_size(st) + offset.to_u64()
+    let id = uh_msc_begin(st, ep_addr, bufsize)
+    let ok = false
+    if id != 0u32 {
+        let buf_off = if (id & 1u32) != 0u32 { UH_OFF_MSC_BUF1 } else { UH_OFF_MSC_BUF0 }
+        let buf_ptr = mem_rd_u64(st + buf_off)
+        ok = media_queue(
+            0u32,
+            addr,
+            buf_ptr,
+            bufsize,
+            TaskSyms.usb_msc_read_done().raw(),
+            id.to_u64(),
+        ) == ESP_OK
+    }
+    if !ok {
+        uh_msc_forget_request(st)
+        uh_msc_fail(st, lun, UH_SCSI_SENSE_NOT_READY, 0x04u8, 0x01u8)
+        return UH_MSC_RET_ERROR
+    }
+    UH_MSC_RET_ASYNC
+}
+
+@export("kvm_blood_usb_msc_write10")
+pub fn usb_msc_write10(
+    lun: u8,
+    lba: u32,
+    offset: u32,
+    ep_addr: u64,
+    bufsize: u32,
+) -> i32 needs { Rt, SysDeps, TaskSyms } {
+    let st = uh_state_get()
+    if st == 0u64 {
+        return UH_MSC_RET_ERROR
+    }
+    let m_u32: [u32; 4] = [0u32; 4]
+    let m_u64: [u64; 1] = [0u64; 1]
+    let dummy: [u8; 1] = [0u8; 1]
+    media_info(mut m_u32[..], mut m_u64[..], mut dummy[0u64..0u64])
+    if m_u32[1] == 0u32 {
+        uh_msc_fail(st, lun, UH_SCSI_SENSE_DATA_PROTECT, 0x27u8, 0x00u8)
+        return UH_MSC_RET_ERROR
+    }
+    let addr: u64 = lba.to_u64() * uh_msc_block_size(st) + offset.to_u64()
+    let id = uh_msc_begin(st, ep_addr, bufsize)
+    let ok = false
+    if id != 0u32 {
+        let buf_off = if (id & 1u32) != 0u32 { UH_OFF_MSC_BUF1 } else { UH_OFF_MSC_BUF0 }
+        let buf_ptr = mem_rd_u64(st + buf_off)
+        if bufsize > 0u32 && ep_addr != 0u64 {
+            Rt.memcpy_raw(buf_ptr, ep_addr, bufsize.to_u64())
+        }
+        ok = media_queue(
+            1u32,
+            addr,
+            buf_ptr,
+            bufsize,
+            TaskSyms.usb_msc_write_done().raw(),
+            id.to_u64(),
+        ) == ESP_OK
+    }
+    if !ok {
+        uh_msc_forget_request(st)
+        uh_msc_fail(st, lun, UH_SCSI_SENSE_NOT_READY, 0x04u8, 0x01u8)
+        return UH_MSC_RET_ERROR
+    }
+    UH_MSC_RET_ASYNC
+}
+
+@export("kvm_blood_usb_msc_scsi")
+pub fn usb_msc_scsi(lun: u8, cdb: [u8], mut out_buf: [u8]) -> i32 needs { Rt, SysDeps } {
+    let st = uh_state_get()
+    if st == 0u64 || cdb.len < 1u64 {
+        return -1i32
+    }
+    uh_msc_forget_request(st)
+    if mem_rd_u8(st + UH_OFF_MSC_CDROM) != 0u8 {
+        let m_u32: [u32; 4] = [0u32; 4]
+        let m_u64: [u64; 1] = [0u64; 1]
+        let m_name: [u8; 64] = [0u8; 64]
+        media_info(mut m_u32[..], mut m_u64[..], mut m_name[..])
+        let mid = kvm_core.usb_msc_media_id(m_name[..], m_u64[0])
+        let mm = kvm_drivers.MmcMedia {
+            present: m_u32[0] != 0u32,
+            blocks: m_u64[0],
+            id: mid,
+        }
+        let ev_in = kvm_drivers.MmcEvents {
+            seen: mem_rd_u8(st + UH_OFF_MMC_EV_SEEN) != 0u8,
+            seen_present: mem_rd_u8(st + UH_OFF_MMC_EV_PRESENT) != 0u8,
+            seen_id: mem_rd_u32(st + UH_OFF_MMC_EV_ID),
+            pending: mem_rd_u8(st + UH_OFF_MMC_EV_PENDING),
+        }
+        let rep = kvm_drivers.mmc_command(cdb, mm, ev_in, mut out_buf)
+        mem_wr_u8(st + UH_OFF_MMC_EV_SEEN, if rep.events.seen { 1u8 } else { 0u8 })
+        mem_wr_u8(st + UH_OFF_MMC_EV_PRESENT, if rep.events.seen_present { 1u8 } else { 0u8 })
+        mem_wr_u32(st + UH_OFF_MMC_EV_ID, rep.events.seen_id)
+        mem_wr_u8(st + UH_OFF_MMC_EV_PENDING, rep.events.pending)
+        if rep.len != kvm_drivers.MMC_NOT_MMC {
+            if rep.len < 0i32 {
+                SysDeps.usb_hw_msc_set_sense(lun, rep.sense.key, rep.sense.asc, rep.sense.ascq)
+            }
+            return rep.len
+        }
+    }
+    if cdb[0] == UH_SCSI_CMD_PREVENT_ALLOW_REMOVAL {
+        return 0i32
+    }
+    SysDeps.usb_hw_msc_set_sense(lun, UH_SCSI_SENSE_ILLEGAL_REQUEST, 0x20u8, 0x00u8)
+    -1i32
+}
+
+@export("kvm_blood_usb_msc_set_type")
+pub fn usb_msc_set_type(cdrom: bool) needs { Rt, SysDeps } {
+    let st = uh_state_get_or_init()
+    if st == 0u64 {
+        return
+    }
+    let want: u8 = if cdrom { 1u8 } else { 0u8 }
+    if mem_rd_u8(st + UH_OFF_MSC_CDROM) == want {
+        return
+    }
+    mem_wr_u8(st + UH_OFF_MSC_CDROM, want)
+    mem_wr_u8(st + UH_OFF_MMC_EV_SEEN, 0u8)
+    mem_wr_u8(st + UH_OFF_MMC_EV_PRESENT, 0u8)
+    mem_wr_u32(st + UH_OFF_MMC_EV_ID, 0u32)
+    mem_wr_u8(st + UH_OFF_MMC_EV_PENDING, 0u8)
+    if mem_rd_u8(st + UH_OFF_MSC_PRESENT) == 0u8 || (SysDeps.usb_hw_state() & 1u32) == 0u32 {
+        return
+    }
+    uh_reattach(st, kvm_core.USB_REATTACH_MS)
+}
+
+// ---- HID state, report encoding/conversion, coalescing, and getters -------
+
+@export("kvm_blood_usb_get_inst")
+pub fn usb_get_inst(fn_idx: u32) -> i8 needs { Rt } {
+    if fn_idx >= 4u32 {
+        return -1i8
+    }
+    let st = uh_state_get()
+    if st == 0u64 {
+        return if fn_idx == 0u32 { 0i8 } else if fn_idx == 1u32 { 1i8 } else { -1i8 }
+    }
+    uh_inst_decode(mem_rd_u8(st + UH_OFF_INST + fn_idx.to_u64()))
+}
+
+@export("kvm_blood_usb_pointer_relative")
+pub fn usb_pointer_relative() -> bool needs { Rt } {
+    let st = uh_state_get()
+    if st == 0u64 {
+        return false
+    }
+    Rt.crit_enter(RT_CRIT_USB_HID)
+    let rel = mem_rd_u8(st + UH_OFF_REL_MODE) != 0u8
+    Rt.crit_exit(RT_CRIT_USB_HID)
+    rel
+}
+
+@export("kvm_blood_usb_functions")
+pub fn usb_functions(mut out2: [u32]) needs { Rt } {
+    if out2.len < 2u64 {
+        return
+    }
+    let st = uh_state_get()
+    if st == 0u64 {
+        out2[0] = 0u32
+        out2[1] = 0u32
+        return
+    }
+    Rt.crit_enter(RT_CRIT_USB_HID)
+    out2[0] = mem_rd_u32(st + UH_OFF_FNS_ON)
+    out2[1] = mem_rd_u32(st + UH_OFF_FNS_LEFT_OUT)
+    Rt.crit_exit(RT_CRIT_USB_HID)
+}
+
+@export("kvm_blood_usb_serial_present")
+pub fn usb_serial_present() -> bool needs { Rt } {
+    let st = uh_state_get()
+    st != 0u64 && mem_rd_u8(st + UH_OFF_CDC_PRESENT) != 0u8
+}
+
+@export("kvm_blood_usb_pad_present")
+pub fn usb_pad_present() -> bool needs { Rt } {
+    let st = uh_state_get()
+    st != 0u64 && mem_rd_u8(st + UH_OFF_PAD_MODE) != kvm_core.USB_PAD_OFF
+}
+
+@export("kvm_blood_usb_pad_kind_code")
+pub fn usb_pad_kind_code() -> u8 needs { Rt } {
+    let st = uh_state_get()
+    if st == 0u64 || mem_rd_u8(st + UH_OFF_PAD_MODE) == kvm_core.USB_PAD_OFF {
+        return 0u8
+    }
+    let k = mem_rd_u8(st + UH_OFF_PAD_KIND)
+    if k == kvm_core.USB_PAD_XINPUT {
+        2u8
+    } else if k == kvm_core.USB_PAD_XID {
+        3u8
+    } else {
+        1u8
+    }
+}
+
+@export("kvm_blood_usb_leds_get")
+pub fn usb_leds_get() -> u8 needs { Rt } {
+    let st = uh_state_get()
+    if st == 0u64 {
+        return 0u8
+    }
+    Rt.crit_enter(RT_CRIT_USB_HID)
+    let v = mem_rd_u8(st + UH_OFF_LEDS)
+    Rt.crit_exit(RT_CRIT_USB_HID)
+    v
+}
+
+@export("kvm_blood_usb_leds_update")
+pub fn usb_leds_update(leds: u8) -> bool needs { Rt } {
+    let st = uh_state_get()
+    if st == 0u64 {
+        return false
+    }
+    Rt.crit_enter(RT_CRIT_USB_HID)
+    let prev = mem_rd_u8(st + UH_OFF_LEDS)
+    let changed = prev != leds
+    if changed {
+        mem_wr_u8(st + UH_OFF_LEDS, leds)
+    }
+    Rt.crit_exit(RT_CRIT_USB_HID)
+    changed
+}
+
+@export("kvm_blood_usb_last_input_us")
+pub fn usb_last_input_us() -> i64 needs { Rt } {
+    let st = uh_state_get()
+    if st == 0u64 {
+        return 0i64
+    }
+    Rt.crit_enter(RT_CRIT_USB_HID)
+    let t = mem_rd_i64(st + UH_OFF_LAST_INPUT_US)
+    Rt.crit_exit(RT_CRIT_USB_HID)
+    t
+}
+
+@export("kvm_blood_usb_note_input")
+pub fn usb_note_input() needs { Rt } {
+    let st = uh_state_get()
+    if st == 0u64 {
+        return
+    }
+    let now = Rt.time_us()
+    Rt.crit_enter(RT_CRIT_USB_HID)
+    mem_wr_i64(st + UH_OFF_LAST_INPUT_US, now)
+    Rt.crit_exit(RT_CRIT_USB_HID)
+}
+
+@export("kvm_blood_usb_pad_last_get")
+pub fn usb_pad_last_get(mut out8: [u8]) -> u32 needs { Rt } {
+    let take: u64 = if out8.len < 8u64 { out8.len } else { 8u64 }
+    if take == 0u64 {
+        return 0u32
+    }
+    let st = uh_state_get()
+    if st == 0u64 {
+        let def: [u8; 8] = [0u8, 0u8, 8u8, 128u8, 128u8, 128u8, 128u8, 0u8]
+        let i: u64 = 0u64
+        while i < take {
+            out8[i] = def[i]
+            i += 1u64
+        }
+        return take.to_u32()
+    }
+    Rt.crit_enter(RT_CRIT_USB_HID)
+    Rt.read_bytes(st + UH_OFF_PAD_LAST, mut out8[0u64..take])
+    Rt.crit_exit(RT_CRIT_USB_HID)
+    take.to_u32()
+}
+
+@export("kvm_blood_usb_merge_mouse")
+@budget(max_heap_allocs: 0)
+pub fn usb_merge_mouse(mut acc24: [u8], add24: [u8]) -> bool {
+    kvm_core.usb_hid_merge_mouse(mut acc24, add24)
+}
+
+priv fn uh_write_mouse_rel7(
+    buttons: u8,
+    dx: i32,
+    dy: i32,
+    wheel: i8,
+    pan: i8,
+    mut out_rep: [u8],
+) {
+    let ux = (dx & 0xFFFFi32).to_u32()
+    let uy = (dy & 0xFFFFi32).to_u32()
+    out_rep[0] = buttons
+    out_rep[1] = (ux & 0xFFu32).to_u8()
+    out_rep[2] = ((ux >> 8u32) & 0xFFu32).to_u8()
+    out_rep[3] = (uy & 0xFFu32).to_u8()
+    out_rep[4] = ((uy >> 8u32) & 0xFFu32).to_u8()
+    out_rep[5] = (wheel.to_i32() & 0xFFi32).to_u8()
+    out_rep[6] = (pan.to_i32() & 0xFFi32).to_u8()
+}
+
+priv fn uh_write_mouse_abs7(
+    buttons: u8,
+    x: u16,
+    y: u16,
+    wheel: i8,
+    pan: i8,
+    mut out_rep: [u8],
+) {
+    out_rep[0] = buttons
+    out_rep[1] = (x & 0xFFu16).to_u8()
+    out_rep[2] = (x >> 8u16).to_u8()
+    out_rep[3] = (y & 0xFFu16).to_u8()
+    out_rep[4] = (y >> 8u16).to_u8()
+    out_rep[5] = (wheel.to_i32() & 0xFFi32).to_u8()
+    out_rep[6] = (pan.to_i32() & 0xFFi32).to_u8()
+}
+
+@export("kvm_blood_usb_prepare_abs")
+pub fn usb_prepare_abs(
+    buttons: u8,
+    x: u16,
+    y: u16,
+    wheel: i8,
+    pan: i8,
+    screen_w: u16,
+    screen_h: u16,
+    mut out_rep: [u8],
+) -> u8 needs { Rt } {
+    if out_rep.len < 7u64 {
+        return 0u8
+    }
+    let st = uh_state_get()
+    let rel_mode = false
+    let prev_x: u16 = 16384u16
+    let prev_y: u16 = 16384u16
+    if st != 0u64 {
+        Rt.crit_enter(RT_CRIT_USB_HID)
+        rel_mode = mem_rd_u8(st + UH_OFF_REL_MODE) != 0u8
+        Rt.crit_exit(RT_CRIT_USB_HID)
+        prev_x = mem_rd_u16(st + UH_OFF_LAST_ABS_X)
+        prev_y = mem_rd_u16(st + UH_OFF_LAST_ABS_Y)
+        mem_wr_u16(st + UH_OFF_LAST_ABS_X, x)
+        mem_wr_u16(st + UH_OFF_LAST_ABS_Y, y)
+    }
+    if rel_mode {
+        let w: i32 = if screen_w != 0u16 { screen_w.to_i32() } else { 1920i32 }
+        let h: i32 = if screen_h != 0u16 { screen_h.to_i32() } else { 1080i32 }
+        let cx: [i32; 1] = [mem_rd_i32(st + UH_OFF_CARRY_X)]
+        let cy: [i32; 1] = [mem_rd_i32(st + UH_OFF_CARRY_Y)]
+        let dx = kvm_core.hid_scale_carry(x.to_i32() - prev_x.to_i32(), w, 32768i32, mut cx[..])
+        let dy = kvm_core.hid_scale_carry(y.to_i32() - prev_y.to_i32(), h, 32768i32, mut cy[..])
+        mem_wr_i32(st + UH_OFF_CARRY_X, cx[0])
+        mem_wr_i32(st + UH_OFF_CARRY_Y, cy[0])
+        uh_write_mouse_rel7(buttons, dx, dy, wheel, pan, mut out_rep)
+        return UH_RID_REL_MOUSE
+    }
+    uh_write_mouse_abs7(buttons, x, y, wheel, pan, mut out_rep)
+    UH_RID_ABS_MOUSE
+}
+
+@export("kvm_blood_usb_prepare_rel")
+pub fn usb_prepare_rel(
+    buttons: u8,
+    dx_in: i32,
+    dy_in: i32,
+    wheel: i8,
+    pan: i8,
+    screen_w: u16,
+    screen_h: u16,
+    mut out_rep: [u8],
+) -> u8 needs { Rt } {
+    if out_rep.len < 7u64 {
+        return 0u8
+    }
+    let dx: i32 = if dx_in > 32767i32 {
+        32767i32
+    } else if dx_in < -32768i32 {
+        -32768i32
+    } else {
+        dx_in
+    }
+    let dy: i32 = if dy_in > 32767i32 {
+        32767i32
+    } else if dy_in < -32768i32 {
+        -32768i32
+    } else {
+        dy_in
+    }
+    let st = uh_state_get()
+    let rel_mode = false
+    if st != 0u64 {
+        Rt.crit_enter(RT_CRIT_USB_HID)
+        rel_mode = mem_rd_u8(st + UH_OFF_REL_MODE) != 0u8
+        Rt.crit_exit(RT_CRIT_USB_HID)
+    }
+    if !rel_mode {
+        let w: i32 = if screen_w != 0u16 { screen_w.to_i32() } else { 1920i32 }
+        let h: i32 = if screen_h != 0u16 { screen_h.to_i32() } else { 1080i32 }
+        let cx: [i32; 1] = [if st != 0u64 { mem_rd_i32(st + UH_OFF_CARRY_X) } else { 0i32 }]
+        let cy: [i32; 1] = [if st != 0u64 { mem_rd_i32(st + UH_OFF_CARRY_Y) } else { 0i32 }]
+        let lx: i32 = if st != 0u64 { mem_rd_u16(st + UH_OFF_LAST_ABS_X).to_i32() } else { 16384i32 }
+        let ly: i32 = if st != 0u64 { mem_rd_u16(st + UH_OFF_LAST_ABS_Y).to_i32() } else { 16384i32 }
+        let nx = kvm_core.hid_clamp_abs(lx + kvm_core.hid_scale_carry(dx, 32768i32, w, mut cx[..]))
+        let ny = kvm_core.hid_clamp_abs(ly + kvm_core.hid_scale_carry(dy, 32768i32, h, mut cy[..]))
+        if st != 0u64 {
+            mem_wr_i32(st + UH_OFF_CARRY_X, cx[0])
+            mem_wr_i32(st + UH_OFF_CARRY_Y, cy[0])
+            mem_wr_u16(st + UH_OFF_LAST_ABS_X, nx)
+            mem_wr_u16(st + UH_OFF_LAST_ABS_Y, ny)
+        }
+        uh_write_mouse_abs7(buttons, nx, ny, wheel, pan, mut out_rep)
+        return UH_RID_ABS_MOUSE
+    }
+    uh_write_mouse_rel7(buttons, dx, dy, wheel, pan, mut out_rep)
+    UH_RID_REL_MOUSE
+}
+
+@export("kvm_blood_usb_prepare_idle_abs")
+pub fn usb_prepare_idle_abs(screen_w: u16, screen_h: u16, mut out_rep: [u8]) -> u8 needs { Rt } {
+    let st = uh_state_get()
+    let lx: u16 = if st != 0u64 { mem_rd_u16(st + UH_OFF_LAST_ABS_X) } else { 16384u16 }
+    let ly: u16 = if st != 0u64 { mem_rd_u16(st + UH_OFF_LAST_ABS_Y) } else { 16384u16 }
+    usb_prepare_abs(0u8, lx, ly, 0i8, 0i8, screen_w, screen_h, mut out_rep)
+}
+
+@export("kvm_blood_usb_prepare_pad")
+pub fn usb_prepare_pad(pad8: [u8], mut out_rep20: [u8]) -> u8 needs { Rt } {
+    if pad8.len < 8u64 {
+        return 0u8
+    }
+    let st = uh_state_get()
+    if st == 0u64 {
+        return 0u8
+    }
+    Rt.crit_enter(RT_CRIT_USB_HID)
+    Rt.write_bytes(st + UH_OFF_PAD_LAST, pad8[0u64..8u64])
+    Rt.crit_exit(RT_CRIT_USB_HID)
+
+    if mem_rd_u8(st + UH_OFF_PAD_MODE) == kvm_core.USB_PAD_OFF {
+        return 0u8
+    }
+    let kind = mem_rd_u8(st + UH_OFF_PAD_KIND)
+    if kind == kvm_core.USB_PAD_HORI {
+        if out_rep20.len < 8u64 {
+            return 0u8
+        }
+        let i: u64 = 0u64
+        while i < 8u64 {
+            out_rep20[i] = pad8[i]
+            i += 1u64
+        }
+        return 1u8
+    }
+    if out_rep20.len < 20u64 {
+        return 0u8
+    }
+    let buttons: u16 = pad8[0].to_u16() | (pad8[1].to_u16() << 8u16)
+    let hat = pad8[2]
+    let axes: [u8; 4] = [pad8[3], pad8[4], pad8[5], pad8[6]]
+    if kind == kvm_core.USB_PAD_XID {
+        let _ = kvm_core.hid_to_xid(buttons, hat, axes[..], mut out_rep20)
+    } else {
+        let _ = kvm_core.hid_to_xinput(buttons, hat, axes[..], mut out_rep20)
+    }
+    2u8
+}

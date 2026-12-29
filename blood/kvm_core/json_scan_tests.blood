@@ -1,0 +1,117 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+namespace kvm_core;
+
+test "json_scan iterates array objects and extracts escaped strings and bools" {
+    let raw = std.bytes.of_str(
+        "[{\"name\":\"boot\",\"script\":\"key f2\\ntype \\\"root\\\"\\n\",\"enabled\":true},{\"name\":\"off\",\"cron\":\"0 3 * * *\",\"action\":\"wol\",\"enabled\":false}]",
+    )
+    let s = raw.view_of()
+    let sp: [u32; 2] = [0u32; 2]
+    assert(json_arr_next_obj(s, 0u64, mut sp[..]))
+    let obj0 = s[sp[0].to_u64()..sp[1].to_u64()]
+    let buf: [u8; 64] = [0u8; 64]
+    assert(json_obj_str(obj0, std.bytes.of_str("name").view_of(), mut buf[..]) == 4i32)
+    assert(buf[0] == 98u8 && buf[3] == 116u8 && buf[4] == 0u8)
+    let slen = json_obj_str(obj0, std.bytes.of_str("script").view_of(), mut buf[..])
+    assert(slen == 19i32)
+    assert(buf[6] == 10u8 && buf[12] == 34u8 && buf[18] == 10u8)
+    assert(json_obj_bool_default(obj0, std.bytes.of_str("enabled").view_of(), false))
+    assert(json_obj_bool_default(obj0, std.bytes.of_str("missing").view_of(), true))
+
+    assert(json_arr_next_obj(s, sp[1].to_u64(), mut sp[..]))
+    let obj1 = s[sp[0].to_u64()..sp[1].to_u64()]
+    assert(json_obj_str(obj1, std.bytes.of_str("action").view_of(), mut buf[..]) == 3i32)
+    assert(!json_obj_bool_default(obj1, std.bytes.of_str("enabled").view_of(), true))
+    assert(!json_arr_next_obj(s, sp[1].to_u64(), mut sp[..]))
+}
+
+test "b64_std_encode matches RFC 4648 vectors" {
+    let out: [u8; 32] = [0u8; 32]
+    assert(b64_std_encode(std.bytes.of_str("user:pass").view_of(), mut out[..]) == 12u32)
+    let want = std.bytes.of_str("dXNlcjpwYXNz").view_of()
+    for i in 0u64..12u64 { assert(out[i] == want[i]) }
+    assert(out[12] == 0u8)
+
+    assert(b64_std_encode(std.bytes.of_str("f").view_of(), mut out[..]) == 4u32)
+    assert(out[0] == 90u8 && out[1] == 103u8 && out[2] == 61u8 && out[3] == 61u8)
+}
+
+test "json_obj_str decodes UTF-16 surrogate pairs and clears output on overflow" {
+    let raw = std.bytes.of_str("{\"name\":\"a\\uD83D\\uDE80b\",\"long\":\"123456789\"}")
+    let obj = raw.view_of()
+    let buf: [u8; 16] = [0u8; 16]
+    let n = json_obj_str(obj, std.bytes.of_str("name").view_of(), mut buf[..])
+    assert(n == 6i32)
+    assert(buf[0] == 97u8)
+    assert(buf[1] == 0xf0u8 && buf[2] == 0x9fu8 && buf[3] == 0x9au8 && buf[4] == 0x80u8)
+    assert(buf[5] == 98u8 && buf[6] == 0u8)
+
+    let small: [u8; 4] = [88u8; 4]
+    assert(json_obj_str(obj, std.bytes.of_str("long").view_of(), mut small[..]) == -1i32)
+    assert(small[0] == 0u8)
+}
+
+test "json_obj_scalar_str handles strings, bools, numbers, and rejects non-scalars" {
+    let raw = std.bytes.of_str(
+        "{\"s\":\"10.0.0.2\",\"b1\":true,\"b0\":false,\"n\":42,\"neg\":-7,\"flt\":12.9,\"nil\":null,\"arr\":[1]}",
+    )
+    let obj = raw.view_of()
+    let buf: [u8; 32] = [0u8; 32]
+    assert(json_obj_scalar_str(obj, std.bytes.of_str("s").view_of(), mut buf[..]) == 8i32)
+    assert(buf[0] == 49u8 && buf[7] == 50u8 && buf[8] == 0u8)
+    assert(json_obj_scalar_str(obj, std.bytes.of_str("b1").view_of(), mut buf[..]) == 1i32)
+    assert(buf[0] == 49u8 && buf[1] == 0u8)
+    assert(json_obj_scalar_str(obj, std.bytes.of_str("b0").view_of(), mut buf[..]) == 1i32)
+    assert(buf[0] == 48u8 && buf[1] == 0u8)
+    assert(json_obj_scalar_str(obj, std.bytes.of_str("n").view_of(), mut buf[..]) == 2i32)
+    assert(buf[0] == 52u8 && buf[1] == 50u8 && buf[2] == 0u8)
+    assert(json_obj_scalar_str(obj, std.bytes.of_str("neg").view_of(), mut buf[..]) == 2i32)
+    assert(buf[0] == 45u8 && buf[1] == 55u8 && buf[2] == 0u8)
+    assert(json_obj_scalar_str(obj, std.bytes.of_str("flt").view_of(), mut buf[..]) == 2i32)
+    assert(buf[0] == 49u8 && buf[1] == 50u8 && buf[2] == 0u8)
+    assert(json_obj_scalar_str(obj, std.bytes.of_str("nil").view_of(), mut buf[..]) == -1i32)
+    assert(json_obj_scalar_str(obj, std.bytes.of_str("arr").view_of(), mut buf[..]) == -1i32)
+    assert(json_obj_scalar_str(obj, std.bytes.of_str("missing").view_of(), mut buf[..]) == -1i32)
+
+    let edge = std.bytes.of_str(
+        "{\"max\":9223372036854775807,\"ov8\":9223372036854775808,\"ov9\":9223372036854775809}",
+    )
+    let eobj = edge.view_of()
+    assert(json_obj_scalar_str(eobj, std.bytes.of_str("max").view_of(), mut buf[..]) == 19i32)
+    assert(json_obj_scalar_str(eobj, std.bytes.of_str("ov8").view_of(), mut buf[..]) == -1i32)
+    assert(json_obj_scalar_str(eobj, std.bytes.of_str("ov9").view_of(), mut buf[..]) == -1i32)
+}
+
+test "json_obj_int, json_obj_int_array, and json_obj_str_array_item parse arrays safely" {
+    let raw = std.bytes.of_str(
+        "{\"x\":123.7,\"neg\":-5,\"keys\":[4,40,\"skip\",44],\"press\":[\"a\",\"zl\",99]}",
+    )
+    let obj = raw.view_of()
+    let iv: [i32; 1] = [0i32; 1]
+    assert(json_obj_has_key(obj, std.bytes.of_str("keys").view_of()))
+    assert(!json_obj_has_key(obj, std.bytes.of_str("nope").view_of()))
+    assert(json_obj_int(obj, std.bytes.of_str("x").view_of(), mut iv[..]) && iv[0] == 123i32)
+    assert(json_obj_int(obj, std.bytes.of_str("neg").view_of(), mut iv[..]) && iv[0] == -5i32)
+    assert(!json_obj_int(obj, std.bytes.of_str("keys").view_of(), mut iv[..]))
+
+    let arr: [i32; 6] = [0i32; 6]
+    let n = json_obj_int_array(obj, std.bytes.of_str("keys").view_of(), mut arr[..])
+    assert(n == 3i32 && arr[0] == 4i32 && arr[1] == 40i32 && arr[2] == 44i32)
+    assert(json_obj_int_array(obj, std.bytes.of_str("x").view_of(), mut arr[..]) == -1i32)
+
+    let item: [u8; 16] = [0u8; 16]
+    assert(json_obj_str_array_item(obj, std.bytes.of_str("press").view_of(), 0u32, mut item[..]) == 1i32)
+    assert(item[0] == 97u8 && item[1] == 0u8)
+    assert(json_obj_str_array_item(obj, std.bytes.of_str("press").view_of(), 1u32, mut item[..]) == 2i32)
+    assert(item[0] == 122u8 && item[1] == 108u8 && item[2] == 0u8)
+    assert(json_obj_str_array_item(obj, std.bytes.of_str("press").view_of(), 2u32, mut item[..]) == -1i32)
+    assert(json_obj_str_array_item(obj, std.bytes.of_str("press").view_of(), 3u32, mut item[..]) == -2i32)
+
+    assert(json_is_object(obj))
+    assert(json_is_object(std.bytes.of_str(" { } ").view_of()))
+    assert(!json_is_object(std.bytes.of_str("[1,2]").view_of()))
+    assert(!json_is_object(std.bytes.of_str("bad").view_of()))
+    assert(!json_is_object(std.bytes.of_str("{\"a\":1} trailing").view_of()))
+}

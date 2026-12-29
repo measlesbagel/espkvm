@@ -1,0 +1,379 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood, zero-cJSON network trial snapshot helper.
+/// Replaces `components/kvm_web/net_snap.c`: stores the USB network hold flag
+/// atomically in `RT_SLOT_NET_SNAP`, and iterates flat JSON string objects
+/// directly when restoring settings on rollback.
+namespace kvm_fw;
+
+priv fn ns_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// Parse leading-whitespace, optional-sign decimal integer like C `atoi`,
+/// clamped to `i32` range using `i64` arithmetic so overflow never traps.
+priv fn ns_atoi(s: [u8]) -> i32 {
+    let i: u64 = 0u64
+    while i < s.len && s[i] != 0u8 {
+        let c = s[i]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    let neg = false
+    if i < s.len && (s[i] == 45u8 || s[i] == 43u8) {
+        neg = s[i] == 45u8
+        i += 1u64
+    }
+    let acc: i64 = 0i64
+    let lim: i64 = if neg { 2147483648i64 } else { 2147483647i64 }
+    while i < s.len && s[i] >= 48u8 && s[i] <= 57u8 {
+        let d = (s[i] - 48u8).to_i64()
+        if acc > (lim - d) / 10i64 {
+            acc = lim
+        } else {
+            acc = acc * 10i64 + d
+        }
+        i += 1u64
+    }
+    if neg {
+        if acc >= 2147483648i64 {
+            return -2147483648i32
+        }
+        return (0i64 - acc).to_i32()
+    }
+    acc.to_i32()
+}
+
+priv fn ns_skip_str(buf: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos + 1u64
+    while i < end {
+        let c = buf[i]
+        if c == 92u8 {
+            if i + 1u64 >= end {
+                return end
+            }
+            i += 2u64
+            continue
+        }
+        if c == 34u8 {
+            return i + 1u64
+        }
+        i += 1u64
+    }
+    end
+}
+
+priv fn ns_skip_val(buf: [u8], pos: u64, end: u64) -> u64 {
+    if pos >= end {
+        return end
+    }
+    let c = buf[pos]
+    if c == 34u8 {
+        return ns_skip_str(buf, pos, end)
+    }
+    if c == 123u8 || c == 91u8 {
+        let depth: i32 = 0i32
+        let i = pos
+        while i < end {
+            let b = buf[i]
+            if b == 34u8 {
+                i = ns_skip_str(buf, i, end)
+                continue
+            }
+            if b == 123u8 || b == 91u8 {
+                depth += 1i32
+            } else if b == 125u8 || b == 93u8 {
+                depth -= 1i32
+                if depth == 0i32 {
+                    return i + 1u64
+                }
+            }
+            i += 1u64
+        }
+        return end
+    }
+    let i = pos
+    while i < end && !ns_is_ws(buf[i]) && buf[i] != 44u8 && buf[i] != 125u8 && buf[i] != 93u8 {
+        i += 1u64
+    }
+    i
+}
+
+/// Unescape JSON string bytes `[start..end)` (inside quotes) into NUL-terminated `out`.
+/// Returns written length (`>= 0`), or `-1` on malformed escape or overflow.
+priv fn ns_unescape_str(buf: [u8], start: u64, end: u64, mut out: [u8]) -> i32 {
+    if out.len == 0u64 {
+        return -1i32
+    }
+    out[0] = 0u8
+    let i = start
+    let w: u64 = 0u64
+    let max_w = out.len - 1u64
+    while i < end {
+        let c = buf[i]
+        if c == 92u8 {
+            if i + 1u64 >= end {
+                out[0] = 0u8
+                return -1i32
+            }
+            let esc = buf[i + 1u64]
+            if esc == 117u8 {
+                if i + 5u64 >= end {
+                    out[0] = 0u8
+                    return -1i32
+                }
+                let h0 = kvm_core.hex_nibble_i32(buf[i + 2u64])
+                let h1 = kvm_core.hex_nibble_i32(buf[i + 3u64])
+                let h2 = kvm_core.hex_nibble_i32(buf[i + 4u64])
+                let h3 = kvm_core.hex_nibble_i32(buf[i + 5u64])
+                if h0 < 0i32 || h1 < 0i32 || h2 < 0i32 || h3 < 0i32 {
+                    out[0] = 0u8
+                    return -1i32
+                }
+                let cp = ((h0 << 12i32) | (h1 << 8i32) | (h2 << 4i32) | h3).to_u32()
+                let step: u64 = 6u64
+                if cp >= 0xd800u32 && cp <= 0xdbffu32
+                    && i + 11u64 < end
+                    && buf[i + 6u64] == 92u8
+                    && buf[i + 7u64] == 117u8
+                {
+                    let l0 = kvm_core.hex_nibble_i32(buf[i + 8u64])
+                    let l1 = kvm_core.hex_nibble_i32(buf[i + 9u64])
+                    let l2 = kvm_core.hex_nibble_i32(buf[i + 10u64])
+                    let l3 = kvm_core.hex_nibble_i32(buf[i + 11u64])
+                    if l0 >= 0i32 && l1 >= 0i32 && l2 >= 0i32 && l3 >= 0i32 {
+                        let lo = ((l0 << 12i32) | (l1 << 8i32) | (l2 << 4i32) | l3).to_u32()
+                        if lo >= 0xdc00u32 && lo <= 0xdfffu32 {
+                            cp = 0x10000u32 + ((cp - 0xd800u32) << 10u32) + (lo - 0xdc00u32)
+                            step = 12u64
+                        }
+                    }
+                }
+                if cp < 0x80u32 {
+                    if w + 1u64 > max_w {
+                        out[0] = 0u8
+                        return -1i32
+                    }
+                    out[w] = cp.to_u8()
+                    w += 1u64
+                } else if cp < 0x800u32 {
+                    if w + 2u64 > max_w {
+                        out[0] = 0u8
+                        return -1i32
+                    }
+                    out[w] = (0xc0u32 | (cp >> 6u32)).to_u8()
+                    out[w + 1u64] = (0x80u32 | (cp & 0x3fu32)).to_u8()
+                    w += 2u64
+                } else if cp < 0x10000u32 {
+                    if w + 3u64 > max_w {
+                        out[0] = 0u8
+                        return -1i32
+                    }
+                    out[w] = (0xe0u32 | (cp >> 12u32)).to_u8()
+                    out[w + 1u64] = (0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8()
+                    out[w + 2u64] = (0x80u32 | (cp & 0x3fu32)).to_u8()
+                    w += 3u64
+                } else {
+                    if w + 4u64 > max_w {
+                        out[0] = 0u8
+                        return -1i32
+                    }
+                    out[w] = (0xf0u32 | (cp >> 18u32)).to_u8()
+                    out[w + 1u64] = (0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8()
+                    out[w + 2u64] = (0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8()
+                    out[w + 3u64] = (0x80u32 | (cp & 0x3fu32)).to_u8()
+                    w += 4u64
+                }
+                i += step
+                continue
+            }
+            let out_b: u8 = if esc == 34u8 { 34u8 }
+                else if esc == 92u8 { 92u8 }
+                else if esc == 47u8 { 47u8 }
+                else if esc == 98u8 { 8u8 }
+                else if esc == 102u8 { 12u8 }
+                else if esc == 110u8 { 10u8 }
+                else if esc == 114u8 { 13u8 }
+                else if esc == 116u8 { 9u8 }
+                else { esc }
+            if w + 1u64 > max_w {
+                out[0] = 0u8
+                return -1i32
+            }
+            out[w] = out_b
+            w += 1u64
+            i += 2u64
+        } else {
+            if w + 1u64 > max_w {
+                out[0] = 0u8
+                return -1i32
+            }
+            out[w] = c
+            w += 1u64
+            i += 1u64
+        }
+    }
+    out[w] = 0u8
+    w.to_i32()
+}
+
+priv fn ns_value_str_by_type(ty: i32, key: [u8], mut out: [u8]) -> u32 needs { Rt } {
+    if out.len == 0u64 {
+        return 0u32
+    }
+    out[0] = 0u8
+    if ty == 3i32 {
+        return cfg_str_read_internal(key, mut out)
+    }
+    let val = cfg_int_internal(key)
+    wh_push_i64(mut out, 0u64, val.to_i64()).to_u32()
+}
+
+/// Write NUL-terminated current value string of `key` into `out` and return byte length.
+pub fn net_snap_value_str_internal(key: [u8], mut out: [u8]) -> u32 needs { Rt } {
+    if out.len == 0u64 {
+        return 0u32
+    }
+    out[0] = 0u8
+    let ty = cfg_key_type_internal(key)
+    if ty < 0i32 {
+        return 0u32
+    }
+    ns_value_str_by_type(ty, key, mut out)
+}
+
+/// Hold the USB network on iff `snap` has `"usb_net"` as a JSON string whose value is not `"0"`.
+pub fn net_snap_hold_internal(snap: [u8]) needs { Rt } {
+    let val: [u8; 32] = [0u8; 32]
+    let n = kvm_core.json_obj_str(snap, b"usb_net", mut val[..])
+    let holds = n >= 0i32 && !mem_bytes_eq(val[0u64..n.to_u64()], b"0")
+    Rt.slot_set(RT_SLOT_NET_SNAP, if holds { 1u64 } else { 0u64 })
+}
+
+/// Release the USB network hold flag.
+pub fn net_snap_release_internal() needs { Rt } {
+    Rt.slot_set(RT_SLOT_NET_SNAP, 0u64)
+}
+
+/// Return true if undoing the change on trial would turn the USB network back on.
+pub fn net_snap_holds_usb_net_internal() -> bool needs { Rt } {
+    Rt.slot_get(RT_SLOT_NET_SNAP) != 0u64
+}
+
+/// Write every differing known string member of flat JSON object `snap` back
+/// into settings, and only after all writes complete release `RT_SLOT_NET_SNAP`.
+pub fn net_snap_put_back_internal(snap: [u8]) -> i32 needs { Rt } {
+    let put_back: i32 = 0i32
+    let n: u64 = 0u64
+    while n < snap.len && snap[n] != 0u8 {
+        n += 1u64
+    }
+    let i: u64 = 0u64
+    while i < n && ns_is_ws(snap[i]) {
+        i += 1u64
+    }
+    if i < n && snap[i] == 123u8 && kvm_core.oidc_json_valid_object(snap[0u64..n]) {
+        i += 1u64
+        let key_buf: [u8; 32] = [0u8; 32]
+        let val_buf: [u8; 160] = [0u8; 160]
+        let cur_buf: [u8; 160] = [0u8; 160]
+        let err_buf: [u8; 40] = [0u8; 40]
+        let log_buf: [u8; 128] = [0u8; 128]
+        while i < n {
+            while i < n && (ns_is_ws(snap[i]) || snap[i] == 44u8) {
+                i += 1u64
+            }
+            if i >= n || snap[i] == 125u8 {
+                break
+            }
+            if snap[i] != 34u8 {
+                break
+            }
+            let ke = ns_skip_str(snap, i, n)
+            if ke <= i + 1u64 || ke > n || snap[ke - 1u64] != 34u8 {
+                break
+            }
+            let key_len = ns_unescape_str(snap, i + 1u64, ke - 1u64, mut key_buf[..])
+            i = ke
+            while i < n && ns_is_ws(snap[i]) {
+                i += 1u64
+            }
+            if i >= n || snap[i] != 58u8 {
+                break
+            }
+            i += 1u64
+            while i < n && ns_is_ws(snap[i]) {
+                i += 1u64
+            }
+            let vs = i
+            let ve = ns_skip_val(snap, vs, n)
+            if ve <= vs {
+                break
+            }
+            i = ve
+            if key_len < 0i32 {
+                continue
+            }
+            let key = key_buf[0u64..key_len.to_u64()]
+            let ty = cfg_key_type_internal(key)
+            if ty < 0i32 {
+                continue
+            }
+            if ve < vs + 2u64 || snap[vs] != 34u8 || snap[ve - 1u64] != 34u8 {
+                continue
+            }
+            let val_len = ns_unescape_str(snap, vs + 1u64, ve - 1u64, mut val_buf[..])
+            if val_len < 0i32 {
+                continue
+            }
+            let val = val_buf[0u64..val_len.to_u64()]
+            let cur_len = ns_value_str_by_type(ty, key, mut cur_buf[..])
+            if mem_bytes_eq(cur_buf[0u64..cur_len.to_u64()], val) {
+                continue
+            }
+            let err: i32 = if ty == 3i32 {
+                cfg_set_str_internal(key, val)
+            } else {
+                cfg_set_int_internal(key, ns_atoi(val))
+            }
+            if err == ESP_OK {
+                put_back += 1i32
+            } else {
+                let elen = Rt.err_name(err, mut err_buf[..]).to_u64()
+                let p = wh_push_bytes(mut log_buf[..], 0u64, b"could not put ")
+                p = wh_push_bytes(mut log_buf[..], p, key)
+                p = wh_push_bytes(mut log_buf[..], p, b" back: ")
+                p = wh_push_bytes(mut log_buf[..], p, err_buf[0u64..elen])
+                Rt.log(RT_LOG_ERR, b"net_guard", log_buf[0u64..p])
+            }
+        }
+    }
+    // Only now: a save in between must still find the network on.
+    Rt.slot_set(RT_SLOT_NET_SNAP, 0u64)
+    put_back
+}
+
+@export("kvm_blood_net_snap_hold")
+pub fn net_snap_hold_ffi(snap: [u8]) needs { Rt } {
+    net_snap_hold_internal(snap)
+}
+
+@export("kvm_blood_net_snap_release")
+pub fn net_snap_release_ffi() needs { Rt } {
+    net_snap_release_internal()
+}
+
+@export("kvm_blood_net_snap_holds_usb_net")
+pub fn net_snap_holds_usb_net_ffi() -> bool needs { Rt } {
+    net_snap_holds_usb_net_internal()
+}
+
+@export("kvm_blood_net_snap_put_back")
+pub fn net_snap_put_back_ffi(snap: [u8]) -> i32 needs { Rt } {
+    net_snap_put_back_internal(snap)
+}
+

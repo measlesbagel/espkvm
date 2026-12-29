@@ -1,0 +1,73 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood UI state logic for the browser console (runs identically on Linux tests and wasm32).
+namespace kvm_console;
+
+@derive(Copy, Eq)
+pub struct UsbPlanSummary {
+    pub requested: u32,
+    pub effective: u32,
+    pub dropped: u32,
+    pub high_speed: bool,
+    pub req_in_used: i32,
+    pub req_fifo_bytes: i32,
+    pub req_fits: bool,
+    pub eff_in_used: i32,
+    pub eff_fifo_bytes: i32,
+    pub in_max: i32,
+    pub fifo_max_bytes: i32,
+}
+
+@budget(max_heap_allocs: 0)
+pub fn usb_all_mask() -> u32 {
+    (1u32 << kvm_shared.USB_FN_COUNT) - 1u32
+}
+
+/// Toggle a single USB function bit in a planned mask.
+/// Enabling absolute pointer clears relative mouse (and vice versa), matching device settings.
+@budget(max_heap_allocs: 0)
+pub fn toggle_usb_fn(mask: u32, fn_id: u32) -> u32 {
+    if fn_id >= kvm_shared.USB_FN_COUNT { return mask & usb_all_mask() }
+    let bit = kvm_shared.usb_fn_bit(fn_id)
+    let clean = mask & usb_all_mask()
+    if (clean & bit) != 0u32 {
+        return clean & ~bit
+    }
+    let next = clean | bit
+    if fn_id == kvm_shared.USB_FN_POINTER {
+        next = next & ~kvm_shared.usb_fn_bit(kvm_shared.USB_FN_REL_MOUSE)
+    } else if fn_id == kvm_shared.USB_FN_REL_MOUSE {
+        next = next & ~kvm_shared.usb_fn_bit(kvm_shared.USB_FN_POINTER)
+    }
+    next
+}
+
+/// Evaluate a requested USB function mask using the exact firmware DWC2 budget and trim rules.
+@budget(max_heap_allocs: 0)
+pub fn plan_usb(requested: u32, high_speed: bool) -> UsbPlanSummary {
+    let clean = requested & usb_all_mask()
+    let req_b = kvm_core.compute_usb_budget(clean, high_speed)
+    let (eff, dropped) = kvm_core.usb_budget_trim(clean, high_speed)
+    let eff_b = kvm_core.compute_usb_budget(eff, high_speed)
+    UsbPlanSummary {
+        requested: clean,
+        effective: eff,
+        dropped,
+        high_speed,
+        req_in_used: req_b.in_used,
+        req_fifo_bytes: req_b.fifo_used * 4i32,
+        req_fits: req_b.fits,
+        eff_in_used: eff_b.in_used,
+        eff_fifo_bytes: eff_b.fifo_used * 4i32,
+        in_max: req_b.in_max,
+        fifo_max_bytes: req_b.fifo_max * 4i32,
+    }
+}
+
+/// Integer percentage (0..100+ clamped at >= 0) for UI bar widths.
+@budget(max_heap_allocs: 0)
+pub fn pct_of(used: i32, max_val: i32) -> i32 {
+    if used <= 0i32 || max_val <= 0i32 { return 0i32 }
+    (used * 100i32 + max_val / 2i32) / max_val
+}

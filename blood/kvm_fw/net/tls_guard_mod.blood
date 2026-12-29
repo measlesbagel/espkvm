@@ -1,0 +1,192 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood TLS handshake rate limiter and noisy-tag log silencer.
+/// Replaces `components/kvm_web/tls_guard.c` using `kvm_core.tls_guard_*`.
+namespace kvm_fw;
+
+// PSRAM state block layout anchored at `RT_SLOT_TLS_GUARD` (80 bytes total).
+// 0..56:  st: [i64; 7] (credit_us, refill_at, start_us, refused_at,
+//         refused_count, refusing, recovered_count)
+// 56..68: saved_levels: [i32; 3] for "esp-tls-mbedtls", "esp_https_server", "httpd"
+const TLS_STATE_BYTES: u64 = 80u64
+const TLS_OFF_ST: u64 = 0u64
+const TLS_OFF_SAVED_0: u64 = 56u64
+const TLS_OFF_SAVED_1: u64 = 60u64
+const TLS_OFF_SAVED_2: u64 = 64u64
+const TLS_LOG_NONE: i32 = 0i32
+
+// ---- Little-endian PSRAM helpers ------------------------------------------
+
+priv fn tls_read_st(hdr: u64, mut st: [i64]) needs { Rt } {
+    let raw: [u8; 56] = [0u8; 56]
+    Rt.read_bytes(hdr + TLS_OFF_ST, mut raw[..])
+    let i: u64 = 0u64
+    while i < 7u64 {
+        let o = i * 8u64
+        let v = raw[o].to_u64()
+            | (raw[o + 1u64].to_u64() << 8u64)
+            | (raw[o + 2u64].to_u64() << 16u64)
+            | (raw[o + 3u64].to_u64() << 24u64)
+            | (raw[o + 4u64].to_u64() << 32u64)
+            | (raw[o + 5u64].to_u64() << 40u64)
+            | (raw[o + 6u64].to_u64() << 48u64)
+            | (raw[o + 7u64].to_u64() << 56u64)
+        st[i] = v.to_i64()
+        i += 1u64
+    }
+}
+
+priv fn tls_write_st(hdr: u64, st: [i64]) needs { Rt } {
+    let raw: [u8; 56] = [0u8; 56]
+    let i: u64 = 0u64
+    while i < 7u64 {
+        let v = st[i].to_u64()
+        let o = i * 8u64
+        raw[o] = (v & 0xffu64).to_u8()
+        raw[o + 1u64] = ((v >> 8u64) & 0xffu64).to_u8()
+        raw[o + 2u64] = ((v >> 16u64) & 0xffu64).to_u8()
+        raw[o + 3u64] = ((v >> 24u64) & 0xffu64).to_u8()
+        raw[o + 4u64] = ((v >> 32u64) & 0xffu64).to_u8()
+        raw[o + 5u64] = ((v >> 40u64) & 0xffu64).to_u8()
+        raw[o + 6u64] = ((v >> 48u64) & 0xffu64).to_u8()
+        raw[o + 7u64] = ((v >> 56u64) & 0xffu64).to_u8()
+        i += 1u64
+    }
+    Rt.write_bytes(hdr + TLS_OFF_ST, raw[..])
+}
+
+priv fn tls_ensure() -> u64 needs { Rt } {
+    let cur = Rt.slot_get(RT_SLOT_TLS_GUARD)
+    if cur != 0u64 {
+        return cur
+    }
+    let fresh = Rt.psram_calloc(TLS_STATE_BYTES)
+    if fresh == 0u64 {
+        return 0u64
+    }
+    let init_st: [i64; 7] = [kvm_core.TLS_BURST_US, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64]
+    tls_write_st(fresh, init_st[..])
+
+    Rt.crit_enter(RT_CRIT_TLS)
+    let raced = Rt.slot_get(RT_SLOT_TLS_GUARD)
+    if raced == 0u64 {
+        Rt.slot_set(RT_SLOT_TLS_GUARD, fresh)
+    }
+    Rt.crit_exit(RT_CRIT_TLS)
+
+    if raced != 0u64 {
+        Rt.free_mem(fresh)
+        return raced
+    }
+    fresh
+}
+
+// ---- Log silencing & recovery formatting ----------------------------------
+
+priv fn tls_quiet_on(hdr: u64) needs { Rt } {
+    mem_wr_i32(hdr + TLS_OFF_SAVED_0, Rt.log_level_get(b"esp-tls-mbedtls"))
+    Rt.log_level_set(b"esp-tls-mbedtls", TLS_LOG_NONE)
+
+    mem_wr_i32(hdr + TLS_OFF_SAVED_1, Rt.log_level_get(b"esp_https_server"))
+    Rt.log_level_set(b"esp_https_server", TLS_LOG_NONE)
+
+    mem_wr_i32(hdr + TLS_OFF_SAVED_2, Rt.log_level_get(b"httpd"))
+    Rt.log_level_set(b"httpd", TLS_LOG_NONE)
+}
+
+priv fn tls_quiet_off(hdr: u64) needs { Rt } {
+    Rt.log_level_set(b"esp-tls-mbedtls", mem_rd_i32(hdr + TLS_OFF_SAVED_0))
+    Rt.log_level_set(b"esp_https_server", mem_rd_i32(hdr + TLS_OFF_SAVED_1))
+    Rt.log_level_set(b"httpd", mem_rd_i32(hdr + TLS_OFF_SAVED_2))
+}
+
+priv fn tls_put_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
+    let w = pos
+    let i: u64 = 0u64
+    while i < src.len && w < dst.len {
+        dst[w] = src[i]
+        w += 1u64
+        i += 1u64
+    }
+    w
+}
+
+priv fn tls_put_u64(mut dst: [u8], pos: u64, val: u64) -> u64 {
+    let tmp: [u8; 20] = [0u8; 20]
+    let d: u64 = 0u64
+    if val == 0u64 {
+        tmp[0] = 48u8
+        d = 1u64
+    } else {
+        let cur = val
+        while cur > 0u64 && d < 20u64 {
+            tmp[d] = (48u64 + (cur % 10u64)).to_u8()
+            cur = cur / 10u64
+            d += 1u64
+        }
+    }
+    let w = pos
+    let k = d
+    while k > 0u64 && w < dst.len {
+        k -= 1u64
+        dst[w] = tmp[k]
+        w += 1u64
+    }
+    w
+}
+
+priv fn tls_log_recovered(turned_away: i64) needs { Rt } {
+    let msg: [u8; 96] = [0u8; 96]
+    let n = tls_put_bytes(mut msg[..], 0u64, b"new connections back to normal (")
+    let cnt: u64 = if turned_away > 0i64 { turned_away.to_u64() } else { 0u64 }
+    n = tls_put_u64(mut msg[..], n, cnt)
+    n = tls_put_bytes(mut msg[..], n, b" turned away)")
+    Rt.log(RT_LOG_WARN, b"tls", msg[0u64..n])
+}
+
+// ---- Exported FFI entry points --------------------------------------------
+
+@export("kvm_blood_tls_svc_hello")
+pub fn tls_svc_hello() -> bool needs { Rt } {
+    let hdr = tls_ensure()
+    if hdr == 0u64 {
+        return true
+    }
+    let now = Rt.time_us()
+    let st: [i64; 7] = [0i64; 7]
+    Rt.crit_enter(RT_CRIT_TLS)
+    tls_read_st(hdr, mut st[..])
+    let act = kvm_core.tls_guard_hello(now, mut st[..])
+    let turned_away = st[6]
+    tls_write_st(hdr, st[..])
+    Rt.crit_exit(RT_CRIT_TLS)
+
+    if (act & kvm_core.TLS_ACT_ALLOW) == 0u32 {
+        if (act & kvm_core.TLS_ACT_QUIET_ON) != 0u32 {
+            Rt.log(RT_LOG_WARN, b"tls", b"too many new connections, turning some away")
+            tls_quiet_on(hdr)
+        }
+        return false
+    }
+    if (act & kvm_core.TLS_ACT_RECOVERED) != 0u32 {
+        tls_quiet_off(hdr)
+        tls_log_recovered(turned_away)
+    }
+    true
+}
+
+@export("kvm_blood_tls_svc_session")
+pub fn tls_svc_session() needs { Rt } {
+    let hdr = tls_ensure()
+    if hdr == 0u64 {
+        return
+    }
+    let now = Rt.time_us()
+    let st: [i64; 7] = [0i64; 7]
+    Rt.crit_enter(RT_CRIT_TLS)
+    tls_read_st(hdr, mut st[..])
+    kvm_core.tls_guard_finish(now, mut st[..])
+    tls_write_st(hdr, st[..])
+    Rt.crit_exit(RT_CRIT_TLS)
+}

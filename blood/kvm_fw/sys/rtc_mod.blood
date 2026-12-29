@@ -1,0 +1,370 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Blood-native battery-backed RTC service (DS3231, PCF8563/BM8563, PCF85063,
+/// PCF8523): I2C bus discovery, auto/explicit chip attachment directly over
+/// `kvm_drivers.I2cBus`, boot-time clock restore, DS3231 temperature cache, and
+/// periodic clock sync task. Replaces components/kvm_rtc/kvm_rtc.c.
+namespace kvm_fw;
+
+// PSRAM state block layout anchored at RT_SLOT_RTC (32 bytes total).
+const RTC_OFF_DEV: u64 = 0u64
+const RTC_OFF_CHIP_ID: u64 = 8u64
+const RTC_OFF_HAS_TEMP: u64 = 9u64
+const RTC_OFF_TEMP_VALID: u64 = 10u64
+const RTC_OFF_TEMP_Q: u64 = 12u64
+const RTC_HDR_SIZE: u64 = 32u64
+
+// Settings values for `rtc_chip` (2..5 live in kvm_shared.RTC_CHIP_*).
+const RTC_CHIP_AUTO: i32 = 0i32
+const RTC_CHIP_OFF: i32 = 1i32
+
+// I2C, clock-validity, and sync-task parameters matching legacy kvm_rtc.c.
+const RTC_I2C_HZ: u32 = 100000u32
+const RTC_PROBE_TIMEOUT_MS: i32 = 50i32
+const RTC_SYNC_PERIOD_MIN: i32 = 10i32
+const RTC_SYNC_DRIFT_S: i64 = 2i64
+const RTC_POLL_MS: u32 = 60000u32
+const RTC_TASK_STACK: u32 = 8192u32
+const RTC_TASK_PRIO: i32 = 2i32
+
+// Direct Blood I2cBus provider backed by Rt.i2c_txrx / Rt.i2c_tx (no HalI2c round-trip).
+priv layer RtI2cBus(dev: u64): kvm_drivers.I2cBus needs { Rt } {
+    fn read_regs(reg: u8, mut dst: [u8]) fails { kvm_drivers.I2cError } {
+        if !Rt.i2c_txrx(dev, reg, mut dst) { fail kvm_drivers.I2cError.Io }
+    }
+
+    fn write_regs(reg: u8, data: [u8]) fails { kvm_drivers.I2cError } {
+        if !Rt.i2c_tx(dev, reg, data) { fail kvm_drivers.I2cError.Io }
+    }
+}
+
+// ---- PSRAM little-endian scalar accessors ---------------------------------
+
+// ---- Small byte-buffer formatting helpers ---------------------------------
+
+priv fn rtc_put_byte(mut dst: [u8], pos: u64, b: u8) -> u64 {
+    if pos < dst.len {
+        dst[pos] = b
+        return pos + 1u64
+    }
+    pos
+}
+
+priv fn rtc_put_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
+    wh_push_bytes(mut dst, pos, src)
+}
+
+priv fn rtc_put_i32(mut dst: [u8], pos: u64, val: i32) -> u64 {
+    wh_push_i64(mut dst, pos, val.to_i64())
+}
+
+priv fn rtc_put_2d(mut dst: [u8], pos: u64, val: i32) -> u64 {
+    let v = if val < 0i32 { 0i32 } else if val > 99i32 { 99i32 } else { val }
+    let w = rtc_put_byte(mut dst, pos, (48i32 + (v / 10i32)).to_u8())
+    rtc_put_byte(mut dst, w, (48i32 + (v % 10i32)).to_u8())
+}
+
+// ---- Supported chip metadata ----------------------------------------------
+
+priv fn rtc_chip_valid(chip_id: u8) -> bool {
+    chip_id == kvm_shared.RTC_CHIP_DS3231
+        || chip_id == kvm_shared.RTC_CHIP_PCF8563
+        || chip_id == kvm_shared.RTC_CHIP_PCF85063
+        || chip_id == kvm_shared.RTC_CHIP_PCF8523
+}
+
+priv fn rtc_chip_addr(chip_id: u8) -> u8 {
+    if chip_id == kvm_shared.RTC_CHIP_DS3231 || chip_id == kvm_shared.RTC_CHIP_PCF8523 {
+        0x68u8
+    } else if chip_id == kvm_shared.RTC_CHIP_PCF8563 || chip_id == kvm_shared.RTC_CHIP_PCF85063 {
+        0x51u8
+    } else {
+        0u8
+    }
+}
+
+priv fn rtc_chip_auto(chip_id: u8) -> bool {
+    chip_id == kvm_shared.RTC_CHIP_DS3231 || chip_id == kvm_shared.RTC_CHIP_PCF8563
+}
+
+priv fn rtc_chip_has_temp(chip_id: u8) -> u8 {
+    if chip_id == kvm_shared.RTC_CHIP_DS3231 { 1u8 } else { 0u8 }
+}
+
+priv fn rtc_put_chip_name(mut dst: [u8], pos: u64, chip_id: u8) -> u64 {
+    if chip_id == kvm_shared.RTC_CHIP_DS3231 {
+        rtc_put_bytes(mut dst, pos, b"DS3231")
+    } else if chip_id == kvm_shared.RTC_CHIP_PCF8563 {
+        rtc_put_bytes(mut dst, pos, b"PCF8563")
+    } else if chip_id == kvm_shared.RTC_CHIP_PCF85063 {
+        rtc_put_bytes(mut dst, pos, b"PCF85063")
+    } else if chip_id == kvm_shared.RTC_CHIP_PCF8523 {
+        rtc_put_bytes(mut dst, pos, b"PCF8523")
+    } else {
+        pos
+    }
+}
+
+// ---- Bus selection and chip attach ----------------------------------------
+
+priv fn rtc_probe_and_add(bus: u64, chip_id: u8) -> u64 needs { Rt } {
+    let addr = rtc_chip_addr(chip_id)
+    if addr == 0u8 {
+        return 0u64
+    }
+    if !Rt.i2c_probe(bus, addr, RTC_PROBE_TIMEOUT_MS) {
+        return 0u64
+    }
+    Rt.i2c_add_dev(bus, addr, RTC_I2C_HZ)
+}
+
+priv fn rtc_try_attach_auto(bus: u64, chip_id: u8) -> u64 needs { Rt } {
+    if !rtc_chip_auto(chip_id) {
+        return 0u64
+    }
+    let dev = rtc_probe_and_add(bus, chip_id)
+    if dev == 0u64 {
+        return 0u64
+    }
+    let ok = provide { RtI2cBus(dev) } { kvm_drivers.rtc_recognise(chip_id) }
+    if !ok {
+        Rt.i2c_rm_dev(dev)
+        return 0u64
+    }
+    dev
+}
+
+priv fn rtc_select_bus(capture_bus: u64) -> u64 needs { Rt, SysDeps } {
+    if SysDeps.setting_int(c"rtc_bus") != 1i32 {
+        return capture_bus
+    }
+    let sda = SysDeps.setting_int(c"rtc_sda")
+    let scl = SysDeps.setting_int(c"rtc_scl")
+    if sda < 0i32 || scl < 0i32 {
+        Rt.log(RT_LOG_WARN, b"rtc", b"clock chip on its own pins, but SDA or SCL is not set")
+        return 0u64
+    }
+    let bus = Rt.i2c_get_or_new_bus1(sda, scl)
+    if bus == 0u64 {
+        let msg: [u8; 96] = [0u8; 96]
+        let n = rtc_put_bytes(mut msg[..], 0u64, b"could not make an I2C bus on SDA ")
+        n = rtc_put_i32(mut msg[..], n, sda)
+        n = rtc_put_bytes(mut msg[..], n, b" / SCL ")
+        n = rtc_put_i32(mut msg[..], n, scl)
+        Rt.log(RT_LOG_WARN, b"rtc", msg[0..n])
+    }
+    bus
+}
+
+// ---- Internal pure-Blood API (for sibling mqtt_mod.blood) -----------------
+
+/// Whether a battery-backed RTC chip is currently attached.
+pub fn rtc_present() -> bool needs { Rt } {
+    let hdr = Rt.slot_get(RT_SLOT_RTC)
+    hdr != 0u64 && mem_rd_u64(hdr + RTC_OFF_DEV) != 0u64
+}
+
+/// Read the latest cached RTC temperature in quarter-degrees Celsius (DS3231 only).
+pub fn rtc_temp_q_internal(mut out_q: [i32]) -> bool needs { Rt } {
+    let hdr = Rt.slot_get(RT_SLOT_RTC)
+    if hdr == 0u64 || mem_rd_u64(hdr + RTC_OFF_DEV) == 0u64 {
+        return false
+    }
+    if mem_rd_u8(hdr + RTC_OFF_TEMP_VALID) == 0u8 {
+        return false
+    }
+    if out_q.len >= 1u64 {
+        out_q[0] = mem_rd_i32(hdr + RTC_OFF_TEMP_Q)
+    }
+    true
+}
+
+// ---- C FFI entry points (exposed through kvm_rtc.h static inlines) --------
+
+/// Probe and attach the configured RTC chip, restore system time if valid and
+/// the system clock is unset, and start the periodic sync task.
+pub fn rtc_svc_init(capture_bus: u64) needs { Rt, SysDeps, TaskSyms } {
+    let existing = Rt.slot_get(RT_SLOT_RTC)
+    if existing != 0u64 && mem_rd_u64(existing + RTC_OFF_DEV) != 0u64 {
+        return
+    }
+    let choice = SysDeps.setting_int(c"rtc_chip")
+    if choice == RTC_CHIP_OFF {
+        return
+    }
+    let bus = rtc_select_bus(capture_bus)
+    if bus == 0u64 {
+        return
+    }
+
+    let dev: u64 = 0u64
+    let chip_id: u8 = 0u8
+    if choice == RTC_CHIP_AUTO {
+        let ds_dev = rtc_try_attach_auto(bus, kvm_shared.RTC_CHIP_DS3231)
+        if ds_dev != 0u64 {
+            dev = ds_dev
+            chip_id = kvm_shared.RTC_CHIP_DS3231
+        } else {
+            let pcf_dev = rtc_try_attach_auto(bus, kvm_shared.RTC_CHIP_PCF8563)
+            if pcf_dev != 0u64 {
+                dev = pcf_dev
+                chip_id = kvm_shared.RTC_CHIP_PCF8563
+            } else {
+                if Rt.i2c_probe(bus, 0x68u8, RTC_PROBE_TIMEOUT_MS) {
+                    Rt.log(
+                        RT_LOG_WARN,
+                        b"rtc",
+                        b"something answers at 0x68 but it is not a DS3231 (a DS1307, a PCF8523, a motion sensor?) - left alone; a PCF8523 can be named in Settings",
+                    )
+                }
+                return
+            }
+        }
+    } else if choice >= 0i32 && choice <= 255i32 && rtc_chip_valid(choice.to_u8()) {
+        chip_id = choice.to_u8()
+        dev = rtc_probe_and_add(bus, chip_id)
+        if dev == 0u64 {
+            let msg: [u8; 96] = [0u8; 96]
+            let n = rtc_put_chip_name(mut msg[..], 0u64, chip_id)
+            n = rtc_put_bytes(mut msg[..], n, b" chosen in Settings, but nothing answers at 0x")
+            n = mem_push_hex2(mut msg[..], n, rtc_chip_addr(chip_id))
+            Rt.log(RT_LOG_WARN, b"rtc", msg[0..n])
+            return
+        }
+    } else {
+        return
+    }
+
+    let hdr = if existing != 0u64 { existing } else { Rt.psram_calloc(RTC_HDR_SIZE) }
+    if hdr == 0u64 {
+        Rt.i2c_rm_dev(dev)
+        return
+    }
+    mem_wr_u64(hdr + RTC_OFF_DEV, dev)
+    mem_wr_u8(hdr + RTC_OFF_CHIP_ID, chip_id)
+    mem_wr_u8(hdr + RTC_OFF_HAS_TEMP, rtc_chip_has_temp(chip_id))
+    mem_wr_u8(hdr + RTC_OFF_TEMP_VALID, 0u8)
+    mem_wr_i32(hdr + RTC_OFF_TEMP_Q, 0i32)
+    Rt.slot_set(RT_SLOT_RTC, hdr)
+
+    if (provide { RtI2cBus(dev) } { kvm_drivers.rtc_setup(chip_id) }) {
+        let msg: [u8; 64] = [0u8; 64]
+        let n = rtc_put_chip_name(mut msg[..], 0u64, chip_id)
+        n = rtc_put_bytes(mut msg[..], n, b": battery switch-over turned on")
+        Rt.log(RT_LOG_INFO, b"rtc", msg[0..n])
+    }
+
+    let chip_epoch = provide { RtI2cBus(dev) } { kvm_drivers.rtc_read_unix(chip_id) }
+    if chip_epoch < kvm_shared.RTC_CLOCK_VALID_EPOCH {
+        let msg: [u8; 160] = [0u8; 160]
+        let n = rtc_put_chip_name(mut msg[..], 0u64, chip_id)
+        n = rtc_put_bytes(
+            mut msg[..],
+            n,
+            b" found, but it holds no valid time yet; it is set once the device learns the time (NTP, or a browser signing in)",
+        )
+        Rt.log(RT_LOG_WARN, b"rtc", msg[0..n])
+    } else if Rt.unix_sec() < kvm_shared.RTC_CLOCK_VALID_EPOCH {
+        Rt.set_unix_sec(chip_epoch)
+        let tm: [i32; 7] = [0i32; 7]
+        Rt.gmtime(chip_epoch, mut tm[..])
+        let msg: [u8; 96] = [0u8; 96]
+        let n = rtc_put_chip_name(mut msg[..], 0u64, chip_id)
+        n = rtc_put_bytes(mut msg[..], n, b" found; clock set from it: ")
+        n = rtc_put_i32(mut msg[..], n, tm[0])
+        n = rtc_put_byte(mut msg[..], n, 45u8)
+        n = rtc_put_2d(mut msg[..], n, tm[1])
+        n = rtc_put_byte(mut msg[..], n, 45u8)
+        n = rtc_put_2d(mut msg[..], n, tm[2])
+        n = rtc_put_byte(mut msg[..], n, 32u8)
+        n = rtc_put_2d(mut msg[..], n, tm[3])
+        n = rtc_put_byte(mut msg[..], n, 58u8)
+        n = rtc_put_2d(mut msg[..], n, tm[4])
+        n = rtc_put_byte(mut msg[..], n, 58u8)
+        n = rtc_put_2d(mut msg[..], n, tm[5])
+        n = rtc_put_bytes(mut msg[..], n, b" UTC")
+        Rt.log(RT_LOG_INFO, b"rtc", msg[0..n])
+    } else {
+        let msg: [u8; 32] = [0u8; 32]
+        let n = rtc_put_chip_name(mut msg[..], 0u64, chip_id)
+        n = rtc_put_bytes(mut msg[..], n, b" found")
+        Rt.log(RT_LOG_INFO, b"rtc", msg[0..n])
+    }
+
+    let fn_addr = TaskSyms.rtc_task().raw()
+    // RTC sync only performs I2C transfers and system-clock reads; PSRAM stack frees DRAM.
+    if !Rt.spawn_task(fn_addr, 0u64, b"rtc", RTC_TASK_STACK, RTC_TASK_PRIO, true) {
+        let _ = Rt.spawn_task(fn_addr, 0u64, b"rtc", RTC_TASK_STACK, RTC_TASK_PRIO, false)
+    }
+}
+
+pub fn rtc_svc_chip_id() -> u8 needs { Rt } {
+    let hdr = Rt.slot_get(RT_SLOT_RTC)
+    if hdr == 0u64 || mem_rd_u64(hdr + RTC_OFF_DEV) == 0u64 {
+        return 0u8
+    }
+    mem_rd_u8(hdr + RTC_OFF_CHIP_ID)
+}
+
+// ---- Background sync task entry -------------------------------------------
+
+@c_fn("kvm_blood_rtc_task")
+pub fn rtc_task(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
+    let hdr = Rt.slot_get(RT_SLOT_RTC)
+    if hdr == 0u64 {
+        return
+    }
+    let dev = mem_rd_u64(hdr + RTC_OFF_DEV)
+    let chip_id = mem_rd_u8(hdr + RTC_OFF_CHIP_ID)
+    let has_temp = mem_rd_u8(hdr + RTC_OFF_HAS_TEMP) != 0u8
+    if dev == 0u64 || chip_id == 0u8 {
+        return
+    }
+    let minute: i32 = 0i32
+    while true {
+        if has_temp {
+            let temp_opt = provide { RtI2cBus(dev) } {
+                kvm_drivers.rtc_read_temp_quarters(chip_id)
+            }
+            match temp_opt {
+                Option.Some(q) => {
+                    mem_wr_i32(hdr + RTC_OFF_TEMP_Q, q)
+                    mem_wr_u8(hdr + RTC_OFF_TEMP_VALID, 1u8)
+                }
+                Option.None => {}
+            }
+        }
+        Rt.sleep_ms(RTC_POLL_MS)
+        let due = (minute % RTC_SYNC_PERIOD_MIN) == 0i32
+        minute += 1i32
+        if !due {
+            continue
+        }
+        let now = Rt.unix_sec()
+        if now < kvm_shared.RTC_CLOCK_VALID_EPOCH {
+            continue
+        }
+        let chip = provide { RtI2cBus(dev) } { kvm_drivers.rtc_read_unix(chip_id) }
+        let diff: i64 = if chip < 0i64 { RTC_SYNC_DRIFT_S + 1i64 } else { chip - now }
+        if diff > RTC_SYNC_DRIFT_S || diff < (0i64 - RTC_SYNC_DRIFT_S) {
+            if (provide { RtI2cBus(dev) } { kvm_drivers.rtc_write_unix(chip_id, now) }) {
+                let msg: [u8; 96] = [0u8; 96]
+                let n = rtc_put_chip_name(mut msg[..], 0u64, chip_id)
+                n = rtc_put_bytes(mut msg[..], n, b" set from the system clock (was ")
+                if chip < 0i64 {
+                    n = rtc_put_bytes(mut msg[..], n, b"not set")
+                } else {
+                    n = rtc_put_bytes(mut msg[..], n, b"off by more than 2 s")
+                }
+                n = rtc_put_byte(mut msg[..], n, 41u8)
+                Rt.log(RT_LOG_INFO, b"rtc", msg[0..n])
+            } else {
+                let msg: [u8; 48] = [0u8; 48]
+                let n = rtc_put_bytes(mut msg[..], 0u64, b"could not write the ")
+                n = rtc_put_chip_name(mut msg[..], n, chip_id)
+                Rt.log(RT_LOG_WARN, b"rtc", msg[0..n])
+            }
+        }
+    }
+}

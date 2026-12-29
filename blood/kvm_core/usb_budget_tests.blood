@@ -1,0 +1,60 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Unit and property tests for `kvm_core` USB endpoint and FIFO budget math.
+namespace kvm_core;
+
+priv const FNS_HID: u32 = (1u32 << kvm_shared.USB_FN_KEYBOARD) | (1u32 << kvm_shared.USB_FN_POINTER)
+
+test "usb budget matches DWC2 hand-calculated figures" {
+    let hid = compute_usb_budget(FNS_HID, true)
+    assert hid.in_used == 2i32 && hid.fifo_used == 160i32 && hid.fits
+
+    let today: u32 = FNS_HID | kvm_shared.usb_fn_bit(kvm_shared.USB_FN_MSC)
+        | kvm_shared.usb_fn_bit(kvm_shared.USB_FN_SERIAL)
+        | kvm_shared.usb_fn_bit(kvm_shared.USB_FN_SPEAKER)
+        | kvm_shared.usb_fn_bit(kvm_shared.USB_FN_VIDEO)
+    let b_today = compute_usb_budget(today, true)
+    assert b_today.in_used == 6i32 && b_today.fifo_used == 32i32 + 304i32 + 436i32 && b_today.fits
+
+    let b_pad = compute_usb_budget(today | kvm_shared.usb_fn_bit(kvm_shared.USB_FN_PAD), true)
+    assert b_pad.in_used == 7i32 && b_pad.fits
+
+    let b_over = compute_usb_budget(
+        FNS_HID | kvm_shared.usb_fn_bit(kvm_shared.USB_FN_MSC)
+            | kvm_shared.usb_fn_bit(kvm_shared.USB_FN_NET)
+            | kvm_shared.usb_fn_bit(kvm_shared.USB_FN_SPEAKER)
+            | kvm_shared.usb_fn_bit(kvm_shared.USB_FN_VIDEO)
+            | kvm_shared.usb_fn_bit(kvm_shared.USB_FN_SERIAL),
+        true,
+    )
+    assert b_over.in_used == 8i32 && !b_over.fits
+}
+
+test "usb endpoint counts and settings mapping match C semantics" {
+    assert usb_fn_in_eps(kvm_shared.USB_FN_NET) == 2i32 && usb_fn_out_eps(kvm_shared.USB_FN_NET) == 1i32
+    assert usb_fn_in_eps(kvm_shared.USB_FN_SERIAL) == 2i32 && usb_fn_out_eps(kvm_shared.USB_FN_SERIAL) == 1i32
+    assert usb_fn_in_eps(kvm_shared.USB_FN_SPEAKER) == 0i32 && usb_fn_out_eps(kvm_shared.USB_FN_SPEAKER) == 1i32
+    assert usb_fn_in_eps(kvm_shared.USB_FN_COUNT) == 0i32 && usb_fn_out_eps(kvm_shared.USB_FN_COUNT) == 0i32
+    assert usb_fns_from_settings(0i32, 2i32, 1i32, 1i32, 1i32, true, 1i32, 0i32) == kvm_shared.usb_fn_bit(kvm_shared.USB_FN_PAD)
+    assert usb_fns_from_settings(1i32, 1i32, 1i32, 1i32, 1i32, true, 1i32, 0i32) == kvm_shared.usb_fn_bit(kvm_shared.USB_FN_KEYBOARD)
+    assert !usb_net_fits(1i32, 0i32) && !usb_net_fits(0i32, 2i32) && usb_net_fits(0i32, 1i32)
+}
+
+test "usb budget trim forms exact partition, preserves HID, and is idempotent" (seed: u64, mut random: std.Tape) {
+    let raw: u32 = random.pick(1u64 << kvm_shared.USB_FN_COUNT.to_u64()).to_u32()
+    let hs: bool = random.pick(2u64) == 1u64
+    let (kept, gone) = usb_budget_trim(raw, hs)
+
+    assert (kept & gone) == 0u32
+    assert (kept | gone) == raw
+
+    let hid_mask: u32 = kvm_shared.usb_fn_bit(kvm_shared.USB_FN_KEYBOARD)
+        | kvm_shared.usb_fn_bit(kvm_shared.USB_FN_POINTER)
+        | kvm_shared.usb_fn_bit(kvm_shared.USB_FN_REL_MOUSE)
+    assert (gone & hid_mask) == 0u32
+    assert compute_usb_budget(kept, hs).fits
+
+    let (kept2, gone2) = usb_budget_trim(kept, hs)
+    assert kept2 == kept && gone2 == 0u32
+}

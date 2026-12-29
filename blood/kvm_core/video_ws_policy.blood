@@ -1,0 +1,213 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood video WebSocket flow-control, demand, screentext-diff,
+/// handshake-refusal rate-limiter, and hello-opcode dispatch (zero heap).
+/// Backing `components/kvm_web/video_ws.c`.
+namespace kvm_core;
+
+// `vws_send_decide` input flag bits (packs multiple flags into a bitmask).
+pub const VWS_FLAG_MISSED: u32 = 1u32
+pub const VWS_FLAG_H264: u32 = 2u32
+pub const VWS_FLAG_KEYFRAME: u32 = 4u32
+pub const VWS_FLAG_ACKS: u32 = 8u32
+
+// `vws_send_decide` state bits stored in `st[2]`.
+pub const VWS_ST_NEED_KEY: i64 = 1i64
+pub const VWS_ST_ACK_LOST: i64 = 2i64
+
+// `vws_send_decide` return action bitmask.
+pub const VWS_ACT_SEND: u32 = 1u32
+pub const VWS_ACT_REPAIR: u32 = 2u32
+
+// Flow-control timing and ack-window constants.
+pub const VWS_ACK_WINDOW_H264: i64 = 6i64
+const VWS_ACK_STALE_US: i64 = 500000i64
+const VWS_REFUSAL_WINDOW_US: i64 = 60000000i64
+
+// `vws_ws_hello_action` return codes and maximum hello frame length.
+pub const VWS_HELLO_MAX_LEN: u32 = 8u32
+pub const VWS_HELLO_CLOSE: u8 = 0u8
+pub const VWS_HELLO_ACK: u8 = 1u8
+pub const VWS_HELLO_REPAIR: u8 = 2u8
+pub const VWS_HELLO_SUB_TEXT: u8 = 3u8
+pub const VWS_HELLO_SUB_PICTURE: u8 = 4u8
+
+// --- Video WebSocket sender flow-control decision --------------------------
+
+// State layout (`st.len >= 4`):
+// [0] unacked, [1] sent_at_us, [2] state_bits (bit0=need_key, bit1=ack_lost), [3] send_t0_us
+
+/// Decide whether to transmit the current frame and/or request a repair IDR.
+/// `flags`: bit 0 = missed, bit 1 = is_h264, bit 2 = is_keyframe, bit 3 = acks_enabled.
+/// Returns bitmask: bit 0 = send (`VWS_ACT_SEND`), bit 1 = request repair (`VWS_ACT_REPAIR`).
+@budget(max_heap_allocs: 0)
+pub fn vws_send_decide(flags: u32, now_us: i64, window: i64, mut st: [i64]) -> u32 {
+    if st.len < 4u64 { return 0u32 }
+    let missed = (flags & VWS_FLAG_MISSED) != 0u32
+    let is_h264 = (flags & VWS_FLAG_H264) != 0u32
+    let is_keyframe = (flags & VWS_FLAG_KEYFRAME) != 0u32
+    let acks_enabled = (flags & VWS_FLAG_ACKS) != 0u32
+
+    let state_bits = st[2]
+    let need_key = (state_bits & VWS_ST_NEED_KEY) != 0i64
+    let repair = missed && is_h264
+    let send = false
+
+    if acks_enabled && st[0] >= window && (now_us - st[1]) > VWS_ACK_STALE_US {
+        st[0] = 0i64
+        state_bits = state_bits | VWS_ST_ACK_LOST
+    }
+
+    if !(need_key && !is_keyframe) {
+        if acks_enabled && st[0] >= window {
+            if is_h264 && !need_key {
+                state_bits = state_bits | VWS_ST_NEED_KEY
+                repair = true
+            }
+        } else {
+            state_bits = state_bits & ~(VWS_ST_NEED_KEY | VWS_ST_ACK_LOST)
+            if acks_enabled {
+                st[0] = st[0] + 1i64
+                st[1] = now_us
+            }
+            st[3] = now_us
+            send = true
+        }
+    }
+
+    st[2] = state_bits
+    (if send { VWS_ACT_SEND } else { 0u32 }) | (if repair { VWS_ACT_REPAIR } else { 0u32 })
+}
+
+// --- Send duration EMA & MJPEG encoder demand ------------------------------
+
+/// Update the quarter-weight exponential moving average of frame send duration (us).
+@budget(max_heap_allocs: 0)
+pub fn vws_send_avg_update(prev_avg_us: i64, sample_us: i64) -> i64 {
+    // Truncating divide-by-4 via shift avoids a libgcc __divdi3 call every video frame on RV32.
+    let diff = sample_us - prev_avg_us
+    let step = if diff >= 0i64 { diff >> 2i64 } else { (diff + 3i64) >> 2i64 }
+    prev_avg_us + step
+}
+
+/// True when a picture viewer slot is ready for the next frame within `lead_us`.
+@budget(max_heap_allocs: 0)
+pub fn vws_demand_slot_ready(
+    need_key: bool,
+    send_t0_us: i64,
+    send_avg_us: i64,
+    now_us: i64,
+    lead_us: i64,
+) -> bool {
+    if need_key || send_t0_us == 0i64 { return true }
+    let elapsed = now_us - send_t0_us
+    (send_avg_us - elapsed) <= lead_us
+}
+
+// --- Screentext line span & diff helpers -----------------------------------
+
+/// Locate row `row_index` in NUL-bounded `'\n'`-separated `text`.
+/// Writes `[start_offset, byte_len]` (excluding `'\n'`) into `out_span[0..2]`
+/// and returns `true`, or zeros `out_span[0..2]` and returns `false` if past
+/// the end or empty. Stops scanning immediately at the requested row (no
+/// full-buffer NUL pre-scan).
+@budget(max_heap_allocs: 0)
+pub fn vws_line_span(text: [u8], row_index: u16, mut out_span: [u32]) -> bool {
+    if out_span.len < 2u64 { return false }
+    out_span[0] = 0u32
+    out_span[1] = 0u32
+    let n = text.len
+    let pos: u64 = 0u64
+    let target = row_index.to_u64()
+    let row: u64 = 0u64
+    while row < target {
+        while pos < n && text[pos] != 0u8 && text[pos] != 10u8 {
+            pos += 1u64
+        }
+        if pos >= n || text[pos] == 0u8 {
+            return false
+        }
+        pos += 1u64
+        row += 1u64
+    }
+    if pos >= n || text[pos] == 0u8 {
+        return false
+    }
+    let nl: u64 = pos
+    while nl < n && text[nl] != 0u8 && text[nl] != 10u8 {
+        nl += 1u64
+    }
+    out_span[0] = pos.to_u32()
+    out_span[1] = (nl - pos).to_u32()
+    true
+}
+
+/// Bounds-checked byte-exact comparison of two line spans.
+@budget(max_heap_allocs: 0)
+pub fn vws_lines_equal(
+    cur: [u8],
+    cur_off: u32,
+    cur_len: u32,
+    prev: [u8],
+    prev_off: u32,
+    prev_len: u32,
+) -> bool {
+    if cur_len != prev_len { return false }
+    let c0 = cur_off.to_u64()
+    let p0 = prev_off.to_u64()
+    let n = cur_len.to_u64()
+    if c0 > cur.len || n > cur.len - c0 { return false }
+    if p0 > prev.len || n > prev.len - p0 { return false }
+    for i in 0u64..n {
+        if cur[c0 + i] != prev[p0 + i] { return false }
+    }
+    true
+}
+
+// --- Handshake refusal log rate limiter ------------------------------------
+
+// State layout (`st.len >= 2`):
+// [0] last_us, [1] skipped
+
+/// Rate-limit WebSocket handshake refusal logs to at most once per 60 seconds.
+/// Returns `-1` when suppressed (incrementing `st[1]`), or the previously
+/// skipped count (`>= 0`) when the refusal should be logged (resetting
+/// `st[1] = 0` and recording `st[0] = now_us`).
+@budget(max_heap_allocs: 0)
+pub fn vws_refusal_log_step(now_us: i64, mut st: [i64]) -> i64 {
+    if st.len < 2u64 { return 0i64 }
+    if st[0] != 0i64 && (now_us - st[0]) < VWS_REFUSAL_WINDOW_US {
+        st[1] = st[1] + 1i64
+        return -1i64
+    }
+    let skipped = st[1]
+    st[1] = 0i64
+    st[0] = now_us
+    skipped
+}
+
+// --- /video WebSocket hello/opcode dispatch --------------------------------
+
+/// Classify an incoming `/video` WebSocket frame:
+/// - `0`: close (`pkt_len > 8`)
+/// - `1`: video ack (`pkt_len >= 1 && first_byte == WS_C2D_VIDEO_ACK`)
+/// - `2`: keyframe repair (`watches_picture`)
+/// - `3`: subscribe text (`pkt_len >= 1 && first_byte == WS_SUBSCRIBE_TEXT`)
+/// - `4`: subscribe picture
+@budget(max_heap_allocs: 0)
+pub fn vws_ws_hello_action(pkt_len: u32, first_byte: u8, watches_picture: bool) -> u8 {
+    if pkt_len > VWS_HELLO_MAX_LEN {
+        return VWS_HELLO_CLOSE
+    }
+    if pkt_len >= 1u32 && first_byte == kvm_shared.WS_C2D_VIDEO_ACK {
+        return VWS_HELLO_ACK
+    }
+    if watches_picture {
+        return VWS_HELLO_REPAIR
+    }
+    if pkt_len >= 1u32 && first_byte == kvm_shared.WS_SUBSCRIBE_TEXT {
+        return VWS_HELLO_SUB_TEXT
+    }
+    VWS_HELLO_SUB_PICTURE
+}

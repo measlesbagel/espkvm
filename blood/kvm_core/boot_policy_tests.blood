@@ -1,0 +1,70 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+namespace kvm_core;
+
+test "boot guard crash-loop detection and recovery" {
+    let st: [u32; 3] = [0u32, 0u32, 0u32]
+
+    // Cold boot (invalid magic) initializes cleanly and proceeds.
+    let a0 = boot_guard_step(0u32, 99u8, 1u8, 1i32, mut st[..])
+    assert(a0 == BOOT_GUARD_PROCEED)
+    assert(st[0] == BOOT_GUARD_MAGIC)
+    assert(st[1] == 0u32)
+    assert(st[2] == 0u32)
+
+    // 3 consecutive panics/WDT resets increment tries without swapping yet.
+    assert(boot_guard_step(BOOT_GUARD_MAGIC, 0u8, 0u8, 4i32, mut st[..]) == BOOT_GUARD_PROCEED)
+    assert(st[1] == 1u32)
+    assert(boot_guard_step(BOOT_GUARD_MAGIC, 1u8, 0u8, 5i32, mut st[..]) == BOOT_GUARD_PROCEED)
+    assert(st[1] == 2u32)
+    assert(boot_guard_step(BOOT_GUARD_MAGIC, 2u8, 0u8, 6i32, mut st[..]) == BOOT_GUARD_PROCEED)
+    assert(st[1] == 3u32)
+
+    // 4th crash reset triggers OTA swap.
+    assert(boot_guard_step(BOOT_GUARD_MAGIC, 3u8, 0u8, 7i32, mut st[..]) == BOOT_GUARD_SWAP)
+    assert(st[1] == 4u32)
+
+    // If already swapped once, do not ping-pong forever.
+    assert(boot_guard_step(BOOT_GUARD_MAGIC, 3u8, 1u8, 4i32, mut st[..]) == BOOT_GUARD_PROCEED)
+    assert(st[1] == 4u32)
+    assert(st[2] == 1u32)
+
+    // Normal software restart clears crash counter.
+    assert(boot_guard_step(BOOT_GUARD_MAGIC, 3u8, 0u8, 3i32, mut st[..]) == BOOT_GUARD_PROCEED)
+    assert(st[1] == 0u32)
+}
+
+test "boot log level, url cdrom, media action, and setting dispatch" {
+    assert(boot_log_level_clamp(-1i32) == 2i32)
+    assert(boot_log_level_clamp(0i32) == 0i32)
+    assert(boot_log_level_clamp(3i32) == 3i32)
+    assert(boot_log_level_clamp(9i32) == 2i32)
+
+    assert(boot_url_is_cdrom(1i32, std.bytes.of_str("https://x/disk.img").view_of()))
+    assert(!boot_url_is_cdrom(2i32, std.bytes.of_str("https://x/ubuntu.iso").view_of()))
+    assert(boot_url_is_cdrom(0i32, std.bytes.of_str("").view_of()))
+    assert(boot_url_is_cdrom(0i32, std.bytes.of_str("https://x/Ubuntu-24.04.ISO?token=abc").view_of()))
+    assert(!boot_url_is_cdrom(0i32, std.bytes.of_str("https://x/live.img?dl=1").view_of()))
+
+    assert(boot_media_action(0u32, std.bytes.of_str("@url").view_of()) == MEDIA_ACT_EJECT)
+    assert(boot_media_action(MEDIA_FLAG_ENABLED, std.bytes.of_str("@url").view_of()) == MEDIA_ACT_MOUNT_URL)
+    assert(boot_media_action(MEDIA_FLAG_ENABLED | MEDIA_FLAG_BROWSER_INSERTED, std.bytes.of_str("@browser").view_of()) == MEDIA_ACT_KEEP_BROWSER)
+    assert(boot_media_action(MEDIA_FLAG_ENABLED, std.bytes.of_str("@browser").view_of()) == MEDIA_ACT_EJECT)
+    assert(boot_media_action(MEDIA_FLAG_ENABLED, std.bytes.of_str("old_sd.iso").view_of()) == MEDIA_ACT_EJECT)
+
+    let all = boot_setting_change_mask(std.bytes.of_str("*").view_of())
+    assert((all & SETTING_ACT_LOG_LEVEL) != 0u32)
+    assert((all & SETTING_ACT_MEDIA) != 0u32)
+    assert((all & SETTING_ACT_SERIAL) != 0u32)
+    assert((all & SETTING_ACT_MQTT_APPLY) != 0u32)
+    assert((all & SETTING_ACT_MQTT_NOTIFY) == 0u32)
+
+    assert(boot_setting_change_mask(std.bytes.of_str("log_level").view_of()) == SETTING_ACT_LOG_LEVEL)
+    assert(boot_setting_change_mask(std.bytes.of_str("msc_url").view_of()) == SETTING_ACT_MEDIA)
+    assert(boot_setting_change_mask(std.bytes.of_str("ser_baud").view_of()) == SETTING_ACT_SERIAL)
+    assert(boot_setting_change_mask(std.bytes.of_str("mqtt_host").view_of()) == SETTING_ACT_MQTT_APPLY)
+    assert(boot_setting_change_mask(std.bytes.of_str("pwr_wol_mac").view_of()) == SETTING_ACT_MQTT_NOTIFY)
+    assert(boot_setting_change_mask(std.bytes.of_str("runbooks_json").view_of()) == SETTING_ACT_MQTT_NOTIFY)
+    assert(boot_setting_change_mask(std.bytes.of_str("vid_fps").view_of()) == 0u32)
+}

@@ -1,0 +1,288 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood HID input helpers:
+/// - 6-key rollover (6KRO) keyboard report state machine
+/// - Normalized absolute pointer coordinates (`0..=32767`)
+/// - W3C `KeyboardEvent.code` -> USB HID Usage Page 0x07 lookup
+namespace kvm_core;
+
+@budget(max_heap_allocs: 0)
+priv fn bytes_eq(a: [u8], b: str) -> bool {
+    if a.len != b.len { return false }
+    for i in 0u64..a.len {
+        if a[i] != b.byte(i) { return false }
+    }
+    true
+}
+
+/// Map a pixel coordinate `pos` within `[0, size]` onto the USB HID range `0..=32767`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn abs_coord_from_px(pos: i32, size: i32) -> u16 {
+    if size <= 1i32 || pos <= 0i32 { return 0u16 }
+    if pos >= size { return kvm_shared.KVM_ABS_MAX }
+    // Fast-path all normal screen sizes (<= 65535 px) in 32-bit math so RV32
+    // uses hardware divu instead of libgcc __divdi3.
+    if size <= 65535i32 {
+        let clamped = pos.to_u32()
+        let denom = size.to_u32()
+        let scaled = (clamped * kvm_shared.KVM_ABS_MAX.to_u32() + (denom >> 1u32)) / denom
+        if scaled > kvm_shared.KVM_ABS_MAX.to_u32() { return kvm_shared.KVM_ABS_MAX }
+        return scaled.to_u16()
+    }
+    let max_u: u64 = kvm_shared.KVM_ABS_MAX.to_u64()
+    let denom_u: u64 = size.to_u64()
+    let scaled_u: u64 = (pos.to_u64() * max_u + (denom_u >> 1u64)) / denom_u
+    if scaled_u > max_u { return kvm_shared.KVM_ABS_MAX }
+    scaled_u.to_u16()
+}
+
+/// Apply a key press/release to a 7-byte boot-keyboard state `[modifier, k0..k5]`.
+/// Returns `true` if the state changed.
+@budget(max_heap_allocs: 0)
+pub fn kbd_state_apply(usage: u8, pressed: bool, mut state: [u8]) -> bool {
+    if state.len < 7u64 || usage == 0u8 { return false }
+    // Modifier usages 0xE0..0xE7 map directly onto modifier bits 0..7.
+    if usage >= kvm_shared.HID_MOD_MIN && usage <= kvm_shared.HID_MOD_MAX {
+        let bit: u8 = 1u8 << (usage - kvm_shared.HID_MOD_MIN)
+        let prev = state[0]
+        let next = if pressed { prev | bit } else { prev & ~bit }
+        state[0] = next
+        return next != prev
+    }
+    if pressed {
+        // Already held?
+        for i in 1u64..7u64 {
+            if state[i] == usage { return false }
+        }
+        // First empty slot.
+        for i in 1u64..7u64 {
+            if state[i] == 0u8 {
+                state[i] = usage
+                return true
+            }
+        }
+        return false
+    } else {
+        let changed = false
+        for i in 1u64..7u64 {
+            if state[i] == usage {
+                state[i] = 0u8
+                changed = true
+            }
+        }
+        // Compact slots left so active usages stay packed at indices 1..k.
+        if changed {
+            let wr: u64 = 1u64
+            for i in 1u64..7u64 {
+                if state[i] != 0u8 {
+                    let v = state[i]
+                    state[i] = 0u8
+                    state[wr] = v
+                    wr += 1u64
+                }
+            }
+        }
+        return changed
+    }
+}
+
+/// Clear all held modifiers and keys in a 7-byte keyboard state buffer.
+@budget(max_heap_allocs: 0)
+pub fn kbd_state_clear(mut state: [u8]) {
+    let lim = if state.len < 7u64 { state.len } else { 7u64 }
+    for i in 0u64..lim {
+        state[i] = 0u8
+    }
+}
+
+/// Translate a W3C `KeyboardEvent.code` ASCII byte slice into a USB HID Usage Page 0x07 code.
+/// Returns `0` for unrecognized codes.
+@budget(max_heap_allocs: 0)
+pub fn hid_usage_from_dom_code(code: [u8]) -> u8 {
+    // Fast paths for KeyA..KeyZ (0x04..0x1D)
+    if code.len == 4u64 && code[0] == 75u8 && code[1] == 101u8 && code[2] == 121u8 {
+        let ch = code[3]
+        if ch >= 65u8 && ch <= 90u8 {
+            return 0x04u8 + (ch - 65u8)
+        }
+    }
+    // Fast path for Digit0..Digit9 (Digit1..9 = 0x1E..0x26, Digit0 = 0x27)
+    if code.len == 6u64
+        && code[0] == 68u8 && code[1] == 105u8 && code[2] == 103u8
+        && code[3] == 105u8 && code[4] == 116u8
+    {
+        let d = code[5]
+        if d >= 49u8 && d <= 57u8 { return 0x1eu8 + (d - 49u8) }
+        if d == 48u8 { return 0x27u8 }
+    }
+    // Fast path for F1..F12 (0x3A..0x45)
+    if code.len == 2u64 && code[0] == 70u8 && code[1] >= 49u8 && code[1] <= 57u8 {
+        return 0x3au8 + (code[1] - 49u8)
+    }
+    if code.len == 3u64 && code[0] == 70u8 && code[1] == 49u8 && code[2] >= 48u8 && code[2] <= 50u8 {
+        return 0x43u8 + (code[2] - 48u8)
+    }
+
+    // Core control / whitespace / punctuation
+    if bytes_eq(code, "Enter") { return 0x28u8 }
+    if bytes_eq(code, "Escape") { return 0x29u8 }
+    if bytes_eq(code, "Backspace") { return 0x2au8 }
+    if bytes_eq(code, "Tab") { return 0x2bu8 }
+    if bytes_eq(code, "Space") { return 0x2cu8 }
+    if bytes_eq(code, "Minus") { return 0x2du8 }
+    if bytes_eq(code, "Equal") { return 0x2eu8 }
+    if bytes_eq(code, "BracketLeft") { return 0x2fu8 }
+    if bytes_eq(code, "BracketRight") { return 0x30u8 }
+    if bytes_eq(code, "Backslash") { return 0x31u8 }
+    if bytes_eq(code, "Semicolon") { return 0x33u8 }
+    if bytes_eq(code, "Quote") { return 0x34u8 }
+    if bytes_eq(code, "Backquote") { return 0x35u8 }
+    if bytes_eq(code, "Comma") { return 0x36u8 }
+    if bytes_eq(code, "Period") { return 0x37u8 }
+    if bytes_eq(code, "Slash") { return 0x38u8 }
+    if bytes_eq(code, "CapsLock") { return 0x39u8 }
+
+    // System & navigation
+    if bytes_eq(code, "PrintScreen") { return 0x46u8 }
+    if bytes_eq(code, "ScrollLock") { return 0x47u8 }
+    if bytes_eq(code, "Pause") { return 0x48u8 }
+    if bytes_eq(code, "Insert") { return 0x49u8 }
+    if bytes_eq(code, "Home") { return 0x4au8 }
+    if bytes_eq(code, "PageUp") { return 0x4bu8 }
+    if bytes_eq(code, "Delete") { return 0x4cu8 }
+    if bytes_eq(code, "End") { return 0x4du8 }
+    if bytes_eq(code, "PageDown") { return 0x4eu8 }
+    if bytes_eq(code, "ArrowRight") { return 0x4fu8 }
+    if bytes_eq(code, "ArrowLeft") { return 0x50u8 }
+    if bytes_eq(code, "ArrowDown") { return 0x51u8 }
+    if bytes_eq(code, "ArrowUp") { return 0x52u8 }
+    if bytes_eq(code, "NumLock") { return 0x53u8 }
+
+    // Numpad
+    if bytes_eq(code, "NumpadDivide") { return 0x54u8 }
+    if bytes_eq(code, "NumpadMultiply") { return 0x55u8 }
+    if bytes_eq(code, "NumpadSubtract") { return 0x56u8 }
+    if bytes_eq(code, "NumpadAdd") { return 0x57u8 }
+    if bytes_eq(code, "NumpadEnter") { return 0x58u8 }
+    if bytes_eq(code, "Numpad1") { return 0x59u8 }
+    if bytes_eq(code, "Numpad2") { return 0x5au8 }
+    if bytes_eq(code, "Numpad3") { return 0x5bu8 }
+    if bytes_eq(code, "Numpad4") { return 0x5cu8 }
+    if bytes_eq(code, "Numpad5") { return 0x5du8 }
+    if bytes_eq(code, "Numpad6") { return 0x5eu8 }
+    if bytes_eq(code, "Numpad7") { return 0x5fu8 }
+    if bytes_eq(code, "Numpad8") { return 0x60u8 }
+    if bytes_eq(code, "Numpad9") { return 0x61u8 }
+    if bytes_eq(code, "Numpad0") { return 0x62u8 }
+    if bytes_eq(code, "NumpadDecimal") { return 0x63u8 }
+    if bytes_eq(code, "IntlBackslash") { return 0x64u8 }
+    if bytes_eq(code, "ContextMenu") { return 0x65u8 }
+
+    // Modifiers (0xE0..0xE7)
+    if bytes_eq(code, "ControlLeft") { return 0xe0u8 }
+    if bytes_eq(code, "ShiftLeft") { return 0xe1u8 }
+    if bytes_eq(code, "AltLeft") { return 0xe2u8 }
+    if bytes_eq(code, "MetaLeft") { return 0xe3u8 }
+    if bytes_eq(code, "ControlRight") { return 0xe4u8 }
+    if bytes_eq(code, "ShiftRight") { return 0xe5u8 }
+    if bytes_eq(code, "AltRight") { return 0xe6u8 }
+    if bytes_eq(code, "MetaRight") { return 0xe7u8 }
+
+    0u8
+}
+
+/// Map a US-ASCII character byte into `(hid_usage, needs_shift)`.
+/// Returns `(0, false)` for characters the US keyboard layout cannot type.
+/// Matches `rb_ascii_usage` in `components/kvm_runbook/runbook_script.c`.
+@budget(max_heap_allocs: 0)
+pub fn hid_usage_from_ascii(c: u8) -> (u8, bool) {
+    if c >= 97u8 && c <= 122u8 { return (0x04u8 + (c - 97u8), false) } // 'a'..'z'
+    if c >= 65u8 && c <= 90u8 { return (0x04u8 + (c - 65u8), true) }   // 'A'..'Z'
+    if c >= 49u8 && c <= 57u8 { return (0x1eu8 + (c - 49u8), false) }  // '1'..'9'
+    if c == 48u8 { return (0x27u8, false) } // '0'
+    if c == 32u8 { return (0x2cu8, false) } // ' '
+    if c == 10u8 { return (0x28u8, false) } // '\n'
+    if c == 9u8 { return (0x2bu8, false) }  // '\t'
+    if c == 45u8 { return (0x2du8, false) } // '-'
+    if c == 61u8 { return (0x2eu8, false) } // '='
+    if c == 91u8 { return (0x2fu8, false) } // '['
+    if c == 93u8 { return (0x30u8, false) } // ']'
+    if c == 92u8 { return (0x31u8, false) } // '\\'
+    if c == 59u8 { return (0x33u8, false) } // ';'
+    if c == 39u8 { return (0x34u8, false) } // '\''
+    if c == 96u8 { return (0x35u8, false) } // '`'
+    if c == 44u8 { return (0x36u8, false) } // ','
+    if c == 46u8 { return (0x37u8, false) } // '.'
+    if c == 47u8 { return (0x38u8, false) } // '/'
+    // Shifted US punctuation & top-row symbols
+    if c == 95u8 { return (0x2du8, true) }  // '_'
+    if c == 43u8 { return (0x2eu8, true) }  // '+'
+    if c == 123u8 { return (0x2fu8, true) } // '{'
+    if c == 125u8 { return (0x30u8, true) } // '}'
+    if c == 124u8 { return (0x31u8, true) } // '|'
+    if c == 58u8 { return (0x33u8, true) }  // ':'
+    if c == 34u8 { return (0x34u8, true) }  // '"'
+    if c == 126u8 { return (0x35u8, true) } // '~'
+    if c == 60u8 { return (0x36u8, true) }  // '<'
+    if c == 62u8 { return (0x37u8, true) }  // '>'
+    if c == 63u8 { return (0x38u8, true) }  // '?'
+    if c == 33u8 { return (0x1eu8, true) }  // '!'
+    if c == 64u8 { return (0x1fu8, true) }  // '@'
+    if c == 35u8 { return (0x20u8, true) }  // '#'
+    if c == 36u8 { return (0x21u8, true) }  // '$'
+    if c == 37u8 { return (0x22u8, true) }  // '%'
+    if c == 94u8 { return (0x23u8, true) }  // '^'
+    if c == 38u8 { return (0x24u8, true) }  // '&'
+    if c == 42u8 { return (0x25u8, true) }  // '*'
+    if c == 40u8 { return (0x26u8, true) }  // '('
+    if c == 41u8 { return (0x27u8, true) }  // ')'
+    (0u8, false)
+}
+
+@derive(Copy, Eq)
+pub struct JigglerState {
+    pub seen_us: i64,
+    pub next_us: i64,
+    pub nudge: bool,
+}
+
+@derive(Copy, Eq)
+pub struct JigglerInput {
+    pub every_s: i32,
+    pub ready: bool,
+    pub suspended: bool,
+    pub now_us: i64,
+    pub last_input_us: i64,
+}
+
+/// Pure mouse-jiggler step matching `components/kvm_hid/jiggler.c`.
+/// Never fights real operator input and never wakes a suspended target.
+@budget(max_heap_allocs: 0)
+pub fn jiggler_step(inp: JigglerInput, cur: JigglerState) -> JigglerState {
+    if inp.every_s <= 0i32 {
+        return JigglerState { seen_us: cur.seen_us, next_us: 0i64, nudge: false }
+    }
+    if !inp.ready {
+        return JigglerState { seen_us: cur.seen_us, next_us: cur.next_us, nudge: false }
+    }
+    let every_us: i64 = inp.every_s.to_i64() * 1000000i64
+    if inp.last_input_us != cur.seen_us {
+        return JigglerState {
+            seen_us: inp.last_input_us,
+            next_us: inp.last_input_us + every_us,
+            nudge: false,
+        }
+    }
+    if cur.next_us == 0i64 {
+        return JigglerState { seen_us: cur.seen_us, next_us: inp.now_us + every_us, nudge: false }
+    }
+    if inp.now_us < cur.next_us {
+        return JigglerState { seen_us: cur.seen_us, next_us: cur.next_us, nudge: false }
+    }
+    if inp.suspended {
+        return JigglerState { seen_us: cur.seen_us, next_us: inp.now_us + every_us, nudge: false }
+    }
+    JigglerState { seen_us: cur.seen_us, next_us: inp.now_us + every_us, nudge: true }
+}

@@ -1,0 +1,498 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Blood-native target serial console: PSRAM 64 KiB ring buffer, background
+/// UART reader task, USB CDC RX callback, and settings-driven apply/write/read
+/// API. Replaces components/kvm_serial/kvm_serial.c.
+namespace kvm_fw;
+
+// Hardware & task constants matching the legacy C component.
+const SER_PORT: i32 = 1i32
+const SER_RX_BUF: i32 = 4096i32
+const SER_TX_BUF: i32 = 1024i32
+const SER_RING_BYTES: u64 = 65536u64
+const SER_TASK_STACK: u32 = 8192u32
+const SER_TASK_PRIO: i32 = 5i32
+const SER_DEFAULT_BAUD: u32 = 115200u32
+const SER_CHUNK_BYTES: u64 = 256u64
+const SER_READ_WAIT_MS: u32 = 20u32
+const SER_LOCK_WAIT_MS: u32 = 100u32
+const SER_WRITE_LOCK_MS: u32 = 500u32
+const SER_IDLE_SLEEP_MS: u32 = 100u32
+const SER_YIELD_SLEEP_MS: u32 = 10u32
+const SER_WAIT_POLL_MS: u32 = 20u32
+
+// Must match s_baud_choices in components/kvm_config/kvm_settings_table.c.
+const SER_BAUDS: [u32; 8] = [
+    9600u32, 19200u32, 38400u32, 57600u32,
+    115200u32, 230400u32, 460800u32, 921600u32,
+]
+
+// PSRAM state header layout anchored at RT_SLOT_SERIAL (128 bytes total).
+const SER_OFF_RING_PTR: u64 = 0u64
+const SER_OFF_RING_MU: u64 = 8u64
+const SER_OFF_UART_MU: u64 = 16u64
+const SER_OFF_HEAD: u64 = 24u64
+const SER_OFF_TX_BYTES: u64 = 32u64
+const SER_OFF_TX_GPIO: u64 = 40u64
+const SER_OFF_RX_GPIO: u64 = 44u64
+const SER_OFF_BAUD: u64 = 48u64
+const SER_OFF_RUNNING: u64 = 52u64
+const SER_OFF_USB: u64 = 53u64
+const SER_HDR_SIZE: u64 = 128u64
+
+// ---- Little-endian PSRAM header accessors ---------------------------------
+
+priv fn ser_hdr() -> u64 needs { Rt } {
+    Rt.slot_get(RT_SLOT_SERIAL)
+}
+
+priv fn ser_head_now(hdr: u64) -> u64 needs { Rt } {
+    let ring_mu = mem_rd_u64(hdr + SER_OFF_RING_MU)
+    if ring_mu == 0u64 {
+        return 0u64
+    }
+    Rt.mutex_lock(ring_mu)
+    let head = mem_rd_u64(hdr + SER_OFF_HEAD)
+    Rt.mutex_unlock(ring_mu)
+    head
+}
+
+// ---- Small stack-buffer formatting helpers --------------------------------
+
+priv fn ser_buf_push_byte(mut dst: [u8], pos: u64, b: u8) -> u64 {
+    if dst.len == 0u64 || pos >= dst.len - 1u64 {
+        return pos
+    }
+    dst[pos] = b
+    pos + 1u64
+}
+
+priv fn ser_buf_push_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
+    if dst.len == 0u64 {
+        return 0u64
+    }
+    let lim = dst.len - 1u64
+    let p = pos
+    let i: u64 = 0u64
+    while i < src.len && p < lim {
+        let b = src[i]
+        if b == 0u8 {
+            break
+        }
+        dst[p] = b
+        p += 1u64
+        i += 1u64
+    }
+    p
+}
+
+priv fn ser_buf_push_u32(mut dst: [u8], pos: u64, val: u32) -> u64 {
+    if val == 0u32 {
+        return ser_buf_push_byte(mut dst, pos, 48u8)
+    }
+    let tmp: [u8; 10] = [0u8; 10]
+    let n: u64 = 0u64
+    let v = val
+    while v > 0u32 && n < 10u64 {
+        tmp[n] = (48u32 + (v % 10u32)).to_u8()
+        v = v / 10u32
+        n += 1u64
+    }
+    let p = pos
+    while n > 0u64 {
+        n -= 1u64
+        p = ser_buf_push_byte(mut dst, p, tmp[n])
+    }
+    p
+}
+
+priv fn ser_buf_push_i32(mut dst: [u8], pos: u64, val: i32) -> u64 {
+    if val < 0i32 {
+        let p = ser_buf_push_byte(mut dst, pos, 45u8)
+        let mag = (0i64 - val.to_i64()).to_u32()
+        return ser_buf_push_u32(mut dst, p, mag)
+    }
+    ser_buf_push_u32(mut dst, pos, val.to_u32())
+}
+
+// ---- Ring buffer append helper --------------------------------------------
+
+priv fn ser_ring_append(hdr: u64, data: [u8]) needs { Rt } {
+    if hdr == 0u64 || data.len == 0u64 {
+        return
+    }
+    let ring_ptr = mem_rd_u64(hdr + SER_OFF_RING_PTR)
+    let ring_mu = mem_rd_u64(hdr + SER_OFF_RING_MU)
+    if ring_ptr == 0u64 || ring_mu == 0u64 {
+        return
+    }
+    Rt.mutex_lock(ring_mu)
+    let head = mem_rd_u64(hdr + SER_OFF_HEAD)
+    let len = data.len
+    let keep = if len > SER_RING_BYTES { SER_RING_BYTES } else { len }
+    let src_off = len - keep
+    let dst_pos = (head + src_off) % SER_RING_BYTES
+    let first = SER_RING_BYTES - dst_pos
+    let n1 = if keep < first { keep } else { first }
+    Rt.write_bytes(ring_ptr + dst_pos, data[src_off..(src_off + n1)])
+    if n1 < keep {
+        Rt.write_bytes(ring_ptr, data[(src_off + n1)..len])
+    }
+    mem_wr_u64(hdr + SER_OFF_HEAD, head + len)
+    Rt.mutex_unlock(ring_mu)
+}
+
+// ---- C callbacks: USB CDC RX and background UART reader task --------------
+
+@c_fn("kvm_blood_serial_usb_rx")
+pub fn serial_usb_rx(data: Option<std.ffi.Ptr<u8>>, len: u32) needs { Rt } {
+    let base_addr = match data {
+        Option.Some(p) => p.raw(),
+        Option.None => 0u64,
+    }
+    let hdr = ser_hdr()
+    if base_addr == 0u64 || len == 0u32 || hdr == 0u64 {
+        return
+    }
+    if mem_rd_u8(hdr + SER_OFF_USB) == 0u8 || mem_rd_u8(hdr + SER_OFF_RUNNING) == 0u8 {
+        return
+    }
+    let ring = mem_rd_u64(hdr + SER_OFF_RING_PTR)
+    let ring_mu = mem_rd_u64(hdr + SER_OFF_RING_MU)
+    if ring == 0u64 || ring_mu == 0u64 {
+        return
+    }
+    let total = len.to_u64()
+    let keep = if total > SER_RING_BYTES { SER_RING_BYTES } else { total }
+    let src_addr = base_addr + (total - keep)
+    Rt.mutex_lock(ring_mu)
+    let head = mem_rd_u64(hdr + SER_OFF_HEAD)
+    let start_pos = (head + (total - keep)) % SER_RING_BYTES
+    let first = SER_RING_BYTES - start_pos
+    if keep <= first {
+        Rt.memcpy_raw(ring + start_pos, src_addr, keep)
+    } else {
+        Rt.memcpy_raw(ring + start_pos, src_addr, first)
+        Rt.memcpy_raw(ring, src_addr + first, keep - first)
+    }
+    mem_wr_u64(hdr + SER_OFF_HEAD, head + total)
+    Rt.mutex_unlock(ring_mu)
+}
+
+@c_fn("kvm_blood_serial_task")
+pub fn serial_reader_task(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
+    let hdr = ser_hdr()
+    if hdr == 0u64 {
+        return
+    }
+    let buf: [u8; 256] = [0u8; 256]
+    while true {
+        if mem_rd_u8(hdr + SER_OFF_RUNNING) == 0u8 || mem_rd_u8(hdr + SER_OFF_USB) != 0u8 {
+            Rt.sleep_ms(SER_IDLE_SLEEP_MS)
+            continue
+        }
+        let uart_mu = mem_rd_u64(hdr + SER_OFF_UART_MU)
+        let n: i32 = 0i32
+        if Rt.mutex_lock_ms(uart_mu, SER_LOCK_WAIT_MS) {
+            if mem_rd_u8(hdr + SER_OFF_RUNNING) != 0u8 && mem_rd_u8(hdr + SER_OFF_USB) == 0u8 {
+                n = Rt.uart_read(SER_PORT, mut buf[..], SER_READ_WAIT_MS)
+            }
+            Rt.mutex_unlock(uart_mu)
+        }
+        if n > 0i32 {
+            ser_ring_append(hdr, buf[0u64..n.to_u64()])
+        } else {
+            Rt.sleep_ms(SER_YIELD_SLEEP_MS)
+        }
+    }
+}
+
+// ---- Public C FFI exports (`kvm_blood_serial_*`) --------------------------
+
+pub fn serial_init() -> i32 needs { Rt, TaskSyms } {
+    if ser_hdr() != 0u64 {
+        return ESP_OK
+    }
+    let hdr = Rt.psram_calloc(SER_HDR_SIZE)
+    if hdr == 0u64 {
+        return ESP_ERR_NO_MEM
+    }
+    let ring = Rt.psram_calloc(SER_RING_BYTES)
+    if ring == 0u64 {
+        Rt.free_mem(hdr)
+        return ESP_ERR_NO_MEM
+    }
+    let ring_mu = Rt.mutex_new()
+    if ring_mu == 0u64 {
+        Rt.free_mem(ring)
+        Rt.free_mem(hdr)
+        return ESP_ERR_NO_MEM
+    }
+    let uart_mu = Rt.mutex_new()
+    if uart_mu == 0u64 {
+        Rt.mutex_delete(ring_mu)
+        Rt.free_mem(ring)
+        Rt.free_mem(hdr)
+        return ESP_ERR_NO_MEM
+    }
+    mem_wr_u64(hdr + SER_OFF_RING_PTR, ring)
+    mem_wr_u64(hdr + SER_OFF_RING_MU, ring_mu)
+    mem_wr_u64(hdr + SER_OFF_UART_MU, uart_mu)
+    mem_wr_u64(hdr + SER_OFF_HEAD, 0u64)
+    mem_wr_u64(hdr + SER_OFF_TX_BYTES, 0u64)
+    mem_wr_i32(hdr + SER_OFF_TX_GPIO, -1i32)
+    mem_wr_i32(hdr + SER_OFF_RX_GPIO, -1i32)
+    mem_wr_u32(hdr + SER_OFF_BAUD, SER_DEFAULT_BAUD)
+    mem_wr_u8(hdr + SER_OFF_RUNNING, 0u8)
+    mem_wr_u8(hdr + SER_OFF_USB, 0u8)
+    Rt.slot_set(RT_SLOT_SERIAL, hdr)
+
+    // Prefer PSRAM stack to preserve internal RAM for TLS; fall back to DRAM.
+    let fn_addr = TaskSyms.serial_task().raw()
+    let spawned = Rt.spawn_task(fn_addr, 0u64, b"serial", SER_TASK_STACK, SER_TASK_PRIO, true)
+    if !spawned {
+        spawned = Rt.spawn_task(fn_addr, 0u64, b"serial", SER_TASK_STACK, SER_TASK_PRIO, false)
+    }
+    if !spawned {
+        Rt.slot_set(RT_SLOT_SERIAL, 0u64)
+        Rt.mutex_delete(uart_mu)
+        Rt.mutex_delete(ring_mu)
+        Rt.free_mem(ring)
+        Rt.free_mem(hdr)
+        return ESP_ERR_NO_MEM
+    }
+    ESP_OK
+}
+
+pub fn serial_apply() needs { Rt, SysDeps, TaskSyms } {
+    let hdr = ser_hdr()
+    if hdr == 0u64 {
+        return
+    }
+    let uart_mu = mem_rd_u64(hdr + SER_OFF_UART_MU)
+    Rt.mutex_lock(uart_mu)
+    let was_running = mem_rd_u8(hdr + SER_OFF_RUNNING) != 0u8
+    let was_usb = mem_rd_u8(hdr + SER_OFF_USB) != 0u8
+    mem_wr_u8(hdr + SER_OFF_RUNNING, 0u8)
+    mem_wr_u8(hdr + SER_OFF_USB, 0u8)
+    if was_running && !was_usb {
+        Rt.uart_close(SER_PORT)
+    }
+    Rt.mutex_unlock(uart_mu)
+
+    if SysDeps.hid_serial_present() && SysDeps.setting_int(c"usb_serial") == 1i32 {
+        Rt.mutex_lock(uart_mu)
+        mem_wr_u8(hdr + SER_OFF_USB, 1u8)
+        mem_wr_u8(hdr + SER_OFF_RUNNING, 1u8)
+        Rt.mutex_unlock(uart_mu)
+        if !was_usb {
+            SysDeps.hid_serial_set_rx(TaskSyms.serial_usb_rx())
+            Rt.log(RT_LOG_INFO, b"serial", b"serial console on the USB serial port")
+        }
+        cap_report_ok_internal(CAP_SERIAL)
+        return
+    }
+
+    let enabled = SysDeps.setting_bool(c"ser_enable")
+    let tx = SysDeps.setting_int(c"ser_tx")
+    let rx = SysDeps.setting_int(c"ser_rx")
+    let baud_idx = SysDeps.setting_int(c"ser_baud")
+    let baud = if baud_idx >= 0i32 && baud_idx.to_u64() < 8u64 {
+        SER_BAUDS[baud_idx.to_u64()]
+    } else {
+        SER_DEFAULT_BAUD
+    }
+    mem_wr_i32(hdr + SER_OFF_TX_GPIO, tx)
+    mem_wr_i32(hdr + SER_OFF_RX_GPIO, rx)
+    mem_wr_u32(hdr + SER_OFF_BAUD, baud)
+
+    if !enabled {
+        cap_report_msg_internal(CAP_SERIAL, false, b"switched off in settings")
+        return
+    }
+    if tx < 0i32 || rx < 0i32 || tx == rx {
+        cap_report_msg_internal(CAP_SERIAL, false, b"pick the TX and RX pins in Settings")
+        return
+    }
+
+    let err = Rt.uart_open(SER_PORT, baud.to_i32(), tx, rx, SER_RX_BUF, SER_TX_BUF)
+    if err != ESP_OK {
+        let ename: [u8; 48] = [0u8; 48]
+        let elen = Rt.err_name(err, mut ename[..]).to_u64()
+        let eslice = ename[0u64..elen]
+
+        let cap_msg: [u8; 96] = [0u8; 96]
+        let cp = ser_buf_push_bytes(mut cap_msg[..], 0u64, b"UART setup failed: ")
+        cp = ser_buf_push_bytes(mut cap_msg[..], cp, eslice)
+
+        let log_msg: [u8; 112] = [0u8; 112]
+        let lp = ser_buf_push_bytes(mut log_msg[..], 0u64, b"UART on TX ")
+        lp = ser_buf_push_i32(mut log_msg[..], lp, tx)
+        lp = ser_buf_push_bytes(mut log_msg[..], lp, b" / RX ")
+        lp = ser_buf_push_i32(mut log_msg[..], lp, rx)
+        lp = ser_buf_push_bytes(mut log_msg[..], lp, b": ")
+        lp = ser_buf_push_bytes(mut log_msg[..], lp, eslice)
+        Rt.log(RT_LOG_ERR, b"serial", log_msg[0u64..lp])
+        cap_report_msg_internal(CAP_SERIAL, false, cap_msg[0u64..cp])
+        return
+    }
+
+    mem_wr_u8(hdr + SER_OFF_RUNNING, 1u8)
+    let ok_msg: [u8; 96] = [0u8; 96]
+    let op = ser_buf_push_bytes(mut ok_msg[..], 0u64, b"serial console on TX ")
+    op = ser_buf_push_i32(mut ok_msg[..], op, tx)
+    op = ser_buf_push_bytes(mut ok_msg[..], op, b" / RX ")
+    op = ser_buf_push_i32(mut ok_msg[..], op, rx)
+    op = ser_buf_push_bytes(mut ok_msg[..], op, b" at ")
+    op = ser_buf_push_u32(mut ok_msg[..], op, baud)
+    op = ser_buf_push_bytes(mut ok_msg[..], op, b" 8N1")
+    Rt.log(RT_LOG_INFO, b"serial", ok_msg[0u64..op])
+    cap_report_ok_internal(CAP_SERIAL)
+}
+
+pub fn serial_status(mut out_u32: [u32], mut out_u64: [u64]) needs { Rt } {
+    let hdr = ser_hdr()
+    if hdr == 0u64 {
+        if out_u32.len >= 5u64 {
+            out_u32[0] = 0u32
+            out_u32[1] = 0u32
+            out_u32[2] = (-1i32).to_u32()
+            out_u32[3] = (-1i32).to_u32()
+            out_u32[4] = SER_DEFAULT_BAUD
+        }
+        if out_u64.len >= 2u64 {
+            out_u64[0] = 0u64
+            out_u64[1] = 0u64
+        }
+        return
+    }
+    if out_u32.len >= 5u64 {
+        out_u32[0] = mem_rd_u8(hdr + SER_OFF_RUNNING).to_u32()
+        out_u32[1] = mem_rd_u8(hdr + SER_OFF_USB).to_u32()
+        out_u32[2] = mem_rd_i32(hdr + SER_OFF_TX_GPIO).to_u32()
+        out_u32[3] = mem_rd_i32(hdr + SER_OFF_RX_GPIO).to_u32()
+        out_u32[4] = mem_rd_u32(hdr + SER_OFF_BAUD)
+    }
+    if out_u64.len >= 2u64 {
+        let ring_mu = mem_rd_u64(hdr + SER_OFF_RING_MU)
+        if ring_mu != 0u64 {
+            Rt.mutex_lock(ring_mu)
+            out_u64[0] = mem_rd_u64(hdr + SER_OFF_HEAD)
+            out_u64[1] = mem_rd_u64(hdr + SER_OFF_TX_BYTES)
+            Rt.mutex_unlock(ring_mu)
+        } else {
+            out_u64[0] = 0u64
+            out_u64[1] = 0u64
+        }
+    }
+}
+
+priv fn ser_add_tx_bytes(hdr: u64, delta: u64) needs { Rt } {
+    let ring_mu = mem_rd_u64(hdr + SER_OFF_RING_MU)
+    if ring_mu == 0u64 || delta == 0u64 {
+        return
+    }
+    Rt.mutex_lock(ring_mu)
+    mem_wr_u64(hdr + SER_OFF_TX_BYTES, mem_rd_u64(hdr + SER_OFF_TX_BYTES) + delta)
+    Rt.mutex_unlock(ring_mu)
+}
+
+pub fn serial_write(data: [u8]) -> i32 needs { Rt, SysDeps } {
+    let hdr = ser_hdr()
+    if hdr == 0u64 || mem_rd_u8(hdr + SER_OFF_RUNNING) == 0u8 {
+        return ESP_ERR_INVALID_STATE
+    }
+    if mem_rd_u8(hdr + SER_OFF_USB) != 0u8 {
+        let n = SysDeps.hid_serial_write(data)
+        ser_add_tx_bytes(hdr, n.to_u64())
+        return if n.to_u64() == data.len { ESP_OK } else { ESP_ERR_TIMEOUT }
+    }
+    let uart_mu = mem_rd_u64(hdr + SER_OFF_UART_MU)
+    if uart_mu == 0u64 {
+        return ESP_ERR_INVALID_STATE
+    }
+    if !Rt.mutex_lock_ms(uart_mu, SER_WRITE_LOCK_MS) {
+        return ESP_ERR_TIMEOUT
+    }
+    let err = ESP_ERR_INVALID_STATE
+    if mem_rd_u8(hdr + SER_OFF_RUNNING) != 0u8 && mem_rd_u8(hdr + SER_OFF_USB) == 0u8 {
+        let n = Rt.uart_write(SER_PORT, data)
+        if n > 0i32 {
+            ser_add_tx_bytes(hdr, n.to_u64())
+        }
+        err = if n >= 0i32 && n.to_u64() == data.len { ESP_OK } else { ESP_FAIL }
+    }
+    Rt.mutex_unlock(uart_mu)
+    err
+}
+
+pub fn serial_oldest() -> u64 needs { Rt } {
+    let hdr = ser_hdr()
+    if hdr == 0u64 {
+        return 0u64
+    }
+    let head = ser_head_now(hdr)
+    if head > SER_RING_BYTES { head - SER_RING_BYTES } else { 0u64 }
+}
+
+pub fn serial_read_from(mut pos_arr: [u64], mut out: [u8]) -> u32 needs { Rt } {
+    let hdr = ser_hdr()
+    if hdr == 0u64 || pos_arr.len == 0u64 || out.len == 0u64 {
+        return 0u32
+    }
+    let ring_ptr = mem_rd_u64(hdr + SER_OFF_RING_PTR)
+    let ring_mu = mem_rd_u64(hdr + SER_OFF_RING_MU)
+    if ring_ptr == 0u64 || ring_mu == 0u64 {
+        return 0u32
+    }
+    Rt.mutex_lock(ring_mu)
+    let head = mem_rd_u64(hdr + SER_OFF_HEAD)
+    let oldest = if head > SER_RING_BYTES { head - SER_RING_BYTES } else { 0u64 }
+    let pos = pos_arr[0]
+    if pos < oldest {
+        pos = oldest
+    }
+    if pos > head {
+        pos = head
+    }
+    let avail = head - pos
+    let n = if avail < out.len { avail } else { out.len }
+    if n > 0u64 {
+        let start_off = pos % SER_RING_BYTES
+        let first = SER_RING_BYTES - start_off
+        let n1 = if n < first { n } else { first }
+        Rt.read_bytes(ring_ptr + start_off, mut out[0u64..n1])
+        if n1 < n {
+            Rt.read_bytes(ring_ptr, mut out[n1..n])
+        }
+        pos += n
+    }
+    pos_arr[0] = pos
+    Rt.mutex_unlock(ring_mu)
+    n.to_u32()
+}
+
+pub fn serial_wait(seen: u64, timeout_ms: u32) -> bool needs { Rt } {
+    let hdr = ser_hdr()
+    if hdr == 0u64 || mem_rd_u64(hdr + SER_OFF_RING_MU) == 0u64 {
+        return false
+    }
+    let deadline_us = Rt.time_us() + timeout_ms.to_i64() * 1000i64
+    while ser_head_now(hdr) <= seen {
+        let now_us = Rt.time_us()
+        if now_us >= deadline_us {
+            return false
+        }
+        let rem_ms = (deadline_us - now_us) / 1000i64
+        let step_ms = if rem_ms <= 0i64 {
+            1u32
+        } else if rem_ms < SER_WAIT_POLL_MS.to_i64() {
+            rem_ms.to_u32()
+        } else {
+            SER_WAIT_POLL_MS
+        }
+        Rt.sleep_ms(step_ms)
+    }
+    true
+}

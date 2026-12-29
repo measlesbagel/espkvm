@@ -61,7 +61,8 @@ static size_t mjpeg_piece(void)
     /* Sized for the largest mode, not the one we happened to boot into: the
      * target can switch from a 640x480 firmware screen to 1080p at any moment,
      * and a short output buffer would fail every encode from then on. */
-    return capture_arena_round((size_t)CAPTURE_MAX_H_RES * (size_t)CAPTURE_MAX_V_RES + 384u * 1024u);
+    return capture_arena_round((size_t)CAPTURE_MAX_H_RES * (size_t)CAPTURE_MAX_V_RES +
+                               384u * 1024u + VIDEO_SLOT_HEADROOM);
 }
 
 size_t capture_mjpeg_arena_bytes(void)
@@ -155,37 +156,43 @@ static esp_err_t mjpeg_open_locked(void)
             s_enc = NULL;
             return ESP_ERR_NO_MEM; /* mjpeg_open() asks the recorder and tries again */
         }
+        uint8_t *payload_bufs[VIDEO_SLOT_COUNT];
         for (int i = 0; i < VIDEO_SLOT_COUNT; i++) {
             s_buf[i] = base + (size_t)i * want;
             s_buf_alloc[i] = want;
+            payload_bufs[i] = s_buf[i] + VIDEO_SLOT_HEADROOM;
         }
         s_quality = (uint8_t)kvm_setting_int("jpg_quality");
         s_last_publish_us = 0;
-        video_frame_install(VIDEO_PAYLOAD_JPEG, s_buf, VIDEO_SLOT_COUNT, want);
+        video_frame_install(VIDEO_PAYLOAD_JPEG, payload_bufs, VIDEO_SLOT_COUNT,
+                            want - VIDEO_SLOT_HEADROOM);
         return ESP_OK;
     }
     jpeg_encode_memory_alloc_cfg_t jmem = {.buffer_direction = JPEG_ENC_ALLOC_OUTPUT_BUFFER};
     size_t smallest = SIZE_MAX;
+    uint8_t *payload_bufs[VIDEO_SLOT_COUNT];
     for (int i = 0; i < VIDEO_SLOT_COUNT; i++) {
         size_t got = s_buf[i] ? s_buf_alloc[i] : 0; /* kept from the last time it ran */
         if (!s_buf[i]) {
             s_buf[i] = jpeg_alloc_encoder_mem(want, &jmem, &got);
             s_buf_alloc[i] = got;
         }
-        if (!s_buf[i]) {
+        if (!s_buf[i] || got <= VIDEO_SLOT_HEADROOM) {
             ESP_LOGE(CAPTURE_LOG_TAG, "jpeg buffer %d of %zu bytes failed", i, want);
             mjpeg_free_buffers();
             jpeg_del_encoder_engine(s_enc);
             s_enc = NULL;
             return ESP_ERR_NO_MEM;
         }
-        if (got < smallest) {
-            smallest = got;
+        payload_bufs[i] = s_buf[i] + VIDEO_SLOT_HEADROOM;
+        const size_t avail = got - VIDEO_SLOT_HEADROOM;
+        if (avail < smallest) {
+            smallest = avail;
         }
     }
     s_quality = (uint8_t)kvm_setting_int("jpg_quality");
     s_last_publish_us = 0;
-    video_frame_install(VIDEO_PAYLOAD_JPEG, s_buf, VIDEO_SLOT_COUNT, smallest);
+    video_frame_install(VIDEO_PAYLOAD_JPEG, payload_bufs, VIDEO_SLOT_COUNT, smallest);
     return ESP_OK;
 }
 

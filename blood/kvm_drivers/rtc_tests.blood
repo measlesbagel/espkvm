@@ -1,0 +1,143 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Host simulation tests for all 4 I2C RTC chip drivers over `SimI2c`.
+namespace kvm_drivers;
+
+test "DS3231 recognise, 12h/24h read, OSF clear, and quarter-degree temperature" {
+    provide { SimI2c } {
+        // Uninitialized zeros: temp == 0 -> rejected (avoids DS1307/MPU-6050).
+        assert !rtc_recognise(kvm_shared.RTC_CHIP_DS3231)
+
+        // Valid room temp: 24.75 C -> reg 0x11 = 24, reg 0x12 = 0xC0.
+        SimI2cCtl.set_reg(0x11u8, 24u8)
+        SimI2cCtl.set_reg(0x12u8, 0xc0u8)
+        SimI2cCtl.set_reg(0x00u8, 0x35u8) // 35s, bit 7 clear
+        assert rtc_recognise(kvm_shared.RTC_CHIP_DS3231)
+        assert rtc_read_temp_quarters(kvm_shared.RTC_CHIP_DS3231) == Option.Some(99i32)
+
+        // Low 6 bits of fraction non-zero -> not a DS3231.
+        SimI2cCtl.set_reg(0x12u8, 0xc1u8)
+        assert !rtc_recognise(kvm_shared.RTC_CHIP_DS3231)
+
+        // Negative temperature: -5.25 C -> reg 0x11 = -6 (0xFA), reg 0x12 = 0xC0 (-6 + 0.75 = -5.25 -> -21 quarters).
+        SimI2cCtl.set_reg(0x11u8, 0xfau8)
+        SimI2cCtl.set_reg(0x12u8, 0xc0u8)
+        assert rtc_recognise(kvm_shared.RTC_CHIP_DS3231)
+        assert rtc_read_temp_quarters(kvm_shared.RTC_CHIP_DS3231) == Option.Some(-21i32)
+
+        // OSF set in 0x0F -> read returns -1 until write clears bit 7 (preserving lower status bits).
+        SimI2cCtl.set_reg(0x0fu8, 0x88u8)
+        assert rtc_read_unix(kvm_shared.RTC_CHIP_DS3231) == -1i64
+
+        let ts: i64 = 1798300800i64 // 2026-12-26T16:00:00Z
+        assert rtc_write_unix(kvm_shared.RTC_CHIP_DS3231, ts)
+        assert SimI2cCtl.get_reg(0x0fu8) == 0x08u8 // OSF cleared, EN32kHz kept
+        assert rtc_read_unix(kvm_shared.RTC_CHIP_DS3231) == ts
+
+        // 12-hour PM mode: 12:30:15 PM (bit 6 = 12h, bit 5 = PM, BCD 12 = 0x12 -> 0x72) => 12:30:15.
+        SimI2cCtl.set_reg(0x00u8, 0x15u8)
+        SimI2cCtl.set_reg(0x01u8, 0x30u8)
+        SimI2cCtl.set_reg(0x02u8, 0x72u8)
+        SimI2cCtl.set_reg(0x04u8, 0x01u8)
+        SimI2cCtl.set_reg(0x05u8, 0x01u8)
+        SimI2cCtl.set_reg(0x06u8, 0x26u8)
+        assert rtc_read_unix(kvm_shared.RTC_CHIP_DS3231) == unix_from_utc(2026i32, 1i32, 1i32, 12i32, 30i32, 15i32)
+    }
+}
+
+test "PCF8563 / BM8563 recognise (including M5Stack Unit RTC), PCF85063, PCF8523, and I2C NAK handling" {
+    provide { SimI2c } {
+        // M5Stack Unit RTC BM8563: reg 0x0E = 0x07, VL set in reg 0x02 (0x80) -> recognised, read returns -1.
+        SimI2cCtl.set_reg(0x0eu8, 0x07u8)
+        SimI2cCtl.set_reg(0x02u8, 0x80u8)
+        assert rtc_recognise(kvm_shared.RTC_CHIP_PCF8563)
+        assert rtc_read_unix(kvm_shared.RTC_CHIP_PCF8563) == -1i64
+
+        // Writing clears VL and makes read succeed.
+        let ts: i64 = 1767225600i64 // 2026-01-01T00:00:00Z
+        assert rtc_write_unix(kvm_shared.RTC_CHIP_PCF8563, ts)
+        assert rtc_read_unix(kvm_shared.RTC_CHIP_PCF8563) == ts
+        assert rtc_recognise(kvm_shared.RTC_CHIP_PCF8563)
+
+        // EEPROM garbage in control reg 0 -> rejected.
+        SimI2cCtl.set_reg(0x00u8, 0x01u8)
+        assert !rtc_recognise(kvm_shared.RTC_CHIP_PCF8563)
+
+        // PCF85063: STOP (0x20) + 12h (0x02) cleared on write while keeping unrelated bits.
+        SimI2cCtl.reset()
+        SimI2cCtl.set_reg(0x00u8, 0x23u8)
+        assert !rtc_recognise(kvm_shared.RTC_CHIP_PCF85063) // never auto-detected
+        assert rtc_write_unix(kvm_shared.RTC_CHIP_PCF85063, ts)
+        assert SimI2cCtl.get_reg(0x00u8) == 0x01u8
+        assert rtc_read_unix(kvm_shared.RTC_CHIP_PCF85063) == ts
+
+        // PCF8523: factory battery switch-over disabled (0xE0) -> setup enables it (0x00).
+        SimI2cCtl.reset()
+        SimI2cCtl.set_reg(0x02u8, 0xe0u8)
+        assert rtc_setup(kvm_shared.RTC_CHIP_PCF8523)
+        assert SimI2cCtl.get_reg(0x02u8) == 0x00u8
+        assert !rtc_setup(kvm_shared.RTC_CHIP_PCF8523) // second call is a no-op
+        SimI2cCtl.set_reg(0x00u8, 0x29u8) // STOP (0x20) + 12h (0x08) + unrelated bit 0
+        assert rtc_write_unix(kvm_shared.RTC_CHIP_PCF8523, ts)
+        assert SimI2cCtl.get_reg(0x00u8) == 0x01u8
+        assert rtc_read_unix(kvm_shared.RTC_CHIP_PCF8523) == ts
+
+        // I2C NAK faults fail closed cleanly.
+        SimI2cCtl.set_faults(true, false)
+        assert rtc_read_unix(kvm_shared.RTC_CHIP_DS3231) == -1i64
+        assert rtc_read_temp_quarters(kvm_shared.RTC_CHIP_DS3231) is Option.None
+        SimI2cCtl.set_faults(false, true)
+        assert !rtc_write_unix(kvm_shared.RTC_CHIP_DS3231, ts)
+    }
+}
+
+test "UTC civil calendar round-trips every epoch in 2000..=2199" (seed: u64, mut random: std.Tape) {
+    // Full DS3231 century range: 2000-01-01T00:00:00Z .. 2199-12-31T23:59:59Z.
+    let span: u64 = 6311433600u64
+    let ts: i64 = 946684800i64 + random.pick(span).to_i64()
+    let Option.Some(dt) = utc_from_unix(ts) else { assert false; return }
+    assert dt.year >= 2000i32 && dt.year <= 2199i32
+    assert dt.mon >= 1i32 && dt.mon <= 12i32
+    assert dt.day >= 1i32 && dt.day <= 31i32
+    assert dt.wday >= 0i32 && dt.wday <= 6i32
+    assert dt.hour >= 0i32 && dt.hour <= 23i32
+    assert dt.min >= 0i32 && dt.min <= 59i32
+    assert dt.sec >= 0i32 && dt.sec <= 59i32
+    assert unix_from_utc(dt.year, dt.mon, dt.day, dt.hour, dt.min, dt.sec) == ts
+}
+
+test "all 4 RTC chips round-trip leap days, boundary dates, and DS3231 century bit over SimI2c" {
+    let dates: [i64; 8] = [
+        unix_from_utc(2000i32, 1i32, 1i32, 0i32, 0i32, 0i32),
+        unix_from_utc(2000i32, 2i32, 29i32, 23i32, 59i32, 59i32),
+        unix_from_utc(2024i32, 2i32, 29i32, 12i32, 34i32, 56i32),
+        unix_from_utc(2025i32, 1i32, 1i32, 0i32, 0i32, 0i32),
+        unix_from_utc(2026i32, 12i32, 26i32, 18i32, 45i32, 59i32),
+        unix_from_utc(2028i32, 2i32, 29i32, 6i32, 7i32, 8i32),
+        unix_from_utc(2038i32, 1i32, 19i32, 3i32, 14i32, 8i32),
+        unix_from_utc(2099i32, 12i32, 31i32, 23i32, 59i32, 59i32),
+    ]
+    let chips: [u8; 4] = [
+        kvm_shared.RTC_CHIP_DS3231,
+        kvm_shared.RTC_CHIP_PCF8563,
+        kvm_shared.RTC_CHIP_PCF85063,
+        kvm_shared.RTC_CHIP_PCF8523,
+    ]
+    provide { SimI2c } {
+        for ts in dates {
+            assert ts > 0i64
+            for chip in chips {
+                SimI2cCtl.reset()
+                assert rtc_write_unix(chip, ts)
+                assert rtc_read_unix(chip) == ts
+            }
+        }
+        // DS3231 also preserves years 2100..=2199 via the month-register century bit.
+        let y2100: i64 = unix_from_utc(2100i32, 3i32, 1i32, 0i32, 0i32, 0i32)
+        SimI2cCtl.reset()
+        assert rtc_write_unix(kvm_shared.RTC_CHIP_DS3231, y2100)
+        assert (SimI2cCtl.get_reg(0x05u8) & 0x80u8) != 0u8
+        assert rtc_read_unix(kvm_shared.RTC_CHIP_DS3231) == y2100
+    }
+}

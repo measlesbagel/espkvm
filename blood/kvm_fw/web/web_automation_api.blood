@@ -1,0 +1,291 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Blood-native REST API for runbooks, video reconnect, schedules, and notifications.
+/// Replaces `components/kvm_web/automation_api.c` with zero `cJSON`.
+namespace kvm_fw;
+
+const WA_BODY_MAX: u32 = 4096u32
+const WA_RESP_CAP: u64 = 1536u64
+
+priv fn wa_rb_state_name(st: u32) -> [u8] {
+    if st == 1u32 {
+        return b"running"
+    }
+    if st == 2u32 {
+        return b"done"
+    }
+    if st == 3u32 {
+        return b"failed"
+    }
+    if st == 4u32 {
+        return b"stopped"
+    }
+    b"idle"
+}
+
+/// Read an HTTP request body into `dst` (NUL-terminated), matching `read_json_body`.
+/// Returns received byte count (`>= 0`), or `-1` if missing, too large, or truncated.
+priv fn wa_read_body(req: u64, mut dst: [u8]) -> i32 needs { Rt } {
+    let clen = Rt.http_content_len(req)
+    if clen == 0u32 || clen >= WA_BODY_MAX || clen.to_u64() + 1u64 > dst.len {
+        return -1i32
+    }
+    let got = Rt.http_recv_body(req, mut dst[0u64..(clen.to_u64() + 1u64)])
+    if got < 0i32 || got.to_u32() < clen {
+        return -1i32
+    }
+    dst[got.to_u64()] = 0u8
+    got
+}
+
+priv fn wa_runbooks_status_get(req: u64) -> i32 needs { Rt } {
+    let nums: [u32; 4] = [0u32; 4]
+    let name: [u8; 48] = [0u8; 48]
+    let line: [u8; 96] = [0u8; 96]
+    let msg: [u8; 96] = [0u8; 96]
+    runbook_get_status_ffi(mut nums[..], mut name[..], mut line[..], mut msg[..])
+
+    let resp = std.bytes.Bytes.zeroed(WA_RESP_CAP)
+    let p: u64 = 0u64
+    {
+        let dst = resp.slice_mut(0u64, WA_RESP_CAP)
+        p = wh_push_bytes(mut dst, p, b"{\"state\":")
+        p = wh_push_json_str(mut dst, p, wa_rb_state_name(nums[0]))
+        p = wh_push_bytes(mut dst, p, b",\"name\":")
+        p = wh_push_json_str(mut dst, p, name[..])
+        p = wh_push_bytes(mut dst, p, b",\"step\":")
+        p = wh_push_u64(mut dst, p, nums[1].to_u64())
+        p = wh_push_bytes(mut dst, p, b",\"steps\":")
+        p = wh_push_u64(mut dst, p, nums[2].to_u64())
+        p = wh_push_bytes(mut dst, p, b",\"line\":")
+        p = wh_push_json_str(mut dst, p, line[..])
+        p = wh_push_bytes(mut dst, p, b",\"message\":")
+        p = wh_push_json_str(mut dst, p, msg[..])
+        p = wh_push_bytes(mut dst, p, b",\"elapsedMs\":")
+        p = wh_push_u64(mut dst, p, nums[3].to_u64())
+        p = wh_push_bytes(mut dst, p, b"}")
+    }
+    wh_send_json(req, resp.view_range(0u64, p), HTTP_HDR_NO_STORE)
+}
+
+priv fn wa_runbooks_run_post(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
+    let body_buf = std.bytes.Bytes.zeroed(WA_BODY_MAX.to_u64())
+    let blen: i32 = -1i32
+    {
+        let dst = body_buf.slice_mut(0u64, WA_BODY_MAX.to_u64())
+        blen = wa_read_body(req, mut dst)
+    }
+    let name: [u8; 48] = [0u8; 48]
+    let nlen: i32 = if blen > 0i32 {
+        kvm_core.json_obj_str(body_buf.view_range(0u64, blen.to_u64()), b"name", mut name[..])
+    } else {
+        -1i32
+    }
+    if nlen <= 0i32 || name[0] == 0u8 {
+        return wh_send_json_err(req, b"400 Bad Request", b"expected JSON {name:\"...\"}")
+    }
+
+    let why: [u8; 96] = [0u8; 96]
+    let err = rb_start_internal(name[0u64..nlen.to_u64()], b"console", mut why[..])
+    if err == ESP_ERR_NOT_FOUND {
+        return wh_send_json_err(req, b"404 Not Found", b"no runbook of that name")
+    }
+    if err == ESP_ERR_INVALID_STATE {
+        return wh_send_json_err(req, b"409 Conflict", b"a runbook is already running")
+    }
+    if err == ESP_ERR_NOT_SUPPORTED {
+        return wh_send_json_err(req, b"409 Conflict", b"no USB target attached")
+    }
+    if err == ESP_ERR_INVALID_ARG {
+        let wlen = mem_cstr_len(why[..])
+        return wh_send_json_err(req, b"400 Bad Request", why[0u64..wlen])
+    }
+    if err != ESP_OK {
+        let ename: [u8; 48] = [0u8; 48]
+        let elen = Rt.err_name(err, mut ename[..]).to_u64()
+        return wh_send_json_err(req, b"500 Internal Server Error", ename[0u64..elen])
+    }
+    Rt.http_send_resp(req, b"202 Accepted", b"application/json", 0u32, b"{\"status\":\"started\"}")
+}
+
+priv fn wa_runbooks_stop_post(req: u64) -> i32 needs { Rt } {
+    if runbook_stop_ffi() != ESP_OK {
+        return wh_send_json_err(req, b"409 Conflict", b"no runbook is running")
+    }
+    wh_send_ok(req)
+}
+
+priv fn wa_video_reconnect_post(req: u64) -> i32 needs { Rt } {
+    let err = Rt.capture_reconnect()
+    if err != ESP_OK {
+        let ename: [u8; 48] = [0u8; 48]
+        let elen = Rt.err_name(err, mut ename[..]).to_u64()
+        return wh_send_json_err(req, b"503 Service Unavailable", ename[0u64..elen])
+    }
+    wh_send_ok(req)
+}
+
+priv fn wa_schedules_status_get(req: u64) -> i32 needs { Rt } {
+    let fc: [u32; 3] = [0u32; 3]
+    let now: [u8; 24] = [0u8; 24]
+    let tz: [u8; 49] = [0u8; 49]
+    let last_name: [u8; 48] = [0u8; 48]
+    let last_action: [u8; 16] = [0u8; 16]
+    let last_at: [u8; 24] = [0u8; 24]
+    sched_status(
+        mut fc[..],
+        mut now[..],
+        mut tz[..],
+        mut last_name[..],
+        mut last_action[..],
+        mut last_at[..],
+    )
+
+    let resp = std.bytes.Bytes.zeroed(WA_RESP_CAP)
+    let p: u64 = 0u64
+    {
+        let dst = resp.slice_mut(0u64, WA_RESP_CAP)
+        p = wh_push_bytes(mut dst, p, b"{\"enabled\":")
+        p = wh_push_bool(mut dst, p, fc[0] != 0u32)
+        p = wh_push_bytes(mut dst, p, b",\"clockValid\":")
+        p = wh_push_bool(mut dst, p, fc[1] != 0u32)
+        p = wh_push_bytes(mut dst, p, b",\"now\":")
+        p = wh_push_json_str(mut dst, p, now[..])
+        p = wh_push_bytes(mut dst, p, b",\"tz\":")
+        p = wh_push_json_str(mut dst, p, tz[..])
+        p = wh_push_bytes(mut dst, p, b",\"count\":")
+        p = wh_push_u64(mut dst, p, fc[2].to_u64())
+        p = wh_push_bytes(mut dst, p, b",\"lastName\":")
+        p = wh_push_json_str(mut dst, p, last_name[..])
+        p = wh_push_bytes(mut dst, p, b",\"lastAction\":")
+        p = wh_push_json_str(mut dst, p, last_action[..])
+        p = wh_push_bytes(mut dst, p, b",\"lastAt\":")
+        p = wh_push_json_str(mut dst, p, last_at[..])
+        p = wh_push_bytes(mut dst, p, b"}")
+    }
+    wh_send_json(req, resp.view_range(0u64, p), HTTP_HDR_NO_STORE)
+}
+
+priv fn wa_schedules_run_post(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
+    let body_buf = std.bytes.Bytes.zeroed(WA_BODY_MAX.to_u64())
+    let blen: i32 = -1i32
+    {
+        let dst = body_buf.slice_mut(0u64, WA_BODY_MAX.to_u64())
+        blen = wa_read_body(req, mut dst)
+    }
+    let name: [u8; 48] = [0u8; 48]
+    let nlen: i32 = if blen > 0i32 {
+        kvm_core.json_obj_str(body_buf.view_range(0u64, blen.to_u64()), b"name", mut name[..])
+    } else {
+        -1i32
+    }
+    if nlen <= 0i32 || name[0] == 0u8 {
+        return wh_send_json_err(req, b"400 Bad Request", b"expected JSON {name:\"...\"}")
+    }
+    if sched_run(name[0u64..nlen.to_u64()]) != ESP_OK {
+        return wh_send_json_err(req, b"404 Not Found", b"no schedule of that name")
+    }
+    Rt.http_send_resp(req, b"202 Accepted", b"application/json", 0u32, b"{\"status\":\"fired\"}")
+}
+
+priv fn wa_notify_status_get(req: u64) -> i32 needs { Rt, SysDeps } {
+    let en_pend: [i32; 2] = [0i32; 2]
+    let result: [u8; 96] = [0u8; 96]
+    let at: [u8; 24] = [0u8; 24]
+    notify_svc_status(mut en_pend[..], mut result[..], mut at[..])
+
+    let ready: [u8; 128] = [0u8; 128]
+    let rlen = notify_svc_ready_json(mut ready[..]).to_u64()
+
+    let resp = std.bytes.Bytes.zeroed(WA_RESP_CAP)
+    let p: u64 = 0u64
+    {
+        let dst = resp.slice_mut(0u64, WA_RESP_CAP)
+        p = wh_push_bytes(mut dst, p, b"{\"enabled\":")
+        p = wh_push_bool(mut dst, p, en_pend[0] != 0i32)
+        p = wh_push_bytes(mut dst, p, b",\"lastResult\":")
+        p = wh_push_json_str(mut dst, p, result[..])
+        p = wh_push_bytes(mut dst, p, b",\"lastAt\":")
+        p = wh_push_json_str(mut dst, p, at[..])
+        p = wh_push_bytes(mut dst, p, b",\"pending\":")
+        p = wh_push_i64(mut dst, p, en_pend[1].to_i64())
+        p = wh_push_bytes(mut dst, p, b",\"ready\":")
+        if rlen > 0u64 {
+            p = wh_push_bytes(mut dst, p, ready[0u64..rlen])
+        } else {
+            p = wh_push_bytes(mut dst, p, b"{}")
+        }
+        p = wh_push_bytes(mut dst, p, b"}")
+    }
+    wh_send_json(req, resp.view_range(0u64, p), HTTP_HDR_NO_STORE)
+}
+
+priv fn wa_notify_test_post(req: u64) -> i32 needs { Rt } {
+    let body_buf = std.bytes.Bytes.zeroed(WA_BODY_MAX.to_u64())
+    let blen: i32 = -1i32
+    {
+        let dst = body_buf.slice_mut(0u64, WA_BODY_MAX.to_u64())
+        blen = wa_read_body(req, mut dst)
+    }
+    let channel: [u8; 32] = [0u8; 32]
+    let ch_len: u64 = 0u64
+    if blen > 0i32 {
+        let got = kvm_core.json_obj_str(
+            body_buf.view_range(0u64, blen.to_u64()),
+            b"channel",
+            mut channel[..],
+        )
+        if got > 0i32 {
+            ch_len = got.to_u64()
+        }
+    }
+    let err = notify_svc_send_test(channel[0u64..ch_len])
+    if err == ESP_ERR_NOT_FOUND {
+        return wh_send_json_err(req, b"400 Bad Request", b"no such channel")
+    }
+    if err != ESP_OK {
+        return wh_send_json_err(req, b"503 Service Unavailable", b"the notification queue is full")
+    }
+    Rt.http_send_resp(req, b"202 Accepted", b"application/json", 0u32, b"{\"status\":\"queued\"}")
+}
+
+/// Dispatch table for runbooks, video reconnect, schedules, and notifications:
+/// 0 = GET  /api/v1/runbooks/status
+/// 1 = POST /api/v1/runbooks/run
+/// 2 = POST /api/v1/runbooks/stop
+/// 3 = POST /api/v1/video/reconnect
+/// 4 = GET  /api/v1/schedules/status
+/// 5 = POST /api/v1/schedules/run
+/// 6 = GET  /api/v1/notify/status
+/// 7 = POST /api/v1/notify/test
+pub fn web_automation_route(action: u32, req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
+    }
+    if action == 0u32 {
+        return wa_runbooks_status_get(req)
+    }
+    if action == 1u32 {
+        return wa_runbooks_run_post(req)
+    }
+    if action == 2u32 {
+        return wa_runbooks_stop_post(req)
+    }
+    if action == 3u32 {
+        return wa_video_reconnect_post(req)
+    }
+    if action == 4u32 {
+        return wa_schedules_status_get(req)
+    }
+    if action == 5u32 {
+        return wa_schedules_run_post(req)
+    }
+    if action == 6u32 {
+        return wa_notify_status_get(req)
+    }
+    if action == 7u32 {
+        return wa_notify_test_post(req)
+    }
+    wh_send_json_err(req, b"404 Not Found", b"not found")
+}

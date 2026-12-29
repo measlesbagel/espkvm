@@ -1,0 +1,1011 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood, zero-heap MCP JSON-RPC 2.0 request parser, tool metadata table,
+/// fixed-point fractional coordinate parser, and JSON reply builders.
+/// Replaces `components/kvm_web/mcp_rpc.c` with zero `cJSON` dependency.
+namespace kvm_core;
+
+// Result kinds stored in `out_meta[0]` by `mcp_parse_rpc`.
+pub const MCP_KIND_REPLY: u32 = 0u32
+pub const MCP_KIND_NONE: u32 = 1u32
+pub const MCP_KIND_CALL: u32 = 2u32
+pub const MCP_KIND_INIT: u32 = 3u32
+pub const MCP_KIND_PING: u32 = 4u32
+pub const MCP_KIND_TOOLS_LIST: u32 = 5u32
+
+// Agent token scope bits (matching `KVM_AGENT_SCOPE_*` in `kvm_auth.h`).
+pub const MCP_SCOPE_NONE: u8 = 0u8
+pub const MCP_SCOPE_INPUT: u8 = 0x01u8
+pub const MCP_SCOPE_POWER: u8 = 0x02u8
+
+// Error detail tags stored in `out_meta[3]` when `out_meta[0] == MCP_KIND_REPLY`.
+pub const MCP_ERR_DETAIL_DEFAULT: u32 = 0u32
+pub const MCP_ERR_DETAIL_BAD_ARGS: u32 = 1u32
+
+priv const MCPR_TOOL_COUNT: u32 = 12u32
+
+priv fn mcpr_instructions() -> str {
+    "An ESP-KVM: the keyboard, mouse and screen of another machine, reachable even when that machine has no operating system running. Read the screen with read_screen: exact text on a BIOS, boot loader or console. When the screen is a picture, use screenshot."
+}
+
+// ---- Tool metadata (12 tools, matching mcp_rpc.c verbatim) ----------------
+
+@budget(max_heap_allocs: 0)
+pub fn mcp_tool_count() -> u32 {
+    MCPR_TOOL_COUNT
+}
+
+@budget(max_heap_allocs: 0)
+pub fn mcp_tool_scope(idx: u32) -> u8 {
+    if idx <= 4u32 { return MCP_SCOPE_NONE }
+    if idx <= 10u32 { return MCP_SCOPE_INPUT }
+    if idx == 11u32 { return MCP_SCOPE_POWER }
+    0u8
+}
+
+@budget(max_heap_allocs: 0)
+pub fn mcp_tool_name(idx: u32) -> str {
+    if idx == 0u32 { return "read_screen" }
+    if idx == 1u32 { return "screenshot" }
+    if idx == 2u32 { return "wait_for_screen_text" }
+    if idx == 3u32 { return "device_status" }
+    if idx == 4u32 { return "list_virtual_media" }
+    if idx == 5u32 { return "select_virtual_media" }
+    if idx == 6u32 { return "press_key" }
+    if idx == 7u32 { return "type_text" }
+    if idx == 8u32 { return "click" }
+    if idx == 9u32 { return "move_pointer" }
+    if idx == 10u32 { return "select_profile" }
+    if idx == 11u32 { return "power" }
+    ""
+}
+
+@budget(max_heap_allocs: 0)
+pub fn mcp_tool_desc(idx: u32) -> str {
+    if idx == 0u32 {
+        return "What the target's screen says, as text. Works in a character mode: a BIOS setup, a boot loader, memtest, a Linux console. The characters are read from the grid the firmware draws them on, so the text is exact, or none is returned. Take a screenshot for anything graphical."
+    }
+    if idx == 1u32 {
+        return "A picture of the target's screen, as JPEG. For screens read_screen cannot read: a graphical UEFI setup, an installer, a desktop. Without arguments, the whole screen. With x, y, width and height, each a part of the screen from 0 to 1, only that area, at the screen's full resolution: take the whole screen first, then an area to read small text."
+    }
+    if idx == 2u32 {
+        return "Wait until the screen shows a piece of text, then return the screen. The reliable way to drive firmware: wait for the words on the menu rather than guess how long the machine takes. Returns as soon as it matches."
+    }
+    if idx == 3u32 {
+        return "How the KVM and its target are doing: video mode, codec, firmware, temperature, device profile."
+    }
+    if idx == 4u32 {
+        return "The USB drive the KVM gives the target: whether it is on, which image is in it, and the images to choose from (files on the microSD card, the rescue image in flash, an image at a URL)."
+    }
+    if idx == 5u32 {
+        return "Put an image in the target's USB drive, or take it out. A .iso shows up as a CD-ROM, other files as a disk. The target sees the new medium at once, as if a stick was swapped: restart it to boot from it."
+    }
+    if idx == 6u32 {
+        return "Press one key on the target, with modifiers held, then let go."
+    }
+    if idx == 7u32 {
+        return "Type text on the target, as a keyboard would. US layout characters; the target's own layout decides what lands."
+    }
+    if idx == 8u32 {
+        return "Click somewhere on the target's screen."
+    }
+    if idx == 9u32 {
+        return "Move the target's pointer without clicking."
+    }
+    if idx == 10u32 {
+        return "Switch the device profile: the pointer, gamepad and video settings kept for one target. Default is the settings shared by every target."
+    }
+    if idx == 11u32 {
+        return "Power the target: click taps the power button, hold holds it for a hard power off, reset taps reset, wake sends Wake-on-LAN. These can lose unsaved work: say what you are about to do first."
+    }
+    ""
+}
+
+@budget(max_heap_allocs: 0)
+pub fn mcp_tool_schema(idx: u32) -> str {
+    if idx == 0u32 || idx == 3u32 || idx == 4u32 {
+        return "{\"type\":\"object\",\"properties\":{}}"
+    }
+    if idx == 1u32 {
+        return "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1,\"description\":\"left edge of the area\"},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1,\"description\":\"top edge of the area\"},\"width\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"height\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}}}"
+    }
+    if idx == 2u32 {
+        return "{\"type\":\"object\",\"properties\":{\"contains\":{\"type\":\"string\",\"description\":\"text to wait for, matched ignoring case\"},\"timeout_seconds\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":120,\"default\":30}},\"required\":[\"contains\"]}"
+    }
+    if idx == 5u32 {
+        return "{\"type\":\"object\",\"properties\":{\"image\":{\"type\":\"string\",\"description\":\"a file name as list_virtual_media shows it, rescue for the rescue image, or none to take the medium out\"},\"url\":{\"type\":\"string\",\"description\":\"instead of image: an http:// or https:// link to an image, read as the target asks for it, without copying it. The server must answer Range requests\"}}}"
+    }
+    if idx == 6u32 {
+        return "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\",\"description\":\"f2, del, enter, esc, up, pagedown, tab, a, 7, ...\"},\"modifiers\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"ctrl\",\"shift\",\"alt\",\"gui\",\"altgr\"]}}},\"required\":[\"key\"]}"
+    }
+    if idx == 7u32 {
+        return "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"maxLength\":2000}},\"required\":[\"text\"]}"
+    }
+    if idx == 8u32 {
+        return "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1,\"description\":\"0 at the left edge, 1 at the right\"},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1,\"description\":\"0 at the top, 1 at the bottom\"},\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\",\"middle\"],\"default\":\"left\"}},\"required\":[\"x\",\"y\"]}"
+    }
+    if idx == 9u32 {
+        return "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1,\"description\":\"0 at the left edge, 1 at the right\"},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1,\"description\":\"0 at the top, 1 at the bottom\"}},\"required\":[\"x\",\"y\"]}"
+    }
+    if idx == 10u32 {
+        return "{\"type\":\"object\",\"properties\":{\"profile\":{\"type\":\"string\",\"description\":\"a profile's name, as device_status shows it\"}},\"required\":[\"profile\"]}"
+    }
+    if idx == 11u32 {
+        return "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"click\",\"hold\",\"reset\",\"wake\"]}},\"required\":[\"action\"]}"
+    }
+    "{}"
+}
+
+@budget(max_heap_allocs: 0)
+pub fn mcp_err_message(err_code: i32, err_detail: u32) -> str {
+    if err_code == -32700i32 { return "parse error" }
+    if err_code == -32600i32 { return "not a JSON-RPC 2.0 message" }
+    if err_code == -32601i32 { return "method not found" }
+    if err_code == -32602i32 {
+        if err_detail == MCP_ERR_DETAIL_BAD_ARGS {
+            return "arguments must be an object"
+        }
+        return "unknown tool"
+    }
+    "internal error"
+}
+
+// ---- Low-level JSON syntax validation and member span scanning ------------
+
+@budget(max_heap_allocs: 0)
+priv fn mcpr_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mcpr_eff_len(src: [u8]) -> u64 {
+    let n: u64 = 0u64
+    while n < src.len && src[n] != 0u8 {
+        n += 1u64
+    }
+    n
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mcpr_skip_valid_str(buf: [u8], pos: u64, end: u64) -> i64 {
+    if pos >= end || buf[pos] != 34u8 { return -1i64 }
+    let i = pos + 1u64
+    while i < end {
+        let c = buf[i]
+        if c == 34u8 {
+            return (i + 1u64).to_i64()
+        }
+        if c < 0x20u8 {
+            return -1i64
+        }
+        if c == 92u8 {
+            if i + 1u64 >= end { return -1i64 }
+            let e = buf[i + 1u64]
+            if e == 34u8 || e == 92u8 || e == 47u8 || e == 98u8
+                || e == 102u8 || e == 110u8 || e == 114u8 || e == 116u8
+            {
+                i += 2u64
+                continue
+            }
+            if e == 117u8 {
+                if i + 5u64 >= end { return -1i64 }
+                if hex_nibble_i32(buf[i + 2u64]) < 0i32 || hex_nibble_i32(buf[i + 3u64]) < 0i32
+                    || hex_nibble_i32(buf[i + 4u64]) < 0i32 || hex_nibble_i32(buf[i + 5u64]) < 0i32
+                {
+                    return -1i64
+                }
+                i += 6u64
+                continue
+            }
+            return -1i64
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mcpr_skip_valid_num(buf: [u8], pos: u64, end: u64) -> i64 {
+    let i = pos
+    if i >= end { return -1i64 }
+    if buf[i] == 45u8 {
+        i += 1u64
+        if i >= end { return -1i64 }
+    }
+    if buf[i] == 48u8 {
+        i += 1u64
+    } else if buf[i] >= 49u8 && buf[i] <= 57u8 {
+        i += 1u64
+        while i < end && buf[i] >= 48u8 && buf[i] <= 57u8 {
+            i += 1u64
+        }
+    } else {
+        return -1i64
+    }
+    if i < end && buf[i] == 46u8 {
+        i += 1u64
+        if i >= end || buf[i] < 48u8 || buf[i] > 57u8 { return -1i64 }
+        while i < end && buf[i] >= 48u8 && buf[i] <= 57u8 {
+            i += 1u64
+        }
+    }
+    if i < end && (buf[i] == 101u8 || buf[i] == 69u8) {
+        i += 1u64
+        if i < end && (buf[i] == 43u8 || buf[i] == 45u8) {
+            i += 1u64
+        }
+        if i >= end || buf[i] < 48u8 || buf[i] > 57u8 { return -1i64 }
+        while i < end && buf[i] >= 48u8 && buf[i] <= 57u8 {
+            i += 1u64
+        }
+    }
+    i.to_i64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mcpr_match_lit(buf: [u8], pos: u64, end: u64, lit: str) -> bool {
+    if pos + lit.len > end { return false }
+    let k: u64 = 0u64
+    while k < lit.len {
+        if buf[pos + k] != lit.byte(k) { return false }
+        k += 1u64
+    }
+    true
+}
+
+/// Strictly validate a single RFC 8259 JSON value starting at `pos` using a
+/// bounded iterative container stack (max depth 32, zero heap, zero recursion).
+/// Returns byte index immediately after the value, or `-1` on syntax error.
+@budget(max_heap_allocs: 0)
+priv fn mcpr_validate_val(buf: [u8], pos: u64, end: u64) -> i64 {
+    let stack: [u8; 32] = [0u8; 32]
+    let depth: u64 = 0u64
+    let i = pos
+    let want_val = true
+    while true {
+        while i < end && mcpr_is_ws(buf[i]) { i += 1u64 }
+        if want_val {
+            if i >= end { return -1i64 }
+            let c = buf[i]
+            if c == 123u8 { // '{'
+                i += 1u64
+                while i < end && mcpr_is_ws(buf[i]) { i += 1u64 }
+                if i < end && buf[i] == 125u8 {
+                    i += 1u64
+                    want_val = false
+                } else {
+                    if depth >= 32u64 { return -1i64 }
+                    let ke = mcpr_skip_valid_str(buf, i, end)
+                    if ke < 0i64 { return -1i64 }
+                    i = ke.to_u64()
+                    while i < end && mcpr_is_ws(buf[i]) { i += 1u64 }
+                    if i >= end || buf[i] != 58u8 { return -1i64 }
+                    i += 1u64
+                    stack[depth] = 1u8 // object
+                    depth += 1u64
+                    want_val = true
+                }
+            } else if c == 91u8 { // '['
+                i += 1u64
+                while i < end && mcpr_is_ws(buf[i]) { i += 1u64 }
+                if i < end && buf[i] == 93u8 {
+                    i += 1u64
+                    want_val = false
+                } else {
+                    if depth >= 32u64 { return -1i64 }
+                    stack[depth] = 2u8 // array
+                    depth += 1u64
+                    want_val = true
+                }
+            } else if c == 34u8 {
+                let se = mcpr_skip_valid_str(buf, i, end)
+                if se < 0i64 { return -1i64 }
+                i = se.to_u64()
+                want_val = false
+            } else if c == 116u8 {
+                if !mcpr_match_lit(buf, i, end, "true") { return -1i64 }
+                i += 4u64
+                want_val = false
+            } else if c == 102u8 {
+                if !mcpr_match_lit(buf, i, end, "false") { return -1i64 }
+                i += 5u64
+                want_val = false
+            } else if c == 110u8 {
+                if !mcpr_match_lit(buf, i, end, "null") { return -1i64 }
+                i += 4u64
+                want_val = false
+            } else if c == 45u8 || (c >= 48u8 && c <= 57u8) {
+                let ne = mcpr_skip_valid_num(buf, i, end)
+                if ne < 0i64 { return -1i64 }
+                i = ne.to_u64()
+                want_val = false
+            } else {
+                return -1i64
+            }
+        } else {
+            if depth == 0u64 {
+                return i.to_i64()
+            }
+            if i >= end { return -1i64 }
+            let top = stack[depth - 1u64]
+            let c = buf[i]
+            if top == 1u8 { // object
+                if c == 125u8 {
+                    i += 1u64
+                    depth -= 1u64
+                } else if c == 44u8 {
+                    i += 1u64
+                    while i < end && mcpr_is_ws(buf[i]) { i += 1u64 }
+                    let ke = mcpr_skip_valid_str(buf, i, end)
+                    if ke < 0i64 { return -1i64 }
+                    i = ke.to_u64()
+                    while i < end && mcpr_is_ws(buf[i]) { i += 1u64 }
+                    if i >= end || buf[i] != 58u8 { return -1i64 }
+                    i += 1u64
+                    want_val = true
+                } else {
+                    return -1i64
+                }
+            } else { // array
+                if c == 93u8 {
+                    i += 1u64
+                    depth -= 1u64
+                } else if c == 44u8 {
+                    i += 1u64
+                    want_val = true
+                } else {
+                    return -1i64
+                }
+            }
+        }
+    }
+    -1i64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mcpr_skip_str_fast(buf: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos + 1u64
+    while i < end {
+        let c = buf[i]
+        if c == 92u8 {
+            i += 2u64
+            continue
+        }
+        if c == 34u8 {
+            return i + 1u64
+        }
+        i += 1u64
+    }
+    end
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mcpr_skip_val_fast(buf: [u8], pos: u64, end: u64) -> u64 {
+    if pos >= end { return end }
+    let c = buf[pos]
+    if c == 34u8 { return mcpr_skip_str_fast(buf, pos, end) }
+    if c == 123u8 || c == 91u8 {
+        let depth: i32 = 0i32
+        let i = pos
+        while i < end {
+            let b = buf[i]
+            if b == 34u8 {
+                i = mcpr_skip_str_fast(buf, i, end)
+                continue
+            }
+            if b == 123u8 || b == 91u8 {
+                depth += 1i32
+            } else if b == 125u8 || b == 93u8 {
+                depth -= 1i32
+                if depth == 0i32 { return i + 1u64 }
+            }
+            i += 1u64
+        }
+        return end
+    }
+    let i = pos
+    while i < end && !mcpr_is_ws(buf[i]) && buf[i] != 44u8 && buf[i] != 125u8 && buf[i] != 93u8 {
+        i += 1u64
+    }
+    i
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mcpr_key_matches(buf: [u8], qs: u64, qe: u64, key: [u8]) -> bool {
+    let klen = mcpr_eff_len(key)
+    let i = qs
+    let k: u64 = 0u64
+    while i < qe {
+        let c = buf[i]
+        if c == 92u8 && i + 1u64 < qe {
+            let esc = buf[i + 1u64]
+            c = if esc == 110u8 { 10u8 }
+                else if esc == 114u8 { 13u8 }
+                else if esc == 116u8 { 9u8 }
+                else { esc }
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+        if k >= klen || key[k] != c { return false }
+        k += 1u64
+    }
+    k == klen
+}
+
+/// Find the raw byte span `[val_start, val_end)` of a top-level member `key`
+/// inside JSON object `obj`. Writes `[start, end]` into `out_span[0..2]`.
+@budget(max_heap_allocs: 0)
+pub fn mcp_json_obj_val_span(obj: [u8], key: [u8], mut out_span: [u32]) -> bool {
+    if out_span.len < 2u64 { return false }
+    out_span[0] = 0u32
+    out_span[1] = 0u32
+    let n = mcpr_eff_len(obj)
+    let i: u64 = 0u64
+    while i < n && mcpr_is_ws(obj[i]) { i += 1u64 }
+    if i >= n || obj[i] != 123u8 { return false }
+    i += 1u64
+    while i < n {
+        while i < n && (mcpr_is_ws(obj[i]) || obj[i] == 44u8) { i += 1u64 }
+        if i >= n || obj[i] == 125u8 { return false }
+        if obj[i] != 34u8 { return false }
+        let ke = mcpr_skip_str_fast(obj, i, n)
+        if ke <= i + 1u64 || obj[ke - 1u64] != 34u8 { return false }
+        let matched = mcpr_key_matches(obj, i + 1u64, ke - 1u64, key)
+        i = ke
+        while i < n && mcpr_is_ws(obj[i]) { i += 1u64 }
+        if i >= n || obj[i] != 58u8 { return false }
+        i += 1u64
+        while i < n && mcpr_is_ws(obj[i]) { i += 1u64 }
+        let vs = i
+        let ve = mcpr_skip_val_fast(obj, vs, n)
+        if matched {
+            out_span[0] = vs.to_u32()
+            out_span[1] = ve.to_u32()
+            return true
+        }
+        if ve <= vs { return false }
+        i = ve
+    }
+    false
+}
+
+// ---- Fixed-point fractional number helpers (zero float) -------------------
+
+/// Return true iff top-level `key` exists in `obj` and its value is a valid JSON number.
+@budget(max_heap_allocs: 0)
+pub fn mcp_json_obj_has_num(obj: [u8], key: [u8]) -> bool {
+    let span: [u32; 2] = [0u32; 2]
+    if !mcp_json_obj_val_span(obj, key, mut span[..]) { return false }
+    let vs = span[0].to_u64()
+    let ve = span[1].to_u64()
+    if ve <= vs { return false }
+    let end = mcpr_skip_valid_num(obj, vs, ve)
+    end >= 0i64 && end.to_u64() == ve
+}
+
+/// Parse a top-level JSON number in `[0, 1]` (clamped!) as fixed-point parts-per-million
+/// (`0..=1_000_000`) using pure integer arithmetic. Returns `default_ppm` (clamped) if
+/// `key` is absent or not a valid JSON number.
+@budget(max_heap_allocs: 0)
+pub fn mcp_json_obj_frac(obj: [u8], key: [u8], default_ppm: i32) -> i32 {
+    let clamped_def = if default_ppm < 0i32 {
+        0i32
+    } else if default_ppm > 1_000_000i32 {
+        1_000_000i32
+    } else {
+        default_ppm
+    }
+    let span: [u32; 2] = [0u32; 2]
+    if !mcp_json_obj_val_span(obj, key, mut span[..]) { return clamped_def }
+    let vs = span[0].to_u64()
+    let ve = span[1].to_u64()
+    if ve <= vs { return clamped_def }
+    let vend = mcpr_skip_valid_num(obj, vs, ve)
+    if vend < 0i64 || vend.to_u64() != ve { return clamped_def }
+
+    let i = vs
+    let neg = obj[i] == 45u8
+    if neg {
+        // Any negative value (and -0) clamps to 0.
+        return 0i32
+    }
+
+    let mant: i64 = 0i64
+    let sig: i32 = 0i32
+    let dec_exp: i32 = 0i32
+
+    while i < ve && obj[i] >= 48u8 && obj[i] <= 57u8 {
+        let d = (obj[i] - 48u8).to_i64()
+        if sig < 9i32 {
+            if mant != 0i64 || d != 0i64 {
+                mant = mant * 10i64 + d
+                sig += 1i32
+            }
+        } else {
+            dec_exp += 1i32
+        }
+        i += 1u64
+    }
+    if i < ve && obj[i] == 46u8 {
+        i += 1u64
+        while i < ve && obj[i] >= 48u8 && obj[i] <= 57u8 {
+            let d = (obj[i] - 48u8).to_i64()
+            if sig < 9i32 {
+                dec_exp -= 1i32
+                if mant != 0i64 || d != 0i64 {
+                    mant = mant * 10i64 + d
+                    sig += 1i32
+                }
+            }
+            i += 1u64
+        }
+    }
+    let exp_val: i32 = 0i32
+    if i < ve && (obj[i] == 101u8 || obj[i] == 69u8) {
+        i += 1u64
+        let eneg = false
+        if i < ve && (obj[i] == 43u8 || obj[i] == 45u8) {
+            eneg = obj[i] == 45u8
+            i += 1u64
+        }
+        let emag: i32 = 0i32
+        while i < ve && obj[i] >= 48u8 && obj[i] <= 57u8 {
+            let d = (obj[i] - 48u8).to_i32()
+            if emag < 1000i32 {
+                emag = emag * 10i32 + d
+            }
+            i += 1u64
+        }
+        exp_val = if eneg { 0i32 - emag } else { emag }
+    }
+
+    if mant == 0i64 { return 0i32 }
+    let shift = dec_exp + exp_val + 6i32
+    if shift >= 7i32 { return 1_000_000i32 }
+    if shift >= 0i32 {
+        let val = mant
+        let s = shift
+        while s > 0i32 {
+            if val >= 1_000_000i64 { return 1_000_000i32 }
+            val *= 10i64
+            s -= 1i32
+        }
+        if val >= 1_000_000i64 { return 1_000_000i32 }
+        return val.to_i32()
+    }
+    if shift <= -10i32 { return 0i32 }
+    let pow10: i64 = 1i64
+    let k = 0i32 - shift
+    while k > 0i32 {
+        pow10 *= 10i64
+        k -= 1i32
+    }
+    let rounded = (mant + pow10 / 2i64) / pow10
+    if rounded <= 0i64 { return 0i32 }
+    if rounded >= 1_000_000i64 { return 1_000_000i32 }
+    rounded.to_i32()
+}
+
+// ---- Zero-heap JSON-RPC 2.0 request parser --------------------------------
+
+/// Parse a JSON-RPC 2.0 MCP request in `body`.
+///
+/// Output `out_meta[0..4]`:
+///   [0] kind: `MCP_KIND_REPLY (0)`, `MCP_KIND_NONE (1)`, `MCP_KIND_CALL (2)`,
+///             `MCP_KIND_INIT (3)`, `MCP_KIND_PING (4)`, `MCP_KIND_TOOLS_LIST (5)`
+///   [1] err_code as u32 (0 when not an error)
+///   [2] missing_scope bitmask (non-zero when `tools/call` lacked required scope)
+///   [3] tool_idx (`0..11`) on `MCP_KIND_CALL`, or `MCP_ERR_DETAIL_*` on `MCP_KIND_REPLY`
+///
+/// Output `out_spans[0..4]`:
+///   [0..2] raw JSON byte span `[start, end)` of `"id"` (`0..0` when absent/null)
+///   [2..4] on `MCP_KIND_INIT`: inner string span of optional `params.protocolVersion` (`0..0` if absent)
+///          on `MCP_KIND_CALL`: raw JSON object span of optional `params.arguments` (`0..0` if absent)
+@budget(max_heap_allocs: 0)
+pub fn mcp_parse_rpc(body: [u8], scopes: u8, mut out_meta: [u32], mut out_spans: [u32]) {
+    if out_meta.len < 4u64 || out_spans.len < 4u64 { return }
+    out_meta[0] = MCP_KIND_REPLY
+    out_meta[1] = 0u32
+    out_meta[2] = 0u32
+    out_meta[3] = 0u32
+    out_spans[0] = 0u32
+    out_spans[1] = 0u32
+    out_spans[2] = 0u32
+    out_spans[3] = 0u32
+
+    let n = mcpr_eff_len(body)
+    let start: u64 = 0u64
+    while start < n && mcpr_is_ws(body[start]) { start += 1u64 }
+    if start >= n {
+        out_meta[1] = (-32700i32).to_u32()
+        return
+    }
+    let vend = mcpr_validate_val(body, start, n)
+    if vend < 0i64 {
+        out_meta[1] = (-32700i32).to_u32()
+        return
+    }
+    let tail = vend.to_u64()
+    while tail < n && mcpr_is_ws(body[tail]) { tail += 1u64 }
+    if tail != n {
+        out_meta[1] = (-32700i32).to_u32()
+        return
+    }
+
+    // Must be a JSON object with exact `"jsonrpc": "2.0"`.
+    if !json_is_object(body[0u64..n]) {
+        out_meta[1] = (-32600i32).to_u32()
+        return
+    }
+    let jv: [u8; 8] = [0u8; 8]
+    let jv_len = json_obj_str(body[0u64..n], b"jsonrpc", mut jv[..])
+    if jv_len != 3i32 || jv[0] != 50u8 || jv[1] != 46u8 || jv[2] != 48u8 {
+        out_meta[1] = (-32600i32).to_u32()
+        return
+    }
+
+    // `"method"` must be a string; otherwise response/junk -> MCP_KIND_NONE.
+    let mspan: [u32; 2] = [0u32; 2]
+    if !mcp_json_obj_val_span(body[0u64..n], b"method", mut mspan[..]) {
+        out_meta[0] = MCP_KIND_NONE
+        return
+    }
+    let ms = mspan[0].to_u64()
+    let me = mspan[1].to_u64()
+    if me < ms + 2u64 || body[ms] != 34u8 || body[me - 1u64] != 34u8 {
+        out_meta[0] = MCP_KIND_NONE
+        return
+    }
+
+    // `"id"`: absent or literal `null` -> notification (MCP_KIND_NONE).
+    let id_span: [u32; 2] = [0u32; 2]
+    if !mcp_json_obj_val_span(body[0u64..n], b"id", mut id_span[..]) {
+        out_meta[0] = MCP_KIND_NONE
+        return
+    }
+    let ids = id_span[0].to_u64()
+    let ide = id_span[1].to_u64()
+    if ide <= ids || ((ide - ids) == 4u64 && mcpr_match_lit(body, ids, ide, "null")) {
+        out_meta[0] = MCP_KIND_NONE
+        return
+    }
+    out_spans[0] = id_span[0]
+    out_spans[1] = id_span[1]
+
+    // Unescape `"method"` and classify.
+    let mbuf: [u8; 64] = [0u8; 64]
+    let mlen = json_obj_str(body[0u64..n], b"method", mut mbuf[..])
+    let mkind = if mlen >= 0i32 {
+        mcp_dispatch_method(mbuf[0u64..mlen.to_u64()])
+    } else {
+        MCP_METHOD_UNKNOWN
+    }
+
+    if mkind == MCP_METHOD_INITIALIZE {
+        let pspan: [u32; 2] = [0u32; 2]
+        if mcp_json_obj_val_span(body[0u64..n], b"params", mut pspan[..]) {
+            let ps = pspan[0].to_u64()
+            let pe = pspan[1].to_u64()
+            if pe >= ps + 2u64 && body[ps] == 123u8 && body[pe - 1u64] == 125u8 {
+                let vspan: [u32; 2] = [0u32; 2]
+                if mcp_json_obj_val_span(body[ps..pe], b"protocolVersion", mut vspan[..]) {
+                    let vs = vspan[0].to_u64()
+                    let ve = vspan[1].to_u64()
+                    if ve >= vs + 2u64 && body[ps + vs] == 34u8 && body[ps + ve - 1u64] == 34u8 {
+                        out_spans[2] = (ps + vs + 1u64).to_u32()
+                        out_spans[3] = (ps + ve - 1u64).to_u32()
+                    }
+                }
+            }
+        }
+        out_meta[0] = MCP_KIND_INIT
+        return
+    }
+    if mkind == MCP_METHOD_PING {
+        out_meta[0] = MCP_KIND_PING
+        return
+    }
+    if mkind == MCP_METHOD_TOOLS_LIST {
+        out_meta[0] = MCP_KIND_TOOLS_LIST
+        return
+    }
+    if mkind == MCP_METHOD_TOOLS_CALL {
+        let pspan: [u32; 2] = [0u32; 2]
+        if !mcp_json_obj_val_span(body[0u64..n], b"params", mut pspan[..]) {
+            out_meta[1] = (-32602i32).to_u32()
+            return
+        }
+        let ps = pspan[0].to_u64()
+        let pe = pspan[1].to_u64()
+        if pe < ps + 2u64 || body[ps] != 123u8 || body[pe - 1u64] != 125u8 {
+            out_meta[1] = (-32602i32).to_u32()
+            return
+        }
+        let params = body[ps..pe]
+        let tname: [u8; 64] = [0u8; 64]
+        let tnlen = json_obj_str(params, b"name", mut tname[..])
+        let tidx = if tnlen >= 0i32 {
+            mcp_find_tool(tname[0u64..tnlen.to_u64()])
+        } else {
+            -1i32
+        }
+        if tidx < 0i32 || tidx.to_u32() >= MCPR_TOOL_COUNT {
+            out_meta[1] = (-32602i32).to_u32()
+            return
+        }
+        let tscope = mcp_tool_scope(tidx.to_u32())
+        let missing = mcp_missing_scope(tscope, scopes)
+        if missing != 0u8 {
+            out_meta[1] = (-32602i32).to_u32()
+            out_meta[2] = missing.to_u32()
+            return
+        }
+        let aspan: [u32; 2] = [0u32; 2]
+        if mcp_json_obj_val_span(params, b"arguments", mut aspan[..]) {
+            let a_s = aspan[0].to_u64()
+            let a_e = aspan[1].to_u64()
+            if a_e < a_s + 2u64 || params[a_s] != 123u8 || params[a_e - 1u64] != 125u8 {
+                out_meta[1] = (-32602i32).to_u32()
+                out_meta[3] = MCP_ERR_DETAIL_BAD_ARGS
+                return
+            }
+            out_spans[2] = (ps + a_s).to_u32()
+            out_spans[3] = (ps + a_e).to_u32()
+        }
+        out_meta[0] = MCP_KIND_CALL
+        out_meta[3] = tidx.to_u32()
+        return
+    }
+
+    out_meta[1] = (-32601i32).to_u32()
+}
+
+// ---- Overflow-checked JSON output buffer helpers --------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn mcpr_put_byte(mut out: [u8], pos: u64, b: u8) -> u64 {
+    if out.len == 0u64 || pos >= out.len - 1u64 { return out.len }
+    out[pos] = b
+    pos + 1u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mcpr_put_bytes(mut out: [u8], pos: u64, src: [u8]) -> u64 {
+    if out.len == 0u64 || pos >= out.len { return out.len }
+    if src.len >= out.len - pos { return out.len }
+    let w = pos
+    let i: u64 = 0u64
+    while i < src.len {
+        out[w] = src[i]
+        w += 1u64
+        i += 1u64
+    }
+    w
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mcpr_put_str(mut out: [u8], pos: u64, s: str) -> u64 {
+    if out.len == 0u64 || pos >= out.len { return out.len }
+    if s.len >= out.len - pos { return out.len }
+    let w = pos
+    let i: u64 = 0u64
+    while i < s.len {
+        out[w] = s.byte(i)
+        w += 1u64
+        i += 1u64
+    }
+    w
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mcpr_put_i32(mut out: [u8], pos: u64, v: i32) -> u64 {
+    if out.len == 0u64 || pos >= out.len { return out.len }
+    let w = pos
+    let mag: u64 = if v < 0i32 {
+        w = mcpr_put_byte(mut out, w, 45u8)
+        if w >= out.len { return out.len }
+        (0i64 - v.to_i64()).to_u64()
+    } else {
+        v.to_u64()
+    }
+    let tmp: [u8; 16] = [0u8; 16]
+    let n: u64 = 0u64
+    if mag == 0u64 {
+        tmp[0] = 48u8
+        n = 1u64
+    } else {
+        while mag > 0u64 {
+            tmp[n] = (48u64 + (mag % 10u64)).to_u8()
+            n += 1u64
+            mag /= 10u64
+        }
+    }
+    let r = n
+    while r > 0u64 {
+        r -= 1u64
+        w = mcpr_put_byte(mut out, w, tmp[r])
+        if w >= out.len { return out.len }
+    }
+    w
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mcpr_put_json_escaped_byte(mut out: [u8], pos: u64, c: u8) -> u64 {
+    if c == 34u8 || c == 92u8 {
+        let w = mcpr_put_byte(mut out, pos, 92u8)
+        return mcpr_put_byte(mut out, w, c)
+    }
+    if c == 8u8 {
+        let w = mcpr_put_byte(mut out, pos, 92u8)
+        return mcpr_put_byte(mut out, w, 98u8)
+    }
+    if c == 12u8 {
+        let w = mcpr_put_byte(mut out, pos, 92u8)
+        return mcpr_put_byte(mut out, w, 102u8)
+    }
+    if c == 10u8 {
+        let w = mcpr_put_byte(mut out, pos, 92u8)
+        return mcpr_put_byte(mut out, w, 110u8)
+    }
+    if c == 13u8 {
+        let w = mcpr_put_byte(mut out, pos, 92u8)
+        return mcpr_put_byte(mut out, w, 114u8)
+    }
+    if c == 9u8 {
+        let w = mcpr_put_byte(mut out, pos, 92u8)
+        return mcpr_put_byte(mut out, w, 116u8)
+    }
+    if c < 0x20u8 {
+        let w = mcpr_put_bytes(mut out, pos, b"\\u00")
+        w = mcpr_put_byte(mut out, w, std.enc.hex_digit_lower((c >> 4u8).to_u64()))
+        return mcpr_put_byte(mut out, w, std.enc.hex_digit_lower(c.to_u64()))
+    }
+    mcpr_put_byte(mut out, pos, c)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mcpr_put_json_bytes_inner(mut out: [u8], pos: u64, src: [u8]) -> u64 {
+    let w = pos
+    let i: u64 = 0u64
+    while i < src.len && w < out.len {
+        w = mcpr_put_json_escaped_byte(mut out, w, src[i])
+        i += 1u64
+    }
+    w
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mcpr_put_json_bytes(mut out: [u8], pos: u64, src: [u8]) -> u64 {
+    let w = mcpr_put_byte(mut out, pos, 34u8)
+    w = mcpr_put_json_bytes_inner(mut out, w, src)
+    mcpr_put_byte(mut out, w, 34u8)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mcpr_put_json_str(mut out: [u8], pos: u64, s: str) -> u64 {
+    let w = mcpr_put_byte(mut out, pos, 34u8)
+    let i: u64 = 0u64
+    while i < s.len && w < out.len {
+        w = mcpr_put_json_escaped_byte(mut out, w, s.byte(i))
+        i += 1u64
+    }
+    mcpr_put_byte(mut out, w, 34u8)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mcpr_put_envelope_head(mut out: [u8], id_raw: [u8]) -> u64 {
+    let w = mcpr_put_bytes(mut out, 0u64, b"{\"jsonrpc\":\"2.0\",\"id\":")
+    if id_raw.len > 0u64 {
+        w = mcpr_put_bytes(mut out, w, id_raw)
+    } else {
+        w = mcpr_put_bytes(mut out, w, b"null")
+    }
+    mcpr_put_byte(mut out, w, 44u8)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mcpr_finish(mut out: [u8], pos: u64) -> u32 {
+    if out.len == 0u64 || pos >= out.len {
+        if out.len > 0u64 { out[0] = 0u8 }
+        return 0u32
+    }
+    out[pos] = 0u8
+    pos.to_u32()
+}
+
+// ---- Pure-Blood JSON-RPC 2.0 reply builders -------------------------------
+
+@budget(max_heap_allocs: 0)
+pub fn mcp_fmt_error(id_raw: [u8], code: i32, msg: [u8], mut out: [u8]) -> u32 {
+    let w = mcpr_put_envelope_head(mut out, id_raw)
+    w = mcpr_put_bytes(mut out, w, b"\"error\":{\"code\":")
+    w = mcpr_put_i32(mut out, w, code)
+    w = mcpr_put_bytes(mut out, w, b",\"message\":")
+    w = mcpr_put_json_bytes(mut out, w, msg)
+    w = mcpr_put_bytes(mut out, w, b"}}")
+    mcpr_finish(mut out, w)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn mcp_fmt_ping(id_raw: [u8], mut out: [u8]) -> u32 {
+    let w = mcpr_put_envelope_head(mut out, id_raw)
+    w = mcpr_put_bytes(mut out, w, b"\"result\":{}}")
+    mcpr_finish(mut out, w)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn mcp_fmt_initialize(id_raw: [u8], want_ver: [u8], fw_ver: [u8], mut out: [u8]) -> u32 {
+    let vidx = mcp_negotiate_version(want_ver)
+    let use_ver = if vidx == 1u32 {
+        "2025-03-26"
+    } else if vidx == 2u32 {
+        "2024-11-05"
+    } else {
+        "2025-06-18"
+    }
+    let w = mcpr_put_envelope_head(mut out, id_raw)
+    w = mcpr_put_bytes(mut out, w, b"\"result\":{\"protocolVersion\":\"")
+    w = mcpr_put_str(mut out, w, use_ver)
+    w = mcpr_put_bytes(
+        mut out,
+        w,
+        b"\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"espkvm\",\"version\":",
+    )
+    w = mcpr_put_json_bytes(mut out, w, fw_ver)
+    w = mcpr_put_bytes(mut out, w, b"},\"instructions\":")
+    w = mcpr_put_json_str(mut out, w, mcpr_instructions())
+    w = mcpr_put_bytes(mut out, w, b"}}")
+    mcpr_finish(mut out, w)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn mcp_fmt_tools_list(scopes: u8, id_raw: [u8], mut out: [u8]) -> u32 {
+    let w = mcpr_put_envelope_head(mut out, id_raw)
+    w = mcpr_put_bytes(mut out, w, b"\"result\":{\"tools\":[")
+    let first = true
+    let i: u32 = 0u32
+    while i < MCPR_TOOL_COUNT && w < out.len {
+        let tscope = mcp_tool_scope(i)
+        if mcp_missing_scope(tscope, scopes) == 0u8 {
+            if !first {
+                w = mcpr_put_byte(mut out, w, 44u8)
+            }
+            first = false
+            w = mcpr_put_bytes(mut out, w, b"{\"name\":")
+            w = mcpr_put_json_str(mut out, w, mcp_tool_name(i))
+            w = mcpr_put_bytes(mut out, w, b",\"description\":")
+            w = mcpr_put_json_str(mut out, w, mcp_tool_desc(i))
+            w = mcpr_put_bytes(mut out, w, b",\"inputSchema\":")
+            w = mcpr_put_str(mut out, w, mcp_tool_schema(i))
+            w = mcpr_put_byte(mut out, w, 125u8)
+        }
+        i += 1u32
+    }
+    w = mcpr_put_bytes(mut out, w, b"]}}")
+    mcpr_finish(mut out, w)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn mcp_fmt_text_result(id_raw: [u8], text: [u8], is_error: bool, mut out: [u8]) -> u32 {
+    // Keep `"type"` first and `"text"` second in the content item object.
+    let w = mcpr_put_envelope_head(mut out, id_raw)
+    w = mcpr_put_bytes(mut out, w, b"\"result\":{\"content\":[{\"type\":\"text\",\"text\":")
+    w = mcpr_put_json_bytes(mut out, w, text)
+    if is_error {
+        w = mcpr_put_bytes(mut out, w, b"}],\"isError\":true}}")
+    } else {
+        w = mcpr_put_bytes(mut out, w, b"}]}}")
+    }
+    mcpr_finish(mut out, w)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn mcp_fmt_image_head(id_raw: [u8], mime: [u8], mut out: [u8]) -> u32 {
+    let w = mcpr_put_envelope_head(mut out, id_raw)
+    w = mcpr_put_bytes(mut out, w, b"\"result\":{\"content\":[{\"type\":\"image\",\"mimeType\":\"")
+    w = mcpr_put_json_bytes_inner(mut out, w, mime)
+    w = mcpr_put_bytes(mut out, w, b"\",\"data\":\"")
+    mcpr_finish(mut out, w)
+}

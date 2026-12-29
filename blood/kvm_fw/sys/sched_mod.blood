@@ -1,0 +1,796 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood scheduler, cron error formatter, action dispatcher, and box
+/// button polling task replacing `components/kvm_sched/{kvm_sched.c,sched_cron.c,button.c}`.
+namespace kvm_fw;
+
+// Scheduler task & timing constants matching the original C implementation.
+const SCHED_TASK_STACK: u32 = 10240u32
+const SCHED_TASK_PRIO: i32 = 4i32
+const SCHED_TICK_MS: u32 = 20000u32
+const SCHED_CLOCK_SET_AFTER: i64 = 1600000000i64
+const SCHED_FIRED_MAGIC: u32 = 0x5c4ed01eu32
+const SCHED_NO_MIN: u32 = 0xffffffffu32
+const SCHED_JSON_CAP: u64 = 4096u64
+
+// USB HID power wake return code (`USB_HID_POWER_NO_ANSWER` in usb_hid.h).
+const USB_HID_POWER_NO_ANSWER: i32 = 2i32
+
+// Status field buffer capacities matching `kvm_sched_status_t`.
+const SCHED_NAME_MAX: u64 = 48u64
+const SCHED_ACTION_MAX: u64 = 16u64
+const SCHED_AT_MAX: u64 = 24u64
+const SCHED_TZ_MAX: u64 = 49u64
+
+// Byte offsets inside the PSRAM scheduler state block (`RT_SLOT_SCHED`).
+const SCHED_STATE_BYTES: u64 = 256u64
+const OFF_MUTEX: u64 = 0u64
+const OFF_ENABLED: u64 = 8u64
+const OFF_CLOCK_VALID: u64 = 12u64
+const OFF_COUNT: u64 = 16u64
+const OFF_SNTP_UP: u64 = 20u64
+const OFF_LAST_MIN: u64 = 24u64
+const OFF_NOW: u64 = 28u64
+const OFF_TZ: u64 = 52u64
+const OFF_LAST_NAME: u64 = 101u64
+const OFF_LAST_ACTION: u64 = 149u64
+const OFF_LAST_AT: u64 = 165u64
+
+// Button polling task constants matching `button.c`.
+const BTN_TASK_STACK: u32 = 10240u32
+const BTN_TASK_PRIO: i32 = 3i32
+const BTN_POLL_MS: u32 = 20u32
+const BTN_DEBOUNCE_MS: i64 = 40i64
+const BTN_HOLD_MS: i64 = 1500i64
+const BTN_COUNT: u64 = 4u64
+
+@derive(Copy)
+struct BtnState {
+    set_pin: i32,
+    pin: i32,
+    active_high: bool,
+    pressed: bool,
+    held: bool,
+    raw_last: bool,
+    since_ms: i64,
+    stable_since_ms: i64,
+}
+
+// --- Small zero-heap byte & formatting helpers -----------------------------
+
+priv fn sched_eq_lit(s: [u8], lit: str) -> bool {
+    let n = mem_cstr_len(s)
+    if n != lit.len { return false }
+    for i in 0u64..n {
+        if s[i] != lit.byte(i) { return false }
+    }
+    true
+}
+
+priv fn sched_buf_put_byte(mut dst: [u8], pos: u64, b: u8) -> u64 {
+    if dst.len == 0u64 || pos + 1u64 >= dst.len {
+        if dst.len > 0u64 {
+            let end = if pos < dst.len { pos } else { dst.len - 1u64 }
+            dst[end] = 0u8
+            return end
+        }
+        return 0u64
+    }
+    dst[pos] = b
+    dst[pos + 1u64] = 0u8
+    pos + 1u64
+}
+
+priv fn sched_buf_put_str(mut dst: [u8], pos: u64, lit: str) -> u64 {
+    wh_push_str(mut dst, pos, lit)
+}
+
+priv fn sched_buf_put_bytes(mut dst: [u8], pos: u64, src: [u8], max_n: u64) -> u64 {
+    let slen = mem_cstr_len(src)
+    let lim = if slen < max_n { slen } else { max_n }
+    wh_push_bytes(mut dst, pos, src[0u64..lim])
+}
+
+priv fn sched_buf_put_u64_digits(mut dst: [u8], pos: u64, val: u64, width: u64) -> u64 {
+    let tmp: [u8; 24] = [0u8; 24]
+    let d = wh_push_u64(mut tmp[..], 0u64, val)
+    let w = pos
+    let pad = if width > d { width - d } else { 0u64 }
+    let p: u64 = 0u64
+    while p < pad {
+        w = sched_buf_put_byte(mut dst, w, 48u8)
+        p += 1u64
+    }
+    wh_push_bytes(mut dst, w, tmp[0u64..d])
+}
+
+priv fn sched_buf_put_digits(mut dst: [u8], pos: u64, val: i32, width: u64) -> u64 {
+    let v: u64 = if val < 0i32 { 0u64 } else { val.to_u64() }
+    sched_buf_put_u64_digits(mut dst, pos, v, width)
+}
+
+priv fn sched_buf_put_i32(mut dst: [u8], pos: u64, val: i32) -> u64 {
+    if val < 0i32 {
+        let p = sched_buf_put_byte(mut dst, pos, 45u8)
+        let mag: u64 = (0i64 - val.to_i64()).to_u64()
+        return sched_buf_put_u64_digits(mut dst, p, mag, 1u64)
+    }
+    sched_buf_put_u64_digits(mut dst, pos, val.to_u64(), 1u64)
+}
+
+priv fn sched_copy_cstr(mut dst: [u8], src: [u8]) -> u64 {
+    sched_buf_put_bytes(mut dst, 0u64, src, src.len)
+}
+
+priv fn sched_copy_str(mut dst: [u8], lit: str) -> u64 {
+    sched_buf_put_str(mut dst, 0u64, lit)
+}
+
+// --- Little-endian PSRAM state helpers -------------------------------------
+
+priv fn st_read_u64(base: u64, off: u64) -> u64 needs { Rt } {
+    let b: [u8; 8] = [0u8; 8]
+    Rt.read_bytes(base + off, mut b[..])
+    b[0].to_u64()
+        | (b[1].to_u64() << 8u64)
+        | (b[2].to_u64() << 16u64)
+        | (b[3].to_u64() << 24u64)
+        | (b[4].to_u64() << 32u64)
+        | (b[5].to_u64() << 40u64)
+        | (b[6].to_u64() << 48u64)
+        | (b[7].to_u64() << 56u64)
+}
+
+priv fn st_write_u64(base: u64, off: u64, v: u64) needs { Rt } {
+    let b: [u8; 8] = [
+        (v & 0xffu64).to_u8(),
+        ((v >> 8u64) & 0xffu64).to_u8(),
+        ((v >> 16u64) & 0xffu64).to_u8(),
+        ((v >> 24u64) & 0xffu64).to_u8(),
+        ((v >> 32u64) & 0xffu64).to_u8(),
+        ((v >> 40u64) & 0xffu64).to_u8(),
+        ((v >> 48u64) & 0xffu64).to_u8(),
+        ((v >> 56u64) & 0xffu64).to_u8(),
+    ]
+    Rt.write_bytes(base + off, b[..])
+}
+
+priv fn st_read_u32(base: u64, off: u64) -> u32 needs { Rt } {
+    let b: [u8; 4] = [0u8; 4]
+    Rt.read_bytes(base + off, mut b[..])
+    b[0].to_u32()
+        | (b[1].to_u32() << 8u32)
+        | (b[2].to_u32() << 16u32)
+        | (b[3].to_u32() << 24u32)
+}
+
+priv fn st_write_u32(base: u64, off: u64, v: u32) needs { Rt } {
+    let b: [u8; 4] = [
+        (v & 0xffu32).to_u8(),
+        ((v >> 8u32) & 0xffu32).to_u8(),
+        ((v >> 16u32) & 0xffu32).to_u8(),
+        ((v >> 24u32) & 0xffu32).to_u8(),
+    ]
+    Rt.write_bytes(base + off, b[..])
+}
+
+priv fn st_write_cstr(base: u64, off: u64, cap: u64, src: [u8]) needs { Rt } {
+    if cap == 0u64 { return }
+    let tmp: [u8; 64] = [0u8; 64]
+    let use_cap = if cap < 64u64 { cap } else { 64u64 }
+    let n = sched_buf_put_bytes(mut tmp[0..use_cap], 0u64, src, use_cap - 1u64)
+    Rt.write_bytes(base + off, tmp[0..(n + 1u64)])
+}
+
+priv fn st_read_cstr(base: u64, off: u64, cap: u64, mut dst: [u8]) needs { Rt } {
+    if dst.len == 0u64 { return }
+    if cap == 0u64 {
+        dst[0] = 0u8
+        return
+    }
+    let tmp: [u8; 64] = [0u8; 64]
+    let use_cap = if cap < 64u64 { cap } else { 64u64 }
+    Rt.read_bytes(base + off, mut tmp[0..use_cap])
+    tmp[use_cap - 1u64] = 0u8
+    let _ = sched_copy_cstr(mut dst, tmp[0..use_cap])
+}
+
+// --- Time formatting -------------------------------------------------------
+
+priv fn sched_fmt_localtime(epoch: i64, mut out: [u8]) needs { Rt } {
+    if out.len == 0u64 { return }
+    let tm: [i32; 7] = [0i32; 7]
+    Rt.localtime(epoch, mut tm[..])
+    let p: u64 = 0u64
+    p = sched_buf_put_digits(mut out, p, tm[0], 4u64)
+    p = sched_buf_put_byte(mut out, p, 45u8) // '-'
+    p = sched_buf_put_digits(mut out, p, tm[1], 2u64)
+    p = sched_buf_put_byte(mut out, p, 45u8) // '-'
+    p = sched_buf_put_digits(mut out, p, tm[2], 2u64)
+    p = sched_buf_put_byte(mut out, p, 32u8) // ' '
+    p = sched_buf_put_digits(mut out, p, tm[3], 2u64)
+    p = sched_buf_put_byte(mut out, p, 58u8) // ':'
+    p = sched_buf_put_digits(mut out, p, tm[4], 2u64)
+    p = sched_buf_put_byte(mut out, p, 58u8) // ':'
+    let _ = sched_buf_put_digits(mut out, p, tm[5], 2u64)
+}
+
+// --- Cron parser with formatted error message (matches test_sched_cron.c) --
+
+// --- Scheduler status update & action dispatch -----------------------------
+
+priv fn sched_status_last(name: [u8], action: [u8]) needs { Rt } {
+    let base = Rt.slot_get(RT_SLOT_SCHED)
+    if base == 0u64 { return }
+    let now = Rt.unix_sec()
+    let at_buf: [u8; 24] = [0u8; 24]
+    sched_fmt_localtime(now, mut at_buf[..])
+    let mtx = st_read_u64(base, OFF_MUTEX)
+    Rt.mutex_lock(mtx)
+    st_write_cstr(base, OFF_LAST_NAME, SCHED_NAME_MAX, name)
+    st_write_cstr(base, OFF_LAST_ACTION, SCHED_ACTION_MAX, action)
+    st_write_cstr(base, OFF_LAST_AT, SCHED_AT_MAX, at_buf[..])
+    Rt.mutex_unlock(mtx)
+}
+
+priv fn sched_dispatch(
+    name: [u8],
+    action: [u8],
+    arg: [u8],
+    source: [u8],
+    mut why: [u8],
+) -> bool needs { Rt, SysDeps, TaskSyms } {
+    if why.len > 0u64 { why[0] = 0u8 }
+    let tag: [u8] = "sched"
+    let nm = name[0..mem_cstr_len(name)]
+    let act = action[0..mem_cstr_len(action)]
+    let ag = arg[0..mem_cstr_len(arg)]
+    let src = source[0..mem_cstr_len(source)]
+
+    let msg: [u8; 160] = [0u8; 160]
+    let mp: u64 = 0u64
+    mp = sched_buf_put_bytes(mut msg[..], mp, nm, SCHED_NAME_MAX)
+    mp = sched_buf_put_str(mut msg[..], mp, ": ")
+    mp = sched_buf_put_bytes(mut msg[..], mp, act, SCHED_ACTION_MAX)
+    if ag.len > 0u64 {
+        mp = sched_buf_put_byte(mut msg[..], mp, 32u8)
+        mp = sched_buf_put_bytes(mut msg[..], mp, ag, 64u64)
+    }
+    mp = sched_buf_put_str(mut msg[..], mp, " (")
+    mp = sched_buf_put_bytes(mut msg[..], mp, src, 24u64)
+    mp = sched_buf_put_byte(mut msg[..], mp, 41u8)
+    Rt.log(RT_LOG_INFO, tag, msg[0..mp])
+
+    let ok = true
+    if sched_eq_lit(act, "wol") {
+        let mac: [u8; 32] = [0u8; 32]
+        let mlen = cfg_str_read_internal(b"pwr_wol_mac", mut mac[..]).to_u64()
+        if eth_wol_send_internal(mac[0u64..mlen]) != ESP_OK {
+            if why.len > 0u64 {
+                let _ = sched_copy_str(mut why, "no target MAC")
+            }
+            ok = false
+        }
+    } else if sched_eq_lit(act, "usbwake") {
+        if SysDeps.hid_power_on() == USB_HID_POWER_NO_ANSWER {
+            let wp: u64 = 0u64
+            wp = sched_buf_put_bytes(mut msg[..], wp, nm, SCHED_NAME_MAX)
+            wp = sched_buf_put_str(mut msg[..], wp, ": the target did not answer the USB wake signal")
+            Rt.log(RT_LOG_WARN, tag, msg[0..wp])
+            if why.len > 0u64 {
+                let _ = sched_copy_str(mut why, "no answer yet")
+            }
+            ok = false
+        }
+    } else if sched_eq_lit(act, "runbook") {
+        let rb_err: [u8; 96] = [0u8; 96]
+        let rc = rb_start_internal(ag, src, mut rb_err[..])
+        if rc != ESP_OK {
+            let wp: u64 = 0u64
+            wp = sched_buf_put_bytes(mut msg[..], wp, nm, SCHED_NAME_MAX)
+            wp = sched_buf_put_str(mut msg[..], wp, ": runbook \"")
+            wp = sched_buf_put_bytes(mut msg[..], wp, ag, 48u64)
+            wp = sched_buf_put_str(mut msg[..], wp, "\" failed (")
+            wp = sched_buf_put_i32(mut msg[..], wp, rc)
+            wp = sched_buf_put_byte(mut msg[..], wp, 41u8)
+            Rt.log(RT_LOG_WARN, tag, msg[0..wp])
+            if why.len > 0u64 {
+                let _ = sched_copy_str(mut why, "runbook did not start")
+            }
+            ok = false
+        }
+    } else if sched_eq_lit(act, "restart") {
+        let wp: u64 = 0u64
+        wp = sched_buf_put_bytes(mut msg[..], wp, nm, SCHED_NAME_MAX)
+        wp = sched_buf_put_str(mut msg[..], wp, ": restarting the device on schedule")
+        Rt.log(RT_LOG_WARN, tag, msg[0..wp])
+        Rt.sleep_ms(200u32)
+        SysDeps.restart()
+    } else {
+        let wp: u64 = 0u64
+        wp = sched_buf_put_bytes(mut msg[..], wp, nm, SCHED_NAME_MAX)
+        wp = sched_buf_put_str(mut msg[..], wp, ": unsupported action \"")
+        wp = sched_buf_put_bytes(mut msg[..], wp, act, SCHED_ACTION_MAX)
+        wp = sched_buf_put_byte(mut msg[..], wp, 34u8)
+        Rt.log(RT_LOG_WARN, tag, msg[0..wp])
+        if why.len > 0u64 {
+            let _ = sched_copy_str(mut why, "unsupported action")
+        }
+        return false
+    }
+
+    sched_status_last(nm, act)
+    ok
+}
+
+// --- Schedule JSON evaluation (zero cJSON) ---------------------------------
+
+priv fn sched_evaluate(tm: [i32]) -> u32 needs { Rt, SysDeps, TaskSyms } {
+    if Rt.psram_free_bytes() < 32768u64 { return 0u32 }
+    // 4 KB buffer exceeds CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL (1024), so ESP-IDF
+    // allocates it in PSRAM and Blood frees it automatically on return.
+    let json_buf = std.bytes.Bytes.zeroed(SCHED_JSON_CAP)
+    let json_len: u64 = {
+        let dst = json_buf.slice_mut(0u64, SCHED_JSON_CAP)
+        Rt.cstr_read(SysDeps.setting_str(c"schedules_json").raw(), mut dst).to_u64()
+    }
+    if json_len == 0u64 { return 0u32 }
+    let src = json_buf.view_range(0u64, json_len)
+
+    let k_name: [u8] = "name"
+    let k_cron: [u8] = "cron"
+    let k_action: [u8] = "action"
+    let k_arg: [u8] = "arg"
+    let k_enabled: [u8] = "enabled"
+    let s_source: [u8] = "schedule"
+
+    let count: u32 = 0u32
+    let pos: u64 = 0u64
+    let sp: [u32; 2] = [0u32; 2]
+    let name_buf: [u8; 128] = [0u8; 128]
+    let cron_buf: [u8; 128] = [0u8; 128]
+    let act_buf: [u8; 16] = [0u8; 16]
+    let arg_buf: [u8; 64] = [0u8; 64]
+    let why_buf: [u8; 1] = [0u8; 1]
+
+    while kvm_core.json_arr_next_obj(src, pos, mut sp[..]) {
+        count += 1u32
+        pos = sp[1].to_u64()
+        let obj = src[sp[0].to_u64()..sp[1].to_u64()]
+        if !kvm_core.json_obj_bool_default(obj, k_enabled, true) {
+            continue
+        }
+        let nl = kvm_core.json_obj_str(obj, k_name, mut name_buf[..])
+        let cl = kvm_core.json_obj_str(obj, k_cron, mut cron_buf[..])
+        let al = kvm_core.json_obj_str(obj, k_action, mut act_buf[..])
+        if nl < 0i32 || cl < 0i32 || al < 0i32 {
+            continue
+        }
+        let agl = kvm_core.json_obj_str(obj, k_arg, mut arg_buf[..])
+        if agl < 0i32 {
+            arg_buf[0] = 0u8
+        }
+        let pr = kvm_core.cron_parse(cron_buf[0..cl.to_u64()])
+        if pr.err_code != kvm_core.CRON_ERR_OK {
+            continue
+        }
+        if !kvm_core.cron_match(pr.spec, tm[4], tm[3], tm[2], tm[1], tm[6]) {
+            continue
+        }
+        let _ = sched_dispatch(
+            name_buf[0..nl.to_u64()],
+            act_buf[0..al.to_u64()],
+            arg_buf[..],
+            s_source,
+            mut why_buf[..],
+        )
+    }
+    count
+}
+
+priv fn sched_apply_tz(base: u64, mtx: u64) needs { Rt, SysDeps } {
+    let want: [u8; 49] = [0u8; 49]
+    let cur: [u8; 49] = [0u8; 49]
+    let wl = Rt.cstr_read(SysDeps.setting_str(c"sched_tz").raw(), mut want[..]).to_u64()
+    if wl == 0u64 { return }
+    Rt.mutex_lock(mtx)
+    st_read_cstr(base, OFF_TZ, SCHED_TZ_MAX, mut cur[..])
+    let changed = !mem_bytes_eq(want[0..wl], cur[..])
+    if changed {
+        st_write_cstr(base, OFF_TZ, SCHED_TZ_MAX, want[0..wl])
+        st_write_u32(base, OFF_LAST_MIN, SCHED_NO_MIN)
+    }
+    Rt.mutex_unlock(mtx)
+    if changed {
+        Rt.set_tz(want[0..wl])
+    }
+}
+
+priv fn sched_start_sntp(base: u64, mtx: u64) needs { Rt, SysDeps } {
+    Rt.mutex_lock(mtx)
+    let up = st_read_u32(base, OFF_SNTP_UP)
+    Rt.mutex_unlock(mtx)
+    if up != 0u32 { return }
+
+    let ntp: [u8; 65] = [0u8; 65]
+    let nl = Rt.cstr_read(SysDeps.setting_str(c"sched_ntp").raw(), mut ntp[..]).to_u64()
+    let started = Rt.sntp_start(ntp[0..nl])
+    Rt.mutex_lock(mtx)
+    st_write_u32(base, OFF_SNTP_UP, 1u32)
+    Rt.mutex_unlock(mtx)
+
+    if started {
+        let tag: [u8] = "sched"
+        let msg: [u8; 96] = [0u8; 96]
+        let mp: u64 = 0u64
+        mp = sched_buf_put_str(mut msg[..], mp, "SNTP started (")
+        mp = sched_buf_put_bytes(mut msg[..], mp, ntp[0..nl], 64u64)
+        mp = sched_buf_put_byte(mut msg[..], mp, 41u8)
+        Rt.log(RT_LOG_INFO, tag, msg[0..mp])
+    }
+}
+
+// --- Scheduler FreeRTOS task entry -----------------------------------------
+
+@c_fn("kvm_blood_sched_task")
+pub fn sched_task(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps, TaskSyms } {
+    let base = Rt.slot_get(RT_SLOT_SCHED)
+    if base == 0u64 {
+        return
+    }
+    let mtx = st_read_u64(base, OFF_MUTEX)
+    let tm: [i32; 7] = [0i32; 7]
+    let now_str: [u8; 24] = [0u8; 24]
+
+    while true {
+        let on = SysDeps.setting_bool(c"sched_enable")
+        sched_apply_tz(base, mtx)
+        if on || SysDeps.setting_bool(c"time_sync") {
+            sched_start_sntp(base, mtx)
+        }
+        let now = Rt.unix_sec()
+        let valid = now > SCHED_CLOCK_SET_AFTER
+        Rt.localtime(now, mut tm[..])
+        if valid {
+            sched_fmt_localtime(now, mut now_str[..])
+        } else {
+            now_str[0] = 0u8
+        }
+
+        Rt.mutex_lock(mtx)
+        st_write_u32(base, OFF_ENABLED, if on { 1u32 } else { 0u32 })
+        st_write_u32(base, OFF_CLOCK_VALID, if valid { 1u32 } else { 0u32 })
+        st_write_cstr(base, OFF_NOW, SCHED_AT_MAX, now_str[..])
+        let last_min = st_read_u32(base, OFF_LAST_MIN)
+        let prev_count = st_read_u32(base, OFF_COUNT)
+        Rt.mutex_unlock(mtx)
+
+        let cur_min = tm[4].to_u32()
+        if on && valid && cur_min != last_min {
+            Rt.mutex_lock(mtx)
+            st_write_u32(base, OFF_LAST_MIN, cur_min)
+            Rt.mutex_unlock(mtx)
+
+            let m: u32 = (now / 60i64).to_u32()
+            let fired: [u32; 2] = [0u32; 2]
+            Rt.rtc_noinit_read(0u32, mut fired[..])
+            let done_before_restart = (fired[1] == SCHED_FIRED_MAGIC) && (fired[0] == m)
+            let next_fired: [u32; 2] = [m, SCHED_FIRED_MAGIC]
+            Rt.rtc_noinit_write(0u32, next_fired[..])
+
+            let count = if done_before_restart { prev_count } else { sched_evaluate(tm[..]) }
+            Rt.mutex_lock(mtx)
+            st_write_u32(base, OFF_COUNT, count)
+            Rt.mutex_unlock(mtx)
+        }
+        Rt.sleep_ms(SCHED_TICK_MS)
+    }
+}
+
+// --- Button GPIO polling task ----------------------------------------------
+
+priv fn btn_action_name(idx: i32) -> str {
+    if idx == 1i32 { "power" }
+    else if idx == 2i32 { "poweroff" }
+    else if idx == 3i32 { "reset" }
+    else if idx == 4i32 { "wol" }
+    else if idx == 5i32 { "runbook" }
+    else if idx == 6i32 { "clip" }
+    else if idx == 7i32 { "screenshot" }
+    else if idx == 8i32 { "hotspot" }
+    else if idx == 9i32 { "netnext" }
+    else if idx == 10i32 { "netswap" }
+    else if idx == 11i32 { "displaypage" }
+    else if idx == 12i32 { "displaytoggle" }
+    else if idx == 13i32 { "usbwake" }
+    else if idx == 14i32 { "menu" }
+    else if idx == 15i32 { "machine" }
+    else { "" }
+}
+
+priv fn btn_gpio_key(i: u64) -> std.ffi.CStr {
+    if i == 0u64 { c"btn_gpio" }
+    else if i == 1u64 { c"btn2_gpio" }
+    else if i == 2u64 { c"btn3_gpio" }
+    else { c"btn4_gpio" }
+}
+
+priv fn btn_high_key(i: u64) -> std.ffi.CStr {
+    if i == 0u64 { c"btn_active_high" }
+    else if i == 1u64 { c"btn2_high" }
+    else if i == 2u64 { c"btn3_high" }
+    else { c"btn4_high" }
+}
+
+priv fn btn_press_key(i: u64) -> std.ffi.CStr {
+    if i == 0u64 { c"btn_press" }
+    else if i == 1u64 { c"btn2_press" }
+    else if i == 2u64 { c"btn3_press" }
+    else { c"btn4_press" }
+}
+
+priv fn btn_hold_key(i: u64) -> std.ffi.CStr {
+    if i == 0u64 { c"btn_hold" }
+    else if i == 1u64 { c"btn2_hold" }
+    else if i == 2u64 { c"btn3_hold" }
+    else { c"btn4_hold" }
+}
+
+priv fn btn_runbook_key(i: u64) -> std.ffi.CStr {
+    if i == 0u64 { c"btn_runbook" }
+    else if i == 1u64 { c"btn2_runbook" }
+    else if i == 2u64 { c"btn3_runbook" }
+    else { c"btn4_runbook" }
+}
+
+priv fn btn_fire(i: u64, key: std.ffi.CStr, is_hold: bool) needs { Rt, SysDeps, TaskSyms } {
+    let act_idx = SysDeps.setting_int(key)
+    let act_str = btn_action_name(act_idx)
+    if act_str.len == 0u64 { return }
+
+    let tag: [u8] = "button"
+    let msg: [u8; 80] = [0u8; 80]
+    let mp: u64 = 0u64
+    mp = sched_buf_put_str(mut msg[..], mp, "button ")
+    mp = sched_buf_put_i32(mut msg[..], mp, (i + 1u64).to_i32())
+    mp = sched_buf_put_str(mut msg[..], mp, if is_hold { " hold: " } else { " press: " })
+    mp = sched_buf_put_str(mut msg[..], mp, act_str)
+    Rt.log(RT_LOG_INFO, tag, msg[0..mp])
+
+    let act_buf: [u8; 16] = [0u8; 16]
+    let al = sched_copy_str(mut act_buf[..], act_str)
+    let arg_buf: [u8; 64] = [0u8; 64]
+    let agl = Rt.cstr_read(SysDeps.setting_str(btn_runbook_key(i)).raw(), mut arg_buf[..]).to_u64()
+    let why_buf: [u8; 1] = [0u8; 1]
+    let _ = sched_dispatch(tag, act_buf[0..al], arg_buf[0..agl], tag, mut why_buf[..])
+}
+
+priv fn btn_configure(i: u64, cur: BtnState) -> BtnState needs { Rt, SysDeps } {
+    let want = SysDeps.setting_int(btn_gpio_key(i))
+    let want_ah = SysDeps.setting_bool(btn_high_key(i))
+    if want == cur.set_pin && want_ah == cur.active_high {
+        return cur
+    }
+    if cur.pin >= 0i32 {
+        Rt.gpio_reset(cur.pin)
+    }
+    let next = BtnState {
+        set_pin: want,
+        pin: -1i32,
+        active_high: want_ah,
+        pressed: false,
+        held: false,
+        raw_last: false,
+        since_ms: 0i64,
+        stable_since_ms: 0i64,
+    }
+    if want < 0i32 {
+        return next
+    }
+    let tag: [u8] = "button"
+    if !Rt.gpio_config_in(want, want_ah) {
+        let msg: [u8; 80] = [0u8; 80]
+        let mp: u64 = 0u64
+        mp = sched_buf_put_str(mut msg[..], mp, "button ")
+        mp = sched_buf_put_i32(mut msg[..], mp, (i + 1u64).to_i32())
+        mp = sched_buf_put_str(mut msg[..], mp, ": GPIO ")
+        mp = sched_buf_put_i32(mut msg[..], mp, want)
+        mp = sched_buf_put_str(mut msg[..], mp, " cannot be an input")
+        Rt.log(RT_LOG_WARN, tag, msg[0..mp])
+        return next
+    }
+    next.pin = want
+    let msg: [u8; 80] = [0u8; 80]
+    let mp: u64 = 0u64
+    mp = sched_buf_put_str(mut msg[..], mp, "button ")
+    mp = sched_buf_put_i32(mut msg[..], mp, (i + 1u64).to_i32())
+    mp = sched_buf_put_str(mut msg[..], mp, " on GPIO ")
+    mp = sched_buf_put_i32(mut msg[..], mp, want)
+    mp = sched_buf_put_str(mut msg[..], mp, if want_ah { " (active high)" } else { " (to ground)" })
+    Rt.log(RT_LOG_INFO, tag, msg[0..mp])
+    next
+}
+
+priv fn btn_poll(i: u64, cur: BtnState, now_ms: i64) -> BtnState needs { Rt, SysDeps, TaskSyms } {
+    if cur.pin < 0i32 {
+        return cur
+    }
+    let b = cur
+    let want_lvl = if b.active_high { 1i32 } else { 0i32 }
+    let raw = Rt.gpio_get(b.pin) == want_lvl
+    if raw != b.raw_last {
+        b.raw_last = raw
+        b.stable_since_ms = now_ms
+        return b
+    }
+    if (now_ms - b.stable_since_ms) < BTN_DEBOUNCE_MS {
+        return b
+    }
+    if raw && !b.pressed {
+        b.pressed = true
+        b.held = false
+        b.since_ms = now_ms
+    } else if raw && b.pressed && !b.held && (now_ms - b.since_ms) >= BTN_HOLD_MS {
+        b.held = true
+        btn_fire(i, btn_hold_key(i), true)
+    } else if !raw && b.pressed {
+        b.pressed = false
+        if !b.held {
+            btn_fire(i, btn_press_key(i), false)
+        }
+    }
+    b
+}
+
+@c_fn("kvm_blood_button_task")
+pub fn button_task(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps, TaskSyms } {
+    let empty = BtnState {
+        set_pin: -1i32,
+        pin: -1i32,
+        active_high: false,
+        pressed: false,
+        held: false,
+        raw_last: false,
+        since_ms: 0i64,
+        stable_since_ms: 0i64,
+    }
+    let btns: [BtnState; 4] = [empty, empty, empty, empty]
+    while true {
+        Rt.sleep_ms(BTN_POLL_MS)
+        let now_ms = Rt.time_us() / 1000i64
+        for i in 0u64..BTN_COUNT {
+            let st = btn_configure(i, btns[i])
+            btns[i] = btn_poll(i, st, now_ms)
+        }
+    }
+}
+
+// --- Public C FFI exports (`kvm_blood_sched_*`) ----------------------------
+
+pub fn sched_init() needs { Rt, SysDeps, TaskSyms } {
+    let base = Rt.slot_get(RT_SLOT_SCHED)
+    if base == 0u64 {
+        base = Rt.psram_calloc(SCHED_STATE_BYTES)
+        if base == 0u64 {
+            return
+        }
+        let mtx = Rt.mutex_new()
+        if mtx == 0u64 {
+            Rt.free_mem(base)
+            return
+        }
+        st_write_u64(base, OFF_MUTEX, mtx)
+        st_write_u32(base, OFF_LAST_MIN, SCHED_NO_MIN)
+        Rt.slot_set(RT_SLOT_SCHED, base)
+    }
+    let tname: [u8] = "sched"
+    if !Rt.spawn_task(TaskSyms.sched_task().raw(), 0u64, tname, SCHED_TASK_STACK, SCHED_TASK_PRIO, false) {
+        let msg: [u8] = "could not start the scheduler task"
+        Rt.log(RT_LOG_ERR, tname, msg)
+        return
+    }
+    cap_report_ok_internal(CAP_SCHED)
+}
+
+pub fn sched_button_init() needs { Rt, TaskSyms } {
+    // Internal stack: button actions may write settings to flash.
+    let tname: [u8] = "button"
+    if !Rt.spawn_task(TaskSyms.button_task().raw(), 0u64, tname, BTN_TASK_STACK, BTN_TASK_PRIO, false) {
+        let msg: [u8] = "could not start the button task"
+        Rt.log(RT_LOG_ERR, tname, msg)
+    }
+}
+
+pub fn sched_status(
+    mut out_flags_cnt: [u32],
+    mut out_now: [u8],
+    mut out_tz: [u8],
+    mut out_last_name: [u8],
+    mut out_last_action: [u8],
+    mut out_last_at: [u8],
+) needs { Rt } {
+    if out_flags_cnt.len >= 3u64 {
+        out_flags_cnt[0] = 0u32
+        out_flags_cnt[1] = 0u32
+        out_flags_cnt[2] = 0u32
+    }
+    if out_now.len > 0u64 { out_now[0] = 0u8 }
+    if out_tz.len > 0u64 { out_tz[0] = 0u8 }
+    if out_last_name.len > 0u64 { out_last_name[0] = 0u8 }
+    if out_last_action.len > 0u64 { out_last_action[0] = 0u8 }
+    if out_last_at.len > 0u64 { out_last_at[0] = 0u8 }
+
+    let base = Rt.slot_get(RT_SLOT_SCHED)
+    if base == 0u64 { return }
+    let mtx = st_read_u64(base, OFF_MUTEX)
+    Rt.mutex_lock(mtx)
+    if out_flags_cnt.len >= 3u64 {
+        out_flags_cnt[0] = st_read_u32(base, OFF_ENABLED)
+        out_flags_cnt[1] = st_read_u32(base, OFF_CLOCK_VALID)
+        out_flags_cnt[2] = st_read_u32(base, OFF_COUNT)
+    }
+    st_read_cstr(base, OFF_NOW, SCHED_AT_MAX, mut out_now)
+    st_read_cstr(base, OFF_TZ, SCHED_TZ_MAX, mut out_tz)
+    st_read_cstr(base, OFF_LAST_NAME, SCHED_NAME_MAX, mut out_last_name)
+    st_read_cstr(base, OFF_LAST_ACTION, SCHED_ACTION_MAX, mut out_last_action)
+    st_read_cstr(base, OFF_LAST_AT, SCHED_AT_MAX, mut out_last_at)
+    Rt.mutex_unlock(mtx)
+}
+
+pub fn sched_run(name: [u8]) -> i32 needs { Rt, SysDeps, TaskSyms } {
+    let target_len = mem_cstr_len(name)
+    if target_len == 0u64 {
+        return ESP_ERR_NOT_FOUND
+    }
+    if Rt.psram_free_bytes() < 32768u64 {
+        return ESP_ERR_NO_MEM
+    }
+    let json_buf = std.bytes.Bytes.zeroed(SCHED_JSON_CAP)
+    let json_len: u64 = {
+        let dst = json_buf.slice_mut(0u64, SCHED_JSON_CAP)
+        Rt.cstr_read(SysDeps.setting_str(c"schedules_json").raw(), mut dst).to_u64()
+    }
+    if json_len == 0u64 {
+        return ESP_ERR_NOT_FOUND
+    }
+    let src = json_buf.view_range(0u64, json_len)
+
+    let k_name: [u8] = "name"
+    let k_action: [u8] = "action"
+    let k_arg: [u8] = "arg"
+    let s_console: [u8] = "console"
+
+    let pos: u64 = 0u64
+    let sp: [u32; 2] = [0u32; 2]
+    let name_buf: [u8; 128] = [0u8; 128]
+    let act_buf: [u8; 16] = [0u8; 16]
+    let arg_buf: [u8; 64] = [0u8; 64]
+    let why_buf: [u8; 1] = [0u8; 1]
+
+    while kvm_core.json_arr_next_obj(src, pos, mut sp[..]) {
+        pos = sp[1].to_u64()
+        let obj = src[sp[0].to_u64()..sp[1].to_u64()]
+        let nl = kvm_core.json_obj_str(obj, k_name, mut name_buf[..])
+        let al = kvm_core.json_obj_str(obj, k_action, mut act_buf[..])
+        if nl < 0i32 || al < 0i32 {
+            continue
+        }
+        if !mem_bytes_eq(name_buf[0..nl.to_u64()], name[0..target_len]) {
+            continue
+        }
+        let agl = kvm_core.json_obj_str(obj, k_arg, mut arg_buf[..])
+        if agl < 0i32 {
+            arg_buf[0] = 0u8
+        }
+        let _ = sched_dispatch(
+            name_buf[0..nl.to_u64()],
+            act_buf[0..al.to_u64()],
+            arg_buf[..],
+            s_console,
+            mut why_buf[..],
+        )
+        return ESP_OK
+    }
+    ESP_ERR_NOT_FOUND
+}

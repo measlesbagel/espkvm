@@ -1,111 +1,14 @@
+# SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Header-only web component: HTTP/HTTPS server, WebSockets, REST APIs, auth,
+# OIDC, MCP, TLS certs, and virtual media all live in pure Blood (`blood/kvm_fw/`).
+
 idf_component_register(
-    SRCS
-        "http_server.c"
-        "tls_guard.c"
-        "system_api.c"
-        "screentext_api.c"
-        "update_api.c"
-        "storage_api.c"
-        "card_writer.c"
-        "hid_api.c"
-        "mcp_api.c"
-        "mcp_rpc.c"
-        "automation_api.c"
-        "ws_server.c"
-        "tls_api.c"
-        "video_ws.c"
-        "tls_cert.c"
-        "acme.c"
-        "auth.c"
-        "fw_install.c"
-        "fw_watch.c"
-        "fw_version.c"
-        "ota_trial.c"
-        "net_guard.c"
-        "net_snap.c"
-        "mem_guard.c"
-        "record_api.c"
-        "totp.c"
-        "cec_api.c"
-        "profiles_api.c"
-        "regions_api.c"
-        "serial_api.c"
-        "tools_api.c"
-        "usb_api.c"
-        "redfish_api.c"
-        "netlog_api.c"
-        "audio_api.c"
-        "url_fetch.c"
-        "url_media.c"
-        "media_ws.c"
-        "pinprobe_api.c"
-        "webrtc_api.c"
-        "ts_api.c"
-        "push_api.c"
-        "locale_api.c"
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "."
     REQUIRES
         esp_http_server
         esp_https_server
-    PRIV_REQUIRES
-        fatfs
-        wear_levelling
-        kvm_proto
-        kvm_timing
-        tcp_transport
-        esp_driver_pcnt
-        esp_driver_ledc
-        esp_driver_gpio
-        video_pipeline
-        kvm_screentext
-        kvm_hid
-        kvm_usb_video
-        kvm_config
-        kvm_regions
-        kvm_storage
-        kvm_record
-        kvm_net
-        kvm_atx
-        kvm_display
-        kvm_speaker
-        kvm_log
-        kvm_mqtt
-        espressif__cjson
-        espressif__qrcode
-        kvm_runbook
-        kvm_sched
-        kvm_notify
-        kvm_upload
-        kvm_cec
-        kvm_serial
-        kvm_tools
-        kvm_audio
-        kvm_netlog
-        kvm_webrtc
-        kvm_rtc
-        app_update
-        esp_app_format
-        espcoredump
-        esp_timer
-        esp_driver_tsens
-        mbedtls
-        nvs_flash
-        esp_hw_support
-        esp_hal_wdt
-        kvm_board
-        esp_http_client
-        esp-tls
-        esp_driver_gpio
-    EMBED_FILES
-        "assets/index.html.gz"
-        "assets/favicon.ico"
-        "assets/manifest.webmanifest"
-        "assets/sw.js"
-        "assets/icon-192.png"
-        "assets/icon-512.png"
+        kvm_blood
 )
-
-if(CONFIG_KVM_ENABLE_OIDC)
-    target_sources(${COMPONENT_LIB} PRIVATE oidc.c oidc_crypto.c oidc_http.c oidc_client.c oidc_api.c)
-endif()

@@ -1,0 +1,88 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Blood REST handler for `GET /api/v1/storage/images`.
+/// Replaces `components/kvm_web/storage_api.c` (zero `cJSON`).
+namespace kvm_fw;
+
+priv const STORAGE_JSON_CAP: u64 = 4096u64
+
+/// Return virtual media status over REST (network URL and browser-served images).
+pub fn web_storage_images_get(req: u64) -> i32 needs { Rt, SysDeps } {
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
+    }
+
+    let buf = Rt.psram_calloc(STORAGE_JSON_CAP)
+    if buf == 0u64 {
+        return wh_send_json_err(req, b"500 Internal Server Error", b"out of memory")
+    }
+
+    let active: [u8; 128] = [0u8; 128]
+    let active_len = Rt.cstr_read(SysDeps.setting_str(c"msc_image").raw(), mut active[..])
+
+    let url_buf = std.bytes.Bytes.zeroed(512u64)
+    let shown: [u8; 160] = [0u8; 160]
+    let shown_len: u32 = 0u32
+    {
+        let ulen: u64 = 0u64
+        {
+            let dst = url_buf.slice_mut(0u64, 512u64)
+            ulen = Rt.cstr_read(SysDeps.setting_str(c"msc_url").raw(), mut dst).to_u64()
+        }
+        let uview = url_buf.view_range(0u64, ulen)
+        shown_len = kvm_core.url_media_shown(uview, mut shown[0u64..159u64])
+    }
+
+    let u_state: [u8; 24] = [0u8; 24]
+    let u_msg: [u8; 96] = [0u8; 96]
+    let u_size: [u64; 1] = [0u64; 1]
+    url_media_status_internal(mut u_state[..], mut u_msg[..], mut u_size[..])
+
+    let b_state: [u8; 24] = [0u8; 24]
+    let b_name: [u8; 64] = [0u8; 64]
+    let b_size: [u64; 1] = [0u64; 1]
+    browser_media_status_internal(mut b_state[..], mut b_name[..], mut b_size[..])
+
+    let num: [u8; 24] = [0u8; 24]
+    let p = wh_psram_push_bytes(
+        buf,
+        STORAGE_JSON_CAP,
+        0u64,
+        b"{\"mounted\":false,\"totalBytes\":0,\"freeBytes\":0,\"active\":",
+    )
+    p = wh_psram_push_json_str(buf, STORAGE_JSON_CAP, p, active[0u64..active_len.to_u64()])
+    p = wh_psram_push_bytes(
+        buf,
+        STORAGE_JSON_CAP,
+        p,
+        b",\"writable\":false,\"writeReason\":\"no microSD storage in this build\",\"rescue\":{\"supported\":false,\"hasImage\":false,\"capacityBytes\":0},\"url\":{\"url\":",
+    )
+    p = wh_psram_push_json_str(buf, STORAGE_JSON_CAP, p, shown[0u64..shown_len.to_u64()])
+    p = wh_psram_push_bytes(buf, STORAGE_JSON_CAP, p, b",\"state\":")
+    p = wh_psram_push_json_str(buf, STORAGE_JSON_CAP, p, u_state[..])
+    p = wh_psram_push_bytes(buf, STORAGE_JSON_CAP, p, b",\"message\":")
+    p = wh_psram_push_json_str(buf, STORAGE_JSON_CAP, p, u_msg[..])
+    p = wh_psram_push_bytes(buf, STORAGE_JSON_CAP, p, b",\"size\":")
+    let nlen = wh_push_u64(mut num[..], 0u64, u_size[0])
+    p = wh_psram_push_bytes(buf, STORAGE_JSON_CAP, p, num[0u64..nlen])
+    p = wh_psram_push_bytes(buf, STORAGE_JSON_CAP, p, b"},\"browser\":{\"state\":")
+    p = wh_psram_push_json_str(buf, STORAGE_JSON_CAP, p, b_state[..])
+    p = wh_psram_push_bytes(buf, STORAGE_JSON_CAP, p, b",\"name\":")
+    p = wh_psram_push_json_str(buf, STORAGE_JSON_CAP, p, b_name[..])
+    p = wh_psram_push_bytes(buf, STORAGE_JSON_CAP, p, b",\"size\":")
+    let blen = wh_push_u64(mut num[..], 0u64, b_size[0])
+    p = wh_psram_push_bytes(buf, STORAGE_JSON_CAP, p, num[0u64..blen])
+    p = wh_psram_push_bytes(buf, STORAGE_JSON_CAP, p, b"},\"handedOver\":false,\"images\":[]}")
+
+    let res = Rt.http_send_resp_raw(
+        req,
+        b"200 OK",
+        b"application/json",
+        HTTP_HDR_NO_STORE,
+        buf,
+        p,
+    )
+    Rt.free_mem(buf)
+    res
+}

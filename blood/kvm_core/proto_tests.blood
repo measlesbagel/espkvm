@@ -1,0 +1,182 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Unit and property tests for `/ws` + `/video` binary framing and HID input logic.
+namespace kvm_core;
+
+test "video header encodes and decodes exact 12-byte little-endian layout" {
+    let hdr = kvm_shared.VideoHdr {
+        payload_type: kvm_shared.VIDEO_TYPE_H264,
+        width: 1920u16,
+        height: 1080u16,
+        seq: 0x1234_5678u32,
+        pts_ms: 0xabcdu16,
+    }
+    let buf: [u8; 12] = [0u8; 12]
+    assert encode_video_hdr(hdr, mut buf[..]) == 12u32
+    assert buf[0] == 0x4bu8 && buf[1] == 2u8
+    assert buf[2] == 0x80u8 && buf[3] == 0x07u8
+    assert buf[6] == 0x78u8 && buf[9] == 0x12u8
+    assert decode_video_hdr(buf[..]) == Option.Some(hdr)
+
+    // Bad magic or short slice rejected.
+    buf[0] = 0x00u8
+    assert decode_video_hdr(buf[..]) == Option.None
+    assert decode_video_hdr(buf[0u64..11u64]) == Option.None
+
+    // H.264 Annex-B SPS + PPS + IDR detection
+    let idr_frame: [u8; 20] = [
+        0u8, 0u8, 0u8, 1u8, 0x67u8, 0x42u8, 0xe0u8, 0x28u8, // SPS: avc1.42e028
+        0u8, 0u8, 0u8, 1u8, 0x68u8, 0xceu8, 0x3cu8, 0x80u8, // PPS
+        0u8, 0u8, 1u8, 0x65u8,                              // IDR slice (3-byte start code)
+    ]
+    assert h264_is_keyframe(idr_frame[..])
+    assert h264_sps_avc1(idr_frame[..]) == 0x42e028u32
+
+    let delta_frame: [u8; 8] = [0u8, 0u8, 0u8, 1u8, 0x41u8, 0x9au8, 0x00u8, 0x00u8]
+    assert !h264_is_keyframe(delta_frame[..])
+    assert h264_sps_avc1(delta_frame[..]) == 0u32
+}
+
+test "ws c2d frames round-trip mouse, keyboard, consumer, pad, and control ops" {
+    let buf: [u8; 8] = [0u8; 8]
+
+    // Mouse abs clamps above 32767
+    assert encode_c2d_mouse_abs(0x05u8, 40000u16, 12345u16, -3i8, 2i8, mut buf[..]) == 8u32
+    assert decode_c2d(buf[..]) == Option.Some(kvm_shared.WsC2dMsg.MouseAbs {
+        buttons: 0x05u8, x: 32767u16, y: 12345u16, wheel: -3i8, pan: 2i8,
+    })
+
+    // Mouse rel signed dx/dy
+    assert encode_c2d_mouse_rel(0x01u8, -320i16, 145i16, 1i8, -1i8, mut buf[..]) == 8u32
+    assert decode_c2d(buf[..]) == Option.Some(kvm_shared.WsC2dMsg.MouseRel {
+        buttons: 0x01u8, dx: -320i16, dy: 145i16, wheel: 1i8, pan: -1i8,
+    })
+
+    // Keyboard
+    let ks: [u8; 6] = [0x04u8, 0x05u8, 0u8, 0u8, 0u8, 0u8]
+    assert encode_c2d_keyboard(0x05u8, ks[..], mut buf[..]) == 8u32
+    assert decode_c2d(buf[..]) == Option.Some(kvm_shared.WsC2dMsg.Keyboard { modifier: 0x05u8, keys: ks })
+
+    // Consumer
+    assert encode_c2d_consumer(0x00e9u16, mut buf[..]) == 3u32
+    assert decode_c2d(buf[0u64..3u64]) == Option.Some(kvm_shared.WsC2dMsg.Consumer { usage: 0x00e9u16 })
+
+    // Gamepad
+    assert encode_c2d_pad(0x0a05u16, 8u8, 128u8, 128u8, 255u8, 0u8, mut buf[..]) == 8u32
+    assert decode_c2d(buf[..]) == Option.Some(kvm_shared.WsC2dMsg.Pad {
+        buttons: 0x0a05u16, hat: 8u8, lx: 128u8, ly: 128u8, rx: 255u8, ry: 0u8,
+    })
+
+    // 1-byte ops
+    assert encode_c2d_simple(kvm_shared.WS_C2D_RELEASE_ALL, mut buf[..]) == 1u32
+    assert decode_c2d(buf[0u64..1u64]) == Option.Some(kvm_shared.WsC2dMsg.ReleaseAll)
+    assert encode_c2d_simple(kvm_shared.WS_C2D_PING, mut buf[..]) == 1u32
+    assert decode_c2d(buf[0u64..1u64]) == Option.Some(kvm_shared.WsC2dMsg.Ping)
+    assert encode_c2d_simple(kvm_shared.WS_C2D_TAKEOVER, mut buf[..]) == 1u32
+    assert decode_c2d(buf[0u64..1u64]) == Option.Some(kvm_shared.WsC2dMsg.Takeover)
+
+    // Input classification matches ws_server.c
+    assert ws_c2d_is_input(kvm_shared.WS_C2D_MOUSE_ABS)
+    assert ws_c2d_is_input(kvm_shared.WS_C2D_RELEASE_ALL)
+    assert ws_c2d_is_input(kvm_shared.WS_C2D_PAD)
+    assert !ws_c2d_is_input(kvm_shared.WS_C2D_PING)
+    assert !ws_c2d_is_input(kvm_shared.WS_C2D_TAKEOVER)
+}
+
+test "ws d2c frames round-trip status, pong, control, and update" {
+    let buf: [u8; 4] = [0u8; 4]
+    assert encode_d2c_status(1u8, 0x02u8, mut buf[..]) == 3u32
+    assert decode_d2c(buf[0u64..3u64]) == Option.Some(kvm_shared.WsD2cMsg.Status { flags: 1u8, leds: 0x02u8 })
+
+    assert encode_d2c_pong(mut buf[..]) == 1u32
+    assert decode_d2c(buf[0u64..1u64]) == Option.Some(kvm_shared.WsD2cMsg.Pong)
+
+    assert encode_d2c_control(kvm_shared.CTRL_YOU, mut buf[..]) == 2u32
+    assert decode_d2c(buf[0u64..2u64]) == Option.Some(kvm_shared.WsD2cMsg.Control { state: 1u8 })
+
+    assert encode_d2c_update(2u8, 75u8, mut buf[..]) == 3u32
+    assert decode_d2c(buf[0u64..3u64]) == Option.Some(kvm_shared.WsD2cMsg.Update { phase: 2u8, percent: 75u8 })
+
+    // Short / unknown frames rejected
+    assert decode_d2c(buf[0u64..0u64]) == Option.None
+    buf[0] = kvm_shared.WS_D2C_STATUS
+    assert decode_d2c(buf[0u64..2u64]) == Option.None
+}
+
+test "hid 6KRO state machine, DOM code lookup, and abs coordinate scaling" {
+    assert hid_usage_from_dom_code(std.bytes.of_str("KeyA").view_of()) == 0x04u8
+    assert hid_usage_from_dom_code(std.bytes.of_str("KeyZ").view_of()) == 0x1du8
+    assert hid_usage_from_dom_code(std.bytes.of_str("Digit1").view_of()) == 0x1eu8
+    assert hid_usage_from_dom_code(std.bytes.of_str("Digit0").view_of()) == 0x27u8
+    assert hid_usage_from_dom_code(std.bytes.of_str("Enter").view_of()) == 0x28u8
+    assert hid_usage_from_dom_code(std.bytes.of_str("F1").view_of()) == 0x3au8
+    assert hid_usage_from_dom_code(std.bytes.of_str("F12").view_of()) == 0x45u8
+    assert hid_usage_from_dom_code(std.bytes.of_str("Delete").view_of()) == 0x4cu8
+    assert hid_usage_from_dom_code(std.bytes.of_str("ControlLeft").view_of()) == 0xe0u8
+    assert hid_usage_from_dom_code(std.bytes.of_str("AltLeft").view_of()) == 0xe2u8
+    assert hid_usage_from_dom_code(std.bytes.of_str("MetaRight").view_of()) == 0xe7u8
+    assert hid_usage_from_dom_code(std.bytes.of_str("UnknownKey").view_of()) == 0u8
+
+    let st: [u8; 7] = [0u8; 7]
+    // Ctrl+Alt+Del press
+    assert kbd_state_apply(0xe0u8, true, mut st[..])
+    assert kbd_state_apply(0xe2u8, true, mut st[..])
+    assert kbd_state_apply(0x4cu8, true, mut st[..])
+    assert !kbd_state_apply(0x4cu8, true, mut st[..]) // duplicate press is a no-op
+    assert st[0] == 0x05u8 && st[1] == 0x4cu8 && st[2] == 0u8
+
+    // Add second key, release first -> compacts left
+    assert kbd_state_apply(0x04u8, true, mut st[..])
+    assert st[1] == 0x4cu8 && st[2] == 0x04u8
+    assert kbd_state_apply(0x4cu8, false, mut st[..])
+    assert st[1] == 0x04u8 && st[2] == 0u8
+
+    kbd_state_clear(mut st[..])
+    assert st[0] == 0u8 && st[1] == 0u8
+
+    assert abs_coord_from_px(-10i32, 1920i32) == 0u16
+    assert abs_coord_from_px(0i32, 1920i32) == 0u16
+    assert abs_coord_from_px(960i32, 1920i32) == 16384u16
+    assert abs_coord_from_px(1920i32, 1920i32) == 32767u16
+    assert abs_coord_from_px(2500i32, 1920i32) == 32767u16
+
+    // US-ASCII -> HID usage + shift
+    let (u_a, s_a) = hid_usage_from_ascii(97u8)
+    let (u_A, s_A) = hid_usage_from_ascii(65u8)
+    assert u_a == 0x04u8 && !s_a && u_A == 0x04u8 && s_A
+    let (u_bang, s_bang) = hid_usage_from_ascii(33u8)
+    assert u_bang == 0x1eu8 && s_bang
+    let (u_cr, _) = hid_usage_from_ascii(13u8)
+    assert u_cr == 0u8
+
+    // Mouse jiggler state machine
+    let j0 = JigglerState { seen_us: 0i64, next_us: 0i64, nudge: false }
+    let j1 = jiggler_step(JigglerInput { every_s: 60i32, ready: true, suspended: false, now_us: 10_000_000i64, last_input_us: 0i64 }, j0)
+    assert !j1.nudge && j1.next_us == 70_000_000i64
+    let j2 = jiggler_step(JigglerInput { every_s: 60i32, ready: true, suspended: false, now_us: 70_000_000i64, last_input_us: 0i64 }, j1)
+    assert j2.nudge && j2.next_us == 130_000_000i64
+    let j_susp = jiggler_step(JigglerInput { every_s: 60i32, ready: true, suspended: true, now_us: 140_000_000i64, last_input_us: 0i64 }, j2)
+    assert !j_susp.nudge
+}
+
+test "mouse abs and rel frames round-trip for arbitrary payloads" (seed: u64, mut random: std.Tape) {
+    let buttons: u8 = random.pick(256u64).to_u8()
+    let x: u16 = random.pick(32768u64).to_u16()
+    let y: u16 = random.pick(32768u64).to_u16()
+    let wheel: i8 = (random.pick(256u64).to_i32() - 128i32).to_i8()
+    let pan: i8 = (random.pick(256u64).to_i32() - 128i32).to_i8()
+
+    let buf: [u8; 8] = [0u8; 8]
+    assert encode_c2d_mouse_abs(buttons, x, y, wheel, pan, mut buf[..]) == 8u32
+    assert decode_c2d(buf[..]) == Option.Some(kvm_shared.WsC2dMsg.MouseAbs {
+        buttons, x, y, wheel, pan,
+    })
+
+    let dx: i16 = (random.pick(65536u64).to_i32() - 32768i32).to_i16()
+    let dy: i16 = (random.pick(65536u64).to_i32() - 32768i32).to_i16()
+    assert encode_c2d_mouse_rel(buttons, dx, dy, wheel, pan, mut buf[..]) == 8u32
+    assert decode_c2d(buf[..]) == Option.Some(kvm_shared.WsC2dMsg.MouseRel {
+        buttons, dx, dy, wheel, pan,
+    })
+}

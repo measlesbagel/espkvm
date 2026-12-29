@@ -1,0 +1,978 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood virtual media WebSocket server (`/ws/media`).
+///
+/// Protocol (binary, little-endian, operator sign-ins only):
+///   tab -> device:
+///     0x01 attach   cdrom u8, size u64, token u8[16], name (UTF-8 tail)
+///     0x02 data     id u32, payload bytes
+///     0x03 failed   id u32
+///     0x04 detach
+///   device -> tab:
+///     0x81 read     id u32, offset u64, length u32 (at most 64 KiB)
+///     0x82 state    u8 (0 serving, 1 replaced, 2 media off, 3 view-only, 4 ejected)
+///
+/// Replaces `components/kvm_web/media_ws.c`.
+namespace kvm_fw;
+
+// Wire opcodes.
+const MWS_OP_ATTACH: u8 = 0x01u8
+const MWS_OP_DATA: u8 = 0x02u8
+const MWS_OP_FAILED: u8 = 0x03u8
+const MWS_OP_DETACH: u8 = 0x04u8
+const MWS_OP_READ: u8 = 0x81u8
+const MWS_OP_STATE: u8 = 0x82u8
+
+// State notification codes (`MWS_OP_STATE` payload).
+const MWS_ST_SERVING: u8 = 0u8
+const MWS_ST_REPLACED: u8 = 1u8
+const MWS_ST_MEDIA_OFF: u8 = 2u8
+const MWS_ST_VIEW_ONLY: u8 = 3u8
+const MWS_ST_EJECTED: u8 = 4u8
+
+// Transfer, read-ahead, and timeout parameters.
+const MWS_PART_MAX: u32 = 65536u32
+const MWS_PARTS: u64 = 4u64
+const MWS_READ_AHEAD: u32 = 262144u32
+const MWS_AHEAD: u64 = 2u64
+const MWS_GROUPS: u64 = 3u64
+const MWS_TOKEN_LEN: u64 = 16u64
+const MWS_GRACE_MS: u64 = 15000u64
+const MWS_ANSWER_MS: i64 = 10000i64
+const MWS_SLOW_IDLE_US: i64 = 2_000_000i64
+const MWS_RX_CAP: u32 = 65541u32
+const MWS_NAME_CAP: u64 = 64u64
+const MWS_ATTACH_HDR: u64 = 26u64
+const MWS_READ_MSG_LEN: u64 = 17u64
+
+// PSRAM state block layout anchored at `RT_SLOT_MEDIA_WS` (656 bytes total).
+// Header scalars (0..96):
+const MWS_OFF_MU: u64 = 0u64
+const MWS_OFF_RX_BUF: u64 = 8u64
+const MWS_OFF_GRACE_TIMER: u64 = 16u64
+const MWS_OFF_SLOW_TIMER: u64 = 24u64
+const MWS_OFF_SIZE: u64 = 32u64
+const MWS_OFF_LOST_US: u64 = 40u64
+const MWS_OFF_WAITER: u64 = 48u64
+const MWS_OFF_LAST_READ_US: u64 = 56u64
+const MWS_OFF_RAN_SINCE: u64 = 64u64
+const MWS_OFF_FD: u64 = 72u64
+const MWS_OFF_NEXT_ID: u64 = 76u64
+const MWS_OFF_ASM_FD: u64 = 80u64
+const MWS_OFF_ASM_LEN: u64 = 84u64
+const MWS_OFF_HAVE: u64 = 88u64
+const MWS_OFF_GONE: u64 = 89u64
+const MWS_OFF_ENDED_SET: u64 = 90u64
+const MWS_OFF_CDROM: u64 = 91u64
+const MWS_OFF_SLOW: u64 = 92u64
+
+// Fixed byte arrays (96..200):
+const MWS_OFF_KIND_CSTR: u64 = 96u64
+const MWS_OFF_TOKEN: u64 = 104u64
+const MWS_OFF_ENDED: u64 = 120u64
+const MWS_OFF_NAME: u64 = 136u64
+
+// Groups array (200..656): 3 groups * 152 bytes = 456 bytes.
+const MWS_OFF_GROUPS: u64 = 200u64
+const MWS_GROUP_STRIDE: u64 = 152u64
+const MWS_GOFF_OFF: u64 = 0u64
+const MWS_GOFF_BUF: u64 = 8u64
+const MWS_GOFF_LEN: u64 = 16u64
+const MWS_GOFF_NP: u64 = 20u64
+const MWS_GOFF_PARTS: u64 = 24u64
+
+// Each part (32 bytes): 4 parts * 32 bytes = 128 bytes per group.
+const MWS_PART_STRIDE: u64 = 32u64
+const MWS_POFF_OFF: u64 = 0u64
+const MWS_POFF_DST: u64 = 8u64
+const MWS_POFF_ID: u64 = 16u64
+const MWS_POFF_LEN: u64 = 20u64
+const MWS_POFF_ASKED: u64 = 24u64
+const MWS_POFF_DONE: u64 = 25u64
+const MWS_POFF_FAILED: u64 = 26u64
+
+const MWS_HDR_SIZE: u64 = 656u64
+
+// ---- Little-endian PSRAM & wire accessors ---------------------------------
+
+priv fn mws_hdr() -> u64 needs { Rt } {
+    Rt.slot_get(RT_SLOT_MEDIA_WS)
+}
+
+priv fn mws_group_addr(hdr: u64, gi: u64) -> u64 {
+    hdr + MWS_OFF_GROUPS + gi * MWS_GROUP_STRIDE
+}
+
+priv fn mws_pack_u32(mut buf: [u8], off: u64, val: u32) {
+    if off + 4u64 > buf.len {
+        return
+    }
+    buf[off] = (val & 0xffu32).to_u8()
+    buf[off + 1u64] = ((val >> 8u32) & 0xffu32).to_u8()
+    buf[off + 2u64] = ((val >> 16u32) & 0xffu32).to_u8()
+    buf[off + 3u64] = ((val >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn mws_unpack_u32(buf: [u8], off: u64) -> u32 {
+    if off + 4u64 > buf.len {
+        return 0u32
+    }
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn mws_pack_u64(mut buf: [u8], off: u64, val: u64) {
+    if off + 8u64 > buf.len {
+        return
+    }
+    buf[off] = (val & 0xffu64).to_u8()
+    buf[off + 1u64] = ((val >> 8u64) & 0xffu64).to_u8()
+    buf[off + 2u64] = ((val >> 16u64) & 0xffu64).to_u8()
+    buf[off + 3u64] = ((val >> 24u64) & 0xffu64).to_u8()
+    buf[off + 4u64] = ((val >> 32u64) & 0xffu64).to_u8()
+    buf[off + 5u64] = ((val >> 40u64) & 0xffu64).to_u8()
+    buf[off + 6u64] = ((val >> 48u64) & 0xffu64).to_u8()
+    buf[off + 7u64] = ((val >> 56u64) & 0xffu64).to_u8()
+}
+
+priv fn mws_unpack_u64(buf: [u8], off: u64) -> u64 {
+    if off + 8u64 > buf.len {
+        return 0u64
+    }
+    buf[off].to_u64()
+        | (buf[off + 1u64].to_u64() << 8u64)
+        | (buf[off + 2u64].to_u64() << 16u64)
+        | (buf[off + 3u64].to_u64() << 24u64)
+        | (buf[off + 4u64].to_u64() << 32u64)
+        | (buf[off + 5u64].to_u64() << 40u64)
+        | (buf[off + 6u64].to_u64() << 48u64)
+        | (buf[off + 7u64].to_u64() << 56u64)
+}
+
+// ---- Small byte & formatting helpers --------------------------------------
+
+priv fn mws_copy_cstr(mut dst: [u8], src: [u8]) {
+    if dst.len == 0u64 {
+        return
+    }
+    let lim = dst.len - 1u64
+    let i: u64 = 0u64
+    while i < src.len && i < lim && src[i] != 0u8 {
+        dst[i] = src[i]
+        i += 1u64
+    }
+    dst[i] = 0u8
+}
+
+priv fn mws_buf_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
+    let w = pos
+    let i: u64 = 0u64
+    while i < src.len && w < dst.len {
+        dst[w] = src[i]
+        w += 1u64
+        i += 1u64
+    }
+    w
+}
+
+priv fn mws_buf_u64(mut dst: [u8], pos: u64, val: u64) -> u64 {
+    let tmp: [u8; 24] = [0u8; 24]
+    let n: u64 = 0u64
+    let v = val
+    if v == 0u64 {
+        tmp[0] = 48u8
+        n = 1u64
+    } else {
+        while v > 0u64 && n < 24u64 {
+            tmp[n] = (48u64 + (v % 10u64)).to_u8()
+            v = v / 10u64
+            n += 1u64
+        }
+    }
+    let w = pos
+    while n > 0u64 && w < dst.len {
+        n -= 1u64
+        dst[w] = tmp[n]
+        w += 1u64
+    }
+    w
+}
+
+priv fn mws_log_timeout(off: u64) needs { Rt } {
+    let msg: [u8; 64] = [0u8; 64]
+    let p = mws_buf_bytes(mut msg[..], 0u64, b"the tab did not answer a read at ")
+    p = mws_buf_u64(mut msg[..], p, off)
+    Rt.log(RT_LOG_WARN, b"media_ws", msg[0u64..p])
+}
+
+// ---- Video rate throttle during reads -------------------------------------
+
+priv fn mws_slow_video(hdr: u64) needs { Rt } {
+    Rt.crit_enter(RT_CRIT_MEDIA_SLOW)
+    mem_wr_i64(hdr + MWS_OFF_LAST_READ_US, Rt.time_us())
+    if mem_rd_u8(hdr + MWS_OFF_SLOW) == 0u8 {
+        mem_wr_u8(hdr + MWS_OFF_SLOW, 1u8)
+        vf_upload_begin_internal()
+    }
+    Rt.crit_exit(RT_CRIT_MEDIA_SLOW)
+}
+
+priv fn mws_slow_check(hdr: u64, force_now: bool) needs { Rt } {
+    Rt.crit_enter(RT_CRIT_MEDIA_SLOW)
+    if mem_rd_u8(hdr + MWS_OFF_SLOW) != 0u8 {
+        let expired = false
+        if !force_now {
+            let now = Rt.time_us()
+            let last = mem_rd_i64(hdr + MWS_OFF_LAST_READ_US)
+            if now > last && (now - last) > MWS_SLOW_IDLE_US {
+                expired = true
+            }
+        }
+        if force_now || expired {
+            mem_wr_u8(hdr + MWS_OFF_SLOW, 0u8)
+            vf_upload_end_internal()
+        }
+    }
+    Rt.crit_exit(RT_CRIT_MEDIA_SLOW)
+}
+
+// ---- Wire send & part scheduling ------------------------------------------
+
+priv fn mws_send_state(fd: i32, st: u8) needs { Rt } {
+    if fd >= 0i32 {
+        let msg: [u8; 2] = [MWS_OP_STATE, st]
+        let _ = ws_send_binary_internal(fd, msg[..])
+    }
+}
+
+/// Ask the tab for any parts not requested yet. Called without holding `mu`.
+priv fn mws_ask_parts(hdr: u64) needs { Rt } {
+    // Up to MWS_GROUPS * MWS_PARTS (12) messages of 17 bytes each = 204 bytes.
+    let msgs: [u8; 204] = [0u8; 204]
+    let n: u64 = 0u64
+    let mu = mem_rd_u64(hdr + MWS_OFF_MU)
+    Rt.mutex_lock(mu)
+    let fd = mem_rd_i32(hdr + MWS_OFF_FD)
+    if fd >= 0i32 {
+        let gi: u64 = 0u64
+        while gi < MWS_GROUPS {
+            let gaddr = mws_group_addr(hdr, gi)
+            let np = mem_rd_u32(gaddr + MWS_GOFF_NP).to_u64()
+            let lim = if np < MWS_PARTS { np } else { MWS_PARTS }
+            let pi: u64 = 0u64
+            while pi < lim {
+                let paddr = gaddr + MWS_GOFF_PARTS + pi * MWS_PART_STRIDE
+                if mem_rd_u8(paddr + MWS_POFF_ASKED) == 0u8
+                    && mem_rd_u8(paddr + MWS_POFF_DONE) == 0u8
+                {
+                    mem_wr_u8(paddr + MWS_POFF_ASKED, 1u8)
+                    let base = n * MWS_READ_MSG_LEN
+                    msgs[base] = MWS_OP_READ
+                    mws_pack_u32(mut msgs[..], base + 1u64, mem_rd_u32(paddr + MWS_POFF_ID))
+                    mws_pack_u64(mut msgs[..], base + 5u64, mem_rd_u64(paddr + MWS_POFF_OFF))
+                    mws_pack_u32(mut msgs[..], base + 13u64, mem_rd_u32(paddr + MWS_POFF_LEN))
+                    n += 1u64
+                }
+                pi += 1u64
+            }
+            gi += 1u64
+        }
+    }
+    Rt.mutex_unlock(mu)
+
+    let i: u64 = 0u64
+    while i < n {
+        let base = i * MWS_READ_MSG_LEN
+        if ws_send_binary_internal(fd, msgs[base..(base + MWS_READ_MSG_LEN)]) != ESP_OK {
+            // Re-mark unsent parts so the next round asks again.
+            Rt.mutex_lock(mu)
+            let k = i
+            while k < n {
+                let id = mws_unpack_u32(msgs[..], k * MWS_READ_MSG_LEN + 1u64)
+                let g: u64 = 0u64
+                while g < MWS_GROUPS {
+                    let gaddr = mws_group_addr(hdr, g)
+                    let np = mem_rd_u32(gaddr + MWS_GOFF_NP).to_u64()
+                    let lim = if np < MWS_PARTS { np } else { MWS_PARTS }
+                    let j: u64 = 0u64
+                    while j < lim {
+                        let paddr = gaddr + MWS_GOFF_PARTS + j * MWS_PART_STRIDE
+                        if mem_rd_u32(paddr + MWS_POFF_ID) == id {
+                            mem_wr_u8(paddr + MWS_POFF_ASKED, 0u8)
+                        }
+                        j += 1u64
+                    }
+                    g += 1u64
+                }
+                k += 1u64
+            }
+            Rt.mutex_unlock(mu)
+            break
+        }
+        i += 1u64
+    }
+}
+
+/// Under `mu`: split `[off, off + len)` into `gi`'s parts landing at `dst`.
+priv fn mws_plan_group(hdr: u64, gi: u64, off: u64, dst: u64, len: u32) needs { Rt } {
+    let gaddr = mws_group_addr(hdr, gi)
+    mem_wr_u64(gaddr + MWS_GOFF_OFF, off)
+    mem_wr_u32(gaddr + MWS_GOFF_LEN, len)
+    let np: u32 = 0u32
+    let done: u32 = 0u32
+    while done < len && np.to_u64() < MWS_PARTS {
+        let rem = len - done
+        let n: u32 = if rem < MWS_PART_MAX { rem } else { MWS_PART_MAX }
+        let pid = mem_rd_u32(hdr + MWS_OFF_NEXT_ID)
+        let next_pid = if pid < 0xffff_ffffu32 { pid + 1u32 } else { 1u32 }
+        mem_wr_u32(hdr + MWS_OFF_NEXT_ID, next_pid)
+
+        let paddr = gaddr + MWS_GOFF_PARTS + np.to_u64() * MWS_PART_STRIDE
+        mem_wr_u32(paddr + MWS_POFF_ID, pid)
+        mem_wr_u64(paddr + MWS_POFF_OFF, off + done.to_u64())
+        mem_wr_u32(paddr + MWS_POFF_LEN, n)
+        mem_wr_u64(paddr + MWS_POFF_DST, dst + done.to_u64())
+        mem_wr_u8(paddr + MWS_POFF_ASKED, 0u8)
+        mem_wr_u8(paddr + MWS_POFF_DONE, 0u8)
+        mem_wr_u8(paddr + MWS_POFF_FAILED, 0u8)
+
+        done += n
+        np += 1u32
+    }
+    mem_wr_u32(gaddr + MWS_GOFF_NP, np)
+}
+
+priv fn mws_wait_group(hdr: u64, gi: u64) -> i32 needs { Rt } {
+    let mu = mem_rd_u64(hdr + MWS_OFF_MU)
+    let gaddr = mws_group_addr(hdr, gi)
+    let asked_us = Rt.time_us()
+    let first = true
+    let result = ESP_ERR_NOT_FINISHED
+    // Check before sleeping: a read-ahead chunk is often already complete.
+    while result == ESP_ERR_NOT_FINISHED {
+        if !first {
+            mws_ask_parts(hdr)
+            let _ = Rt.task_notify_take(100i32)
+        }
+        first = false
+        Rt.mutex_lock(mu)
+        let np = mem_rd_u32(gaddr + MWS_GOFF_NP)
+        let lim = if np.to_u64() < MWS_PARTS { np.to_u64() } else { MWS_PARTS }
+        let done_cnt: u32 = 0u32
+        let failed = false
+        let i: u64 = 0u64
+        while i < lim {
+            let paddr = gaddr + MWS_GOFF_PARTS + i * MWS_PART_STRIDE
+            if mem_rd_u8(paddr + MWS_POFF_DONE) != 0u8 {
+                done_cnt += 1u32
+            }
+            if mem_rd_u8(paddr + MWS_POFF_FAILED) != 0u8 {
+                failed = true
+            }
+            i += 1u64
+        }
+        let timed_out_off: u64 = 0u64
+        if mem_rd_u8(hdr + MWS_OFF_GONE) != 0u8 {
+            result = ESP_ERR_NOT_FOUND
+        } else if failed {
+            result = ESP_FAIL
+        } else if done_cnt == np {
+            result = ESP_OK
+        } else if mem_rd_i32(hdr + MWS_OFF_FD) < 0i32 {
+            asked_us = Rt.time_us()
+        } else {
+            let now = Rt.time_us()
+            if now > asked_us && (now - asked_us) > (MWS_ANSWER_MS * 1000i64) {
+                timed_out_off = mem_rd_u64(gaddr + MWS_GOFF_OFF)
+                result = ESP_ERR_TIMEOUT
+            }
+        }
+        Rt.mutex_unlock(mu)
+        if result == ESP_ERR_TIMEOUT {
+            mws_log_timeout(timed_out_off)
+        }
+    }
+    result
+}
+
+/// Under `mu`: keep `MWS_AHEAD` chunks planned past `end_in`.
+priv fn mws_top_up(hdr: u64, end_in: u64) needs { Rt } {
+    let end = end_in
+    let size = mem_rd_u64(hdr + MWS_OFF_SIZE)
+    let k: u64 = 1u64
+    while k < MWS_GROUPS {
+        let gaddr = mws_group_addr(hdr, k)
+        if mem_rd_u32(gaddr + MWS_GOFF_NP) != 0u32 {
+            let gend = mem_rd_u64(gaddr + MWS_GOFF_OFF)
+                + mem_rd_u32(gaddr + MWS_GOFF_LEN).to_u64()
+            if gend > end {
+                end = gend
+            }
+        }
+        k += 1u64
+    }
+    k = 1u64
+    while k < MWS_GROUPS && end < size {
+        let gaddr = mws_group_addr(hdr, k)
+        let np = mem_rd_u32(gaddr + MWS_GOFF_NP)
+        let gbuf = mem_rd_u64(gaddr + MWS_GOFF_BUF)
+        if np == 0u32 && gbuf != 0u64 {
+            let left = size - end
+            let n: u32 = if left < MWS_READ_AHEAD.to_u64() {
+                left.to_u32()
+            } else {
+                MWS_READ_AHEAD
+            }
+            mws_plan_group(hdr, k, end, gbuf, n)
+            end += n.to_u64()
+        }
+        k += 1u64
+    }
+}
+
+// ---- Media source & esp_timer C callbacks ---------------------------------
+
+@c_fn("kvm_blood_mws_src_read")
+pub fn mws_src_read_cb(
+    _ctx: Option<std.ffi.Ptr<u8>>,
+    off: u64,
+    buf_ptr: Option<std.ffi.Ptr<u8>>,
+    len: u32,
+) -> i32 needs { Rt } {
+    let buf = match buf_ptr {
+        Option.Some(p) => p.raw(),
+        Option.None => 0u64,
+    }
+    if buf == 0u64 && len > 0u32 {
+        return ESP_ERR_INVALID_ARG
+    }
+    let hdr = mws_hdr()
+    if hdr == 0u64 {
+        return ESP_ERR_NOT_FOUND
+    }
+    let mu = mem_rd_u64(hdr + MWS_OFF_MU)
+    if mu == 0u64 {
+        return ESP_ERR_NOT_FOUND
+    }
+    Rt.mutex_lock(mu)
+    if mem_rd_u8(hdr + MWS_OFF_GONE) != 0u8 || mem_rd_u8(hdr + MWS_OFF_HAVE) == 0u8 {
+        Rt.mutex_unlock(mu)
+        return ESP_ERR_NOT_FOUND
+    }
+    mws_slow_video(hdr)
+    let k: u64 = 0u64
+    let i: u64 = 1u64
+    while i < MWS_GROUPS && k == 0u64 {
+        let ga = mws_group_addr(hdr, i)
+        if mem_rd_u32(ga + MWS_GOFF_NP) != 0u32
+            && mem_rd_u64(ga + MWS_GOFF_OFF) == off
+            && mem_rd_u32(ga + MWS_GOFF_LEN) == len
+        {
+            k = i
+        }
+        i += 1u64
+    }
+    if k == 0u64 {
+        let j: u64 = 1u64
+        while j < MWS_GROUPS {
+            mem_wr_u32(mws_group_addr(hdr, j) + MWS_GOFF_NP, 0u32)
+            j += 1u64
+        }
+        mws_plan_group(hdr, 0u64, off, buf, len)
+    }
+    let g_buf = mem_rd_u64(mws_group_addr(hdr, k) + MWS_GOFF_BUF)
+    mem_wr_u64(hdr + MWS_OFF_WAITER, Rt.task_current_handle())
+    Rt.mutex_unlock(mu)
+
+    let result = mws_wait_group(hdr, k)
+    if k != 0u64 && result == ESP_OK && g_buf != 0u64 {
+        Rt.memcpy_raw(buf, g_buf, len.to_u64())
+    }
+
+    Rt.mutex_lock(mu)
+    mem_wr_u32(mws_group_addr(hdr, k) + MWS_GOFF_NP, 0u32)
+    let ahead = result == ESP_OK && len == MWS_READ_AHEAD
+    if ahead {
+        mws_top_up(hdr, off + len.to_u64())
+    }
+    Rt.mutex_unlock(mu)
+    if ahead {
+        mws_ask_parts(hdr)
+    }
+    result
+}
+
+@c_fn("kvm_blood_mws_src_close")
+pub fn mws_src_close_cb(_ctx: Option<std.ffi.Ptr<u8>>) needs { Rt } {
+    let hdr = mws_hdr()
+    if hdr == 0u64 {
+        return
+    }
+    let mu = mem_rd_u64(hdr + MWS_OFF_MU)
+    if mu == 0u64 {
+        return
+    }
+    Rt.mutex_lock(mu)
+    let fd = mem_rd_i32(hdr + MWS_OFF_FD)
+    let have = mem_rd_u8(hdr + MWS_OFF_HAVE) != 0u8
+    let gone = mem_rd_u8(hdr + MWS_OFF_GONE) != 0u8
+    let told = have && !gone
+    if have {
+        Rt.memcpy_raw(hdr + MWS_OFF_ENDED, hdr + MWS_OFF_TOKEN, MWS_TOKEN_LEN)
+        mem_wr_u8(hdr + MWS_OFF_ENDED_SET, 1u8)
+    }
+    mem_wr_u8(hdr + MWS_OFF_HAVE, 0u8)
+    mem_wr_u8(hdr + MWS_OFF_GONE, 1u8)
+    mem_wr_i32(hdr + MWS_OFF_FD, -1i32)
+    let grace = mem_rd_u64(hdr + MWS_OFF_GRACE_TIMER)
+    Rt.mutex_unlock(mu)
+    if grace != 0u64 {
+        Rt.timer_stop(grace)
+    }
+    mws_slow_check(hdr, true)
+    if told {
+        mws_send_state(fd, MWS_ST_EJECTED)
+    }
+}
+
+@c_fn("kvm_blood_mws_src_cancel")
+pub fn mws_src_cancel_cb() needs { Rt } {
+    let hdr = mws_hdr()
+    if hdr == 0u64 {
+        return
+    }
+    let mu = mem_rd_u64(hdr + MWS_OFF_MU)
+    if mu == 0u64 {
+        return
+    }
+    Rt.mutex_lock(mu)
+    mem_wr_u8(hdr + MWS_OFF_GONE, 1u8)
+    let w = mem_rd_u64(hdr + MWS_OFF_WAITER)
+    Rt.mutex_unlock(mu)
+    if w != 0u64 {
+        Rt.task_notify_give(w)
+    }
+}
+
+@c_fn("kvm_blood_mws_grace_over")
+pub fn mws_grace_over_cb(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
+    let hdr = mws_hdr()
+    if hdr == 0u64 {
+        return
+    }
+    let mu = mem_rd_u64(hdr + MWS_OFF_MU)
+    if mu == 0u64 {
+        return
+    }
+    Rt.mutex_lock(mu)
+    let over = mem_rd_u8(hdr + MWS_OFF_HAVE) != 0u8 && mem_rd_i32(hdr + MWS_OFF_FD) < 0i32
+    if over {
+        mem_wr_u8(hdr + MWS_OFF_GONE, 1u8)
+    }
+    Rt.mutex_unlock(mu)
+    if over {
+        Rt.log(RT_LOG_INFO, b"media_ws", b"the tab did not come back")
+        media_eject_ops(hdr)
+    }
+}
+
+@c_fn("kvm_blood_mws_slow_tick")
+pub fn mws_slow_tick_cb(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
+    let hdr = mws_hdr()
+    if hdr == 0u64 {
+        return
+    }
+    mws_slow_check(hdr, false)
+}
+
+// ---- WebSocket command handlers -------------------------------------------
+
+priv fn mws_attach(hdr: u64, fd: i32, rx_buf: u64, len: u64) needs { Rt, SysDeps, TaskSyms } {
+    if len < MWS_ATTACH_HDR {
+        return
+    }
+    let head: [u8; 26] = [0u8; 26]
+    Rt.read_bytes(rx_buf, mut head[..])
+    let cdrom = head[1] != 0u8
+    let size = mws_unpack_u64(head[..], 2u64)
+
+    let name: [u8; 64] = [0u8; 64]
+    let rem = len - MWS_ATTACH_HDR
+    let nlen = if rem < MWS_NAME_CAP - 1u64 { rem } else { MWS_NAME_CAP - 1u64 }
+    if nlen > 0u64 {
+        Rt.read_bytes(rx_buf + MWS_ATTACH_HDR, mut name[0u64..nlen])
+    }
+    name[nlen] = 0u8
+
+    if auth_socket_view_only_internal(fd) {
+        mws_send_state(fd, MWS_ST_VIEW_ONLY)
+        return
+    }
+    if !SysDeps.setting_bool(c"msc_enable") {
+        mws_send_state(fd, MWS_ST_MEDIA_OFF)
+        return
+    }
+
+    let mu = mem_rd_u64(hdr + MWS_OFF_MU)
+    Rt.mutex_lock(mu)
+    if mem_rd_u8(hdr + MWS_OFF_ENDED_SET) != 0u8 {
+        let ended_tok: [u8; 16] = [0u8; 16]
+        Rt.read_bytes(hdr + MWS_OFF_ENDED, mut ended_tok[..])
+        if mem_bytes_eq(ended_tok[..], head[10u64..26u64]) {
+            Rt.mutex_unlock(mu)
+            mws_send_state(fd, MWS_ST_EJECTED)
+            return
+        }
+    }
+    if mem_rd_u8(hdr + MWS_OFF_HAVE) != 0u8 && mem_rd_u8(hdr + MWS_OFF_GONE) == 0u8 {
+        let cur_tok: [u8; 16] = [0u8; 16]
+        Rt.read_bytes(hdr + MWS_OFF_TOKEN, mut cur_tok[..])
+        if mem_bytes_eq(cur_tok[..], head[10u64..26u64]) {
+            let old = mem_rd_i32(hdr + MWS_OFF_FD)
+            mem_wr_i32(hdr + MWS_OFF_FD, fd)
+            mem_wr_i64(hdr + MWS_OFF_LOST_US, 0i64)
+            let g: u64 = 0u64
+            while g < MWS_GROUPS {
+                let gaddr = mws_group_addr(hdr, g)
+                let np = mem_rd_u32(gaddr + MWS_GOFF_NP).to_u64()
+                let lim = if np < MWS_PARTS { np } else { MWS_PARTS }
+                let i: u64 = 0u64
+                while i < lim {
+                    let paddr = gaddr + MWS_GOFF_PARTS + i * MWS_PART_STRIDE
+                    mem_wr_u8(paddr + MWS_POFF_ASKED, mem_rd_u8(paddr + MWS_POFF_DONE))
+                    i += 1u64
+                }
+                g += 1u64
+            }
+            let w = mem_rd_u64(hdr + MWS_OFF_WAITER)
+            let grace = mem_rd_u64(hdr + MWS_OFF_GRACE_TIMER)
+            Rt.mutex_unlock(mu)
+            if grace != 0u64 {
+                Rt.timer_stop(grace)
+            }
+            if w != 0u64 {
+                Rt.task_notify_give(w)
+            }
+            if old >= 0i32 && old != fd {
+                mws_send_state(old, MWS_ST_REPLACED)
+            }
+            mws_send_state(fd, MWS_ST_SERVING)
+            Rt.log(RT_LOG_INFO, b"media_ws", b"the tab is back")
+            return
+        }
+    }
+    let prev = mem_rd_i32(hdr + MWS_OFF_FD)
+    Rt.mutex_unlock(mu)
+
+    // Another file: eject any previous browser medium first.
+    media_eject_ops(hdr)
+    Rt.mutex_lock(mu)
+    Rt.write_bytes(hdr + MWS_OFF_TOKEN, head[10u64..26u64])
+    mem_wr_u64(hdr + MWS_OFF_SIZE, size)
+    mem_wr_u8(hdr + MWS_OFF_CDROM, if cdrom { 1u8 } else { 0u8 })
+    Rt.cstr_write(hdr + MWS_OFF_NAME, MWS_NAME_CAP, name[0u64..nlen])
+    mem_wr_i32(hdr + MWS_OFF_FD, fd)
+    mem_wr_u8(hdr + MWS_OFF_HAVE, 1u8)
+    mem_wr_u8(hdr + MWS_OFF_GONE, 0u8)
+    mem_wr_i64(hdr + MWS_OFF_LOST_US, 0i64)
+    let g: u64 = 0u64
+    while g < MWS_GROUPS {
+        let gaddr = mws_group_addr(hdr, g)
+        mem_wr_u32(gaddr + MWS_GOFF_NP, 0u32)
+        if g > 0u64 && mem_rd_u64(gaddr + MWS_GOFF_BUF) == 0u64 {
+            let abuf = Rt.psram_calloc(MWS_READ_AHEAD.to_u64())
+            mem_wr_u64(gaddr + MWS_GOFF_BUF, abuf)
+        }
+        g += 1u64
+    }
+    Rt.mutex_unlock(mu)
+
+    let active: [u8; 32] = [0u8; 32]
+    let active_len = Rt.cstr_read(SysDeps.setting_str(c"msc_image").raw(), mut active[..]).to_u64()
+    if !mem_bytes_eq(active[0u64..active_len], b"@browser") {
+        let _ = cfg_set_str_internal(b"msc_image", b"@browser")
+    }
+
+    let meta_u64: [u64; 9] = [
+        hdr,
+        0u64,
+        size,
+        TaskSyms.mws_src_read().raw(),
+        0u64,
+        TaskSyms.mws_src_close().raw(),
+        0u64,
+        TaskSyms.mws_src_cancel().raw(),
+        hdr + MWS_OFF_KIND_CSTR,
+    ]
+    let meta_u32: [u32; 2] = [
+        if cdrom { 1u32 } else { 0u32 },
+        MWS_READ_AHEAD,
+    ]
+    if media_insert(meta_u64[..], meta_u32[..], name[0u64..nlen]) != ESP_OK {
+        mws_send_state(fd, MWS_ST_EJECTED)
+        return
+    }
+    Rt.usb_msc_set_type(cdrom)
+    if prev >= 0i32 && prev != fd {
+        mws_send_state(prev, MWS_ST_REPLACED)
+    }
+    mws_send_state(fd, MWS_ST_SERVING)
+}
+
+priv fn mws_detach(hdr: u64, fd: i32) needs { Rt } {
+    let mu = mem_rd_u64(hdr + MWS_OFF_MU)
+    Rt.mutex_lock(mu)
+    let mine = mem_rd_u8(hdr + MWS_OFF_HAVE) != 0u8 && mem_rd_i32(hdr + MWS_OFF_FD) == fd
+    Rt.mutex_unlock(mu)
+    if mine {
+        let _ = cfg_set_str_internal(b"msc_image", b"")
+        media_eject_ops(hdr)
+    }
+}
+
+priv fn mws_data(hdr: u64, fd: i32, rx_buf: u64, len: u64, failed: bool) needs { Rt } {
+    if len < 5u64 {
+        return
+    }
+    let id = mem_rd_u32(rx_buf + 1u64)
+    let payload_len = len - 5u64
+    let mu = mem_rd_u64(hdr + MWS_OFF_MU)
+    Rt.mutex_lock(mu)
+    let w: u64 = 0u64
+    if fd == mem_rd_i32(hdr + MWS_OFF_FD) {
+        let found = false
+        let gi: u64 = 0u64
+        while gi < MWS_GROUPS && !found {
+            let gaddr = mws_group_addr(hdr, gi)
+            let np = mem_rd_u32(gaddr + MWS_GOFF_NP).to_u64()
+            let lim = if np < MWS_PARTS { np } else { MWS_PARTS }
+            let pi: u64 = 0u64
+            while pi < lim && !found {
+                let paddr = gaddr + MWS_GOFF_PARTS + pi * MWS_PART_STRIDE
+                if mem_rd_u32(paddr + MWS_POFF_ID) == id
+                    && mem_rd_u8(paddr + MWS_POFF_DONE) == 0u8
+                {
+                    let plen = mem_rd_u32(paddr + MWS_POFF_LEN).to_u64()
+                    if failed || payload_len != plen {
+                        mem_wr_u8(paddr + MWS_POFF_FAILED, 1u8)
+                    } else {
+                        let dst = mem_rd_u64(paddr + MWS_POFF_DST)
+                        if dst != 0u64 && plen > 0u64 {
+                            Rt.memcpy_raw(dst, rx_buf + 5u64, plen)
+                        }
+                    }
+                    mem_wr_u8(paddr + MWS_POFF_DONE, 1u8)
+                    w = mem_rd_u64(hdr + MWS_OFF_WAITER)
+                    found = true
+                }
+                pi += 1u64
+            }
+            gi += 1u64
+        }
+    }
+    Rt.mutex_unlock(mu)
+    if w != 0u64 {
+        Rt.task_notify_give(w)
+    }
+}
+
+// ---- Internal Blood APIs --------------------------------------------------
+
+pub fn browser_media_inserted_internal() -> bool needs { Rt } {
+    let hdr = mws_hdr()
+    hdr != 0u64 && media_is(hdr)
+}
+
+pub fn browser_media_status_internal(
+    mut out_state: [u8],
+    mut out_name: [u8],
+    mut out_size: [u64],
+) needs { Rt } {
+    mws_copy_cstr(mut out_state, b"off")
+    if out_name.len > 0u64 {
+        out_name[0] = 0u8
+    }
+    if out_size.len > 0u64 {
+        out_size[0] = 0u64
+    }
+    let hdr = mws_hdr()
+    if hdr == 0u64 {
+        return
+    }
+    let mu = mem_rd_u64(hdr + MWS_OFF_MU)
+    if mu == 0u64 {
+        return
+    }
+    let active = false
+    let serving = false
+    let sz: u64 = 0u64
+    let nbuf: [u8; 64] = [0u8; 64]
+    Rt.mutex_lock(mu)
+    if mem_rd_u8(hdr + MWS_OFF_HAVE) != 0u8 && mem_rd_u8(hdr + MWS_OFF_GONE) == 0u8 {
+        active = true
+        serving = mem_rd_i32(hdr + MWS_OFF_FD) >= 0i32
+        sz = mem_rd_u64(hdr + MWS_OFF_SIZE)
+        Rt.read_bytes(hdr + MWS_OFF_NAME, mut nbuf[..])
+    }
+    Rt.mutex_unlock(mu)
+    if active {
+        if serving {
+            mws_copy_cstr(mut out_state, b"serving")
+        } else {
+            mws_copy_cstr(mut out_state, b"waiting")
+        }
+        mws_copy_cstr(mut out_name, nbuf[..])
+        if out_size.len > 0u64 {
+            out_size[0] = sz
+        }
+    }
+}
+
+// ---- C FFI exports --------------------------------------------------------
+
+pub fn media_ws_init_ffi() -> i32 needs { Rt, TaskSyms } {
+    if mws_hdr() != 0u64 {
+        return ESP_OK
+    }
+    let hdr = Rt.psram_calloc(MWS_HDR_SIZE)
+    if hdr == 0u64 {
+        return ESP_ERR_NO_MEM
+    }
+    let mu = Rt.mutex_new()
+    if mu == 0u64 {
+        Rt.free_mem(hdr)
+        return ESP_ERR_NO_MEM
+    }
+    let rx_buf = Rt.psram_calloc(MWS_RX_CAP.to_u64())
+    if rx_buf == 0u64 {
+        Rt.mutex_delete(mu)
+        Rt.free_mem(hdr)
+        return ESP_ERR_NO_MEM
+    }
+    let grace = Rt.timer_new(TaskSyms.mws_grace_over().raw(), 0u64, b"media_grace")
+    if grace == 0u64 {
+        Rt.free_mem(rx_buf)
+        Rt.mutex_delete(mu)
+        Rt.free_mem(hdr)
+        return ESP_ERR_NO_MEM
+    }
+    let slow_t = Rt.timer_new(TaskSyms.mws_slow_tick().raw(), 0u64, b"media_slow")
+    if slow_t == 0u64 {
+        Rt.timer_delete(grace)
+        Rt.free_mem(rx_buf)
+        Rt.mutex_delete(mu)
+        Rt.free_mem(hdr)
+        return ESP_ERR_NO_MEM
+    }
+
+    mem_wr_u64(hdr + MWS_OFF_MU, mu)
+    mem_wr_u64(hdr + MWS_OFF_RX_BUF, rx_buf)
+    mem_wr_u64(hdr + MWS_OFF_GRACE_TIMER, grace)
+    mem_wr_u64(hdr + MWS_OFF_SLOW_TIMER, slow_t)
+    mem_wr_i32(hdr + MWS_OFF_FD, -1i32)
+    mem_wr_u32(hdr + MWS_OFF_NEXT_ID, 1u32)
+    mem_wr_i32(hdr + MWS_OFF_ASM_FD, -1i32)
+    mem_wr_i32(hdr + MWS_OFF_ASM_LEN, 0i32)
+    Rt.cstr_write(hdr + MWS_OFF_KIND_CSTR, 8u64, b"browser")
+    Rt.slot_set(RT_SLOT_MEDIA_WS, hdr)
+
+    if Rt.timer_start_periodic(slow_t, (MWS_SLOW_IDLE_US / 2i64).to_u64()) != ESP_OK {
+        Rt.slot_set(RT_SLOT_MEDIA_WS, 0u64)
+        Rt.timer_delete(slow_t)
+        Rt.timer_delete(grace)
+        Rt.free_mem(rx_buf)
+        Rt.mutex_delete(mu)
+        Rt.free_mem(hdr)
+        return ESP_ERR_NO_MEM
+    }
+    ESP_OK
+}
+
+pub fn media_ws_handler_ffi(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
+    let fd = Rt.http_sockfd(req)
+    if !auth_socket_ok_internal(fd) {
+        return auth_reject_ws_internal(req)
+    }
+    let hdr = mws_hdr()
+    if hdr == 0u64 {
+        return ESP_FAIL
+    }
+    let rx_buf = mem_rd_u64(hdr + MWS_OFF_RX_BUF)
+    if rx_buf == 0u64 {
+        return ESP_FAIL
+    }
+    let io_asm: [i32; 4] = [
+        mem_rd_i32(hdr + MWS_OFF_ASM_FD),
+        mem_rd_i32(hdr + MWS_OFF_ASM_LEN),
+        0i32,
+        0i32,
+    ]
+    let err = Rt.http_ws_recv_bin_frag(req, rx_buf, MWS_RX_CAP, fd, mut io_asm[..])
+    mem_wr_i32(hdr + MWS_OFF_ASM_FD, io_asm[0])
+    mem_wr_i32(hdr + MWS_OFF_ASM_LEN, io_asm[1])
+    if err != ESP_OK {
+        return err
+    }
+    if io_asm[2] == 0i32 || io_asm[3] <= 0i32 {
+        return ESP_OK
+    }
+    let len = io_asm[3].to_u64()
+
+    // Yield one tick every 100 ms of continuous stream traffic so the idle
+    // task feeds the task watchdog.
+    let now = Rt.time_us()
+    let ran_since = mem_rd_i64(hdr + MWS_OFF_RAN_SINCE)
+    if ran_since == 0i64 || now < ran_since || (now - ran_since) > 1_000_000i64 {
+        mem_wr_i64(hdr + MWS_OFF_RAN_SINCE, now)
+    } else if (now - ran_since) > 100_000i64 {
+        Rt.sleep_ms(1u32)
+        mem_wr_i64(hdr + MWS_OFF_RAN_SINCE, Rt.time_us())
+    }
+
+    let op = mem_rd_u8(rx_buf)
+    if op == MWS_OP_ATTACH {
+        mws_attach(hdr, fd, rx_buf, len)
+    } else if op == MWS_OP_DATA {
+        mws_data(hdr, fd, rx_buf, len, false)
+    } else if op == MWS_OP_FAILED {
+        mws_data(hdr, fd, rx_buf, len, true)
+    } else if op == MWS_OP_DETACH {
+        mws_detach(hdr, fd)
+    }
+    ESP_OK
+}
+
+pub fn media_ws_drop_ffi(fd: i32) needs { Rt } {
+    let hdr = mws_hdr()
+    if hdr == 0u64 {
+        return
+    }
+    let mu = mem_rd_u64(hdr + MWS_OFF_MU)
+    if mu == 0u64 {
+        return
+    }
+    if mem_rd_i32(hdr + MWS_OFF_ASM_FD) == fd {
+        mem_wr_i32(hdr + MWS_OFF_ASM_FD, -1i32)
+        mem_wr_i32(hdr + MWS_OFF_ASM_LEN, 0i32)
+    }
+    Rt.mutex_lock(mu)
+    let ours = mem_rd_u8(hdr + MWS_OFF_HAVE) != 0u8
+        && mem_rd_u8(hdr + MWS_OFF_GONE) == 0u8
+        && mem_rd_i32(hdr + MWS_OFF_FD) == fd
+    if ours {
+        mem_wr_i32(hdr + MWS_OFF_FD, -1i32)
+        mem_wr_i64(hdr + MWS_OFF_LOST_US, Rt.time_us())
+    }
+    let grace = mem_rd_u64(hdr + MWS_OFF_GRACE_TIMER)
+    Rt.mutex_unlock(mu)
+    if ours {
+        Rt.log(RT_LOG_INFO, b"media_ws", b"the tab dropped; waiting 15 s for it")
+        if grace != 0u64 {
+            let _ = Rt.timer_start_once(grace, MWS_GRACE_MS * 1000u64)
+        }
+    }
+}
+

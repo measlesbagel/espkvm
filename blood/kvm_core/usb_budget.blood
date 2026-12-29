@@ -1,0 +1,153 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ESP32-P4 DWC2 USB endpoint and FIFO budget math.
+namespace kvm_core;
+
+priv const EP0_SIZE: i32 = 64i32
+
+@derive(Copy, Eq)
+priv struct EpSize {
+    hs: i32,
+    fs: i32,
+}
+
+@derive(Copy, Eq)
+priv struct FnCost {
+    in0: EpSize,
+    in1: EpSize,
+    out0: EpSize,
+}
+
+priv const NONE_EP: EpSize = EpSize { hs: 0i32, fs: 0i32 }
+priv const BULK_EP: EpSize = EpSize { hs: 512i32, fs: 64i32 }
+priv const HID_EP: EpSize = EpSize { hs: 64i32, fs: 64i32 }
+priv const NOTIFY_EP: EpSize = EpSize { hs: 16i32, fs: 16i32 }
+// Isochronous OUT only: 6 frames a microframe, or 1 ms of 48 kHz stereo.
+priv const SPEAKER_OUT_EP: EpSize = EpSize { hs: 28i32, fs: 196i32 }
+
+priv const FN_COSTS: [FnCost; 9] = [
+    FnCost { in0: HID_EP, in1: NONE_EP, out0: NONE_EP },            // KEYBOARD
+    FnCost { in0: HID_EP, in1: NONE_EP, out0: NONE_EP },            // POINTER
+    FnCost { in0: HID_EP, in1: NONE_EP, out0: NONE_EP },            // REL_MOUSE
+    FnCost { in0: HID_EP, in1: NONE_EP, out0: HID_EP },             // PAD
+    FnCost { in0: BULK_EP, in1: NONE_EP, out0: BULK_EP },           // MSC
+    FnCost { in0: NOTIFY_EP, in1: BULK_EP, out0: BULK_EP },         // SERIAL
+    FnCost { in0: NONE_EP, in1: NONE_EP, out0: SPEAKER_OUT_EP },    // SPEAKER
+    FnCost { in0: BULK_EP, in1: NONE_EP, out0: BULK_EP },           // VIDEO
+    FnCost { in0: NOTIFY_EP, in1: BULK_EP, out0: BULK_EP },         // NET
+]
+
+priv const TRIM_ORDER: [u32; 6] = [
+    kvm_shared.USB_FN_VIDEO,
+    kvm_shared.USB_FN_SERIAL,
+    kvm_shared.USB_FN_SPEAKER,
+    kvm_shared.USB_FN_PAD,
+    kvm_shared.USB_FN_MSC,
+    kvm_shared.USB_FN_NET,
+]
+
+@budget(max_heap_allocs: 0)
+priv fn words(bytes: i32) -> i32 { (bytes + 3i32) / 4i32 }
+
+@budget(max_heap_allocs: 0)
+pub fn usb_fn_in_eps(fn_id: u32) -> i32 {
+    if fn_id >= kvm_shared.USB_FN_COUNT { return 0i32 }
+    let cost = FN_COSTS[fn_id.to_u64()]
+    let n: i32 = 0i32
+    if cost.in0.hs != 0i32 { n += 1i32 }
+    if cost.in1.hs != 0i32 { n += 1i32 }
+    n
+}
+
+@budget(max_heap_allocs: 0)
+pub fn usb_fn_out_eps(fn_id: u32) -> i32 {
+    if fn_id >= kvm_shared.USB_FN_COUNT { return 0i32 }
+    if FN_COSTS[fn_id.to_u64()].out0.hs != 0i32 { 1i32 } else { 0i32 }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn compute_usb_budget(fns: u32, high_speed: bool) -> kvm_shared.UsbBudget {
+    let in_used: i32 = 0i32
+    let tx: i32 = words(EP0_SIZE)
+    let largest_out: i32 = EP0_SIZE
+    for f in 0u32..kvm_shared.USB_FN_COUNT {
+        if (fns & kvm_shared.usb_fn_bit(f)) == 0u32 { continue }
+        let cost = FN_COSTS[f.to_u64()]
+        if cost.in0.hs != 0i32 {
+            in_used += 1i32
+            tx += words(if high_speed { cost.in0.hs } else { cost.in0.fs })
+        }
+        if cost.in1.hs != 0i32 {
+            in_used += 1i32
+            tx += words(if high_speed { cost.in1.hs } else { cost.in1.fs })
+        }
+        if cost.out0.hs != 0i32 {
+            let sz: i32 = 4i32 * words(if high_speed { cost.out0.hs } else { cost.out0.fs })
+            if sz > largest_out { largest_out = sz }
+        }
+    }
+    let rx: i32 = 13i32 + 1i32 + 2i32 * (largest_out / 4i32 + 1i32) + 2i32 * kvm_shared.USB_EP_COUNT
+    let dma: i32 = 2i32 * kvm_shared.USB_EP_COUNT
+    let fifo_used: i32 = dma + rx + tx
+    let fits: bool = in_used <= kvm_shared.USB_IN_EPS && fifo_used <= kvm_shared.USB_FIFO_WORDS
+    kvm_shared.UsbBudget {
+        in_used,
+        in_max: kvm_shared.USB_IN_EPS,
+        fifo_used,
+        fifo_max: kvm_shared.USB_FIFO_WORDS,
+        fits,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn usb_fns_from_settings(
+    legacy: i32,
+    pad: i32,
+    msc: i32,
+    serial: i32,
+    speaker: i32,
+    video: bool,
+    net: i32,
+    rel: i32,
+) -> u32 {
+    let pad_alone: bool = pad == 2i32 || pad == 4i32 || pad == 5i32
+    if pad_alone { return kvm_shared.usb_fn_bit(kvm_shared.USB_FN_PAD) }
+    if legacy != 0i32 { return kvm_shared.usb_fn_bit(kvm_shared.USB_FN_KEYBOARD) }
+    let mouse_bit: u32 = if rel != 0i32 {
+        kvm_shared.usb_fn_bit(kvm_shared.USB_FN_REL_MOUSE)
+    } else {
+        kvm_shared.usb_fn_bit(kvm_shared.USB_FN_POINTER)
+    }
+    let fns: u32 = kvm_shared.usb_fn_bit(kvm_shared.USB_FN_KEYBOARD) | mouse_bit
+    if pad == 1i32 || pad == 3i32 { fns = fns | kvm_shared.usb_fn_bit(kvm_shared.USB_FN_PAD) }
+    if msc != 0i32 { fns = fns | kvm_shared.usb_fn_bit(kvm_shared.USB_FN_MSC) }
+    if serial != 0i32 { fns = fns | kvm_shared.usb_fn_bit(kvm_shared.USB_FN_SERIAL) }
+    if speaker != 0i32 { fns = fns | kvm_shared.usb_fn_bit(kvm_shared.USB_FN_SPEAKER) }
+    if video { fns = fns | kvm_shared.usb_fn_bit(kvm_shared.USB_FN_VIDEO) }
+    if net != 0i32 { fns = fns | kvm_shared.usb_fn_bit(kvm_shared.USB_FN_NET) }
+    fns
+}
+
+@budget(max_heap_allocs: 0)
+pub fn usb_net_fits(legacy: i32, pad: i32) -> bool {
+    let mask = usb_fns_from_settings(legacy, pad, 0i32, 0i32, 0i32, false, 1i32, 0i32)
+    (mask & kvm_shared.usb_fn_bit(kvm_shared.USB_FN_NET)) != 0u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn usb_budget_trim(fns: u32, high_speed: bool) -> (u32, u32) {
+    let cur: u32 = fns
+    let gone: u32 = 0u32
+    let b = compute_usb_budget(cur, high_speed)
+    for f in TRIM_ORDER {
+        if b.fits { break }
+        let bit = kvm_shared.usb_fn_bit(f)
+        if (cur & bit) != 0u32 {
+            cur = cur & ~bit
+            gone = gone | bit
+            b = compute_usb_budget(cur, high_speed)
+        }
+    }
+    (cur, gone)
+}

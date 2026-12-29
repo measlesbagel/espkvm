@@ -1,10 +1,9 @@
 idf_component_register(
     SRCS "usb_hid.c"
         "xinput.c"
-        "mmc.c"
-        "jiggler.c"
-        "usb_net.c"
     INCLUDE_DIRS "include"
+    REQUIRES
+        kvm_blood
     PRIV_REQUIRES
         kvm_board
         kvm_config
@@ -13,9 +12,7 @@ idf_component_register(
         esp_tinyusb
         esp_timer
         kvm_timing
-        kvm_usb_video
         kvm_net
         esp_netif
         esp_event
-        espressif__mdns
 )

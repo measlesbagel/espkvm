@@ -1,0 +1,142 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Unit tests for `kvm_core` device profile policy helpers.
+namespace kvm_core;
+
+test "profile policy: name and tour version bounds including NUL termination" {
+    assert(!prof_name_ok(std.bytes.of_str("").view_of()))
+    assert(!prof_name_ok(std.bytes.of_str("\0abc").view_of()))
+    assert(prof_name_ok(std.bytes.of_str("a").view_of()))
+    assert(prof_name_ok(std.bytes.of_str("Steam Deck").view_of()))
+    assert(prof_name_ok(std.bytes.of_str("A name of the longest kind, 31!").view_of()))
+    assert(!prof_name_ok(std.bytes.of_str("01234567890123456789012345678901").view_of()))
+
+    let buf: [u8; 40] = [65u8; 40]
+    assert(!prof_name_ok(buf[..]))
+    buf[31] = 0u8
+    assert(prof_name_ok(buf[..]))
+    buf[31] = 65u8
+    buf[32] = 0u8
+    assert(!prof_name_ok(buf[..]))
+    buf[0] = 0u8
+    assert(!prof_name_ok(buf[..]))
+
+    assert(prof_tour_ver_ok(std.bytes.of_str("").view_of()))
+    assert(prof_tour_ver_ok(std.bytes.of_str("0.76.0").view_of()))
+    assert(prof_tour_ver_ok(std.bytes.of_str("01234567890123456789012").view_of()))
+    assert(!prof_tour_ver_ok(std.bytes.of_str("012345678901234567890123").view_of()))
+    assert(!prof_tour_ver_ok(std.bytes.of_str("0123456789012345678901234").view_of()))
+
+    let tbuf: [u8; 32] = [48u8; 32]
+    assert(!prof_tour_ver_ok(tbuf[..]))
+    tbuf[23] = 0u8
+    assert(prof_tour_ver_ok(tbuf[..]))
+    tbuf[23] = 48u8
+    tbuf[24] = 0u8
+    assert(!prof_tour_ver_ok(tbuf[..]))
+}
+
+test "profile policy: CEC fingerprint slicing and restart loop guard" {
+    assert(prof_cec_part_len(std.bytes.of_str("").view_of()) == 0u32)
+    assert(prof_cec_part_len(std.bytes.of_str("no-pipe").view_of()) == 0u32)
+    assert(prof_cec_part_len(std.bytes.of_str("|").view_of()) == 0u32)
+    assert(prof_cec_part_len(std.bytes.of_str("|linux").view_of()) == 0u32)
+    assert(prof_cec_part_len(std.bytes.of_str("||").view_of()) == 0u32)
+    assert(prof_cec_part_len(std.bytes.of_str("||linux").view_of()) == 0u32)
+    assert(prof_cec_part_len(std.bytes.of_str("a|").view_of()) == 1u32)
+    assert(prof_cec_part_len(std.bytes.of_str("a|b").view_of()) == 1u32)
+    assert(prof_cec_part_len(std.bytes.of_str("|||").view_of()) == 2u32)
+    assert(prof_cec_part_len(std.bytes.of_str("|0009bf|linux").view_of()) == 7u32)
+    assert(prof_cec_part_len(std.bytes.of_str("Steam Deck||linux").view_of()) == 11u32)
+    assert(prof_cec_part_len(std.bytes.of_str("Steam Deck|e0319e|linux").view_of()) == 17u32)
+    assert(prof_cec_part_len(std.bytes.of_str("Mi TV Stick|00ec0a|").view_of()) == 18u32)
+    assert(prof_cec_part_len(std.bytes.of_str("NintendoSwitch|0009bf|android").view_of()) == 21u32)
+    assert(prof_cec_part_len(std.bytes.of_str("Steam Deck|e0319e|linux\0|extra").view_of()) == 17u32)
+    assert(prof_cec_part_len(std.bytes.of_str("\0a|b|c").view_of()) == 0u32)
+
+    assert(prof_restart_allowed(0u8))
+    assert(prof_restart_allowed(1u8))
+    assert(!prof_restart_allowed(2u8))
+    assert(!prof_restart_allowed(3u8))
+    assert(!prof_restart_allowed(255u8))
+
+    assert(!prof_restart_should_reset(
+        std.bytes.of_str("").view_of(),
+        std.bytes.of_str("").view_of(),
+    ))
+    assert(!prof_restart_should_reset(
+        std.bytes.of_str("").view_of(),
+        std.bytes.of_str("Mi TV Stick|00ec0a").view_of(),
+    ))
+    assert(!prof_restart_should_reset(
+        std.bytes.of_str("NintendoSwitch|0009bf").view_of(),
+        std.bytes.of_str("").view_of(),
+    ))
+    assert(!prof_restart_should_reset(
+        std.bytes.of_str("NintendoSwitch|0009bf").view_of(),
+        std.bytes.of_str("NintendoSwitch|0009bf").view_of(),
+    ))
+    assert(prof_restart_should_reset(
+        std.bytes.of_str("NintendoSwitch|0009bf").view_of(),
+        std.bytes.of_str("Mi TV Stick|00ec0a").view_of(),
+    ))
+    assert(prof_restart_should_reset(
+        std.bytes.of_str("abc|111").view_of(),
+        std.bytes.of_str("abc|112").view_of(),
+    ))
+    assert(prof_restart_should_reset(
+        std.bytes.of_str("Deck|e0319e").view_of(),
+        std.bytes.of_str("deck|e0319e").view_of(),
+    ))
+    assert(!prof_restart_should_reset(
+        std.bytes.of_str("abc\0x").view_of(),
+        std.bytes.of_str("abc\0y").view_of(),
+    ))
+    assert(prof_restart_should_reset(
+        std.bytes.of_str("abc\0x").view_of(),
+        std.bytes.of_str("abd\0x").view_of(),
+    ))
+    assert(!prof_restart_should_reset(
+        std.bytes.of_str("\0a").view_of(),
+        std.bytes.of_str("b").view_of(),
+    ))
+}
+
+test "profile policy: free slot selection, settled action matrix, and editable id checks" {
+    assert(prof_pick_free_slot(0u32, 8u8) == 1u8)
+    assert(prof_pick_free_slot(1u32, 8u8) == 1u8)
+    assert(prof_pick_free_slot(0b11u32, 8u8) == 2u8)
+    assert(prof_pick_free_slot(0b1011u32, 8u8) == 2u8)
+    assert(prof_pick_free_slot(0x0FFu32, 8u8) == 8u8)
+    assert(prof_pick_free_slot(0x1FFu32, 8u8) == 0u8)
+    assert(prof_pick_free_slot(0x1FEu32, 8u8) == 0u8)
+    assert(prof_pick_free_slot(0u32, 0u8) == 0u8)
+    assert(prof_pick_free_slot(0x7FFFFFFEu32, 31u8) == 31u8)
+    assert(prof_pick_free_slot(0x7FFFFFFEu32, 255u8) == 31u8)
+    assert(prof_pick_free_slot(0xFFFFFFFFu32, 255u8) == 0u8)
+
+    // All 8 combinations of (same_fp, manual, picked_id == active_id).
+    assert(prof_settled_action(PROF_SETTLED_SAME_FP | PROF_SETTLED_MANUAL, 1u8, 1u8) == PROF_ACT_NOOP)
+    assert(prof_settled_action(PROF_SETTLED_SAME_FP | PROF_SETTLED_MANUAL, 3u8, 1u8) == PROF_ACT_NOOP)
+    assert(prof_settled_action(PROF_SETTLED_SAME_FP, 1u8, 1u8) == PROF_ACT_NOOP)
+    assert(prof_settled_action(PROF_SETTLED_SAME_FP, 0u8, 2u8) == PROF_ACT_SELECT_ONLY)
+    assert(prof_settled_action(0u32, 2u8, 2u8) == PROF_ACT_SAVE_ONLY)
+    assert(prof_settled_action(PROF_SETTLED_MANUAL, 2u8, 2u8) == PROF_ACT_SAVE_AND_CLEAR_MANUAL)
+    assert(prof_settled_action(0u32, 2u8, 0u8) == PROF_ACT_SAVE_AND_SELECT)
+    assert(prof_settled_action(PROF_SETTLED_MANUAL, 4u8, 1u8) == PROF_ACT_SAVE_AND_SELECT)
+    assert(prof_settled_action(0x100u32, 2u8, 2u8) == PROF_ACT_SAVE_ONLY)
+
+    // Editable id checks: Default (0) -> 1, invalid/unused -> 2, valid used -> 0.
+    assert(prof_id_editable(0i32, 8u8, 0u32) == PROF_EDIT_DEFAULT)
+    assert(prof_id_editable(0i32, 0u8, 0xFFFFFFFFu32) == PROF_EDIT_DEFAULT)
+    assert(prof_id_editable(-1i32, 8u8, 0xFFFFFFFFu32) == PROF_EDIT_NOT_FOUND)
+    assert(prof_id_editable(-100i32, 8u8, 0xFFFFFFFFu32) == PROF_EDIT_NOT_FOUND)
+    assert(prof_id_editable(9i32, 8u8, 0xFFFFFFFFu32) == PROF_EDIT_NOT_FOUND)
+    assert(prof_id_editable(32i32, 255u8, 0xFFFFFFFFu32) == PROF_EDIT_NOT_FOUND)
+    assert(prof_id_editable(1i32, 0u8, 0xFFFFFFFFu32) == PROF_EDIT_NOT_FOUND)
+    assert(prof_id_editable(1i32, 8u8, 0b101u32) == PROF_EDIT_NOT_FOUND)
+    assert(prof_id_editable(2i32, 8u8, 0b101u32) == PROF_EDIT_OK)
+    assert(prof_id_editable(8i32, 8u8, 1u32 << 8u32) == PROF_EDIT_OK)
+    assert(prof_id_editable(31i32, 31u8, 1u32 << 31u32) == PROF_EDIT_OK)
+}

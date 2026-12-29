@@ -1,0 +1,1021 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Blood-native runbook parser and execution engine.
+/// Replaces `components/kvm_runbook/runbook_script.c` and `components/kvm_runbook/runbook.c`.
+namespace kvm_fw;
+
+// Limits matching `components/kvm_runbook/include/runbook.h` and `runbook_script.h`.
+const RB_MAX_STEPS: u64 = 64u64
+const RB_ARG_MAX: u64 = 160u64
+const RB_ERR_MAX: u64 = 96u64
+const RB_NAME_MAX: u64 = 48u64
+const RB_LINE_MAX: u64 = 96u64
+const RB_JSON_MAX: u64 = 4096u64
+const RB_SCRIPT_SRC_MAX: u64 = 4096u64
+
+// Runbook states matching `runbook_state_t`.
+const RB_STATE_IDLE: u8 = 0u8
+const RB_STATE_RUNNING: u8 = 1u8
+const RB_STATE_DONE: u8 = 2u8
+const RB_STATE_FAILED: u8 = 3u8
+const RB_STATE_STOPPED: u8 = 4u8
+
+// Timing and FreeRTOS task configuration.
+const RB_TASK_STACK: u32 = 8192u32
+const RB_TASK_PRIO: i32 = 5i32
+const RB_CHORD_MS: u32 = 40u32
+const RB_POLL_MS: u32 = 200u32
+const RB_DEFAULT_TIMEOUT_S: u32 = 60u32
+const RB_HOTKEY_MS: u32 = 100u32
+
+// Persistent PSRAM state header layout (pointed to by `RT_SLOT_RUNBOOK`).
+const RB_OFF_LOCK: u64 = 0u64
+const RB_OFF_STARTED_US: u64 = 8u64
+const RB_OFF_SCRIPT_PTR: u64 = 16u64
+const RB_OFF_ELAPSED_MS: u64 = 24u64
+const RB_OFF_SEQ: u64 = 28u64
+const RB_OFF_STEP: u64 = 32u64
+const RB_OFF_STEPS: u64 = 34u64
+const RB_OFF_STATE: u64 = 36u64
+const RB_OFF_RUNNING: u64 = 37u64
+const RB_OFF_STOP: u64 = 38u64
+const RB_OFF_NAME: u64 = 40u64
+const RB_OFF_LINE: u64 = 88u64
+const RB_OFF_MSG: u64 = 184u64
+const RB_HDR_SIZE: u64 = 288u64
+
+// Per-run parsed script PSRAM block layout.
+// `meta` stores 6 u32s per step: [kind, line, mod, code, value, every].
+// `args` stores 160 NUL-terminated bytes per step.
+const RB_SCR_OFF_COUNT: u64 = 0u64
+const RB_SCR_OFF_META: u64 = 4u64
+const RB_SCR_OFF_ARGS: u64 = 1540u64
+const RB_SCRIPT_SIZE: u64 = 11784u64
+
+// "runbook"
+const RB_LOG_TAG: [u8; 7] = [
+    114u8, 117u8, 110u8, 98u8, 111u8, 111u8, 107u8,
+]
+
+// --- Raw PSRAM little-endian helpers ---------------------------------------
+
+// --- Bounded ASCII formatting helpers --------------------------------------
+
+priv fn rb_buf_push_byte(mut dst: [u8], pos: u64, b: u8) -> u64 {
+    if dst.len <= 1u64 || pos >= dst.len - 1u64 {
+        return pos
+    }
+    dst[pos] = b
+    pos + 1u64
+}
+
+priv fn rb_buf_push_str(mut dst: [u8], pos: u64, s: str) -> u64 {
+    if dst.len <= 1u64 {
+        return 0u64
+    }
+    let lim = dst.len - 1u64
+    let p = pos
+    for i in 0u64..s.len {
+        if p >= lim {
+            break
+        }
+        dst[p] = s.byte(i)
+        p += 1u64
+    }
+    p
+}
+
+priv fn rb_buf_push_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
+    if dst.len <= 1u64 {
+        return 0u64
+    }
+    let lim = dst.len - 1u64
+    let p = pos
+    for i in 0u64..src.len {
+        let b = src[i]
+        if b == 0u8 || p >= lim {
+            break
+        }
+        dst[p] = b
+        p += 1u64
+    }
+    p
+}
+
+priv fn rb_buf_push_span(mut dst: [u8], pos: u64, src: [u8], start: u64, count: u64) -> u64 {
+    if dst.len <= 1u64 || start >= src.len {
+        return pos
+    }
+    let avail = src.len - start
+    let n = if count < avail { count } else { avail }
+    let lim = dst.len - 1u64
+    let p = pos
+    for i in 0u64..n {
+        let b = src[start + i]
+        if b == 0u8 || p >= lim {
+            break
+        }
+        dst[p] = b
+        p += 1u64
+    }
+    p
+}
+
+priv fn rb_buf_push_u32(mut dst: [u8], pos: u64, val: u32) -> u64 {
+    if val == 0u32 {
+        return rb_buf_push_byte(mut dst, pos, 48u8)
+    }
+    let tmp: [u8; 10] = [0u8; 10]
+    let n: u64 = 0u64
+    let v = val
+    while v > 0u32 && n < 10u64 {
+        tmp[n] = (48u32 + (v % 10u32)).to_u8()
+        v = v / 10u32
+        n += 1u64
+    }
+    if dst.len <= 1u64 {
+        return 0u64
+    }
+    let lim = dst.len - 1u64
+    let p = pos
+    for i in 0u64..n {
+        if p >= lim {
+            break
+        }
+        dst[p] = tmp[n - 1u64 - i]
+        p += 1u64
+    }
+    p
+}
+
+priv fn rb_buf_finish(mut dst: [u8], pos: u64) -> u64 {
+    if dst.len == 0u64 {
+        return 0u64
+    }
+    let p = if pos < dst.len { pos } else { dst.len - 1u64 }
+    dst[p] = 0u8
+    p
+}
+
+priv fn rb_copy_cstr(mut dst: [u8], src: [u8]) {
+    if dst.len == 0u64 {
+        return
+    }
+    let p = rb_buf_push_bytes(mut dst, 0u64, src)
+    let _ = rb_buf_finish(mut dst, p)
+}
+
+priv fn rb_cstr_write_str(dst_addr: u64, dst_cap: u64, s: str) needs { Rt } {
+    let buf: [u8; 96] = [0u8; 96]
+    let p = rb_buf_push_str(mut buf[..], 0u64, s)
+    let _ = rb_buf_finish(mut buf[..], p)
+    Rt.cstr_write(dst_addr, dst_cap, buf[0u64..p])
+}
+
+priv fn rb_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn rb_starts_ci(buf: [u8], len: u64, lit: str) -> bool {
+    if len < lit.len {
+        return false
+    }
+    for i in 0u64..lit.len {
+        if rb_lower(buf[i]) != lit.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rb_kind_name_str(kind: u32) -> str {
+    if kind == kvm_core.RB_KIND_KEY { return "key" }
+    if kind == kvm_core.RB_KIND_TYPE { return "type" }
+    if kind == kvm_core.RB_KIND_DELAY { return "delay" }
+    if kind == kvm_core.RB_KIND_TIMEOUT { return "timeout" }
+    if kind == kvm_core.RB_KIND_WAIT { return "wait" }
+    if kind == kvm_core.RB_KIND_GONE { return "gone" }
+    if kind == kvm_core.RB_KIND_RECORD { return "record" }
+    if kind == kvm_core.RB_KIND_RECORD_STOP { return "record stop" }
+    if kind == kvm_core.RB_KIND_SCREENSHOT { return "screenshot" }
+    if kind == kvm_core.RB_KIND_TIMELAPSE { return "timelapse" }
+    if kind == kvm_core.RB_KIND_HDMI { return "hdmi" }
+    "?"
+}
+
+priv fn rb_fmt_line_prefix(mut err: [u8], line_no: u32) -> u64 {
+    let p = rb_buf_push_str(mut err, 0u64, "line ")
+    p = rb_buf_push_u32(mut err, p, line_no)
+    rb_buf_push_str(mut err, p, ": ")
+}
+
+priv fn rb_fmt_line_err(mut err: [u8], line_no: u32, what: str) {
+    if err.len == 0u64 {
+        return
+    }
+    let p = rb_fmt_line_prefix(mut err, line_no)
+    p = rb_buf_push_str(mut err, p, what)
+    let _ = rb_buf_finish(mut err, p)
+}
+
+// --- Complete Runbook Script Parser (Native + DuckyScript) -----------------
+
+priv fn rb_parse_native_all(
+    src: [u8],
+    mut out_meta: [u32],
+    mut out_args: [u8],
+    mut out_count: [u16],
+    mut err: [u8],
+) -> bool {
+    if out_count.len >= 1u64 {
+        out_count[0] = 0u16
+    }
+    if err.len >= 1u64 {
+        err[0] = 0u8
+    }
+    let slen = mem_cstr_len(src)
+    let count: u64 = 0u64
+    let line_no: u32 = 0u32
+    let p: u64 = 0u64
+    let meta: [u32; 6] = [0u32; 6]
+    let arg: [u8; 160] = [0u8; 160]
+
+    while p < slen {
+        line_no += 1u32
+        let nl = p
+        while nl < slen && src[nl] != 10u8 {
+            nl += 1u64
+        }
+        let line_slice = src[p..nl]
+        p = if nl < slen { nl + 1u64 } else { slen }
+
+        let rc = kvm_core.rb_parse_native_line(line_slice, mut meta[..], mut arg[..])
+        if rc == kvm_core.RB_NAT_SKIP {
+            continue
+        }
+        if rc < 0i32 {
+            if rc == kvm_core.RB_NAT_ERR_TOO_LONG {
+                rb_fmt_line_err(mut err, line_no, "that line is too long")
+            } else if rc == kvm_core.RB_NAT_ERR_VERB_LONG {
+                rb_fmt_line_err(mut err, line_no, "unknown command")
+            } else if rc == kvm_core.RB_NAT_ERR_UNKNOWN_VERB {
+                if err.len > 0u64 {
+                    let show = if meta[0] > 16u32 { 16u64 } else { meta[0].to_u64() }
+                    let ep = rb_fmt_line_prefix(mut err, line_no)
+                    ep = rb_buf_push_str(mut err, ep, "unknown command \"")
+                    ep = rb_buf_push_span(mut err, ep, arg[..], 0u64, show)
+                    ep = rb_buf_push_byte(mut err, ep, 34u8)
+                    let _ = rb_buf_finish(mut err, ep)
+                }
+            } else if rc == kvm_core.RB_NAT_ERR_CHORD_LONG {
+                rb_fmt_line_err(mut err, line_no, "that chord is too long")
+            } else if rc == kvm_core.RB_NAT_ERR_CHORD_MULTI {
+                rb_fmt_line_err(mut err, line_no, "more than one non-modifier key in the chord")
+            } else if rc == kvm_core.RB_NAT_ERR_CHORD_KEY {
+                if err.len > 0u64 {
+                    let show = if meta[1] > 60u32 { 60u64 } else { meta[1].to_u64() }
+                    let ep = rb_fmt_line_prefix(mut err, line_no)
+                    ep = rb_buf_push_str(mut err, ep, "unknown key \"")
+                    ep = rb_buf_push_span(mut err, ep, arg[..], meta[0].to_u64(), show)
+                    ep = rb_buf_push_byte(mut err, ep, 34u8)
+                    let _ = rb_buf_finish(mut err, ep)
+                }
+            } else if rc == kvm_core.RB_NAT_ERR_CHORD_EMPTY {
+                rb_fmt_line_err(mut err, line_no, "no key in the chord")
+            } else if rc == kvm_core.RB_NAT_ERR_TYPE_EMPTY {
+                rb_fmt_line_err(mut err, line_no, "nothing to type")
+            } else if rc == kvm_core.RB_NAT_ERR_TYPE_CHAR {
+                if err.len > 0u64 {
+                    let ch: u8 = if meta[0] < 0x80u32 { meta[0].to_u8() } else { 63u8 }
+                    let ep = rb_fmt_line_prefix(mut err, line_no)
+                    ep = rb_buf_push_str(mut err, ep, "cannot type \"")
+                    ep = rb_buf_push_byte(mut err, ep, ch)
+                    ep = rb_buf_push_str(mut err, ep, "\" - US layout, ASCII only")
+                    let _ = rb_buf_finish(mut err, ep)
+                }
+            } else if rc == kvm_core.RB_NAT_ERR_DELAY {
+                rb_fmt_line_err(mut err, line_no, "delay wants 1..60000 milliseconds")
+            } else if rc == kvm_core.RB_NAT_ERR_TIMEOUT {
+                rb_fmt_line_err(mut err, line_no, "timeout wants 1..3600 seconds")
+            } else if rc == kvm_core.RB_NAT_ERR_RECORD {
+                rb_fmt_line_err(mut err, line_no, "record wants nothing, \"stop\" or 1..86400 seconds")
+            } else if rc == kvm_core.RB_NAT_ERR_TIMELAPSE {
+                rb_fmt_line_err(
+                    mut err,
+                    line_no,
+                    "timelapse wants 1..3600 seconds between frames, then how long it runs",
+                )
+            } else if rc == kvm_core.RB_NAT_ERR_SCREENSHOT {
+                rb_fmt_line_err(mut err, line_no, "screenshot takes nothing after it")
+            } else if rc == kvm_core.RB_NAT_ERR_HDMI {
+                rb_fmt_line_err(mut err, line_no, "hdmi wants standby, wake or key <name>")
+            } else if rc == kvm_core.RB_NAT_ERR_PHRASE_EMPTY {
+                rb_fmt_line_err(mut err, line_no, "which phrase?")
+            } else if rc == kvm_core.RB_NAT_ERR_PHRASE_LONG {
+                rb_fmt_line_err(mut err, line_no, "a phrase is at most 63 characters")
+            } else {
+                rb_fmt_line_err(
+                    mut err,
+                    line_no,
+                    "a phrase is ASCII only - that is all the screen reader knows",
+                )
+            }
+            return false
+        }
+
+        if count >= RB_MAX_STEPS {
+            rb_fmt_line_err(mut err, line_no, "more than 64 steps")
+            return false
+        }
+
+        let mbase = count * 6u64
+        if mbase + 6u64 <= out_meta.len {
+            out_meta[mbase + 0u64] = meta[0]
+            out_meta[mbase + 1u64] = line_no
+            out_meta[mbase + 2u64] = meta[1]
+            out_meta[mbase + 3u64] = meta[2]
+            out_meta[mbase + 4u64] = meta[3]
+            out_meta[mbase + 5u64] = meta[4]
+        }
+        let abase = count * RB_ARG_MAX
+        if abase + RB_ARG_MAX <= out_args.len {
+            let alen = if meta[5].to_u64() < RB_ARG_MAX {
+                meta[5].to_u64()
+            } else {
+                RB_ARG_MAX - 1u64
+            }
+            for i in 0u64..alen {
+                out_args[abase + i] = arg[i]
+            }
+            out_args[abase + alen] = 0u8
+        }
+        count += 1u64
+    }
+
+    if count == 0u64 {
+        rb_fmt_line_err(mut err, 1u32, "the runbook has no steps")
+        return false
+    }
+    if out_count.len >= 1u64 {
+        out_count[0] = count.to_u16()
+    }
+    true
+}
+
+priv fn rb_parse_impl(
+    src: [u8],
+    mut out_meta: [u32],
+    mut out_args: [u8],
+    mut out_count: [u16],
+    mut err: [u8],
+) -> bool {
+    if out_count.len >= 1u64 {
+        out_count[0] = 0u16
+    }
+    if err.len >= 1u64 {
+        err[0] = 0u8
+    }
+    let slen = mem_cstr_len(src)
+    let view = src[0u64..slen]
+
+    if kvm_core.rb_is_ducky(view) {
+        let cap = slen * 3u64 + 256u64
+        let native_buf: Vec<u8> = Vec.filled(cap, 0u8)
+        let info: [u32; 3] = [0u32; 3]
+        let n: i32 = 0i32
+        {
+            let dst: [u8] = Vec.slice_mut<u8>(mut native_buf, 0u64, cap - 1u64)
+            n = kvm_core.rb_ducky_translate(view, mut dst, mut info[..])
+        }
+        if n < 0i32 {
+            let line = info[0]
+            if n == kvm_core.DUCKY_ERR_OVERFLOW {
+                rb_fmt_line_err(mut err, 0u32, "the script is too long once expanded")
+            } else if n == kvm_core.DUCKY_ERR_DEF_DELAY {
+                rb_fmt_line_err(mut err, line, "DEFAULT_DELAY wants 0..60000 milliseconds")
+            } else if n == kvm_core.DUCKY_ERR_REPEAT_RANGE {
+                rb_fmt_line_err(mut err, line, "REPEAT wants 1..1000")
+            } else if n == kvm_core.DUCKY_ERR_REPEAT_EMPTY {
+                rb_fmt_line_err(mut err, line, "REPEAT with nothing before it")
+            } else if n == kvm_core.DUCKY_ERR_ASCII {
+                rb_fmt_line_err(mut err, line, "STRING is US layout, ASCII only")
+            } else if n == kvm_core.DUCKY_ERR_DELAY {
+                rb_fmt_line_err(mut err, line, "DELAY wants 1..60000 milliseconds")
+            } else if n == kvm_core.DUCKY_ERR_MULTI_KEY {
+                rb_fmt_line_err(mut err, line, "more than one key in the line")
+            } else if n == kvm_core.DUCKY_ERR_UNKNOWN_KEY {
+                if err.len > 0u64 {
+                    let show = if info[2] > 60u32 { 60u64 } else { info[2].to_u64() }
+                    let ep = rb_fmt_line_prefix(mut err, line)
+                    ep = rb_buf_push_str(mut err, ep, "unknown key \"")
+                    ep = rb_buf_push_span(mut err, ep, view, info[1].to_u64(), show)
+                    ep = rb_buf_push_byte(mut err, ep, 34u8)
+                    let _ = rb_buf_finish(mut err, ep)
+                }
+            } else {
+                rb_fmt_line_err(mut err, line, "empty line reached the key handler")
+            }
+            return false
+        }
+        return rb_parse_native_all(
+            native_buf.view_of()[0u64..n.to_u64()],
+            mut out_meta,
+            mut out_args,
+            mut out_count,
+            mut err,
+        )
+    }
+
+    rb_parse_native_all(view, mut out_meta, mut out_args, mut out_count, mut err)
+}
+
+// --- Runbook Engine Internals ----------------------------------------------
+
+priv fn rb_hdr_ptr() -> u64 needs { Rt } {
+    Rt.slot_get(RT_SLOT_RUNBOOK)
+}
+
+priv fn rb_clear_running(hdr: u64, lock: u64) needs { Rt } {
+    Rt.mutex_lock(lock)
+    mem_wr_u8(hdr + RB_OFF_RUNNING, 0u8)
+    Rt.mutex_unlock(lock)
+}
+
+priv fn rb_status_step(
+    hdr: u64,
+    lock: u64,
+    step_num: u16,
+    kind: u32,
+    value: u32,
+    every: u32,
+    arg: [u8],
+    mut line_out: [u8],
+) -> u64 needs { Rt } {
+    let p: u64 = 0u64
+    if kind == kvm_core.RB_KIND_DELAY
+        || kind == kvm_core.RB_KIND_TIMEOUT
+        || (kind == kvm_core.RB_KIND_RECORD && value != 0u32)
+    {
+        p = rb_buf_push_str(mut line_out, p, rb_kind_name_str(kind))
+        p = rb_buf_push_byte(mut line_out, p, 32u8)
+        p = rb_buf_push_u32(mut line_out, p, value)
+    } else if kind == kvm_core.RB_KIND_TIMELAPSE {
+        p = rb_buf_push_str(mut line_out, p, "timelapse ")
+        p = rb_buf_push_u32(mut line_out, p, every)
+        if value != 0u32 {
+            p = rb_buf_push_byte(mut line_out, p, 32u8)
+            p = rb_buf_push_u32(mut line_out, p, value)
+        }
+    } else if kind == kvm_core.RB_KIND_RECORD
+        || kind == kvm_core.RB_KIND_RECORD_STOP
+        || kind == kvm_core.RB_KIND_SCREENSHOT
+    {
+        p = rb_buf_push_str(mut line_out, p, rb_kind_name_str(kind))
+    } else {
+        p = rb_buf_push_str(mut line_out, p, rb_kind_name_str(kind))
+        p = rb_buf_push_byte(mut line_out, p, 32u8)
+        p = rb_buf_push_bytes(mut line_out, p, arg)
+    }
+    let llen = rb_buf_finish(mut line_out, p)
+
+    Rt.mutex_lock(lock)
+    mem_wr_u16(hdr + RB_OFF_STEP, step_num)
+    Rt.cstr_write(hdr + RB_OFF_LINE, RB_LINE_MAX, line_out[0u64..llen])
+    mem_wr_u32(hdr + RB_OFF_SEQ, mem_rd_u32(hdr + RB_OFF_SEQ) + 1u32)
+    Rt.mutex_unlock(lock)
+    llen
+}
+
+priv fn rb_sleep_ms(hdr: u64, ms_in: u32) -> bool needs { Rt } {
+    let ms = ms_in
+    while ms > 0u32 {
+        if mem_rd_u8(hdr + RB_OFF_STOP) != 0u8 {
+            return false
+        }
+        let slice = if ms < 100u32 { ms } else { 100u32 }
+        Rt.sleep_ms(slice)
+        ms -= slice
+    }
+    true
+}
+
+priv fn rb_press(hdr: u64, mod_bits: u8, code: u8) -> bool needs { Rt, SysDeps } {
+    let down: [u8; 6] = [code, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let up: [u8; 6] = [0u8; 6]
+    SysDeps.hid_keyboard(mod_bits, down[..])
+    if !rb_sleep_ms(hdr, RB_CHORD_MS) {
+        return false
+    }
+    SysDeps.hid_keyboard(0u8, up[..])
+    rb_sleep_ms(hdr, RB_CHORD_MS)
+}
+
+priv fn rb_type_text(hdr: u64, text: [u8]) -> bool needs { Rt, SysDeps } {
+    let gap_i = SysDeps.setting_int(c"type_delay")
+    let gap: u32 = if gap_i < 1i32 { 1u32 } else { gap_i.to_u32() }
+    let up: [u8; 6] = [0u8; 6]
+    for i in 0u64..text.len {
+        let b = text[i]
+        if b == 0u8 {
+            break
+        }
+        let (usage, shift) = kvm_core.hid_usage_from_ascii(b)
+        if usage == 0u8 {
+            continue
+        }
+        let down: [u8; 6] = [usage, 0u8, 0u8, 0u8, 0u8, 0u8]
+        let mod_bits: u8 = if shift { 0x02u8 } else { 0u8 }
+        SysDeps.hid_keyboard(mod_bits, down[..])
+        SysDeps.hid_keyboard(0u8, up[..])
+        if !rb_sleep_ms(hdr, gap) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rb_wait_phrase(
+    hdr: u64,
+    kind: u32,
+    line_no: u32,
+    arg: [u8],
+    timeout_s: u32,
+    mut msg: [u8],
+) -> i32 needs { Rt } {
+    let alen = mem_cstr_len(arg)
+    if alen > 5u64 && rb_starts_ci(arg, alen, "area ") {
+        rb_fmt_line_err(mut msg, line_no, "screen areas are not enabled in this build")
+        return -1i32
+    }
+    let want = kind == kvm_core.RB_KIND_WAIT
+    let deadline = Rt.time_us() + timeout_s.to_i64() * 1000000i64
+    let seen: u32 = 0xffffffffu32
+    let has = false
+    while true {
+        if mem_rd_u8(hdr + RB_OFF_STOP) != 0u8 {
+            return -2i32
+        }
+        st_request()
+        let seq = st_seq()
+        if seq != seen {
+            seen = seq
+            has = st_latest_has_phrase(arg[0u64..alen])
+        }
+        if has == want {
+            return 0i32
+        }
+        if Rt.time_us() > deadline {
+            let mp = rb_fmt_line_prefix(mut msg, line_no)
+            mp = rb_buf_push_byte(mut msg, mp, 34u8)
+            mp = rb_buf_push_bytes(mut msg, mp, arg[0u64..alen])
+            mp = rb_buf_push_str(
+                mut msg,
+                mp,
+                if want { "\" did not appear after " } else { "\" is still on the screen after " },
+            )
+            mp = rb_buf_push_u32(mut msg, mp, timeout_s)
+            mp = rb_buf_push_str(mut msg, mp, " s")
+            let _ = rb_buf_finish(mut msg, mp)
+            return -1i32
+        }
+        Rt.sleep_ms(RB_POLL_MS)
+    }
+    0i32
+}
+
+priv fn rb_load_script(name: [u8], mut out_script: [u8]) -> i32 needs { Rt, SysDeps } {
+    let nlen = mem_cstr_len(name)
+    if nlen == 0u64 || nlen >= RB_NAME_MAX {
+        return -1i32
+    }
+    let raw = SysDeps.setting_str(c"runbooks_json").raw()
+    if raw == 0u64 {
+        return -1i32
+    }
+    let json_buf: Vec<u8> = Vec.filled(RB_JSON_MAX, 0u8)
+    let jlen: u64 = 0u64
+    {
+        let jdst: [u8] = Vec.slice_mut<u8>(mut json_buf, 0u64, RB_JSON_MAX)
+        jlen = Rt.cstr_read(raw, mut jdst).to_u64()
+    }
+    if jlen == 0u64 {
+        return -1i32
+    }
+    let jview = json_buf.view_of()[0u64..jlen]
+    let span: [u32; 2] = [0u32; 2]
+    let pos: u64 = 0u64
+    let key_name: [u8; 4] = [110u8, 97u8, 109u8, 101u8]
+    let key_script: [u8; 6] = [115u8, 99u8, 114u8, 105u8, 112u8, 116u8]
+    let cand: [u8; 64] = [0u8; 64]
+    while kvm_core.json_arr_next_obj(jview, pos, mut span[..]) {
+        let os = span[0].to_u64()
+        let oe = span[1].to_u64()
+        if oe <= os || oe > jlen {
+            break
+        }
+        let obj = jview[os..oe]
+        let clen = kvm_core.json_obj_str(obj, key_name[..], mut cand[..])
+        if clen >= 0i32 && clen.to_u64() == nlen {
+            let eq = for i in 0u64..nlen {
+                if cand[i] != name[i] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if eq {
+                return kvm_core.json_obj_str(obj, key_script[..], mut out_script)
+            }
+        }
+        pos = oe
+    }
+    -1i32
+}
+
+priv fn rb_log_step(name: [u8], step_num: u32, total: u32, line: [u8]) needs { Rt } {
+    let buf: [u8; 192] = [0u8; 192]
+    let p = rb_buf_push_bytes(mut buf[..], 0u64, name)
+    p = rb_buf_push_str(mut buf[..], p, ": step ")
+    p = rb_buf_push_u32(mut buf[..], p, step_num)
+    p = rb_buf_push_byte(mut buf[..], p, 47u8)
+    p = rb_buf_push_u32(mut buf[..], p, total)
+    p = rb_buf_push_str(mut buf[..], p, ": ")
+    p = rb_buf_push_bytes(mut buf[..], p, line)
+    let len = rb_buf_finish(mut buf[..], p)
+    Rt.log(RT_LOG_INFO, RB_LOG_TAG[..], buf[0u64..len])
+}
+
+priv fn rb_log_done(name: [u8], elapsed_ms: u32) needs { Rt } {
+    let buf: [u8; 128] = [0u8; 128]
+    let p = rb_buf_push_bytes(mut buf[..], 0u64, name)
+    p = rb_buf_push_str(mut buf[..], p, ": done in ")
+    p = rb_buf_push_u32(mut buf[..], p, elapsed_ms)
+    p = rb_buf_push_str(mut buf[..], p, " ms")
+    let len = rb_buf_finish(mut buf[..], p)
+    Rt.log(RT_LOG_INFO, RB_LOG_TAG[..], buf[0u64..len])
+}
+
+priv fn rb_log_warn_kv(name: [u8], sep: str, detail: [u8]) needs { Rt } {
+    let buf: [u8; 192] = [0u8; 192]
+    let p = rb_buf_push_bytes(mut buf[..], 0u64, name)
+    p = rb_buf_push_str(mut buf[..], p, sep)
+    p = rb_buf_push_bytes(mut buf[..], p, detail)
+    let len = rb_buf_finish(mut buf[..], p)
+    Rt.log(RT_LOG_WARN, RB_LOG_TAG[..], buf[0u64..len])
+}
+
+priv fn rb_log_started(name: [u8], source: [u8], steps: u32) needs { Rt } {
+    let buf: [u8; 160] = [0u8; 160]
+    let p = rb_buf_push_bytes(mut buf[..], 0u64, name)
+    p = rb_buf_push_str(mut buf[..], p, ": started by ")
+    let slen = mem_cstr_len(source)
+    if slen > 0u64 {
+        p = rb_buf_push_bytes(mut buf[..], p, source[0u64..slen])
+    } else {
+        p = rb_buf_push_byte(mut buf[..], p, 63u8)
+    }
+    p = rb_buf_push_str(mut buf[..], p, ", ")
+    p = rb_buf_push_u32(mut buf[..], p, steps)
+    p = rb_buf_push_str(mut buf[..], p, " steps")
+    let len = rb_buf_finish(mut buf[..], p)
+    Rt.log(RT_LOG_INFO, RB_LOG_TAG[..], buf[0u64..len])
+}
+
+// --- Runbook Execution Task ------------------------------------------------
+
+priv fn rb_task_body() needs { Rt, SysDeps } {
+    let hdr = rb_hdr_ptr()
+    if hdr == 0u64 {
+        return
+    }
+    let lock = mem_rd_u64(hdr + RB_OFF_LOCK)
+    let scr = mem_rd_u64(hdr + RB_OFF_SCRIPT_PTR)
+    if scr == 0u64 {
+        rb_clear_running(hdr, lock)
+        return
+    }
+
+    let step_count = mem_rd_u32(scr + RB_SCR_OFF_COUNT)
+    let timeout_s: u32 = RB_DEFAULT_TIMEOUT_S
+    let end_state: u8 = RB_STATE_DONE
+    let msg: [u8; 96] = [0u8; 96]
+    let mp0 = rb_buf_push_str(mut msg[..], 0u64, "done")
+    let _ = rb_buf_finish(mut msg[..], mp0)
+
+    let name: [u8; 48] = [0u8; 48]
+    let _ = Rt.cstr_read(hdr + RB_OFF_NAME, mut name[..])
+    let step_line: [u8; 96] = [0u8; 96]
+    let arg: [u8; 160] = [0u8; 160]
+
+    for i in 0u32..step_count {
+        let maddr = scr + RB_SCR_OFF_META + i.to_u64() * 24u64
+        let kind = mem_rd_u32(maddr + 0u64)
+        let line_no = mem_rd_u32(maddr + 4u64)
+        let mod_bits = (mem_rd_u32(maddr + 8u64) & 0xffu32).to_u8()
+        let code = (mem_rd_u32(maddr + 12u64) & 0xffu32).to_u8()
+        let value = mem_rd_u32(maddr + 16u64)
+        let every = mem_rd_u32(maddr + 20u64)
+        let _ = Rt.cstr_read(scr + RB_SCR_OFF_ARGS + i.to_u64() * RB_ARG_MAX, mut arg[..])
+
+        let llen = rb_status_step(
+            hdr,
+            lock,
+            (i + 1u32).to_u16(),
+            kind,
+            value,
+            every,
+            arg[..],
+            mut step_line[..],
+        )
+        rb_log_step(name[..], i + 1u32, step_count, step_line[0u64..llen])
+
+        let ok = true
+        if kind == kvm_core.RB_KIND_KEY {
+            ok = rb_press(hdr, mod_bits, code)
+        } else if kind == kvm_core.RB_KIND_TYPE {
+            ok = rb_type_text(hdr, arg[..])
+        } else if kind == kvm_core.RB_KIND_DELAY {
+            ok = rb_sleep_ms(hdr, value)
+        } else if kind == kvm_core.RB_KIND_TIMEOUT {
+            timeout_s = value
+        } else if kind == kvm_core.RB_KIND_WAIT || kind == kvm_core.RB_KIND_GONE {
+            let r = rb_wait_phrase(hdr, kind, line_no, arg[..], timeout_s, mut msg[..])
+            if r == -1i32 {
+                end_state = RB_STATE_FAILED
+            }
+            ok = r == 0i32
+        } else {
+            let mp = rb_fmt_line_prefix(mut msg[..], line_no)
+            mp = rb_buf_push_str(mut msg[..], mp, rb_kind_name_str(kind))
+            mp = rb_buf_push_str(mut msg[..], mp, " is not enabled in this build")
+            let _ = rb_buf_finish(mut msg[..], mp)
+            end_state = RB_STATE_FAILED
+            ok = false
+        }
+
+        if !ok {
+            if end_state != RB_STATE_FAILED {
+                end_state = RB_STATE_STOPPED
+                let sp = rb_buf_push_str(mut msg[..], 0u64, "stopped at line ")
+                sp = rb_buf_push_u32(mut msg[..], sp, line_no)
+                let _ = rb_buf_finish(mut msg[..], sp)
+            }
+            break
+        }
+    }
+
+    // Nothing may stay held on the target, whichever way the run ended.
+    SysDeps.hid_release_all()
+
+    let started_us = mem_rd_i64(hdr + RB_OFF_STARTED_US)
+    let dt_us = Rt.time_us() - started_us
+    let elapsed_ms: u32 = if dt_us > 0i64 { (dt_us / 1000i64).to_u32() } else { 0u32 }
+    let mlen = mem_cstr_len(msg[..])
+
+    Rt.mutex_lock(lock)
+    mem_wr_u32(hdr + RB_OFF_ELAPSED_MS, elapsed_ms)
+    mem_wr_u8(hdr + RB_OFF_STATE, end_state)
+    Rt.cstr_write(hdr + RB_OFF_MSG, RB_ERR_MAX, msg[0u64..mlen])
+    mem_wr_u32(hdr + RB_OFF_SEQ, mem_rd_u32(hdr + RB_OFF_SEQ) + 1u32)
+    mem_wr_u64(hdr + RB_OFF_SCRIPT_PTR, 0u64)
+    mem_wr_u8(hdr + RB_OFF_RUNNING, 0u8)
+    Rt.mutex_unlock(lock)
+
+    if end_state == RB_STATE_DONE {
+        rb_log_done(name[..], elapsed_ms)
+    } else {
+        rb_log_warn_kv(name[..], ": ", msg[0u64..mlen])
+    }
+
+    Rt.free_mem(scr)
+}
+
+@c_fn("kvm_blood_runbook_task")
+pub fn runbook_task(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps } {
+    rb_task_body()
+}
+
+// --- Public Blood & C FFI Entry Points -------------------------------------
+
+priv fn rb_init_internal() needs { Rt } {
+    if rb_hdr_ptr() != 0u64 {
+        return
+    }
+    let hdr = Rt.psram_calloc(RB_HDR_SIZE)
+    if hdr == 0u64 {
+        return
+    }
+    let lock = Rt.mutex_new()
+    if lock == 0u64 {
+        Rt.free_mem(hdr)
+        return
+    }
+    mem_wr_u64(hdr + RB_OFF_LOCK, lock)
+    mem_wr_u8(hdr + RB_OFF_STATE, RB_STATE_IDLE)
+    rb_cstr_write_str(hdr + RB_OFF_MSG, RB_ERR_MAX, "nothing has run")
+    Rt.slot_set(RT_SLOT_RUNBOOK, hdr)
+    cap_report_ok_internal(CAP_RUNBOOK)
+}
+
+pub fn runbook_init_ffi() needs { Rt } {
+    rb_init_internal()
+}
+
+/// Start the named runbook from `runbooks_json`.
+/// Callable directly by sibling Blood modules (`sched_mod.blood`) and via C FFI.
+pub fn rb_start_internal(
+    name: [u8],
+    source: [u8],
+    mut err_out: [u8],
+) -> i32 needs { Rt, SysDeps, TaskSyms } {
+    if err_out.len > 0u64 {
+        err_out[0] = 0u8
+    }
+    let nlen = mem_cstr_len(name)
+    if nlen == 0u64 || nlen >= RB_NAME_MAX {
+        return ESP_ERR_NOT_FOUND
+    }
+    let hdr = rb_hdr_ptr()
+    if hdr == 0u64 {
+        return ESP_ERR_INVALID_STATE
+    }
+    let lock = mem_rd_u64(hdr + RB_OFF_LOCK)
+    if lock == 0u64 {
+        return ESP_ERR_INVALID_STATE
+    }
+
+    // Fast-fail if busy or USB target is absent before doing any allocations.
+    Rt.mutex_lock(lock)
+    let already_busy = mem_rd_u8(hdr + RB_OFF_RUNNING) != 0u8
+    Rt.mutex_unlock(lock)
+    if already_busy {
+        return ESP_ERR_INVALID_STATE
+    }
+    if !SysDeps.hid_ready() {
+        return ESP_ERR_NOT_SUPPORTED
+    }
+    if Rt.psram_free_bytes() < 65536u64 {
+        return ESP_ERR_NO_MEM
+    }
+
+    // Load and parse BEFORE claiming RB_OFF_RUNNING so an error or OOM never wedges state.
+    let src_vec: Vec<u8> = Vec.filled(RB_SCRIPT_SRC_MAX, 0u8)
+    let slen: i32 = -1i32
+    {
+        let sdst: [u8] = Vec.slice_mut<u8>(mut src_vec, 0u64, RB_SCRIPT_SRC_MAX)
+        slen = rb_load_script(name[0u64..nlen], mut sdst)
+    }
+    if slen < 0i32 {
+        return ESP_ERR_NOT_FOUND
+    }
+
+    let meta_vec: Vec<u32> = Vec.filled(RB_MAX_STEPS * 6u64, 0u32)
+    let args_vec: Vec<u8> = Vec.filled(RB_MAX_STEPS * RB_ARG_MAX, 0u8)
+    let count_arr: [u16; 1] = [0u16; 1]
+    let why: [u8; 96] = [0u8; 96]
+    let parsed = false
+    {
+        let mslice: [u32] = Vec.slice_mut<u32>(mut meta_vec, 0u64, RB_MAX_STEPS * 6u64)
+        let aslice: [u8] = Vec.slice_mut<u8>(mut args_vec, 0u64, RB_MAX_STEPS * RB_ARG_MAX)
+        parsed = rb_parse_impl(
+            src_vec.view_of()[0u64..slen.to_u64()],
+            mut mslice,
+            mut aslice,
+            mut count_arr[..],
+            mut why[..],
+        )
+    }
+    if !parsed {
+        rb_log_warn_kv(name[0u64..nlen], ": will not run: ", why[..])
+        rb_copy_cstr(mut err_out, why[..])
+        return ESP_ERR_INVALID_ARG
+    }
+
+    let scr = Rt.psram_calloc(RB_SCRIPT_SIZE)
+    if scr == 0u64 {
+        return ESP_ERR_NO_MEM
+    }
+
+    let step_count = count_arr[0]
+    mem_wr_u32(scr + RB_SCR_OFF_COUNT, step_count.to_u32())
+    let mview = meta_vec.view_of()
+    let mwords = step_count.to_u64() * 6u64
+    for wi in 0u64..mwords {
+        mem_wr_u32(scr + RB_SCR_OFF_META + wi * 4u64, mview[wi])
+    }
+    let abytes = step_count.to_u64() * RB_ARG_MAX
+    if abytes > 0u64 {
+        Rt.write_bytes(scr + RB_SCR_OFF_ARGS, args_vec.view_of()[0u64..abytes])
+    }
+
+    let empty_line: [u8; 1] = [0u8; 1]
+    Rt.mutex_lock(lock)
+    if mem_rd_u8(hdr + RB_OFF_RUNNING) != 0u8 {
+        Rt.mutex_unlock(lock)
+        Rt.free_mem(scr)
+        return ESP_ERR_INVALID_STATE
+    }
+    mem_wr_u8(hdr + RB_OFF_RUNNING, 1u8)
+    mem_wr_u64(hdr + RB_OFF_SCRIPT_PTR, scr)
+    mem_wr_u8(hdr + RB_OFF_STOP, 0u8)
+    mem_wr_i64(hdr + RB_OFF_STARTED_US, Rt.time_us())
+    mem_wr_u8(hdr + RB_OFF_STATE, RB_STATE_RUNNING)
+    Rt.cstr_write(hdr + RB_OFF_NAME, RB_NAME_MAX, name[0u64..nlen])
+    mem_wr_u16(hdr + RB_OFF_STEP, 0u16)
+    mem_wr_u16(hdr + RB_OFF_STEPS, step_count)
+    Rt.cstr_write(hdr + RB_OFF_LINE, RB_LINE_MAX, empty_line[..])
+    rb_cstr_write_str(hdr + RB_OFF_MSG, RB_ERR_MAX, "running")
+    mem_wr_u32(hdr + RB_OFF_ELAPSED_MS, 0u32)
+    mem_wr_u32(hdr + RB_OFF_SEQ, mem_rd_u32(hdr + RB_OFF_SEQ) + 1u32)
+    Rt.mutex_unlock(lock)
+
+    rb_log_started(name[0u64..nlen], source, step_count.to_u32())
+
+    let fn_addr = TaskSyms.runbook_task().raw()
+    let spawned = Rt.spawn_task(fn_addr, 0u64, RB_LOG_TAG[..], RB_TASK_STACK, RB_TASK_PRIO, true)
+    if !spawned {
+        spawned = Rt.spawn_task(fn_addr, 0u64, RB_LOG_TAG[..], RB_TASK_STACK, RB_TASK_PRIO, false)
+    }
+    if !spawned {
+        Rt.mutex_lock(lock)
+        mem_wr_u64(hdr + RB_OFF_SCRIPT_PTR, 0u64)
+        mem_wr_u8(hdr + RB_OFF_RUNNING, 0u8)
+        mem_wr_u8(hdr + RB_OFF_STATE, RB_STATE_FAILED)
+        rb_cstr_write_str(hdr + RB_OFF_MSG, RB_ERR_MAX, "could not start the runbook task")
+        mem_wr_u32(hdr + RB_OFF_SEQ, mem_rd_u32(hdr + RB_OFF_SEQ) + 1u32)
+        Rt.mutex_unlock(lock)
+        Rt.free_mem(scr)
+        return ESP_ERR_NO_MEM
+    }
+    ESP_OK
+}
+
+pub fn runbook_stop_ffi() -> i32 needs { Rt } {
+    let hdr = rb_hdr_ptr()
+    if hdr == 0u64 || mem_rd_u8(hdr + RB_OFF_RUNNING) == 0u8 {
+        return ESP_ERR_INVALID_STATE
+    }
+    mem_wr_u8(hdr + RB_OFF_STOP, 1u8)
+    ESP_OK
+}
+
+pub fn runbook_get_status_ffi(
+    mut out_u32: [u32],
+    mut out_name: [u8],
+    mut out_line: [u8],
+    mut out_msg: [u8],
+) needs { Rt } {
+    let hdr = rb_hdr_ptr()
+    if hdr == 0u64 {
+        if out_u32.len >= 4u64 {
+            out_u32[0] = RB_STATE_IDLE.to_u32()
+            out_u32[1] = 0u32
+            out_u32[2] = 0u32
+            out_u32[3] = 0u32
+        }
+        if out_name.len > 0u64 { out_name[0] = 0u8 }
+        if out_line.len > 0u64 { out_line[0] = 0u8 }
+        if out_msg.len > 0u64 { out_msg[0] = 0u8 }
+        return
+    }
+    let lock = mem_rd_u64(hdr + RB_OFF_LOCK)
+    Rt.mutex_lock(lock)
+    let state = mem_rd_u8(hdr + RB_OFF_STATE)
+    let step = mem_rd_u16(hdr + RB_OFF_STEP)
+    let steps = mem_rd_u16(hdr + RB_OFF_STEPS)
+    let elapsed_ms = if state == RB_STATE_RUNNING {
+        let dt_us = Rt.time_us() - mem_rd_i64(hdr + RB_OFF_STARTED_US)
+        if dt_us > 0i64 { (dt_us / 1000i64).to_u32() } else { 0u32 }
+    } else {
+        mem_rd_u32(hdr + RB_OFF_ELAPSED_MS)
+    }
+    if out_u32.len >= 4u64 {
+        out_u32[0] = state.to_u32()
+        out_u32[1] = step.to_u32()
+        out_u32[2] = steps.to_u32()
+        out_u32[3] = elapsed_ms
+    }
+    if out_name.len > 0u64 {
+        let _ = Rt.cstr_read(hdr + RB_OFF_NAME, mut out_name)
+    }
+    if out_line.len > 0u64 {
+        let _ = Rt.cstr_read(hdr + RB_OFF_LINE, mut out_line)
+    }
+    if out_msg.len > 0u64 {
+        let _ = Rt.cstr_read(hdr + RB_OFF_MSG, mut out_msg)
+    }
+    Rt.mutex_unlock(lock)
+}
+
+pub fn runbook_seq_ffi() -> u32 needs { Rt } {
+    let hdr = rb_hdr_ptr()
+    if hdr == 0u64 {
+        return 0u32
+    }
+    let lock = mem_rd_u64(hdr + RB_OFF_LOCK)
+    Rt.mutex_lock(lock)
+    let seq = mem_rd_u32(hdr + RB_OFF_SEQ)
+    Rt.mutex_unlock(lock)
+    seq
+}

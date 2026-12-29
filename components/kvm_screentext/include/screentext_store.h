@@ -7,9 +7,17 @@
  */
 #pragma once
 
+#include "kvm_blood.h"
 #include "screentext.h"
 
+#include <stddef.h>
 #include <stdint.h>
+#include <string.h>
+
+_Static_assert(offsetof(screentext_grid_t, cols) == 0 &&
+                   offsetof(screentext_grid_t, rows) == 2 &&
+                   offsetof(screentext_grid_t, cells) == 16,
+               "screentext_grid_t layout must match blood/kvm_fw/screentext_mod.blood");
 
 #ifdef __cplusplus
 extern "C" {
@@ -23,22 +31,25 @@ extern "C" {
  * two tasks racing to create one mutex end up holding different mutexes, which
  * is worse than no mutex at all.
  */
-void screentext_store_init(void);
+static inline void screentext_store_init(void)
+{
+    kvm_blood_st_store_init((uint64_t)sizeof(screentext_grid_t));
+}
 
 /**
  * The capture task's working buffer, or NULL when PSRAM could not spare one.
  * Same buffer every time; only the capture task may write to it.
  */
-screentext_grid_t *screentext_scratch(void);
+static inline screentext_grid_t *screentext_scratch(void)
+{
+    return (screentext_grid_t *)(uintptr_t)kvm_blood_st_scratch();
+}
 
 /** Publish a reading, or pass NULL to say the screen no longer holds text. */
-void screentext_publish(const screentext_grid_t *grid);
-
-/**
- * Copy out the last reading. False when nothing has been read - no text screen
- * has been seen, or the last one has been replaced by a picture.
- */
-bool screentext_latest(screentext_grid_t *out, uint32_t *age_ms);
+static inline void screentext_publish(const screentext_grid_t *grid)
+{
+    kvm_blood_st_publish((uint64_t)(uintptr_t)grid);
+}
 
 /**
  * Say that somebody is asking for a reading right now.
@@ -53,34 +64,22 @@ bool screentext_latest(screentext_grid_t *out, uint32_t *age_ms);
  * a hint, not a command: it lifts the resolution policy, nothing else - the
  * picture must still settle, and the screen must still read as characters.
  */
-void screentext_request(void);
+static inline void screentext_request(void)
+{
+    kvm_blood_st_request();
+}
 
 /** Whether a request made by screentext_request() is still standing. */
-bool screentext_requested(void);
-
-/**
- * How many readings have been published. Changes whenever what a reader would
- * see changes - a new reading, or the screen ceasing to hold text - so somebody
- * pushing readings out can tell "nothing new" from "read it again" without
- * copying a grid to compare.
- */
-uint32_t screentext_seq(void);
-
-/**
- * Say that somebody is being sent every reading as it happens, rather than
- * asking for one now and then.
- *
- * It is the console with its text layer open, and it changes two things: the
- * ask above never lapses while it lasts, and the capture side reads on a
- * streaming budget instead of a polling one - a keypress on a boot menu should
- * move the highlight in about the time the target takes to repaint, not in the
- * second an ask-and-poll round trip costs. Balanced calls; safe to nest.
- */
-void screentext_stream_enter(void);
-void screentext_stream_leave(void);
+static inline bool screentext_requested(void)
+{
+    return kvm_blood_st_requested();
+}
 
 /** Whether anyone is being streamed readings right now. */
-bool screentext_streaming(void);
+static inline bool screentext_streaming(void)
+{
+    return kvm_blood_st_streaming();
+}
 
 /** Longest phrase an alert can carry, including its terminator. */
 /* Every phrase on screen at once, comma-separated - not just the first. Sized so
@@ -97,10 +96,15 @@ bool screentext_streaming(void);
  * them. @p seq changes on every transition, so a reader can tell a new alert
  * from the same one still standing.
  */
-void screentext_alert_set(const char *phrase);
-
-/** The phrase currently on screen, if any. False when nothing is raised. */
-bool screentext_alert_get(char *buf, size_t cap, uint32_t *seq);
+static inline void screentext_alert_set(const char *phrase)
+{
+    if (phrase && phrase[0] != '\0') {
+        kvm_blood_st_alert_set((const uint8_t *)phrase, strlen(phrase), true);
+    } else {
+        static const uint8_t empty = 0;
+        kvm_blood_st_alert_set(&empty, 0, false);
+    }
+}
 
 #ifdef __cplusplus
 }

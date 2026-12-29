@@ -36,9 +36,12 @@
  */
 #pragma once
 
+#include "kvm_blood.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -90,6 +93,12 @@ typedef enum {
     SCREENTEXT_FMT_RGB888, /**< three bytes per pixel; the order does not matter
                             *   here, brightness is taken symmetrically */
 } screentext_fmt_t;
+
+#ifndef __cplusplus
+_Static_assert(SCREENTEXT_FMT_UYVY == 0, "SCREENTEXT_FMT_UYVY must match Blood");
+_Static_assert(SCREENTEXT_FMT_YUYV == 1, "SCREENTEXT_FMT_YUYV must match Blood");
+_Static_assert(SCREENTEXT_FMT_RGB888 == 2, "SCREENTEXT_FMT_RGB888 must match Blood");
+#endif
 
 /** A captured frame to read, as it sits in the capture buffer. */
 typedef struct {
@@ -147,7 +156,10 @@ static inline bool screentext_marked(const screentext_grid_t *g, size_t index)
  * 19, and a grid no larger than SCREENTEXT_MAX_COLS by SCREENTEXT_MAX_ROWS.
  * Yes here means "worth looking at", not "is text" - only the scan can say that.
  */
-bool screentext_mode_supported(uint32_t width, uint32_t height);
+static inline bool screentext_mode_supported(uint32_t width, uint32_t height)
+{
+    return kvm_blood_screentext_mode_ok(width, height, SCREENTEXT_MAX_COLS);
+}
 
 /**
  * Whether a mode is worth reading with nobody asking for it.
@@ -155,7 +167,10 @@ bool screentext_mode_supported(uint32_t width, uint32_t height);
  * The same test, narrowed to SCREENTEXT_UNPROMPTED_MAX_COLS. Everything this
  * says yes to, screentext_mode_supported() says yes to as well.
  */
-bool screentext_mode_unprompted(uint32_t width, uint32_t height);
+static inline bool screentext_mode_unprompted(uint32_t width, uint32_t height)
+{
+    return kvm_blood_screentext_mode_ok(width, height, SCREENTEXT_UNPROMPTED_MAX_COLS);
+}
 
 /**
  * Read @p frame into @p out.
@@ -164,13 +179,46 @@ bool screentext_mode_unprompted(uint32_t width, uint32_t height);
  * graphical setup, a photograph - which is the common case and costs only the
  * sample of cells it takes to find out.
  */
-bool screentext_scan(const screentext_frame_t *frame, screentext_grid_t *out);
+static inline bool screentext_scan(const screentext_frame_t *frame, screentext_grid_t *out)
+{
+    if (!frame || !frame->pixels || !out) {
+        return false;
+    }
+    const uint32_t bpp = (frame->fmt == SCREENTEXT_FMT_RGB888) ? 3u : 2u;
+    const uint32_t stride = frame->stride ? frame->stride : frame->width * bpp;
+    const size_t total = (size_t)stride * (size_t)frame->height;
+    const uint32_t params[4] = {frame->width, frame->height, stride, (uint32_t)frame->fmt};
+    uint16_t meta[7] = {0};
+
+    if (!kvm_blood_st_scan(frame->pixels, total, params, 4, out->cells, SCREENTEXT_MAX_CELLS,
+                           out->marks, sizeof(out->marks), meta, 7)) {
+        return false;
+    }
+
+    out->cols = meta[0];
+    out->rows = meta[1];
+    out->cell_w = (uint8_t)meta[2];
+    out->cell_h = (uint8_t)meta[3];
+    out->x0 = meta[4];
+    out->y0 = meta[5];
+    out->width = (uint16_t)frame->width;
+    out->height = (uint16_t)frame->height;
+    out->confidence = (uint8_t)meta[6];
+    return true;
+}
 
 /**
  * The grid as UTF-8, rows joined by newlines, trailing blanks on each row
  * removed. Returns the length written, excluding the terminator.
  */
-size_t screentext_to_utf8(const screentext_grid_t *grid, char *buf, size_t cap);
+static inline size_t screentext_to_utf8(const screentext_grid_t *grid, char *buf, size_t cap)
+{
+    if (!grid || !buf || cap == 0) {
+        return 0;
+    }
+    return kvm_blood_screentext_to_utf8(grid->cells, (size_t)grid->cols * grid->rows,
+                                        grid->cols, grid->rows, (uint8_t *)buf, cap);
+}
 
 /**
  * Does row @p row read as @p needle anywhere along it? @p needle must already
@@ -179,15 +227,22 @@ size_t screentext_to_utf8(const screentext_grid_t *grid, char *buf, size_t cap);
  * Anything outside ASCII cannot be in a phrase the operator typed, so it
  * simply never matches.
  */
-bool screentext_row_contains(const screentext_grid_t *grid, uint16_t row, const char *needle);
+static inline bool screentext_row_contains(const screentext_grid_t *grid, uint16_t row,
+                                           const char *needle)
+{
+    if (!grid || !needle) {
+        return false;
+    }
+    return kvm_blood_screentext_row_contains(grid->cells, (size_t)grid->cols * grid->rows,
+                                             grid->cols, row, (const uint8_t *)needle,
+                                             strlen(needle));
+}
 
 /**
  * Is @p phrase on the screen, on any one row? Case is ignored. A phrase longer
  * than SCREENTEXT_PHRASE_MAX - 1 is never found rather than matched in part.
  */
 #define SCREENTEXT_PHRASE_MAX 128
-bool screentext_has(const screentext_grid_t *grid, const char *phrase);
-
 #ifdef __cplusplus
 }
 #endif

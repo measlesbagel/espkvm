@@ -1,0 +1,36 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Unit tests for pure-Blood runbook chord parsing and DuckyScript detection.
+namespace kvm_core;
+
+test "runbook chord parser covers modifiers, rules, named keys, and refusals" {
+    let r1 = rb_parse_chord(std.bytes.of_str("Ctrl + Alt + Del").view_of())
+    assert r1.err_code == RB_CHORD_OK
+    assert r1.mod_bits == 0x05u8
+    assert r1.code == 0x4cu8
+
+    let r2 = rb_parse_chord(std.bytes.of_str("win+r").view_of())
+    assert r2.err_code == RB_CHORD_OK
+    assert r2.mod_bits == 0x08u8
+    assert r2.code == 0x15u8
+
+    let r3 = rb_parse_chord(std.bytes.of_str("ctrl+shift").view_of())
+    assert r3.err_code == RB_CHORD_OK
+    assert r3.mod_bits == 0x03u8
+    assert r3.code == 0x00u8
+
+    assert rb_parse_chord(std.bytes.of_str("a+b").view_of()).err_code == RB_CHORD_MULTI_KEY
+    assert rb_parse_chord(std.bytes.of_str("").view_of()).err_code == RB_CHORD_EMPTY
+    let bad = rb_parse_chord(std.bytes.of_str("ctrl+f13").view_of())
+    assert bad.err_code == RB_CHORD_UNKNOWN_KEY
+    assert bad.bad_start == 5u32
+    assert bad.bad_len == 3u32
+}
+
+test "runbook ducky detector distinguishes DuckyScript from native scripts" {
+    assert rb_is_ducky(std.bytes.of_str("REM hi\nGUI r\n").view_of())
+    assert rb_is_ducky(std.bytes.of_str("\n  F12\n").view_of())
+    assert !rb_is_ducky(std.bytes.of_str("KEY ctrl+c\nTYPE hello\n").view_of())
+    assert !rb_is_ducky(std.bytes.of_str("# comment\nkey f2\n").view_of())
+}

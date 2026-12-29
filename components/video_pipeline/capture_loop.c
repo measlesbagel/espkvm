@@ -12,7 +12,6 @@
 #include "capture_priv.h"
 
 #include <inttypes.h>
-#include "kvm_regions.h"
 #include "screentext_store.h"
 #include "capture.h"
 #include "fps_gate.h"
@@ -33,7 +32,6 @@
 #include "esp_heap_caps.h"
 #include "kvm_bridge.h"
 #include "video_frame.h"
-#include "usb_video.h"
 
 /*
  * Encoding a frame while it is still coming in (rev 3.x, H.264).
@@ -138,17 +136,15 @@ static int64_t next_data_us(const frame_timing_t *t)
  * started arriving (@p data_us) and when it will be complete (@p landing_us);
  * 0 when it should wait for the whole frame.
  */
-static int64_t early_start_us(const capture_ctx_t *c, int idx, int64_t *data_us, int64_t *landing_us,
-                              size_t *lead_bytes)
+static int64_t early_start_us(const capture_ctx_t *c, const kvm_video_status_t *st, int idx,
+                              int64_t *data_us, int64_t *landing_us, size_t *lead_bytes)
 {
-    kvm_video_status_t st;
-    capture_status_get(&st);
     frame_timing_t t;
-    if (idx < 0 || st.encode_us == 0 || !frame_timing(c, &st, &t)) {
+    if (idx < 0 || st->encode_us == 0 || !frame_timing(c, st, &t)) {
         return 0;
     }
     int64_t lead_us = t.line_ns * EARLY_LEAD_LINES / 1000;
-    const int64_t catch_up_us = t.active_us - (int64_t)st.encode_us * 3 / 4;
+    const int64_t catch_up_us = t.active_us - (int64_t)st->encode_us * 3 / 4;
     if (catch_up_us > lead_us) {
         lead_us = catch_up_us;
     }
@@ -191,11 +187,9 @@ static void early_gate(bool want)
     }
 }
 
-static bool early_gate_wanted(void)
+static bool early_gate_wanted(const kvm_video_status_t *st)
 {
-    kvm_video_status_t st;
-    capture_status_get(&st);
-    return (uint64_t)st.input_hz * st.encode_us >= 1700000u;
+    return (uint64_t)st->input_hz * st->encode_us >= 1700000u;
 }
 #endif
 
@@ -284,22 +278,6 @@ static const capture_codec_t *codec_switch(const capture_codec_t *from, const ca
     return NULL;
 }
 
-/* The screen areas look at the same frame, at the same moment, as the text
-   reader and the flat-colour check: held, in cache, still in capture order.
-   24-bit frames land blue first. */
-static void regions_tick(capture_ctx_t *c, const void *src)
-{
-    const region_frame_t f = {
-        .px = src,
-        .w = (uint16_t)c->hres,
-        .h = (uint16_t)c->vres,
-        .bytes_per_px = (uint8_t)capture_pixfmt_bytes(),
-        .luma_off = capture_pixfmt()->luma_first ? 0u : 1u,
-        .bgr = true,
-    };
-    kvm_regions_scan(&f);
-}
-
 bool capture_read_newest(capture_ctx_t *c, capture_frame_fn_t fn)
 {
     portENTER_CRITICAL(&c->fb_lock);
@@ -320,16 +298,6 @@ bool capture_read_newest(capture_ctx_t *c, capture_frame_fn_t fn)
     return ok;
 }
 
-/* With nobody watching nothing is encoded. An area that reports somewhere
-   still gets its look: hold the newest frame, at the areas' own pace. */
-static void regions_idle(capture_ctx_t *c)
-{
-    if (!c->signal_present || !kvm_regions_due_unwatched()) {
-        return;
-    }
-    (void)capture_read_newest(c, regions_tick);
-}
-
 /*
  * Idle: nothing is encoded, and the readers left (an area, a text watch, the
  * display's picture) take a frame at their own pace, 200 ms at the quickest.
@@ -339,11 +307,14 @@ static void regions_idle(capture_ctx_t *c)
  */
 #define IDLE_FRAME_MS 200
 #define IDLE_POLL_MS 10
+/* Flat-screen settle window is 3000 ms; sampling at 4 Hz keeps detection exact
+ * while avoiding a 4.15 MB M2C cache invalidate on ~85-90% of encoded frames. */
+#define FLAT_TICK_INTERVAL_US (250 * 1000)
 
 static bool frames_idle(void)
 {
-    return video_frame_viewer_count() == 0 && !capture_thumb_wanted() && !screentext_streaming() &&
-           !capture_snapshot_wanted() && !capture_vnc_snapshot_wanted();
+    return video_frame_viewer_count() == 0 && !screentext_streaming() &&
+           !capture_snapshot_wanted();
 }
 
 void capture_loop_run(capture_ctx_t *c)
@@ -363,6 +334,7 @@ void capture_loop_run(capture_ctx_t *c)
     int64_t next_encode_us = 0; /* frame rate limit: when the next encode is due */
     int64_t last_mjpeg_us = 0;  /* when an MJPEG encode was last let through */
     int64_t idle_frame_us = 0;  /* when a frame was last let in while idle */
+    int64_t last_flat_us = 0;   /* throttle 4.15 MB M2C + flat scan to 4 Hz */
 #if CAPTURE_EARLY_ENCODE
     /* When the frame last encoded early started arriving, so it is not taken
      * twice; and whether the turn after an encode may skip waiting for a frame. */
@@ -374,22 +346,6 @@ void capture_loop_run(capture_ctx_t *c)
 
     while (1) {
         esp_task_wdt_reset();
-#if CONFIG_KVM_ENABLE_USB_VIDEO
-        const bool wants_usb = capture_usb_wanted();
-        const bool has_usb = codec == capture_codec_usb();
-        if (wants_usb != has_usb && esp_timer_get_time() >= switch_retry_us) {
-            codec = codec_switch(codec, wants_usb ? capture_codec_usb() : codec_wanted());
-            force_publish = true;
-            if ((codec == capture_codec_usb()) != wants_usb) {
-                switch_retry_us = esp_timer_get_time() + 2000000;
-            }
-        }
-        if (codec == capture_codec_usb()) {
-            codec->encode(c, NULL, false);
-            usb_video_wait();
-            continue;
-        }
-#endif
         /*
          * No codec is open: every path out of here closed one and could not
          * open another, which on this device means memory. Keep the loop alive
@@ -576,8 +532,6 @@ void capture_loop_run(capture_ctx_t *c)
             /* Nobody to encode for - but a watch set to look for words on the
              * screen exists for exactly this state, so give it the frame. */
             capture_screentext_idle(c);
-            regions_idle(c);
-            capture_thumb_idle(c);
             continue;
         }
 
@@ -617,8 +571,6 @@ void capture_loop_run(capture_ctx_t *c)
             const int64_t lead_us = (int64_t)st.encode_us + (st.input_hz ? 1000000 / st.input_hz : 20000);
             if (now - last_mjpeg_us < 250000 && !video_frame_wanted(lead_us)) {
                 capture_screentext_idle(c);
-                regions_idle(c);
-                capture_thumb_idle(c);
                 continue;
             }
             last_mjpeg_us = now;
@@ -628,14 +580,14 @@ void capture_loop_run(capture_ctx_t *c)
 #if CAPTURE_EARLY_ENCODE
         int64_t early_at_us = 0;
         size_t early_lead_bytes = 0;
-        early_gate(codec == capture_codec_h264() && early_gate_wanted());
-        /* A frame the VNC client waits for is taken once it has landed, so
-         * its JPEG can run beside the H.264 of the same buffer. */
-        if (codec == capture_codec_h264() && !capture_vnc_snapshot_wanted()) {
+        if (codec == capture_codec_h264()) {
+            kvm_video_status_t est;
+            capture_status_get(&est);
+            early_gate(early_gate_wanted(&est));
             /* The frame the DMA is writing now, if it may be started on. */
             const int w = c->write_fb_idx;
             int64_t data_us = 0;
-            early_at_us = early_start_us(c, w, &data_us, &landed_us, &early_lead_bytes);
+            early_at_us = early_start_us(c, &est, w, &data_us, &landed_us, &early_lead_bytes);
             if (early_at_us > 0 && data_us <= early_data_us) {
                 early_at_us = 0; /* that one was encoded already */
             }
@@ -650,6 +602,8 @@ void capture_loop_run(capture_ctx_t *c)
                     early_data_us = data_us;
                 }
             }
+        } else {
+            early_gate(false);
         }
 #endif
         int hidx;
@@ -699,16 +653,31 @@ void capture_loop_run(capture_ctx_t *c)
             capture_status_add_wait(waited > 0 ? (uint32_t)waited : 0u);
         }
 
-        /* The frame is held and in cache: the one moment it can be read as text
-         * without paying for either. Costs a few hundred reads unless this is a
-         * text mode that has stopped moving. A frame still coming in is read
-         * after its encode instead. */
+        /* Only invalidate the 4 MB CSI frame from L2 cache when a CPU reader
+         * will actually inspect pixels this turn (screentext, 4 Hz flat check,
+         * snapshot crop, or CPU YUV swap on pre-3.0 H.264). Hardware encoders
+         * read PSRAM directly via DMA. */
+        bool need_snap = false;
         if (!early) {
-            ESP_ERROR_CHECK(esp_cache_msync(src, c->frame_bytes, ESP_CACHE_MSYNC_FLAG_DIR_M2C));
-            capture_screentext_tick(c, src);
-            capture_flat_tick(c, src);
-            regions_tick(c, src);
-            capture_thumb_tick(c, src);
+            const bool need_st = capture_screentext_needs_frame(c);
+            need_snap = capture_snapshot_wanted();
+            const int64_t now_rd = esp_timer_get_time();
+            const bool need_flat = (now_rd - last_flat_us) >= FLAT_TICK_INTERVAL_US;
+#if CAPTURE_YUV_SWAP
+            const bool need_cpu_enc = (codec == capture_codec_h264());
+#else
+            const bool need_cpu_enc = false;
+#endif
+            if (need_st || need_flat || need_snap || need_cpu_enc) {
+                ESP_ERROR_CHECK(esp_cache_msync(src, c->frame_bytes, ESP_CACHE_MSYNC_FLAG_DIR_M2C));
+                if (need_st) {
+                    capture_screentext_tick(c, src);
+                }
+                if (need_flat) {
+                    last_flat_us = now_rd;
+                    capture_flat_tick(c, src);
+                }
+            }
         }
 
 #if CAPTURE_YUV_CODE
@@ -733,19 +702,21 @@ void capture_loop_run(capture_ctx_t *c)
 #endif
 
 #if CAPTURE_YUV_CODE
-        if (swapping && h264_running && (capture_snapshot_wanted() || capture_vnc_snapshot_wanted())) {
-            void *ordered = capture_yuv_swap(c, src);
-            if (ordered) {
-                capture_snapshot_tick(c, ordered);
+        if (need_snap) {
+            if (swapping && h264_running) {
+                void *ordered = capture_yuv_swap(c, src);
+                if (ordered) {
+                    capture_snapshot_tick(c, ordered);
+                }
+                /* Only for this picture: kept, its 4 MB is what MJPEG can no
+                 * longer find in one piece when the operator switches back. */
+                capture_yuv_swap_release();
+            } else {
+                capture_snapshot_tick(c, src);
             }
-            /* Only for this picture: kept, its 4 MB is what MJPEG can no
-             * longer find in one piece when the operator switches back. */
-            capture_yuv_swap_release();
-        } else {
-            capture_snapshot_tick(c, src);
         }
 #else
-        if (!early) {
+        if (!early && need_snap) {
             capture_snapshot_tick(c, src);
         }
 #endif
@@ -758,18 +729,29 @@ void capture_loop_run(capture_ctx_t *c)
             portENTER_CRITICAL(&c->fb_lock);
             const bool landed = c->write_fb_idx != hidx;
             portEXIT_CRITICAL(&c->fb_lock);
-            if (landed) {
-                ESP_ERROR_CHECK(esp_cache_msync(src, c->frame_bytes, ESP_CACHE_MSYNC_FLAG_DIR_M2C));
-                capture_screentext_tick(c, src);
-                capture_flat_tick(c, src);
-                regions_tick(c, src);
-                capture_thumb_tick(c, src);
-                capture_snapshot_tick(c, src);
-            }
             early_next = true;
-            /* Let the next frame through from its start while the loop comes
-             * round; it must not wait behind a closed gate. */
+            /* Open the CSI gate immediately so the next frame starts arriving
+             * into another ring slot before any optional CPU readers touch hidx. */
             capture_hw_frame_gate_open();
+            if (landed) {
+                const bool need_st = capture_screentext_needs_frame(c);
+                const bool need_snap = capture_snapshot_wanted();
+                const int64_t now_rd = esp_timer_get_time();
+                const bool need_flat = (now_rd - last_flat_us) >= FLAT_TICK_INTERVAL_US;
+                if (need_st || need_flat || need_snap) {
+                    ESP_ERROR_CHECK(esp_cache_msync(src, c->frame_bytes, ESP_CACHE_MSYNC_FLAG_DIR_M2C));
+                    if (need_st) {
+                        capture_screentext_tick(c, src);
+                    }
+                    if (need_flat) {
+                        last_flat_us = now_rd;
+                        capture_flat_tick(c, src);
+                    }
+                    if (need_snap) {
+                        capture_snapshot_tick(c, src);
+                    }
+                }
+            }
         }
 #endif
         if (ee == ESP_OK) {
@@ -816,7 +798,6 @@ void capture_loop_run(capture_ctx_t *c)
             }
         }
 
-        capture_vnc_snapshot_wait(); /* it may still be reading the buffer */
         capture_park_frame_end();
         portENTER_CRITICAL(&c->fb_lock);
         c->held_fb_idx = -1;

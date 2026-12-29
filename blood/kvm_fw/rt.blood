@@ -1,0 +1,894 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Shared Blood OS/runtime extern services (`Rt`, `SysDeps`, `TaskSyms`) backing
+/// Blood-native ESP-KVM subsystems (screentext, runbook, scheduler, notify,
+/// timing, serial, rtc, media, mqtt, ...).
+namespace kvm_fw;
+
+// Singleton handle slot IDs in `kvm_rt_slot_get/set` (0..31).
+pub const RT_SLOT_SCREENTEXT: u32 = 0u32
+pub const RT_SLOT_RUNBOOK: u32 = 1u32
+pub const RT_SLOT_SCHED: u32 = 2u32
+pub const RT_SLOT_NOTIFY: u32 = 3u32
+pub const RT_SLOT_TIMING: u32 = 4u32
+pub const RT_SLOT_SERIAL: u32 = 5u32
+pub const RT_SLOT_RTC: u32 = 6u32
+pub const RT_SLOT_MEDIA: u32 = 7u32
+pub const RT_SLOT_MQTT: u32 = 8u32
+pub const RT_SLOT_CAPS: u32 = 9u32
+pub const RT_SLOT_THERMAL: u32 = 10u32
+pub const RT_SLOT_PROF_AUTO: u32 = 11u32
+pub const RT_SLOT_OTA_TRIAL: u32 = 12u32
+pub const RT_SLOT_FW_WATCH: u32 = 13u32
+pub const RT_SLOT_TLS_GUARD: u32 = 14u32
+pub const RT_SLOT_MEM_GUARD: u32 = 15u32
+pub const RT_SLOT_NET_GUARD: u32 = 16u32
+pub const RT_SLOT_JIGGLER: u32 = 17u32
+pub const RT_SLOT_SERIAL_API: u32 = 18u32
+pub const RT_SLOT_IPV6: u32 = 19u32
+pub const RT_SLOT_FW_INSTALL: u32 = 20u32
+pub const RT_SLOT_RESTART_TIMER: u32 = 21u32
+pub const RT_SLOT_SYSTEM_API: u32 = 22u32
+pub const RT_SLOT_MEDIA_WS: u32 = 23u32
+pub const RT_SLOT_URL_MEDIA_LOCK: u32 = 24u32
+pub const RT_SLOT_URL_MEDIA: u32 = 25u32
+pub const RT_SLOT_MCP_API: u32 = 26u32
+pub const RT_SLOT_OIDC_CLIENT: u32 = 27u32
+pub const RT_SLOT_OIDC_API: u32 = 28u32
+pub const RT_SLOT_SETTINGS: u32 = 29u32
+pub const RT_SLOT_PROFILES: u32 = 30u32
+pub const RT_SLOT_NET_SNAP: u32 = 31u32
+pub const RT_SLOT_WS_SERVER: u32 = 32u32
+pub const RT_SLOT_VIDEO_WS: u32 = 33u32
+pub const RT_SLOT_AUTH: u32 = 34u32
+pub const RT_SLOT_BOARD: u32 = 35u32
+pub const RT_SLOT_BOOT_TIMER: u32 = 36u32
+pub const RT_SLOT_HTTP_SERVER: u32 = 37u32
+pub const RT_SLOT_VIDEO_FRAME: u32 = 38u32
+pub const RT_SLOT_VF_SEQ: u32 = 39u32
+pub const RT_SLOT_ETHERNET: u32 = 40u32
+pub const RT_SLOT_CAP_STATUS: u32 = 41u32
+pub const RT_SLOT_USB_HID: u32 = 42u32
+
+// Spinlock IDs in `kvm_rt_crit_enter/exit` (0..23).
+pub const RT_CRIT_TIMING: u32 = 0u32
+pub const RT_CRIT_MEDIA: u32 = 1u32
+pub const RT_CRIT_OTA: u32 = 2u32
+pub const RT_CRIT_MEM: u32 = 3u32
+pub const RT_CRIT_NET: u32 = 4u32
+pub const RT_CRIT_TLS: u32 = 5u32
+pub const RT_CRIT_FW_INSTALL: u32 = 6u32
+pub const RT_CRIT_MEDIA_SLOW: u32 = 7u32
+pub const RT_CRIT_URL_MEDIA: u32 = 8u32
+pub const RT_CRIT_MCP: u32 = 9u32
+pub const RT_CRIT_OIDC: u32 = 10u32
+pub const RT_CRIT_VIDEO_WS: u32 = 11u32
+pub const RT_CRIT_BOARD: u32 = 12u32
+pub const RT_CRIT_VF_WAITERS: u32 = 13u32
+pub const RT_CRIT_VF_VIEWERS: u32 = 14u32
+pub const RT_CRIT_CAP_STATUS: u32 = 15u32
+pub const RT_CRIT_USB_HID: u32 = 16u32
+pub const RT_CRIT_USB_MSC: u32 = 17u32
+
+// Log levels matching `kvm_rt_log`.
+pub const RT_LOG_ERR: i32 = 1i32
+pub const RT_LOG_WARN: i32 = 2i32
+pub const RT_LOG_INFO: i32 = 3i32
+
+// Capability IDs matching `components/kvm_config/include/kvm_caps.h`.
+pub const CAP_H264: u32 = 2u32
+pub const CAP_MSC: u32 = 4u32
+pub const CAP_WOL: u32 = 6u32
+pub const CAP_HTTPS: u32 = 8u32
+pub const CAP_OTA: u32 = 9u32
+pub const CAP_NET_STATIC: u32 = 10u32
+pub const CAP_RUNBOOK: u32 = 15u32
+pub const CAP_SCHED: u32 = 16u32
+pub const CAP_NOTIFY: u32 = 17u32
+pub const CAP_SERIAL: u32 = 19u32
+pub const CAP_GPIO: u32 = 23u32
+pub const CAP_OIDC: u32 = 27u32
+
+// Common ESP-IDF error codes (`esp_err.h`).
+pub const ESP_OK: i32 = 0i32
+pub const ESP_FAIL: i32 = -1i32
+pub const ESP_ERR_NO_MEM: i32 = 0x101i32
+pub const ESP_ERR_INVALID_ARG: i32 = 0x102i32
+pub const ESP_ERR_INVALID_STATE: i32 = 0x103i32
+pub const ESP_ERR_INVALID_SIZE: i32 = 0x104i32
+pub const ESP_ERR_NOT_FOUND: i32 = 0x105i32
+pub const ESP_ERR_NOT_SUPPORTED: i32 = 0x106i32
+pub const ESP_ERR_TIMEOUT: i32 = 0x107i32
+pub const ESP_ERR_INVALID_VERSION: i32 = 0x10ai32
+pub const ESP_ERR_NOT_FINISHED: i32 = 0x10ci32
+pub const ESP_ERR_NOT_ALLOWED: i32 = 0x10di32
+pub const ESP_ERR_NVS_NOT_FOUND: i32 = 0x1102i32
+pub const ESP_ERR_NVS_NOT_ENOUGH_SPACE: i32 = 0x1105i32
+pub const ESP_ERR_OTA_VALIDATE_FAILED: i32 = 0x1503i32
+
+// Flags for `Rt.http_send_resp` / `Rt.http_send_resp_raw`.
+pub const HTTP_HDR_NO_STORE: u32 = 1u32
+
+shareable extern service Rt {
+    fn slot_get(id: u32) -> u64 = "kvm_rt_slot_get";
+    fn slot_set(id: u32, val: u64) = "kvm_rt_slot_set";
+    fn slot_cas(id: u32, expected: u64, desired: u64) -> bool = "kvm_rt_slot_cas";
+
+    fn mutex_new() -> u64 = "kvm_rt_mutex_new";
+    fn mutex_lock(h: u64) = "kvm_rt_mutex_lock";
+    fn mutex_lock_ms(h: u64, timeout_ms: u32) -> bool = "kvm_rt_mutex_lock_ms";
+    fn mutex_unlock(h: u64) = "kvm_rt_mutex_unlock";
+    fn mutex_delete(h: u64) = "kvm_rt_mutex_delete";
+    fn crit_enter(id: u32) = "kvm_rt_crit_enter";
+    fn crit_exit(id: u32) = "kvm_rt_crit_exit";
+
+    fn queue_new(len: u32, item_bytes: u32) -> u64 = "kvm_rt_queue_new";
+    fn queue_delete(q: u64) = "kvm_rt_queue_delete";
+    fn queue_send_nowait(q: u64, item: [u8]) -> bool = "kvm_rt_queue_send_nowait";
+    fn queue_send(q: u64, item: [u8], timeout_ms: i32) -> bool = "kvm_rt_queue_send";
+    fn queue_recv(q: u64, mut out: [u8], timeout_ms: i32) -> bool = "kvm_rt_queue_recv";
+    fn queue_waiting(q: u64) -> u32 = "kvm_rt_queue_waiting";
+
+    fn dram_calloc(bytes: u64) -> u64 = "kvm_rt_dram_calloc";
+    fn psram_calloc(bytes: u64) -> u64 = "kvm_rt_psram_calloc";
+    fn psram_aligned_alloc(align: u64, bytes: u64) -> u64 = "kvm_rt_psram_aligned_alloc";
+    fn free_mem(ptr: u64) = "kvm_rt_free";
+    fn psram_free_bytes() -> u64 = "kvm_rt_psram_free_bytes";
+    fn internal_free_bytes() -> u64 = "kvm_rt_internal_free_bytes";
+    fn internal_largest_bytes() -> u64 = "kvm_rt_internal_largest_bytes";
+    fn memcpy_raw(dst: u64, src: u64, len: u64) = "kvm_rt_memcpy";
+    fn memset_raw(dst: u64, val: u8, len: u64) = "kvm_rt_memset";
+    fn memcmp_raw(a: u64, b: u64, len: u64) -> bool = "kvm_rt_memcmp_raw";
+    fn read_bytes(src: u64, mut dst: [u8]) = "kvm_rt_read_bytes";
+    fn write_bytes(dst: u64, src: [u8]) = "kvm_rt_write_bytes";
+    fn write_bytes_z(dst: u64, src: [u8]) = "kvm_rt_write_bytes_z";
+    fn rd_u8(addr: u64) -> u8 = "kvm_rt_rd_u8";
+    fn wr_u8(addr: u64, val: u8) = "kvm_rt_wr_u8";
+    fn rd_u16(addr: u64) -> u16 = "kvm_rt_rd_u16";
+    fn wr_u16(addr: u64, val: u16) = "kvm_rt_wr_u16";
+    fn rd_u32(addr: u64) -> u32 = "kvm_rt_rd_u32";
+    fn wr_u32(addr: u64, val: u32) = "kvm_rt_wr_u32";
+    fn rd_u64(addr: u64) -> u64 = "kvm_rt_rd_u64";
+    fn wr_u64(addr: u64, val: u64) = "kvm_rt_wr_u64";
+    fn cstr_len(cstr_addr: u64) -> u64 = "kvm_rt_cstr_len";
+    fn cstr_read(cstr_addr: u64, mut dst: [u8]) -> u32 = "kvm_rt_cstr_read";
+    fn cstr_write(dst_addr: u64, dst_cap: u64, src: [u8]) = "kvm_rt_cstr_write";
+
+    fn time_us() -> i64 = "kvm_rt_time_us";
+    fn time_ms() -> u32 = "kvm_rt_time_ms";
+    fn unix_sec() -> i64 = "kvm_rt_unix_sec";
+    fn set_unix_sec(sec: i64) = "kvm_rt_set_unix_sec";
+    fn localtime(epoch: i64, mut out: [i32]) = "kvm_rt_localtime";
+    fn gmtime(epoch: i64, mut out: [i32]) = "kvm_rt_gmtime";
+    fn set_tz(tz: [u8]) = "kvm_rt_set_tz";
+    fn sleep_ms(ms: u32) = "kvm_rt_sleep_ms";
+    fn ticks_ms() -> u32 = "kvm_rt_ticks_ms";
+
+    fn app_version(mut dst: [u8]) -> u32 = "kvm_rt_app_version";
+    fn running_slot(mut dst: [u8]) -> u32 = "kvm_rt_running_slot";
+    fn reset_reason() -> i32 = "kvm_rt_reset_reason";
+    fn eth_mac(mut dst: [u8]) -> bool = "kvm_rt_eth_mac";
+    fn err_name(err: i32, mut dst: [u8]) -> u32 = "kvm_rt_err_name";
+
+    fn spawn_task(
+        fn_addr: u64,
+        arg: u64,
+        name: [u8],
+        stack: u32,
+        prio: i32,
+        psram: bool,
+    ) -> bool = "kvm_rt_spawn_task";
+    fn spawn_task_quiet(
+        fn_addr: u64,
+        arg: u64,
+        name: [u8],
+        stack: u32,
+        prio: i32,
+    ) -> bool = "kvm_rt_spawn_task_quiet";
+    fn spawn_task_handle(
+        fn_addr: u64,
+        arg: u64,
+        name: [u8],
+        stack: u32,
+        prio: i32,
+        psram: bool,
+    ) -> u64 = "kvm_rt_spawn_task_handle";
+    fn task_current_handle() -> u64 = "kvm_rt_task_current_handle";
+    fn task_notify_give(handle: u64) = "kvm_rt_task_notify_give";
+    fn task_notify_take(timeout_ms: i32) -> u32 = "kvm_rt_task_notify_take";
+
+    fn log(level: i32, tag: [u8], msg: [u8]) = "kvm_rt_log";
+    fn log_level_get(tag: [u8]) -> i32 = "kvm_rt_log_level_get";
+    fn log_level_set(tag: [u8], level: i32) = "kvm_rt_log_level_set";
+    fn log_read(mut dst: [u8]) -> u32 = "kvm_rt_log_read";
+    fn rtc_noinit_read(slot: u32, mut out: [u32]) = "kvm_rt_rtc_noinit_read";
+    fn rtc_noinit_write(slot: u32, inp: [u32]) = "kvm_rt_rtc_noinit_write";
+    fn sntp_start(server: [u8]) -> bool = "kvm_rt_sntp_start";
+
+    fn gpio_config_in(pin: i32, active_high: bool) -> bool = "kvm_rt_gpio_config_in";
+    fn gpio_get(pin: i32) -> i32 = "kvm_rt_gpio_get";
+    fn gpio_reset(pin: i32) = "kvm_rt_gpio_reset";
+
+    fn uart_open(
+        port: i32,
+        baud: i32,
+        tx: i32,
+        rx: i32,
+        rx_buf: i32,
+        tx_buf: i32,
+    ) -> i32 = "kvm_rt_uart_open";
+    fn uart_close(port: i32) = "kvm_rt_uart_close";
+    fn uart_read(port: i32, mut dst: [u8], timeout_ms: u32) -> i32 = "kvm_rt_uart_read";
+    fn uart_write(port: i32, src: [u8]) -> i32 = "kvm_rt_uart_write";
+
+    fn i2c_probe(bus: u64, addr: u8, timeout_ms: i32) -> bool = "kvm_rt_i2c_probe";
+    fn i2c_add_dev(bus: u64, addr: u8, hz: u32) -> u64 = "kvm_rt_i2c_add_dev";
+    fn i2c_rm_dev(dev: u64) = "kvm_rt_i2c_rm_dev";
+    fn i2c_get_or_new_bus1(sda: i32, scl: i32) -> u64 = "kvm_rt_i2c_get_or_new_bus1";
+    fn i2c_txrx(dev: u64, reg: u8, mut dst: [u8]) -> bool = "kvm_rt_i2c_txrx";
+    fn i2c_tx(dev: u64, reg: u8, data: [u8]) -> bool = "kvm_rt_i2c_tx";
+    fn i2c_txrx16(dev: u64, reg: u16, mut dst: [u8]) -> i32 = "kvm_rt_i2c_txrx16";
+    fn i2c_tx16(dev: u64, reg: u16, data: [u8]) -> i32 = "kvm_rt_i2c_tx16";
+    fn tc_board_cfg(mut out2: [u32]) = "kvm_rt_tc_board_cfg";
+
+    fn call_media_read(fn_addr: u64, ctx: u64, off: u64, buf: u64, len: u32) -> i32 = "kvm_rt_call_media_read";
+    fn call_media_write(fn_addr: u64, ctx: u64, off: u64, buf: u64, len: u32) -> i32 = "kvm_rt_call_media_write";
+    fn call_media_ctx_void(fn_addr: u64, ctx: u64) = "kvm_rt_call_media_ctx_void";
+    fn call_void(fn_addr: u64) = "kvm_rt_call_void";
+    fn call_media_done(fn_addr: u64, result: i32, arg: u64) = "kvm_rt_call_media_done";
+    fn call_demand_cb(fn_addr: u64, lead_us: i64) -> bool = "kvm_rt_call_demand_cb";
+
+    fn mqtt_start(
+        uri: [u8],
+        user: [u8],
+        pass: [u8],
+        lwt_topic: [u8],
+        flags: u32,
+        keepalive_s: i32,
+    ) -> u64 = "kvm_rt_mqtt_start";
+    fn mqtt_begin(client: u64) -> i32 = "kvm_rt_mqtt_begin";
+    fn mqtt_stop_destroy(client: u64) = "kvm_rt_mqtt_stop_destroy";
+    fn mqtt_publish(client: u64, topic: [u8], payload: [u8], qos: i32, retain: bool) -> bool = "kvm_rt_mqtt_publish";
+    fn mqtt_publish_raw(
+        client: u64,
+        topic: [u8],
+        payload_addr: u64,
+        payload_len: u32,
+        qos: i32,
+        retain: bool,
+    ) -> bool = "kvm_rt_mqtt_publish_raw";
+    fn mqtt_subscribe(client: u64, topic: [u8], qos: i32) -> bool = "kvm_rt_mqtt_subscribe";
+
+    fn http_request(
+        url: [u8],
+        method: i32,
+        ct: [u8],
+        auth: [u8],
+        body: [u8],
+        timeout_ms: i32,
+        tx_buf_sz: i32,
+    ) -> i32 = "kvm_rt_http_request";
+    fn http_request_raw_body(
+        url: [u8],
+        method: i32,
+        ct: [u8],
+        auth: [u8],
+        body_addr: u64,
+        body_len: u64,
+        timeout_ms: i32,
+        tx_buf_sz: i32,
+    ) -> i32 = "kvm_rt_http_request_raw_body";
+
+    fn nvs_ns_exists(ns: [u8]) -> bool = "kvm_rt_nvs_ns_exists";
+    fn nvs_get_i32(ns: [u8], key: [u8], mut out: [i32]) -> i32 = "kvm_rt_nvs_get_i32";
+    fn nvs_set_i32(ns: [u8], key: [u8], val: i32) -> i32 = "kvm_rt_nvs_set_i32";
+    fn nvs_get_u8(ns: [u8], key: [u8], mut out: [u8]) -> i32 = "kvm_rt_nvs_get_u8";
+    fn nvs_set_u8(ns: [u8], key: [u8], val: u8) -> i32 = "kvm_rt_nvs_set_u8";
+    fn nvs_get_u32(ns: [u8], key: [u8], mut out: [u32]) -> i32 = "kvm_rt_nvs_get_u32";
+    fn nvs_set_u32(ns: [u8], key: [u8], val: u32) -> i32 = "kvm_rt_nvs_set_u32";
+    fn nvs_get_str(ns: [u8], key: [u8], mut out: [u8], mut out_len: [u32]) -> i32 = "kvm_rt_nvs_get_str";
+    fn nvs_set_str(ns: [u8], key: [u8], val: [u8]) -> i32 = "kvm_rt_nvs_set_str";
+    fn nvs_get_blob(ns: [u8], key: [u8], mut out: [u8], mut out_len: [u32]) -> i32 = "kvm_rt_nvs_get_blob";
+    fn nvs_set_blob(ns: [u8], key: [u8], val: [u8]) -> i32 = "kvm_rt_nvs_set_blob";
+    fn nvs_erase_key(ns: [u8], key: [u8]) -> i32 = "kvm_rt_nvs_erase_key";
+    fn nvs_erase_all(ns: [u8]) -> i32 = "kvm_rt_nvs_erase_all";
+
+    fn call_settings_cb(cb_addr: u64, key_cstr_addr: u64, user_addr: u64) = "kvm_rt_call_settings_cb";
+    fn call_bool_fn(fn_addr: u64) -> bool = "kvm_rt_call_bool_fn";
+    fn board_reserved_by(gpio: i32, mut out: [u8]) -> u32 = "kvm_rt_board_reserved_by";
+
+    fn timer_new(cb_addr: u64, arg: u64, name: [u8]) -> u64 = "kvm_rt_timer_new";
+    fn timer_start_once(h: u64, us: u64) -> i32 = "kvm_rt_timer_start_once";
+    fn timer_start_periodic(h: u64, us: u64) -> i32 = "kvm_rt_timer_start_periodic";
+    fn timer_stop(h: u64) = "kvm_rt_timer_stop";
+    fn timer_delete(h: u64) = "kvm_rt_timer_delete";
+
+    fn tsens_open(min_c: i32, max_c: i32, mut out_h: [u64]) -> i32 = "kvm_rt_tsens_open";
+    fn tsens_read_mc(h: u64, mut out_mc: [i32]) -> bool = "kvm_rt_tsens_read_mc";
+
+
+    fn ota_part_desc(
+        part_addr: u64,
+        mut out_ver: [u8],
+        mut out_ver_len: [u32],
+        mut out_sha: [u8],
+    ) -> i32 = "kvm_rt_ota_part_desc";
+    fn app_sha256(mut out_sha: [u8]) -> bool = "kvm_rt_app_sha256";
+    fn ota_is_pending_verify() -> bool = "kvm_rt_ota_is_pending_verify";
+    fn ota_mark_valid() -> i32 = "kvm_rt_ota_mark_valid";
+    fn ota_mark_invalid_rollback() -> i32 = "kvm_rt_ota_mark_invalid_rollback";
+    fn rwdt_set(seconds: u32) = "kvm_rt_rwdt_set";
+
+    fn alloc_fail_install() = "kvm_rt_alloc_fail_install";
+    fn alloc_fail_snapshot(
+        mut out_u32: [u32],
+        mut out_fn: [u8],
+        mut out_fn_len: [u32],
+    ) = "kvm_rt_alloc_fail_snapshot";
+    fn lwip_sock_offset() -> i32 = "kvm_rt_lwip_sock_offset";
+    fn lwip_max_sockets() -> i32 = "kvm_rt_lwip_max_sockets";
+    fn web_httpd() -> u64 = "kvm_rt_web_httpd";
+    fn httpd_list_http_fds(hd: u64, mut out_fds: [i32]) -> u32 = "kvm_rt_httpd_list_http_fds";
+    fn httpd_close_fd(hd: u64, fd: i32) -> bool = "kvm_rt_httpd_close_fd";
+    fn gw_arp_ok() -> bool = "kvm_rt_gw_arp_ok";
+
+    fn eth_hw_install(
+        host: [u8],
+        ev_cb: u64,
+        ip_cb: u64,
+        mut out2: [u64],
+    ) -> i32 = "kvm_rt_eth_hw_install";
+    fn eth_hw_start(eth_h: u64) -> i32 = "kvm_rt_eth_hw_start";
+    fn eth_hw_speed_mbps(eth_h: u64) -> i32 = "kvm_rt_eth_hw_speed_mbps";
+    fn eth_hw_set_static_ip(
+        netif_h: u64,
+        ip: [u8],
+        mask: [u8],
+        gw: [u8],
+        dns: [u8],
+    ) -> i32 = "kvm_rt_eth_hw_set_static_ip";
+    fn eth_hw_wol_bcast(pkt: [u8]) -> i32 = "kvm_rt_eth_hw_wol_bcast";
+    fn eth_hw_mdns_advertise(host: [u8], board_id: [u8], flags: u32) -> i32 = "kvm_rt_eth_hw_mdns_advertise";
+    fn eth_hw_mdns_hostname_get(mut out: [u8]) -> i32 = "kvm_rt_eth_hw_mdns_hostname_get";
+    fn usb_target_os(mut out: [u8]) -> u32 = "kvm_rt_usb_target_os";
+
+    fn http_content_len(req: u64) -> u32 = "kvm_rt_http_content_len";
+    fn http_sockfd(req: u64) -> i32 = "kvm_rt_http_sockfd";
+    fn http_query_param(req: u64, key: [u8], mut dst: [u8]) -> i32 = "kvm_rt_http_query_param";
+    fn http_recv_body(req: u64, mut dst: [u8]) -> i32 = "kvm_rt_http_recv_body";
+    fn http_recv_body_raw(req: u64, dst_addr: u64, want: u32) -> i32 = "kvm_rt_http_recv_body_raw";
+    fn http_send_resp(
+        req: u64,
+        status: [u8],
+        ct: [u8],
+        flags: u32,
+        body: [u8],
+    ) -> i32 = "kvm_rt_http_send_resp";
+    fn http_send_resp_raw(
+        req: u64,
+        status: [u8],
+        ct: [u8],
+        flags: u32,
+        body_addr: u64,
+        body_len: u64,
+    ) -> i32 = "kvm_rt_http_send_resp_raw";
+    fn http_ws_recv(req: u64, mut dst: [u8], mut out_meta: [i32]) -> i32 = "kvm_rt_http_ws_recv";
+
+    fn usb_functions(mut out_pair: [u32]) = "kvm_rt_usb_functions";
+    fn usb_reattach() = "kvm_rt_usb_reattach";
+    fn usb_mouse_abs(btn: u8, x: u16, y: u16, wheel: i8, hwheel: i8) = "kvm_rt_usb_mouse_abs";
+    fn usb_mouse_nudge(dx: i16, dy: i16) = "kvm_rt_usb_mouse_nudge";
+    fn usb_last_input_us() -> i64 = "kvm_rt_usb_last_input_us";
+    fn usb_target_suspended() -> bool = "kvm_rt_usb_target_suspended";
+    fn usb_pad_present() -> bool = "kvm_rt_usb_pad_present";
+    fn usb_pad_hat(name: [u8]) -> u8 = "kvm_rt_usb_pad_hat";
+    fn usb_pad_button(name: [u8]) -> u16 = "kvm_rt_usb_pad_button";
+    fn usb_pad_tap(bits: u16, hat: u8, hold_ms: u16) = "kvm_rt_usb_pad_tap";
+    fn usb_pad(bits: u16, hat: u8, lx: u8, ly: u8, rx: u8, ry: u8) = "kvm_rt_usb_pad";
+
+    fn capture_reconnect() -> i32 = "kvm_rt_capture_reconnect";
+    fn capture_snapshot_jpeg_timeout(timeout_ms: u32, mut out_ptr_len: [u64]) -> i32 = "kvm_rt_capture_snapshot_jpeg_timeout";
+
+    fn http_recv_once_raw(
+        req: u64,
+        dst_addr: u64,
+        want: u32,
+        mut out_stalled: [u8],
+    ) -> i32 = "kvm_rt_http_recv_once_raw";
+    fn http_send_resp_ex_raw(
+        req: u64,
+        status: [u8],
+        ct: [u8],
+        flags: u32,
+        h1k: [u8],
+        h1v: [u8],
+        h2k: [u8],
+        h2v: [u8],
+        body_addr: u64,
+        body_len: u64,
+    ) -> i32 = "kvm_rt_http_send_resp_ex_raw";
+    fn http_send_chunk_first(
+        req: u64,
+        ct: [u8],
+        disp: [u8],
+        data: [u8],
+    ) -> i32 = "kvm_rt_http_send_chunk_first";
+    fn http_send_chunk_next(req: u64, data: [u8]) -> i32 = "kvm_rt_http_send_chunk_next";
+    fn http_send_chunk_end(req: u64) -> i32 = "kvm_rt_http_send_chunk_end";
+    fn http_ws_recv_bin_frag(
+        req: u64,
+        rx_addr: u64,
+        rx_cap: u32,
+        fd: i32,
+        mut io_asm: [i32],
+    ) -> i32 = "kvm_rt_http_ws_recv_bin_frag";
+
+    fn ota_next_part(mut out_info: [u64], mut out_label: [u8]) -> u32 = "kvm_rt_ota_next_part";
+    fn ota_begin(part_addr: u64, size: u64, mut out_handle: [u32]) -> i32 = "kvm_rt_ota_begin";
+    fn ota_write_raw(handle: u32, data_addr: u64, len: u32) -> i32 = "kvm_rt_ota_write_raw";
+    fn ota_end(handle: u32) -> i32 = "kvm_rt_ota_end";
+    fn ota_abort(handle: u32) -> i32 = "kvm_rt_ota_abort";
+    fn ota_set_boot(part_addr: u64) -> i32 = "kvm_rt_ota_set_boot";
+    fn ota_find_slot(
+        label: [u8],
+        mut out_part: [u64],
+        mut out_flags: [u32],
+        mut out_ver: [u8],
+    ) -> u32 = "kvm_rt_ota_find_slot";
+    fn ota_slot_info(
+        idx: u32,
+        mut out_flags: [u32],
+        mut out_label: [u8],
+        mut out_ver: [u8],
+    ) -> bool = "kvm_rt_ota_slot_info";
+    fn app_info(
+        mut out_proj: [u8],
+        mut out_ver: [u8],
+        mut out_date: [u8],
+        mut out_time: [u8],
+        mut out_idf: [u8],
+    ) = "kvm_rt_app_info";
+    fn coredump_enabled() -> bool = "kvm_rt_coredump_enabled";
+    fn coredump_check() -> u32 = "kvm_rt_coredump_check";
+    fn coredump_find(mut out_part_size: [u64]) -> bool = "kvm_rt_coredump_find";
+    fn part_read(part_addr: u64, off: u32, mut dst: [u8]) -> i32 = "kvm_rt_part_read";
+    fn coredump_erase() -> i32 = "kvm_rt_coredump_erase";
+    fn chip_rev() -> u32 = "kvm_rt_chip_rev";
+    fn nvs_stats(mut out3: [u32]) = "kvm_rt_nvs_stats";
+    fn heap_stats(mut out7: [u32]) = "kvm_rt_heap_stats";
+
+    fn httpc_open(
+        url: [u8],
+        timeout_ms: i32,
+        buf_sz: i32,
+        flags: u32,
+    ) -> u64 = "kvm_rt_httpc_open";
+    fn httpc_connect(h: u64) -> i32 = "kvm_rt_httpc_connect";
+    fn httpc_fetch_headers(h: u64, mut out_status_len: [i64]) -> i32 = "kvm_rt_httpc_fetch_headers";
+    fn httpc_redirect(h: u64) -> i32 = "kvm_rt_httpc_redirect";
+    fn httpc_close(h: u64) = "kvm_rt_httpc_close";
+    fn httpc_read_raw(
+        h: u64,
+        dst_addr: u64,
+        want: u32,
+        mut out_eagain: [u8],
+    ) -> i32 = "kvm_rt_httpc_read_raw";
+    fn httpc_tls_oom(h: u64) -> bool = "kvm_rt_httpc_tls_oom";
+    fn httpc_close_free(h: u64) = "kvm_rt_httpc_close_free";
+
+    fn ip6_compiled() -> bool = "kvm_rt_ip6_compiled";
+    fn ip6_start(netif: u64, cb_addr: u64) -> i32 = "kvm_rt_ip6_start";
+    fn ip6_get_all(
+        netif: u64,
+        mut out_flat: [u8],
+        mut out_ranks: [u8],
+    ) -> i32 = "kvm_rt_ip6_get_all";
+    fn ip6_call_identity_cb(cb_addr: u64, global: [u8], ula: [u8]) -> bool = "kvm_rt_ip6_call_identity_cb";
+    fn netif_ip4_mac(mut out_ip4: [u8], mut out_mac: [u8]) = "kvm_rt_netif_ip4_mac";
+    fn default_hostname(mut out: [u8]) -> u32 = "kvm_rt_default_hostname";
+
+    fn board_reserved_count() -> u32 = "kvm_rt_board_reserved_count";
+    fn board_reserved_get(idx: u32, mut out_use: [u8]) -> i32 = "kvm_rt_board_reserved_get";
+    fn gpio_install_isr_service() -> i32 = "kvm_rt_gpio_install_isr_service";
+
+    // Boot / RTC_NOINIT / IDF hardware bringup primitives (backing `boot.blood`).
+    fn boot_stage_get() -> u32 = "kvm_rt_boot_stage_get";
+    fn boot_stage_set(stage: u32) = "kvm_rt_boot_stage_set";
+    fn boot_guard_read(mut state: [u32]) = "kvm_rt_boot_guard_read";
+    fn boot_guard_write(magic: u32, tries: u8, swapped: u8) = "kvm_rt_boot_guard_write";
+    fn boot_log_init(
+        mut out_info: [i32],
+        mut out_part: [u8],
+        mut out_reason: [u8],
+    ) = "kvm_rt_boot_log_init";
+    fn boot_nvs_init() -> i32 = "kvm_rt_boot_nvs_init";
+    fn boot_kcfg_defaults(
+        mut out_ints: [i32],
+        mut out_host: [u8],
+        mut out_upd: [u8],
+        mut out_btn1: [u8],
+        mut out_btn2: [u8],
+    ) = "kvm_rt_boot_kcfg_defaults";
+    fn boot_caps_compiled_mask() -> u32 = "kvm_rt_boot_caps_compiled_mask";
+    fn boot_apply_log_level(choice: i32) = "kvm_rt_boot_apply_log_level";
+    fn boot_ota_select_other(mut out_label: [u8]) -> bool = "kvm_rt_boot_ota_select_other";
+    fn boot_ota_confirm_running(mut out_label: [u8]) -> i32 = "kvm_rt_boot_ota_confirm_running";
+    fn boot_capture_i2c_init() -> u64 = "kvm_rt_boot_capture_i2c_init";
+    fn boot_capture_reserve_early() = "kvm_rt_boot_capture_reserve_early";
+    fn boot_capture_start() = "kvm_rt_boot_capture_start";
+    fn boot_usb_hid_start() -> i32 = "kvm_rt_boot_usb_hid_start";
+
+    // HTTP/HTTPS server lifecycle & static asset primitives (backing `http_server_mod.blood`).
+    fn http_set_sec_headers(req: u64) = "kvm_rt_http_set_sec_headers";
+    fn http_send_err_code(req: u64, err_code: i32) -> i32 = "kvm_rt_http_send_err_code";
+    fn http_asset_span(asset_id: u32, mut out_span: [u64]) = "kvm_rt_http_asset_span";
+    fn http_oidc_compiled() -> bool = "kvm_rt_http_oidc_compiled";
+    fn http_usb_net_compiled() -> bool = "kvm_rt_http_usb_net_compiled";
+    fn http_wire_hid_leds() = "kvm_rt_http_wire_hid_leds";
+    fn httpd_start_server(
+        use_ssl: bool,
+        cert_addr: u64,
+        cert_len: u64,
+        key_addr: u64,
+        key_len: u64,
+        mut out_err: [i32],
+    ) -> u64 = "kvm_rt_httpd_start_server";
+    fn httpd_start_redirect() -> u64 = "kvm_rt_httpd_start_redirect";
+    fn httpd_register_err_handlers(hd: u64) = "kvm_rt_httpd_register_err_handlers";
+    fn httpd_register_route(
+        hd: u64,
+        method: i32,
+        uri: [u8],
+        route_id: u32,
+        is_ws: bool,
+    ) -> i32 = "kvm_rt_httpd_register_route";
+    fn capture_csi_link(mut out6: [u32]) -> bool = "kvm_rt_capture_csi_link";
+    fn capture_source_power_known() -> bool = "kvm_rt_capture_source_power_known";
+    fn log_tail_cap() -> u32 = "kvm_rt_log_tail_cap";
+    fn log_cap() -> u32 = "kvm_rt_log_cap";
+    fn log_tail_raw(mut io_pos_head: [u64], dst_addr: u64, cap: u32) -> u32 = "kvm_rt_log_tail_raw";
+    fn log_read_raw(dst_addr: u64, cap: u32) -> u32 = "kvm_rt_log_read_raw";
+    fn usb_probe_trace(mut out: [u8]) -> u32 = "kvm_rt_usb_probe_trace";
+    fn usb_pad_kind(mut out: [u8]) -> u32 = "kvm_rt_usb_pad_kind";
+    fn usb_msc_set_type(cdrom: bool) = "kvm_rt_usb_msc_set_type";
+
+    fn zeroize_raw(addr: u64, len: u64) = "kvm_rt_zeroize_raw";
+    fn zeroize_slice(mut buf: [u8]) = "kvm_rt_zeroize_slice";
+    fn sntp_synced() -> bool = "kvm_rt_sntp_synced";
+    fn random_bytes(mut out: [u8]) -> bool = "kvm_rt_random_bytes";
+    fn oidc_rs256(n: [u8], e: [u8], data: [u8], sig: [u8]) -> bool = "kvm_rt_oidc_rs256";
+    fn oidc_https_raw(
+        url: [u8],
+        form: [u8],
+        has_form: bool,
+        dst_addr: u64,
+        dst_cap: u32,
+    ) -> i32 = "kvm_rt_oidc_https_raw";
+
+    fn url_http_open(
+        url: [u8],
+        timeout_ms: i32,
+        buf_sz: i32,
+        no_chacha: bool,
+    ) -> u64 = "kvm_rt_url_http_open";
+    fn url_http_request(
+        h: u64,
+        off: u64,
+        len: u32,
+        reuse: bool,
+        mut out_meta: [i64],
+    ) -> i32 = "kvm_rt_url_http_request";
+    fn url_http_redirect(h: u64) = "kvm_rt_url_http_redirect";
+    fn url_http_read_raw(h: u64, dst_addr: u64, want: u32) -> i32 = "kvm_rt_url_http_read_raw";
+    fn url_http_is_persistent(h: u64) -> bool = "kvm_rt_url_http_is_persistent";
+    fn url_http_close(h: u64) = "kvm_rt_url_http_close";
+    fn url_http_drop(h: u64) = "kvm_rt_url_http_drop";
+    fn url_media_insert(
+        meta_u64: [u64],
+        meta_u32: [u32],
+        name: [u8],
+    ) -> i32 = "kvm_rt_url_media_insert";
+    fn url_media_eject(ops_id: u64) = "kvm_rt_url_media_eject";
+
+    fn http_get_hdr(req: u64, name: [u8], mut out: [u8]) -> i32 = "kvm_rt_http_get_hdr";
+    fn http_get_hdr_len(req: u64, name: [u8]) -> u32 = "kvm_rt_http_get_hdr_len";
+    fn http_get_hdr_raw(
+        req: u64,
+        name: [u8],
+        dst_addr: u64,
+        dst_cap: u32,
+    ) -> i32 = "kvm_rt_http_get_hdr_raw";
+    fn http_query_str_raw(req: u64, dst_addr: u64, dst_cap: u32) -> i32 = "kvm_rt_http_query_str_raw";
+    fn http_req_handle(req: u64) -> u64 = "kvm_rt_http_req_handle";
+    fn http_async_begin(req: u64, mut out_req: [u64]) -> i32 = "kvm_rt_http_async_begin";
+    fn http_async_complete(req: u64) -> i32 = "kvm_rt_http_async_complete";
+    fn httpd_queue_work(hd: u64, fn_addr: u64, arg: u64) -> i32 = "kvm_rt_httpd_queue_work";
+    fn http_send_chunk_json_first(
+        req: u64,
+        flags: u32,
+        data: [u8],
+    ) -> i32 = "kvm_rt_http_send_chunk_json_first";
+
+    fn capture_snapshot_jpeg_region(
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        timeout_ms: u32,
+        mut out_ptr_len: [u64],
+    ) -> i32 = "kvm_rt_capture_snapshot_jpeg_region";
+
+    // Wave 3E-1: WebSocket server, video streaming, and TLS certificate primitives.
+    fn rmutex_new() -> u64 = "kvm_rt_rmutex_new";
+    fn rmutex_lock(h: u64) = "kvm_rt_rmutex_lock";
+    fn rmutex_unlock(h: u64) = "kvm_rt_rmutex_unlock";
+    fn bsem_new() -> u64 = "kvm_rt_bsem_new";
+    fn bsem_new_given() -> u64 = "kvm_rt_bsem_new_given";
+    fn bsem_take(h: u64) = "kvm_rt_bsem_take";
+    fn bsem_take_ms(h: u64, timeout_ms: u32) -> bool = "kvm_rt_bsem_take_ms";
+    fn bsem_give(h: u64) = "kvm_rt_bsem_give";
+    fn bsem_delete(h: u64) = "kvm_rt_bsem_delete";
+
+    fn ws_set_tls_turn_sem(sem_h: u64) = "kvm_rt_ws_set_tls_turn_sem";
+    fn ws_set_stream_sender(on: bool) = "kvm_rt_ws_set_stream_sender";
+    fn ws_sess_prep(hd: u64, fd: i32) = "kvm_rt_ws_sess_prep";
+    fn ws_sess_install_io(hd: u64, fd: i32) = "kvm_rt_ws_sess_install_io";
+    fn sock_close(fd: i32) = "kvm_rt_sock_close";
+    fn sock_peer_ip(fd: i32, mut out: [u8]) -> u32 = "kvm_rt_sock_peer_ip";
+    fn httpd_ws_send_frame_raw(
+        hd: u64,
+        fd: i32,
+        ws_type: u32,
+        data_addr: u64,
+        data_len: u64,
+    ) -> i32 = "kvm_rt_httpd_ws_send_frame_raw";
+    fn httpd_ws_send_frame_slice(
+        hd: u64,
+        fd: i32,
+        ws_type: u32,
+        data: [u8],
+    ) -> i32 = "kvm_rt_httpd_ws_send_frame_slice";
+    fn httpd_ws_send_video_raw(
+        hd: u64,
+        fd: i32,
+        hdr: [u8],
+        data_addr: u64,
+        data_len: u64,
+        headroom_bytes: u32,
+    ) -> i32 = "kvm_rt_httpd_ws_send_video_raw";
+
+    fn usb_mouse_rel(btn: u8, dx: i16, dy: i16, wheel: i8, hwheel: i8) = "kvm_rt_usb_mouse_rel";
+    fn usb_consumer(usage: u16) = "kvm_rt_usb_consumer";
+    fn usb_release_console() = "kvm_rt_usb_release_console";
+    fn usb_leds() -> u8 = "kvm_rt_usb_leds";
+    fn capture_source_is_usb() -> bool = "kvm_rt_capture_source_is_usb";
+
+    fn sock_peek_disconnected(fd: i32) -> bool = "kvm_rt_sock_peek_disconnected";
+    fn sock_wait_writable(fd: i32, timeout_ms: u32) -> i32 = "kvm_rt_sock_wait_writable";
+    fn http_stream_begin_hdrs(req: u64) -> i32 = "kvm_rt_http_stream_begin_hdrs";
+    fn http_send_chunk_raw(req: u64, data_addr: u64, len: u64) -> i32 = "kvm_rt_http_send_chunk_raw";
+    fn http_send_custom_err(req: u64, status: [u8], msg: [u8]) -> i32 = "kvm_rt_http_send_custom_err";
+    fn psram_realloc(ptr: u64, bytes: u64) -> u64 = "kvm_rt_psram_realloc";
+    fn sleep_ticks(ticks: u32) = "kvm_rt_sleep_ticks";
+    fn capture_link_miss() = "kvm_rt_capture_link_miss";
+    fn capture_status_add_sent(send_us: u32, total_us: u32) = "kvm_rt_capture_status_add_sent";
+
+    fn efuse_mac(mut dst6: [u8]) -> bool = "kvm_rt_efuse_mac";
+    fn parse_ip6(s: [u8], mut out16: [u8]) -> bool = "kvm_rt_parse_ip6";
+    fn nvs_get_str_raw(
+        ns: [u8],
+        key: [u8],
+        dst_addr: u64,
+        dst_cap: u32,
+        mut out_len: [u32],
+    ) -> i32 = "kvm_rt_nvs_get_str_raw";
+    fn nvs_set_str_raw(ns: [u8], key: [u8], src_addr: u64) -> i32 = "kvm_rt_nvs_set_str_raw";
+    fn nvs_str_len(ns: [u8], key: [u8]) -> i32 = "kvm_rt_nvs_str_len";
+    fn tls_gen_ca_raw(
+        subject_addr: u64,
+        cert_out_addr: u64,
+        cert_cap: u32,
+        key_out_addr: u64,
+        key_cap: u32,
+    ) -> i32 = "kvm_rt_tls_gen_ca_raw";
+    fn tls_gen_leaf_raw(
+        ca_key_addr: u64,
+        subject_addr: u64,
+        issuer_addr: u64,
+        san_dns_addr: u64,
+        san_dns_len: u32,
+        san_ip_addr: u64,
+        san_ip_len: u32,
+        cert_out_addr: u64,
+        cert_cap: u32,
+        key_out_addr: u64,
+        key_cap: u32,
+    ) -> i32 = "kvm_rt_tls_gen_leaf_raw";
+    fn tls_validate_pair_raw(
+        cert_addr: u64,
+        key_addr: u64,
+        norm_out_addr: u64,
+        norm_cap: u32,
+        err_out_addr: u64,
+        err_cap: u32,
+    ) -> i32 = "kvm_rt_tls_validate_pair_raw";
+
+    // Wave 3E-2: Auth NVS u64/blob-len, HTTP method/URI/security-headers, QR code, reset button.
+    fn nvs_get_u64(ns: [u8], key: [u8], mut out: [u64]) -> i32 = "kvm_rt_nvs_get_u64";
+    fn nvs_set_u64(ns: [u8], key: [u8], val: u64) -> i32 = "kvm_rt_nvs_set_u64";
+    fn nvs_blob_len(ns: [u8], key: [u8]) -> i32 = "kvm_rt_nvs_blob_len";
+    fn http_req_method(req: u64) -> i32 = "kvm_rt_http_req_method";
+    fn http_req_uri(req: u64, mut out: [u8]) -> u32 = "kvm_rt_http_req_uri";
+    fn http_send_sec_resp(
+        req: u64,
+        status: [u8],
+        h1k: [u8],
+        h1v: [u8],
+        body: [u8],
+    ) -> i32 = "kvm_rt_http_send_sec_resp";
+    fn http_send_sec_resp_raw(
+        req: u64,
+        status: [u8],
+        h1k: [u8],
+        h1v: [u8],
+        body_addr: u64,
+        body_len: u64,
+    ) -> i32 = "kvm_rt_http_send_sec_resp_raw";
+    fn http_send_redirect_cookies(
+        req: u64,
+        status: [u8],
+        loc: [u8],
+        c1: [u8],
+        c2: [u8],
+    ) -> i32 = "kvm_rt_http_send_redirect_cookies";
+    fn qrcode_generate_raw(
+        uri: [u8],
+        out_addr: u64,
+        out_cap: u32,
+        mut out_size: [i32],
+    ) -> bool = "kvm_rt_qrcode_generate_raw";
+    fn board_button_gpio() -> i32 = "kvm_rt_board_button_gpio";
+    fn call_reset_ui(cb_addr: u64, pct: i32, done_msg: [u8]) = "kvm_rt_call_reset_ui";
+}
+
+shareable extern service SysDeps {
+    fn setting_int(key: std.ffi.CStr) -> i32 = "kvm_setting_int";
+    fn setting_set_int(key: std.ffi.CStr, val: i32) -> i32 = "kvm_setting_set_int";
+    fn setting_bool(key: std.ffi.CStr) -> bool = "kvm_setting_bool";
+    fn setting_str(key: std.ffi.CStr) -> std.ffi.Ptr<u8> = "kvm_setting_str";
+
+    fn hid_ready() -> bool = "usb_hid_ready";
+    fn hid_bus_alive() -> bool = "usb_hid_bus_alive";
+    fn hid_serial_present() -> bool = "usb_hid_serial_present";
+    fn hid_serial_set_rx(cb: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, u32) -> ()>) = "kvm_usb_serial_set_rx_u32";
+    fn hid_serial_write(data: [u8]) -> u32 = "kvm_usb_serial_write_u32";
+    fn hid_keyboard(mod_bits: u8, @ptr keys: [u8]) = "usb_hid_keyboard";
+    fn hid_release_all() = "usb_hid_release_all";
+    fn hid_power_on() -> i32 = "usb_hid_power_on";
+
+    fn restart() = "esp_restart";
+
+    fn capture_is_flat_over(ms: u32) -> bool = "capture_is_flat_over";
+    fn capture_status_flat(mut out: [u32]) = "capture_status_get_flat";
+    fn capture_snapshot_jpeg_alloc(max_bytes: u32, mut out_len: u32) -> u64 = "capture_snapshot_jpeg_alloc";
+
+    fn usb_hw_disconnect() = "kvm_usb_hw_disconnect";
+    fn usb_hw_connect() -> bool = "kvm_usb_hw_connect";
+    fn usb_hw_state() -> u32 = "kvm_usb_hw_state";
+    fn usb_hw_msc_set_sense(lun: u8, key: u8, asc: u8, ascq: u8) = "kvm_usb_hw_msc_set_sense";
+    fn usb_hw_msc_async_done(res: i32) = "kvm_usb_hw_msc_async_done";
+}
+
+shareable extern service TaskSyms {
+    @c_symbol("kvm_blood_runbook_task")
+    fn runbook_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_sched_task")
+    fn sched_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_button_task")
+    fn button_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_notify_task")
+    fn notify_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_serial_task")
+    fn serial_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_serial_usb_rx")
+    fn serial_usb_rx() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, u32) -> ()>;
+    @c_symbol("kvm_blood_rtc_task")
+    fn rtc_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_media_task")
+    fn media_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_mqtt_worker_task")
+    fn mqtt_worker_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_mqtt_fw_task")
+    fn mqtt_fw_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_thermal_task")
+    fn thermal_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_prof_auto_task")
+    fn prof_auto_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_ota_trial_timeout")
+    fn ota_trial_timeout() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_fw_watch_tick")
+    fn fw_watch_tick() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_fw_watch_check_task")
+    fn fw_watch_check_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_mem_guard_task")
+    fn mem_guard_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_net_guard_task")
+    fn net_guard_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_jiggler_tick")
+    fn jiggler_tick() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_serial_pump_task")
+    fn serial_pump_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_ip6_on_got")
+    fn ip6_on_got() -> std.ffi.CFn<fn(u64, u64, u32, i32) -> ()>;
+    @c_symbol("kvm_blood_ip6_identity_task")
+    fn ip6_identity_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_fw_flash_task")
+    fn fw_flash_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_fw_install_task")
+    fn fw_install_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_restart_soon_cb")
+    fn restart_soon_cb() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_mws_src_read")
+    fn mws_src_read() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, u64, Option<std.ffi.Ptr<u8>>, u32) -> i32>;
+    @c_symbol("kvm_blood_mws_src_close")
+    fn mws_src_close() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_mws_src_cancel")
+    fn mws_src_cancel() -> std.ffi.CFn<fn() -> ()>;
+    @c_symbol("kvm_blood_mws_grace_over")
+    fn mws_grace_over() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_mws_slow_tick")
+    fn mws_slow_tick() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_url_media_task")
+    fn url_media_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_url_src_read")
+    fn url_src_read() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, u64, Option<std.ffi.Ptr<u8>>, u32) -> i32>;
+    @c_symbol("kvm_blood_url_src_close")
+    fn url_src_close() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_url_src_idle")
+    fn url_src_idle() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_url_src_cancel")
+    fn url_src_cancel() -> std.ffi.CFn<fn() -> ()>;
+    @c_symbol("kvm_blood_mcp_slow_task")
+    fn mcp_slow_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_oidc_login_worker")
+    fn oidc_login_worker() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_oidc_login_finish")
+    fn oidc_login_finish() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_oidc_mcp_worker")
+    fn oidc_mcp_worker() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_oidc_mcp_finish")
+    fn oidc_mcp_finish() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_vws_stream_worker")
+    fn vws_stream_worker() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_vws_text_pump")
+    fn vws_text_pump() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_vws_sender_task")
+    fn vws_sender_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_vws_demand_cb")
+    fn vws_demand_cb() -> std.ffi.CFn<fn(i64) -> bool>;
+    @c_symbol("kvm_blood_tls_worker_task")
+    fn tls_worker_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_auth_close_dead")
+    fn auth_close_dead() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_boot_healthy_cb")
+    fn boot_healthy_cb() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_boot_on_setting")
+    fn boot_on_setting() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_eth_on_event")
+    fn eth_on_event() -> std.ffi.CFn<fn(u32) -> ()>;
+    @c_symbol("kvm_blood_eth_on_got_ip")
+    fn eth_on_got_ip() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, u32) -> ()>;
+    @c_symbol("kvm_blood_eth_ip4_ident_task")
+    fn eth_ip4_ident_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_eth_start_task")
+    fn eth_start_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_usb_reconnect_cb")
+    fn usb_reconnect_cb() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_usb_watchdog_cb")
+    fn usb_watchdog_cb() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_usb_msc_read_done")
+    fn usb_msc_read_done() -> std.ffi.CFn<fn(i32, Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_usb_msc_write_done")
+    fn usb_msc_write_done() -> std.ffi.CFn<fn(i32, Option<std.ffi.Ptr<u8>>) -> ()>;
+}

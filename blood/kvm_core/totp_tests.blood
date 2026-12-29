@@ -1,0 +1,31 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Unit tests for pure-Blood SHA-1/HMAC-SHA1/TOTP (RFC 6238), Base32, and fw_version.
+namespace kvm_core;
+
+test "totp RFC 6238 test vectors, replay guard, and RFC 4648 base32" {
+    let secret = std.bytes.of_str("12345678901234567890").view_of()
+    // RFC 6238 Appendix B (SHA-1, 8 digits): t=59 -> step 1 -> 94287082, t=1111111109 -> 07081804
+    assert totp_code(secret, 59u64 / 30u64, 8i32) == 94287082u32
+    assert totp_code(secret, 1111111109u64 / 30u64, 8i32) == 7081804u32
+
+    let c6 = totp_code(secret, 1000u64, 6i32)
+    let (ok1, used1) = totp_check(secret, 1000u64 * 30u64 + 15u64, c6, 0u64)
+    assert ok1 && used1 == 1000u64
+    // Replay at same step is rejected
+    let (ok2, _) = totp_check(secret, 1000u64 * 30u64 + 20u64, c6, used1)
+    assert !ok2
+
+    let b32: [u8; 16] = [0u8; 16]
+    let n = totp_base32(std.bytes.of_str("foobar").view_of(), mut b32[..])
+    assert n == 10u32 // "MZXW6YTBOI"
+    assert b32[0] == 77u8 && b32[9] == 73u8
+}
+
+test "fw_version comparison" {
+    assert fw_version_cmp(std.bytes.of_str("v.0.99.4").view_of(), std.bytes.of_str("v0.99.5").view_of()) == Option.Some(-1i32)
+    assert fw_version_cmp(std.bytes.of_str("v1.2").view_of(), std.bytes.of_str("v1.2.0").view_of()) == Option.Some(0i32)
+    assert fw_version_cmp(std.bytes.of_str("v2.0.0").view_of(), std.bytes.of_str("v1.99.9").view_of()) == Option.Some(1i32)
+    assert fw_version_cmp(std.bytes.of_str("bad").view_of(), std.bytes.of_str("v1.0").view_of()) == Option.None
+}

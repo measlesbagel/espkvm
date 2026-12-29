@@ -1,0 +1,175 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Pure-Blood Home Assistant MQTT command/topic/escape/jiggler codecs
+// (`components/kvm_mqtt/kvm_mqtt.c`) and RFC 3986 path-segment percent-encoder
+// (`components/kvm_notify/kvm_notify.c`). Zero heap allocations throughout.
+
+namespace kvm_core;
+
+// Live Home Assistant MQTT command IDs for the slim ESP32-P4 build.
+pub const MQTT_CMD_UNKNOWN: u8 = 0u8
+pub const MQTT_CMD_WOL: u8 = 6u8
+pub const MQTT_CMD_USBWAKE: u8 = 7u8
+pub const MQTT_CMD_RESTART: u8 = 9u8
+pub const MQTT_CMD_INSTALL: u8 = 10u8
+pub const MQTT_CMD_SNAPSHOT: u8 = 11u8
+pub const MQTT_CMD_RUNBOOK: u8 = 17u8
+pub const MQTT_CMD_JIGGLER: u8 = 18u8
+pub const MQTT_CMD_JIGGLER_S: u8 = 19u8
+pub const MQTT_CMD_NOT_PREFIX: u8 = 255u8
+
+@budget(max_heap_allocs: 0)
+priv fn mq_slice_eq(buf: [u8], off: u64, want: str) -> bool {
+    if off > buf.len || buf.len - off != want.len { return false }
+    let i: u64 = 0u64
+    while i < want.len {
+        if buf[off + i] != want.byte(i) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Escape `"` and `\` and replace ASCII control bytes (< 0x20) with spaces.
+/// Writes NUL-terminated string into `dst`. Returns bytes written (excluding NUL).
+@budget(max_heap_allocs: 0)
+pub fn mqtt_json_escape(src: [u8], mut dst: [u8]) -> u32 {
+    if dst.len == 0u64 { return 0u32 }
+    let o: u64 = 0u64
+    let i: u64 = 0u64
+    while i < src.len && o + 2u64 < dst.len {
+        let b = src[i]
+        if b == 34u8 || b == 92u8 {
+            dst[o] = 92u8
+            o = o + 1u64
+        }
+        dst[o] = if b < 0x20u8 { 32u8 } else { b }
+        o = o + 1u64
+        i = i + 1u64
+    }
+    dst[o] = 0u8
+    o.to_u32()
+}
+
+/// Check if `topic` starts with `prefix` and classify the command suffix.
+@budget(max_heap_allocs: 0)
+pub fn mqtt_parse_cmd(topic: [u8], prefix: [u8]) -> u8 {
+    if topic.len < prefix.len { return MQTT_CMD_NOT_PREFIX }
+    let i: u64 = 0u64
+    while i < prefix.len {
+        if topic[i] != prefix[i] { return MQTT_CMD_NOT_PREFIX }
+        i = i + 1u64
+    }
+    let off = prefix.len
+    if mq_slice_eq(topic, off, "wol") { return MQTT_CMD_WOL }
+    if mq_slice_eq(topic, off, "usbwake") { return MQTT_CMD_USBWAKE }
+    if mq_slice_eq(topic, off, "restart") { return MQTT_CMD_RESTART }
+    if mq_slice_eq(topic, off, "install") { return MQTT_CMD_INSTALL }
+    if mq_slice_eq(topic, off, "snapshot") { return MQTT_CMD_SNAPSHOT }
+    if mq_slice_eq(topic, off, "runbook") { return MQTT_CMD_RUNBOOK }
+    if mq_slice_eq(topic, off, "jiggler") { return MQTT_CMD_JIGGLER }
+    if mq_slice_eq(topic, off, "jiggler_s") { return MQTT_CMD_JIGGLER_S }
+    MQTT_CMD_UNKNOWN
+}
+
+/// ASCII case-insensitive equality against `want` (e.g., "ON", "online").
+@budget(max_heap_allocs: 0)
+pub fn mqtt_payload_eq_nocase(data: [u8], want: [u8]) -> bool {
+    if data.len != want.len { return false }
+    let i: u64 = 0u64
+    while i < data.len {
+        let a = if data[i] >= 65u8 && data[i] <= 90u8 { data[i] + 32u8 } else { data[i] }
+        let b = if want[i] >= 65u8 && want[i] <= 90u8 { want[i] + 32u8 } else { want[i] }
+        if a != b { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+/// True when `topic` equals `<disco_prefix>/status`.
+@budget(max_heap_allocs: 0)
+pub fn mqtt_is_ha_status(topic: [u8], disco_prefix: [u8]) -> bool {
+    if topic.len != disco_prefix.len + 7u64 { return false }
+    let i: u64 = 0u64
+    while i < disco_prefix.len {
+        if topic[i] != disco_prefix[i] { return false }
+        i = i + 1u64
+    }
+    mq_slice_eq(topic, disco_prefix.len, "/status")
+}
+
+/// Parse optional-whitespace decimal integer from `data` and clamp to [min_v, max_v].
+@budget(max_heap_allocs: 0)
+pub fn mqtt_parse_clamped_i32(data: [u8], min_v: i32, max_v: i32) -> i32 {
+    let i: u64 = 0u64
+    while i < data.len && (data[i] == 32u8 || data[i] == 9u8) { i = i + 1u64 }
+    let neg = false
+    if i < data.len && data[i] == 45u8 {
+        neg = true
+        i = i + 1u64
+    } else if i < data.len && data[i] == 43u8 {
+        i = i + 1u64
+    }
+    let val: i64 = 0i64
+    while i < data.len && data[i] >= 48u8 && data[i] <= 57u8 {
+        if val < 100000000i64 {
+            val = val * 10i64 + (data[i] - 48u8).to_i64()
+        }
+        i = i + 1u64
+    }
+    let signed = if neg { -val } else { val }
+    if signed < min_v.to_i64() {
+        min_v
+    } else if signed > max_v.to_i64() {
+        max_v
+    } else {
+        signed.to_i32()
+    }
+}
+
+/// Offset into `v` past a leading `"v."` prefix (Home Assistant expects plain numbers).
+@budget(max_heap_allocs: 0)
+pub fn mqtt_ha_version_offset(v: [u8]) -> u32 {
+    if v.len >= 2u64 && v[0] == 118u8 && v[1] == 46u8 { 2u32 } else { 0u32 }
+}
+
+/// Toggle the mouse jiggler via MQTT switch, remembering the last non-zero interval
+/// in `last_s[0]` and defaulting to `60` seconds when turning on with no prior value.
+@budget(max_heap_allocs: 0)
+pub fn mqtt_jiggler_toggle(on: bool, now_s: i32, mut last_s: [i32]) -> i32 {
+    let remembered = if last_s.len >= 1u64 { last_s[0] } else { 0i32 }
+    if !on {
+        if now_s > 0i32 && last_s.len >= 1u64 {
+            last_s[0] = now_s
+        }
+        return 0i32
+    }
+    if remembered > 0i32 { remembered } else { 60i32 }
+}
+
+// RFC 3986 unreserved percent-encoding of one path segment into NUL-terminated `out`.
+@budget(max_heap_allocs: 0)
+pub fn dav_enc_segment(seg: [u8], mut out: [u8]) -> u32 {
+    if out.len == 0u64 { return 0u32 }
+    let o: u64 = 0u64
+    let i: u64 = 0u64
+    while i < seg.len && o + 4u64 < out.len {
+        let b = seg[i]
+        let safe = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
+        if safe {
+            out[o] = b
+            o = o + 1u64
+        } else {
+            out[o] = 37u8 // '%'
+            out[o + 1u64] = std.enc.hex_digit_upper((b >> 4u8).to_u64())
+            out[o + 2u64] = std.enc.hex_digit_upper(b.to_u64())
+            o = o + 3u64
+        }
+        i = i + 1u64
+    }
+    out[o] = 0u8
+    o.to_u32()
+}

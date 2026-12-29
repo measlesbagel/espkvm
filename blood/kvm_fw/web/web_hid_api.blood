@@ -1,0 +1,371 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Agent / CUA REST endpoints replacing `components/kvm_web/hid_api.c`.
+/// Zero `cJSON`; runs on `httpd` (12 KiB stack), so stack buffers stay small
+/// and request bodies above 512 B use `std.bytes.Bytes.zeroed`.
+namespace kvm_fw;
+
+priv const WHID_ABS_MAX: i32 = 32767i32
+priv const WHID_MOUSE_BTN_LEFT: u8 = 0x01u8
+priv const WHID_MOUSE_BTN_RIGHT: u8 = 0x02u8
+priv const WHID_MOUSE_BTN_MIDDLE: u8 = 0x04u8
+priv const WHID_MOD_LSHIFT: u8 = 0x02u8
+priv const WHID_PAD_HAT_NONE: u8 = 8u8
+priv const WHID_PAD_CENTER: u8 = 128u8
+priv const WHID_TYPE_MAX: u64 = 80u64
+priv const WHID_BODY_MAX: u32 = 4096u32
+priv const WHID_BODY_STACK: u32 = 512u32
+priv const WHID_SNAP_TIMEOUT_MS: u32 = 3000u32
+
+priv fn whid_clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    v
+}
+
+priv fn whid_parse_button(body: [u8]) -> u8 {
+    let bbuf: [u8; 16] = [0u8; 16]
+    let blen = kvm_core.json_obj_str(body, b"button", mut bbuf[..])
+    if blen >= 0i32 {
+        let bstr = bbuf[0u64..blen.to_u64()]
+        if mem_bytes_eq(bstr, b"right") {
+            return WHID_MOUSE_BTN_RIGHT
+        }
+        if mem_bytes_eq(bstr, b"middle") {
+            return WHID_MOUSE_BTN_MIDDLE
+        }
+        return WHID_MOUSE_BTN_LEFT
+    }
+    let bnum: [i32; 1] = [0i32; 1]
+    if kvm_core.json_obj_int(body, b"button", mut bnum[..]) {
+        return (bnum[0] & 0xffi32).to_u8()
+    }
+    WHID_MOUSE_BTN_LEFT
+}
+
+priv fn whid_pad_axis(body: [u8], key: [u8]) -> u8 {
+    let v: [i32; 1] = [0i32; 1]
+    if kvm_core.json_obj_int(body, key, mut v[..]) {
+        return whid_clamp_i32(v[0], 0i32, 255i32).to_u8()
+    }
+    WHID_PAD_CENTER
+}
+
+priv fn whid_bad_button(req: u64, bad: [u8]) -> i32 needs { Rt } {
+    let msg: [u8; 64] = [0u8; 64]
+    let take = if bad.len < 24u64 { bad.len } else { 24u64 }
+    let p = wh_push_bytes(mut msg[..], 0u64, b"unknown button '")
+    p = wh_push_bytes(mut msg[..], p, bad[0u64..take])
+    p = wh_push_bytes(mut msg[..], p, b"'")
+    wh_send_json_err(req, b"400 Bad Request", msg[0u64..p])
+}
+
+priv fn whid_video_frame(req: u64) -> i32 needs { Rt, SysDeps } {
+    let gate: [i32; 1] = [0i32; 1]
+    if !auth_token_ok_internal(req) && !wh_agent_allowed(req, mut gate[..]) {
+        return gate[0]
+    }
+    let ptr_len: [u64; 2] = [0u64; 2]
+    let err = Rt.capture_snapshot_jpeg_timeout(WHID_SNAP_TIMEOUT_MS, mut ptr_len[..])
+    if err == ESP_ERR_NOT_SUPPORTED {
+        return wh_send_json_err(
+            req,
+            b"503 Service Unavailable",
+            b"Screenshots are unavailable during USB screen sharing.",
+        )
+    }
+    if err == ESP_ERR_NOT_FOUND {
+        return wh_send_json_err(req, b"503 Service Unavailable", b"no video signal")
+    }
+    if err != ESP_OK {
+        return wh_send_json_err(
+            req,
+            b"503 Service Unavailable",
+            b"no frame came (is the device too hot?)",
+        )
+    }
+    let rc = Rt.http_send_resp_raw(
+        req,
+        b"200 OK",
+        b"image/jpeg",
+        HTTP_HDR_NO_STORE,
+        ptr_len[0],
+        ptr_len[1],
+    )
+    if ptr_len[0] != 0u64 {
+        Rt.free_mem(ptr_len[0])
+    }
+    rc
+}
+
+priv fn whid_reattach(req: u64) -> i32 needs { Rt } {
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
+    }
+    Rt.usb_reattach()
+    wh_send_ok(req)
+}
+
+priv fn whid_move(req: u64, body: [u8]) -> i32 needs { Rt } {
+    let x: [i32; 1] = [0i32; 1]
+    let y: [i32; 1] = [0i32; 1]
+    if !kvm_core.json_obj_int(body, b"x", mut x[..])
+        || !kvm_core.json_obj_int(body, b"y", mut y[..])
+    {
+        return wh_send_json_err(req, b"400 Bad Request", b"x and y are required (0..32767)")
+    }
+    let cx = whid_clamp_i32(x[0], 0i32, WHID_ABS_MAX).to_u16()
+    let cy = whid_clamp_i32(y[0], 0i32, WHID_ABS_MAX).to_u16()
+    Rt.usb_mouse_abs(0u8, cx, cy, 0i8, 0i8)
+    wh_send_ok(req)
+}
+
+priv fn whid_click(req: u64, body: [u8]) -> i32 needs { Rt } {
+    let x: [i32; 1] = [0i32; 1]
+    let y: [i32; 1] = [0i32; 1]
+    if !kvm_core.json_obj_int(body, b"x", mut x[..])
+        || !kvm_core.json_obj_int(body, b"y", mut y[..])
+    {
+        return wh_send_json_err(req, b"400 Bad Request", b"x and y are required (0..32767)")
+    }
+    let cx = whid_clamp_i32(x[0], 0i32, WHID_ABS_MAX).to_u16()
+    let cy = whid_clamp_i32(y[0], 0i32, WHID_ABS_MAX).to_u16()
+    let btn = whid_parse_button(body)
+    Rt.usb_mouse_abs(btn, cx, cy, 0i8, 0i8)
+    Rt.usb_mouse_abs(0u8, cx, cy, 0i8, 0i8)
+    wh_send_ok(req)
+}
+
+priv fn whid_key(req: u64, body: [u8]) -> i32 needs { Rt, SysDeps } {
+    let mval: [i32; 1] = [0i32; 1]
+    let modifier: u8 = if kvm_core.json_obj_int(body, b"modifier", mut mval[..]) {
+        (mval[0] & 0xffi32).to_u8()
+    } else {
+        0u8
+    }
+    let arr: [i32; 6] = [0i32; 6]
+    let n = kvm_core.json_obj_int_array(body, b"keys", mut arr[..])
+    let kc: [u8; 6] = [0u8; 6]
+    let i: i32 = 0i32
+    while i < n && i < 6i32 {
+        let idx = i.to_u64()
+        kc[idx] = (arr[idx] & 0xffi32).to_u8()
+        i += 1i32
+    }
+    if n <= 0i32 && modifier == 0u8 {
+        return wh_send_json_err(req, b"400 Bad Request", b"no keys or modifier given")
+    }
+    let none: [u8; 6] = [0u8; 6]
+    SysDeps.hid_keyboard(modifier, kc[..])
+    SysDeps.hid_keyboard(0u8, none[..])
+    wh_send_ok(req)
+}
+
+priv fn whid_pad(req: u64, body: [u8]) -> i32 needs { Rt } {
+    if !kvm_core.json_is_object(body) {
+        return wh_send_json_err(req, b"400 Bad Request", b"expected JSON {press:[\"a\"]}")
+    }
+    let hat: u8 = WHID_PAD_HAT_NONE
+    let hat_was_str: bool = false
+    let hbuf: [u8; 32] = [0u8; 32]
+    let hlen = kvm_core.json_obj_str(body, b"hat", mut hbuf[..])
+    if hlen >= 0i32 {
+        hat_was_str = true
+        hat = Rt.usb_pad_hat(hbuf[0u64..hlen.to_u64()])
+        if hat == WHID_PAD_HAT_NONE {
+            return wh_send_json_err(req, b"400 Bad Request", b"unknown hat direction")
+        }
+    } else {
+        let hnum: [i32; 1] = [0i32; 1]
+        if kvm_core.json_obj_int(body, b"hat", mut hnum[..]) {
+            hat = (hnum[0] & 0xffi32).to_u8()
+        }
+    }
+    let has_press = kvm_core.json_obj_has_key(body, b"press")
+    let has_buttons = kvm_core.json_obj_has_key(body, b"buttons")
+    if has_press || (hat_was_str && !has_buttons) {
+        let bits: u16 = 0u16
+        if has_press {
+            let pbuf: [u8; 64] = [0u8; 64]
+            let plen = kvm_core.json_obj_str(body, b"press", mut pbuf[..])
+            if plen >= 0i32 {
+                let b = Rt.usb_pad_button(pbuf[0u64..plen.to_u64()])
+                if b == 0u16 {
+                    return whid_bad_button(req, pbuf[0u64..plen.to_u64()])
+                }
+                bits = b
+            } else {
+                let idx: u32 = 0u32
+                let rc = kvm_core.json_obj_str_array_item(body, b"press", idx, mut pbuf[..])
+                while rc != -2i32 {
+                    if rc < 0i32 {
+                        return whid_bad_button(req, b"?")
+                    }
+                    let b = Rt.usb_pad_button(pbuf[0u64..rc.to_u64()])
+                    if b == 0u16 {
+                        return whid_bad_button(req, pbuf[0u64..rc.to_u64()])
+                    }
+                    bits = bits | b
+                    idx += 1u32
+                    rc = kvm_core.json_obj_str_array_item(body, b"press", idx, mut pbuf[..])
+                }
+            }
+        }
+        let ms_val: [i32; 1] = [0i32; 1]
+        let hold: i32 = if kvm_core.json_obj_int(body, b"ms", mut ms_val[..]) {
+            ms_val[0]
+        } else {
+            100i32
+        }
+        let hold_ms = whid_clamp_i32(hold, 1i32, 2000i32).to_u16()
+        Rt.usb_pad_tap(bits, hat, hold_ms)
+        return wh_send_ok(req)
+    }
+    let lx = whid_pad_axis(body, b"lx")
+    let ly = whid_pad_axis(body, b"ly")
+    let rx = whid_pad_axis(body, b"rx")
+    let ry = whid_pad_axis(body, b"ry")
+    let bval: [i32; 1] = [0i32; 1]
+    let buttons: u16 = if kvm_core.json_obj_int(body, b"buttons", mut bval[..]) {
+        (bval[0] & 0xffffi32).to_u16()
+    } else {
+        0u16
+    }
+    Rt.usb_pad(buttons, hat, lx, ly, rx, ry)
+    wh_send_ok(req)
+}
+
+priv fn whid_type_slice(text: [u8]) needs { SysDeps } {
+    let lim = if text.len < WHID_TYPE_MAX { text.len } else { WHID_TYPE_MAX }
+    let none: [u8; 6] = [0u8; 6]
+    let i: u64 = 0u64
+    while i < lim {
+        let (usage, shift) = kvm_core.hid_usage_from_ascii(text[i])
+        if usage != 0u8 {
+            let mod_bits: u8 = if shift { WHID_MOD_LSHIFT } else { 0u8 }
+            let kc: [u8; 6] = [usage, 0u8, 0u8, 0u8, 0u8, 0u8]
+            SysDeps.hid_keyboard(mod_bits, kc[..])
+            SysDeps.hid_keyboard(0u8, none[..])
+        }
+        i += 1u64
+    }
+}
+
+priv fn whid_type(req: u64, body: [u8]) -> i32 needs { Rt, SysDeps } {
+    if body.len <= 256u64 {
+        let tbuf: [u8; 256] = [0u8; 256]
+        let tlen = kvm_core.json_obj_str(body, b"text", mut tbuf[..])
+        if tlen < 0i32 {
+            return wh_send_json_err(req, b"400 Bad Request", b"text is required")
+        }
+        whid_type_slice(tbuf[0u64..tlen.to_u64()])
+        return wh_send_ok(req)
+    }
+    let cap = body.len + 1u64
+    let tbig = std.bytes.Bytes.zeroed(cap)
+    let tlen: i32 = {
+        let dst: [u8] = tbig.slice_mut(0u64, cap)
+        kvm_core.json_obj_str(body, b"text", mut dst)
+    }
+    if tlen < 0i32 {
+        return wh_send_json_err(req, b"400 Bad Request", b"text is required")
+    }
+    let text = tbig.view_range(0u64, tlen.to_u64())
+    whid_type_slice(text)
+    wh_send_ok(req)
+}
+
+priv fn whid_dispatch_body(action: u32, req: u64, body: [u8]) -> i32 needs { Rt, SysDeps } {
+    if action == 2u32 {
+        return whid_move(req, body)
+    }
+    if action == 3u32 {
+        return whid_click(req, body)
+    }
+    if action == 4u32 {
+        return whid_key(req, body)
+    }
+    if action == 5u32 {
+        return whid_pad(req, body)
+    }
+    if action == 6u32 {
+        return whid_type(req, body)
+    }
+    wh_send_json_err(req, b"404 Not Found", b"unknown hid route")
+}
+
+priv fn whid_with_body(action: u32, req: u64, empty_err: [u8]) -> i32 needs { Rt, SysDeps } {
+    let clen = Rt.http_content_len(req)
+    if clen == 0u32 || clen >= WHID_BODY_MAX {
+        return wh_send_json_err(req, b"400 Bad Request", empty_err)
+    }
+    if clen <= WHID_BODY_STACK {
+        let small: [u8; 513] = [0u8; 513]
+        let got = Rt.http_recv_body(req, mut small[..])
+        if got <= 0i32 {
+            return wh_send_json_err(req, b"400 Bad Request", empty_err)
+        }
+        return whid_dispatch_body(action, req, small[0u64..got.to_u64()])
+    }
+    let cap = clen.to_u64() + 1u64
+    let big = std.bytes.Bytes.zeroed(cap)
+    let got: i32 = {
+        let dst: [u8] = big.slice_mut(0u64, cap)
+        Rt.http_recv_body(req, mut dst)
+    }
+    if got <= 0i32 {
+        return wh_send_json_err(req, b"400 Bad Request", empty_err)
+    }
+    let body = big.view_range(0u64, got.to_u64())
+    whid_dispatch_body(action, req, body)
+}
+
+pub fn web_hid_route(action: u32, req: u64) -> i32 needs { Rt, SysDeps } {
+    if action == 0u32 {
+        return whid_video_frame(req)
+    }
+    if action == 1u32 {
+        return whid_reattach(req)
+    }
+    let gate: [i32; 1] = [0i32; 1]
+    if !wh_agent_allowed(req, mut gate[..]) {
+        return gate[0]
+    }
+    if action == 5u32 {
+        if !Rt.usb_pad_present() {
+            return wh_send_json_err(
+                req,
+                b"409 Conflict",
+                b"no gamepad: set Settings -> Input -> Gamepad",
+            )
+        }
+        if !SysDeps.hid_ready() {
+            return wh_send_json_err(req, b"409 Conflict", b"no USB target attached")
+        }
+        return whid_with_body(5u32, req, b"expected JSON {press:[\"a\"]}")
+    }
+    if action == 2u32 || action == 3u32 {
+        if !SysDeps.hid_ready() {
+            return wh_send_json_err(req, b"409 Conflict", b"no USB target attached")
+        }
+        return whid_with_body(action, req, b"x and y are required (0..32767)")
+    }
+    if action == 4u32 {
+        if !SysDeps.hid_ready() {
+            return wh_send_json_err(req, b"409 Conflict", b"no USB target attached")
+        }
+        return whid_with_body(4u32, req, b"expected JSON {keys:[...]}")
+    }
+    if action == 6u32 {
+        if !SysDeps.hid_ready() {
+            return wh_send_json_err(req, b"409 Conflict", b"no USB target attached")
+        }
+        return whid_with_body(6u32, req, b"text is required")
+    }
+    wh_send_json_err(req, b"404 Not Found", b"unknown hid route")
+}

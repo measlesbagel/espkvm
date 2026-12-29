@@ -1,0 +1,224 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Blood REST handlers for `/api/v1/tls` and `/api/v1/tls/cert`.
+/// Replaces the 3 HTTP handlers of `components/kvm_web/tls_api.c` (zero `cJSON`).
+namespace kvm_fw;
+
+priv const TLS_BODY_MAX: u32 = 8192u32
+priv const TLS_SCAN_WIN: u64 = 256u64
+priv const TLS_SCAN_STRIDE: u64 = 192u64
+
+priv fn tls_cstr_len(addr: u64, limit: u64) -> u64 needs { Rt } {
+    let win: [u8; 256] = [0u8; 256]
+    let off: u64 = 0u64
+    while off < limit {
+        let take = if limit - off < TLS_SCAN_WIN { limit - off } else { TLS_SCAN_WIN }
+        Rt.read_bytes(addr + off, mut win[0u64..take])
+        let i: u64 = 0u64
+        while i < take {
+            if win[i] == 0u8 {
+                return off + i
+            }
+            i += 1u64
+        }
+        off += take
+    }
+    limit
+}
+
+priv fn tls_find_in_slice(hay: [u8], needle: [u8]) -> Option<u64> {
+    if needle.len == 0u64 {
+        return Option.Some(0u64)
+    }
+    if hay.len < needle.len {
+        return Option.None
+    }
+    let last = hay.len - needle.len
+    let i: u64 = 0u64
+    while i <= last {
+        let j: u64 = 0u64
+        while j < needle.len && hay[i + j] == needle[j] {
+            j += 1u64
+        }
+        if j == needle.len {
+            return Option.Some(i)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+priv fn tls_find_marker(body: u64, len: u64, needle: [u8]) -> Option<u64> needs { Rt } {
+    if len < needle.len {
+        return Option.None
+    }
+    let win: [u8; 256] = [0u8; 256]
+    let off: u64 = 0u64
+    while off < len {
+        let take = if len - off < TLS_SCAN_WIN { len - off } else { TLS_SCAN_WIN }
+        Rt.read_bytes(body + off, mut win[0u64..take])
+        match tls_find_in_slice(win[0u64..take], needle) {
+            Option.Some(rel) => {
+                return Option.Some(off + rel)
+            }
+            Option.None => {}
+        }
+        if take < TLS_SCAN_WIN {
+            return Option.None
+        }
+        off += TLS_SCAN_STRIDE
+    }
+    Option.None
+}
+
+priv fn tls_pick_earlier(best: Option<u64>, cand: Option<u64>) -> Option<u64> {
+    match cand {
+        Option.None => best,
+        Option.Some(c) => match best {
+            Option.None => Option.Some(c),
+            Option.Some(b) => if c < b { Option.Some(c) } else { Option.Some(b) },
+        },
+    }
+}
+
+priv fn tls_pem_key_offset(body: u64, len: u64) -> Option<u64> needs { Rt } {
+    let best: Option<u64> = Option.None
+    best = tls_pick_earlier(best, tls_find_marker(body, len, b"-----BEGIN PRIVATE KEY-----"))
+    best = tls_pick_earlier(best, tls_find_marker(body, len, b"-----BEGIN EC PRIVATE KEY-----"))
+    best = tls_pick_earlier(best, tls_find_marker(body, len, b"-----BEGIN RSA PRIVATE KEY-----"))
+    best = tls_pick_earlier(
+        best,
+        tls_find_marker(body, len, b"-----BEGIN ENCRYPTED PRIVATE KEY-----"),
+    )
+    best
+}
+
+priv fn tls_get(req: u64) -> i32 needs { Rt } {
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
+    }
+    let body: [u8; 128] = [0u8; 128]
+    let p = wh_push_bytes(mut body[..], 0u64, b"{\"https\":")
+    p = wh_push_bool(mut body[..], p, cfg_bool_internal(b"sec_https"))
+    p = wh_push_bytes(mut body[..], p, b",\"custom\":")
+    p = wh_push_bool(mut body[..], p, tls_byo_present_internal())
+    p = wh_push_bytes(mut body[..], p, b",\"acme\":null}")
+    wh_send_json(req, body[0u64..p], HTTP_HDR_NO_STORE)
+}
+
+priv fn tls_cert_put(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
+    }
+    let clen = Rt.http_content_len(req)
+    if clen == 0u32 || clen >= TLS_BODY_MAX {
+        return wh_send_json_err(req, b"413 Payload Too Large", b"certificate body too large")
+    }
+    let clen_u64 = clen.to_u64()
+    let body = Rt.psram_calloc(clen_u64 + 1u64)
+    if body == 0u64 {
+        return wh_send_json_err(req, b"500 Internal Server Error", b"out of memory")
+    }
+    let got = Rt.http_recv_body_raw(req, body, clen)
+    if got < 0i32 {
+        Rt.zeroize_raw(body, clen_u64 + 1u64)
+        Rt.free_mem(body)
+        return wh_send_json_err(req, b"400 Bad Request", b"truncated body")
+    }
+    let text_len = tls_cstr_len(body, got.to_u64())
+    let key_off: u64 = 0u64
+    match tls_pem_key_offset(body, text_len) {
+        Option.Some(off) => {
+            key_off = off
+        }
+        Option.None => {
+            Rt.zeroize_raw(body, clen_u64 + 1u64)
+            Rt.free_mem(body)
+            return wh_send_json_err(
+                req,
+                b"400 Bad Request",
+                b"no private key in the body (send the certificate then the key)",
+            )
+        }
+    }
+    let cert_len = key_off
+    let key_len = text_len - key_off
+    let cert_buf = Rt.psram_calloc(cert_len + 1u64)
+    let key_buf = Rt.psram_calloc(key_len + 1u64)
+    if cert_buf == 0u64 || key_buf == 0u64 {
+        if cert_buf != 0u64 {
+            Rt.free_mem(cert_buf)
+        }
+        if key_buf != 0u64 {
+            Rt.free_mem(key_buf)
+        }
+        Rt.zeroize_raw(body, clen_u64 + 1u64)
+        Rt.free_mem(body)
+        return wh_send_json_err(req, b"500 Internal Server Error", b"out of memory")
+    }
+    if cert_len > 0u64 {
+        Rt.memcpy_raw(cert_buf, body, cert_len)
+    }
+    if key_len > 0u64 {
+        Rt.memcpy_raw(key_buf, body + key_off, key_len)
+    }
+    Rt.zeroize_raw(body, clen_u64 + 1u64)
+    Rt.free_mem(body)
+
+    let err: [u8; 128] = [0u8; 128]
+    let res = tls_byo_set_internal(cert_buf, key_buf, mut err[..])
+    Rt.free_mem(cert_buf)
+    Rt.zeroize_raw(key_buf, key_len + 1u64)
+    Rt.free_mem(key_buf)
+    if res != ESP_OK {
+        if res == ESP_ERR_INVALID_SIZE {
+            return wh_send_json_err(req, b"413 Payload Too Large", err[..])
+        }
+        return wh_send_json_err(req, b"400 Bad Request", err[..])
+    }
+    Rt.log(RT_LOG_WARN, b"web", b"operator certificate installed; restarting to apply")
+    let sent = wh_send_json(req, b"{\"status\":\"stored\",\"restarting\":true}", 0u32)
+    Rt.sleep_ms(300u32)
+    SysDeps.restart()
+    sent
+}
+
+priv fn tls_cert_delete(req: u64) -> i32 needs { Rt, SysDeps } {
+    if !auth_check_internal(req) {
+        return auth_challenge_internal(req)
+    }
+    if !tls_byo_present_internal() {
+        return wh_send_json_err(
+            req,
+            b"404 Not Found",
+            b"no operator certificate is installed",
+        )
+    }
+    let res = tls_byo_clear_internal()
+    if res != ESP_OK {
+        let name: [u8; 48] = [0u8; 48]
+        let nlen = Rt.err_name(res, mut name[..])
+        return wh_send_json_err(req, b"500 Internal Server Error", name[0u64..nlen.to_u64()])
+    }
+    Rt.log(RT_LOG_WARN, b"web", b"operator certificate removed; restarting to apply")
+    let sent = wh_send_json(req, b"{\"status\":\"cleared\",\"restarting\":true}", 0u32)
+    Rt.sleep_ms(300u32)
+    SysDeps.restart()
+    sent
+}
+
+/// Dispatch TLS REST handlers (`0`: GET `/api/v1/tls`, `1`: PUT `/api/v1/tls/cert`,
+/// `2`: DELETE `/api/v1/tls/cert`).
+pub fn web_tls_route(action: u32, req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
+    if action == 0u32 {
+        return tls_get(req)
+    }
+    if action == 1u32 {
+        return tls_cert_put(req)
+    }
+    if action == 2u32 {
+        return tls_cert_delete(req)
+    }
+    ESP_ERR_INVALID_ARG
+}

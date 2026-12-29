@@ -1,0 +1,1808 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood OpenID Connect HTTP API and MCP OAuth async bearer verifier.
+/// Replaces `components/kvm_web/oidc_api.c` with zero `cJSON`.
+namespace kvm_fw;
+
+// Protocol, limits, and timing constants matching `oidc.h` / `oidc_api.c`.
+const WO_MAX_DOCUMENT: u32 = 2048u32
+const WO_QUERY_MAX: u32 = 1024u32
+const WO_TOKEN_MAX: u32 = 4096u32
+const WO_LOGIN_SLOTS: u64 = 4u64
+const WO_URL_CAP: u64 = 2048u64
+const WO_GROUPS_CAP: u64 = 16384u64
+const WO_MIN_UNIX_SEC: i64 = 1735689600i64
+const WO_TEST_RESULT_TTL_US: i64 = 120_000_000i64
+const WO_START_COOLDOWN_US: i64 = 1_000_000i64
+const WO_WORKER_STACK: u32 = 20480u32
+const WO_WORKER_PRIO: i32 = 5i32
+const WO_ESP_ERR_NVS_NOT_FOUND: i32 = 0x1102i32
+const WO_INT64_MAX: i64 = 9223372036854775807i64
+const WO_OIDC_ROLE_DENIED: i32 = 0i32
+const WO_OIDC_ROLE_VIEWER: i32 = 1i32
+const WO_OIDC_ROLE_OWNER: i32 = 2i32
+
+// PSRAM singleton state layout anchored at `RT_SLOT_OIDC_API` (1024 bytes):
+//   0..704:    cfg[704] (label C string at hdr + 4 is stable for oidc_provider)
+//   704..708:  generation: u32
+//   708..712:  busy: u32 (guarded by RT_CRIT_OIDC)
+//   712..713:  clock_synced: u8
+//   720..728:  next_start_us: i64
+//   728..768:  pending[5]: u64 (slots 0..3 public, slot 4 owner test)
+//   768..776:  result_ptr: u64
+//   776..780:  result_len: u32
+//   784..792:  result_until_us: i64
+//   792..824:  owner[32]
+const WO_HDR_SIZE: u64 = 1024u64
+const WO_OFF_CFG: u64 = 0u64
+const WO_OFF_GENERATION: u64 = 704u64
+const WO_OFF_BUSY: u64 = 708u64
+const WO_OFF_CLOCK_SYNCED: u64 = 712u64
+const WO_OFF_NEXT_START_US: u64 = 720u64
+const WO_OFF_PENDING: u64 = 728u64
+const WO_OFF_RESULT_PTR: u64 = 768u64
+const WO_OFF_RESULT_LEN: u64 = 776u64
+const WO_OFF_RESULT_UNTIL_US: u64 = 784u64
+const WO_OFF_OWNER: u64 = 792u64
+
+// Login job PSRAM block layout (2400 bytes):
+//   0..704:     cfg[704]
+//   704..1680:  ep[976]
+//   1680..1872: flow[192]
+//   1872..2256: id[384]
+//   2256..2260: generation: u32
+//   2260..2261: is_test: u8
+//   2261..2262: verified: u8
+//   2264..2296: owner[32]
+//   2296..2304: req: u64
+//   2304..2312: code_ptr: u64
+//   2312..2316: code_len: u32
+//   2320..2328: url_ptr: u64
+//   2328..2332: url_len: u32
+//   2336..2344: groups_ptr: u64
+//   2344..2348: groups_len: u32
+const WO_JOB_SIZE: u64 = 2400u64
+const WO_JOB_OFF_CFG: u64 = 0u64
+const WO_JOB_OFF_EP: u64 = 704u64
+const WO_JOB_OFF_FLOW: u64 = 1680u64
+const WO_JOB_OFF_ID: u64 = 1872u64
+const WO_JOB_OFF_GENERATION: u64 = 2256u64
+const WO_JOB_OFF_IS_TEST: u64 = 2260u64
+const WO_JOB_OFF_VERIFIED: u64 = 2261u64
+const WO_JOB_OFF_OWNER: u64 = 2264u64
+const WO_JOB_OFF_REQ: u64 = 2296u64
+const WO_JOB_OFF_CODE_PTR: u64 = 2304u64
+const WO_JOB_OFF_CODE_LEN: u64 = 2312u64
+const WO_JOB_OFF_URL_PTR: u64 = 2320u64
+const WO_JOB_OFF_URL_LEN: u64 = 2328u64
+const WO_JOB_OFF_GROUPS_PTR: u64 = 2336u64
+const WO_JOB_OFF_GROUPS_LEN: u64 = 2344u64
+
+// MCP OAuth job PSRAM block layout (800 bytes):
+//   0..704:     cfg[704]
+//   704..708:   generation: u32
+//   708..712:   result: i32
+//   712..713:   scopes: u8
+//   720..728:   req: u64
+//   728..736:   token_ptr: u64
+//   736..740:   token_len: u32
+//   744..752:   body_ptr: u64
+//   752..760:   body_len: u64
+const WO_MCP_JOB_SIZE: u64 = 800u64
+const WO_MJOB_OFF_CFG: u64 = 0u64
+const WO_MJOB_OFF_GENERATION: u64 = 704u64
+const WO_MJOB_OFF_RESULT: u64 = 708u64
+const WO_MJOB_OFF_SCOPES: u64 = 712u64
+const WO_MJOB_OFF_REQ: u64 = 720u64
+const WO_MJOB_OFF_TOKEN_PTR: u64 = 728u64
+const WO_MJOB_OFF_TOKEN_LEN: u64 = 736u64
+const WO_MJOB_OFF_BODY_PTR: u64 = 744u64
+const WO_MJOB_OFF_BODY_LEN: u64 = 752u64
+
+// ---- Little-endian PSRAM & small helpers ----------------------------------
+
+priv fn wo_hdr() -> u64 needs { Rt } {
+    Rt.slot_get(RT_SLOT_OIDC_API)
+}
+
+priv fn wo_ensure_hdr() -> u64 needs { Rt } {
+    let h = Rt.slot_get(RT_SLOT_OIDC_API)
+    if h != 0u64 {
+        return h
+    }
+    let nh = Rt.psram_calloc(WO_HDR_SIZE)
+    if nh == 0u64 {
+        return 0u64
+    }
+    if Rt.slot_cas(RT_SLOT_OIDC_API, 0u64, nh) {
+        return nh
+    }
+    Rt.free_mem(nh)
+    Rt.slot_get(RT_SLOT_OIDC_API)
+}
+
+@overflow(wrap)
+priv fn wo_inc_u32(v: u32) -> u32 {
+    v + 1u32
+}
+
+priv fn wo_cstr_eq(a: [u8], b_cstr: [u8]) -> bool {
+    let blen = mem_cstr_len(b_cstr)
+    mem_bytes_eq(a, b_cstr[0u64..blen])
+}
+
+priv fn wo_wipe_slice(mut buf: [u8]) needs { Rt } {
+    Rt.zeroize_slice(mut buf)
+}
+
+priv fn wo_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        return b + 32u8
+    }
+    b
+}
+
+priv fn wo_prefix_ci(src: [u8], prefix: [u8]) -> bool {
+    if src.len < prefix.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < prefix.len {
+        if wo_ascii_lower(src[i]) != wo_ascii_lower(prefix[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ---- Atomic busy lock (guarded by `RT_CRIT_OIDC`) -------------------------
+
+priv fn wo_busy_try_acquire(hdr: u64) -> bool needs { Rt } {
+    Rt.crit_enter(RT_CRIT_OIDC)
+    let was = mem_rd_u32(hdr + WO_OFF_BUSY)
+    if was == 0u32 {
+        mem_wr_u32(hdr + WO_OFF_BUSY, 1u32)
+    }
+    Rt.crit_exit(RT_CRIT_OIDC)
+    was == 0u32
+}
+
+priv fn wo_busy_is_set(hdr: u64) -> bool needs { Rt } {
+    Rt.crit_enter(RT_CRIT_OIDC)
+    let v = mem_rd_u32(hdr + WO_OFF_BUSY)
+    Rt.crit_exit(RT_CRIT_OIDC)
+    v != 0u32
+}
+
+priv fn wo_busy_clear(hdr: u64) needs { Rt } {
+    Rt.crit_enter(RT_CRIT_OIDC)
+    mem_wr_u32(hdr + WO_OFF_BUSY, 0u32)
+    Rt.crit_exit(RT_CRIT_OIDC)
+}
+
+// ---- Pure zero-cJSON top-level member scanner -----------------------------
+
+priv fn wo_js_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn wo_js_skip_str(buf: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos + 1u64
+    while i < end {
+        let c = buf[i]
+        if c == 92u8 {
+            i += 2u64
+            continue
+        }
+        if c == 34u8 {
+            return i + 1u64
+        }
+        i += 1u64
+    }
+    end
+}
+
+priv fn wo_js_skip_val(buf: [u8], pos: u64, end: u64) -> u64 {
+    if pos >= end {
+        return end
+    }
+    let c = buf[pos]
+    if c == 34u8 {
+        return wo_js_skip_str(buf, pos, end)
+    }
+    if c == 123u8 || c == 91u8 {
+        let depth: i32 = 0i32
+        let i = pos
+        while i < end {
+            let b = buf[i]
+            if b == 34u8 {
+                i = wo_js_skip_str(buf, i, end)
+                continue
+            }
+            if b == 123u8 || b == 91u8 {
+                depth += 1i32
+            } else if b == 125u8 || b == 93u8 {
+                depth -= 1i32
+                if depth == 0i32 {
+                    return i + 1u64
+                }
+            }
+            i += 1u64
+        }
+        return end
+    }
+    let i = pos
+    while i < end && !wo_js_is_ws(buf[i]) && buf[i] != 44u8 && buf[i] != 125u8 && buf[i] != 93u8 {
+        i += 1u64
+    }
+    i
+}
+
+priv fn wo_js_key_matches(buf: [u8], qs: u64, qe: u64, key: [u8]) -> bool {
+    let i = qs
+    let k: u64 = 0u64
+    while i < qe {
+        let c = buf[i]
+        if c == 92u8 {
+            if i + 1u64 >= qe {
+                return false
+            }
+            let esc = buf[i + 1u64]
+            if esc == 117u8 {
+                if i + 5u64 >= qe {
+                    return false
+                }
+                let h0 = kvm_core.hex_nibble_i32(buf[i + 2u64])
+                let h1 = kvm_core.hex_nibble_i32(buf[i + 3u64])
+                let h2 = kvm_core.hex_nibble_i32(buf[i + 4u64])
+                let h3 = kvm_core.hex_nibble_i32(buf[i + 5u64])
+                if h0 != 0i32 || h1 != 0i32 || h2 < 0i32 || h3 < 0i32 {
+                    return false
+                }
+                let cp = (h2 << 4i32) | h3
+                if cp > 127i32 {
+                    return false
+                }
+                c = cp.to_u8()
+                i += 6u64
+            } else {
+                c = if esc == 110u8 {
+                    10u8
+                } else if esc == 114u8 {
+                    13u8
+                } else if esc == 116u8 {
+                    9u8
+                } else if esc == 98u8 {
+                    8u8
+                } else if esc == 102u8 {
+                    12u8
+                } else {
+                    esc
+                }
+                i += 2u64
+            }
+        } else {
+            i += 1u64
+        }
+        if k >= key.len || key[k] != c {
+            return false
+        }
+        k += 1u64
+    }
+    k == key.len
+}
+
+priv fn wo_json_find_member(obj: [u8], key: [u8], mut out_span: [u32]) -> bool {
+    let n = obj.len
+    let i: u64 = 0u64
+    while i < n && obj[i] != 0u8 && wo_js_is_ws(obj[i]) {
+        i += 1u64
+    }
+    if i >= n || obj[i] != 123u8 {
+        return false
+    }
+    i += 1u64
+    while i < n && obj[i] != 0u8 {
+        while i < n && obj[i] != 0u8 && (wo_js_is_ws(obj[i]) || obj[i] == 44u8) {
+            i += 1u64
+        }
+        if i >= n || obj[i] == 125u8 || obj[i] == 0u8 {
+            return false
+        }
+        if obj[i] != 34u8 {
+            return false
+        }
+        let ke = wo_js_skip_str(obj, i, n)
+        if ke <= i + 1u64 || obj[ke - 1u64] != 34u8 {
+            return false
+        }
+        let matched = wo_js_key_matches(obj, i + 1u64, ke - 1u64, key)
+        i = ke
+        while i < n && obj[i] != 0u8 && wo_js_is_ws(obj[i]) {
+            i += 1u64
+        }
+        if i >= n || obj[i] != 58u8 {
+            return false
+        }
+        i += 1u64
+        while i < n && obj[i] != 0u8 && wo_js_is_ws(obj[i]) {
+            i += 1u64
+        }
+        let vs = i
+        let ve = wo_js_skip_val(obj, vs, n)
+        if matched {
+            out_span[0] = vs.to_u32()
+            out_span[1] = ve.to_u32()
+            return true
+        }
+        if ve <= vs {
+            return false
+        }
+        i = ve
+    }
+    false
+}
+
+priv fn wo_json_obj_is_empty(obj: [u8]) -> bool {
+    let n = obj.len
+    let i: u64 = 0u64
+    while i < n && obj[i] != 0u8 && wo_js_is_ws(obj[i]) {
+        i += 1u64
+    }
+    if i >= n || obj[i] != 123u8 {
+        return false
+    }
+    i += 1u64
+    while i < n && obj[i] != 0u8 && wo_js_is_ws(obj[i]) {
+        i += 1u64
+    }
+    if i >= n || obj[i] != 125u8 {
+        return false
+    }
+    i += 1u64
+    while i < n && obj[i] != 0u8 && wo_js_is_ws(obj[i]) {
+        i += 1u64
+    }
+    i == n || obj[i] == 0u8
+}
+
+// ---- HTTP response helpers (all responses use Cache-Control: no-store) ----
+
+priv fn wo_error(req: u64, status: [u8], reason: [u8]) -> i32 needs { Rt } {
+    let body: [u8; 256] = [0u8; 256]
+    let p = wh_push_bytes(mut body[..], 0u64, b"{\"error\":")
+    p = wh_push_json_str(mut body[..], p, reason)
+    p = wh_push_bytes(mut body[..], p, b"}")
+    Rt.http_send_resp(req, status, b"application/json", HTTP_HDR_NO_STORE, body[0u64..p])
+}
+
+priv fn wo_error_hdr(
+    req: u64,
+    status: [u8],
+    hk: [u8],
+    hv: [u8],
+    reason: [u8],
+) -> i32 needs { Rt } {
+    let body: [u8; 256] = [0u8; 256]
+    let p = wh_push_bytes(mut body[..], 0u64, b"{\"error\":")
+    p = wh_push_json_str(mut body[..], p, reason)
+    p = wh_push_bytes(mut body[..], p, b"}")
+    let raw = Rt.psram_calloc(p + 1u64)
+    if raw == 0u64 {
+        return Rt.http_send_resp_ex_raw(
+            req,
+            status,
+            b"application/json",
+            HTTP_HDR_NO_STORE,
+            hk,
+            hv,
+            b"",
+            b"",
+            0u64,
+            0u64,
+        )
+    }
+    Rt.write_bytes(raw, body[0u64..p])
+    let rc = Rt.http_send_resp_ex_raw(
+        req,
+        status,
+        b"application/json",
+        HTTP_HDR_NO_STORE,
+        hk,
+        hv,
+        b"",
+        b"",
+        raw,
+        p,
+    )
+    Rt.free_mem(raw)
+    rc
+}
+
+priv fn wo_redirect(req: u64, target: [u8]) -> i32 needs { Rt } {
+    Rt.http_send_resp_ex_raw(
+        req,
+        b"303 See Other",
+        b"",
+        HTTP_HDR_NO_STORE,
+        b"Location",
+        target,
+        b"",
+        b"",
+        0u64,
+        0u64,
+    )
+}
+
+priv fn wo_redirect_clear_binding(req: u64, target: [u8]) -> i32 needs { Rt } {
+    Rt.http_send_resp_ex_raw(
+        req,
+        b"303 See Other",
+        b"",
+        HTTP_HDR_NO_STORE,
+        b"Set-Cookie",
+        b"__Host-kvm_oidc=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0",
+        b"Location",
+        target,
+        0u64,
+        0u64,
+    )
+}
+
+// ---- Job release & pruning ------------------------------------------------
+
+priv fn wo_release_login_job(job: u64) needs { Rt } {
+    if job == 0u64 {
+        return
+    }
+    let code_ptr = mem_rd_u64(job + WO_JOB_OFF_CODE_PTR)
+    let code_len = mem_rd_u32(job + WO_JOB_OFF_CODE_LEN)
+    if code_ptr != 0u64 {
+        Rt.zeroize_raw(code_ptr, code_len.to_u64() + 1u64)
+        Rt.free_mem(code_ptr)
+    }
+    let url_ptr = mem_rd_u64(job + WO_JOB_OFF_URL_PTR)
+    let url_len = mem_rd_u32(job + WO_JOB_OFF_URL_LEN)
+    if url_ptr != 0u64 {
+        Rt.zeroize_raw(url_ptr, url_len.to_u64() + 1u64)
+        Rt.free_mem(url_ptr)
+    }
+    let groups_ptr = mem_rd_u64(job + WO_JOB_OFF_GROUPS_PTR)
+    let groups_len = mem_rd_u32(job + WO_JOB_OFF_GROUPS_LEN)
+    if groups_ptr != 0u64 {
+        Rt.zeroize_raw(groups_ptr, groups_len.to_u64() + 1u64)
+        Rt.free_mem(groups_ptr)
+    }
+    Rt.zeroize_raw(job, WO_JOB_SIZE)
+    Rt.free_mem(job)
+}
+
+priv fn wo_release_mcp_job(job: u64) needs { Rt } {
+    if job == 0u64 {
+        return
+    }
+    let tok_ptr = mem_rd_u64(job + WO_MJOB_OFF_TOKEN_PTR)
+    let tok_len = mem_rd_u32(job + WO_MJOB_OFF_TOKEN_LEN)
+    if tok_ptr != 0u64 {
+        Rt.zeroize_raw(tok_ptr, tok_len.to_u64() + 1u64)
+        Rt.free_mem(tok_ptr)
+    }
+    let body_ptr = mem_rd_u64(job + WO_MJOB_OFF_BODY_PTR)
+    if body_ptr != 0u64 {
+        Rt.free_mem(body_ptr)
+    }
+    Rt.zeroize_raw(job, WO_MCP_JOB_SIZE)
+    Rt.free_mem(job)
+}
+
+priv fn wo_prune(hdr: u64, now: i64) needs { Rt } {
+    let i: u64 = 0u64
+    while i <= WO_LOGIN_SLOTS {
+        let p = mem_rd_u64(hdr + WO_OFF_PENDING + i * 8u64)
+        if p != 0u64 {
+            let deadline = mem_rd_i64(p + WO_JOB_OFF_FLOW + kvm_core.OIDC_FLOW_OFF_DEADLINE_US)
+            if now >= deadline {
+                mem_wr_u64(hdr + WO_OFF_PENDING + i * 8u64, 0u64)
+                wo_release_login_job(p)
+            }
+        }
+        i += 1u64
+    }
+    let until = mem_rd_i64(hdr + WO_OFF_RESULT_UNTIL_US)
+    if now >= until {
+        let rptr = mem_rd_u64(hdr + WO_OFF_RESULT_PTR)
+        let rlen = mem_rd_u32(hdr + WO_OFF_RESULT_LEN)
+        if rptr != 0u64 {
+            Rt.zeroize_raw(rptr, rlen.to_u64() + 1u64)
+            Rt.free_mem(rptr)
+            mem_wr_u64(hdr + WO_OFF_RESULT_PTR, 0u64)
+            mem_wr_u32(hdr + WO_OFF_RESULT_LEN, 0u32)
+        }
+    }
+}
+
+// ---- Readiness, clock, console origin, bearer extraction ------------------
+
+priv fn wo_ready() -> bool needs { Rt } {
+    cap_is_available_internal(CAP_OIDC)
+        && cfg_bool_internal(b"sec_https")
+        && auth_required_internal()
+        && auth_password_set_internal()
+}
+
+priv fn wo_clock_ready(hdr: u64) -> bool needs { Rt } {
+    let synced = mem_rd_u8(hdr + WO_OFF_CLOCK_SYNCED) != 0u8
+    if !synced && Rt.sntp_synced() {
+        mem_wr_u8(hdr + WO_OFF_CLOCK_SYNCED, 1u8)
+        synced = true
+    }
+    synced && Rt.unix_sec() >= WO_MIN_UNIX_SEC
+}
+
+priv fn wo_same_console(req: u64, cfg: [u8], check_origin: bool) -> bool needs { Rt } {
+    let host: [u8; 105] = [0u8; 105]
+    let origin: [u8; 105] = [0u8; 105]
+    let sent = check_origin && Rt.http_get_hdr_len(req, b"Origin") > 0u32
+    let hlen = Rt.http_get_hdr(req, b"Host", mut host[..])
+    if hlen < 0i32 {
+        return false
+    }
+    let olen: i32 = 0i32
+    if sent {
+        olen = Rt.http_get_hdr(req, b"Origin", mut origin[..])
+        if olen < 0i32 {
+            return false
+        }
+    }
+    kvm_core.oidc_origin_matches_cfg(
+        cfg,
+        host[0u64..hlen.to_u64()],
+        origin[0u64..olen.to_u64()],
+        sent,
+    )
+}
+
+priv fn wo_extract_jwt_bearer(
+    req: u64,
+    mut out_ptr_len: [u64],
+    want_token: bool,
+) -> bool needs { Rt } {
+    let len = Rt.http_get_hdr_len(req, b"Authorization")
+    if len < 12u32 || len > WO_TOKEN_MAX + 7u32 {
+        return false
+    }
+    let len_u64 = len.to_u64()
+    let buf = Rt.psram_calloc(len_u64 + 1u64)
+    if buf == 0u64 {
+        return false
+    }
+    let got = Rt.http_get_hdr_raw(req, b"Authorization", buf, len + 1u32)
+    let ok = false
+    let tok_len: u64 = 0u64
+    if got >= 12i32 {
+        let got_u64 = got.to_u64()
+        let pfx: [u8; 7] = [0u8; 7]
+        Rt.read_bytes(buf, mut pfx[..])
+        if wo_prefix_ci(pfx[..], b"Bearer ") {
+            let dots: u32 = 0u32
+            let win: [u8; 256] = [0u8; 256]
+            let off: u64 = 7u64
+            while off < got_u64 {
+                let rem = got_u64 - off
+                let take = if rem < 256u64 { rem } else { 256u64 }
+                Rt.read_bytes(buf + off, mut win[0u64..take])
+                let i: u64 = 0u64
+                while i < take {
+                    if win[i] == 46u8 {
+                        dots += 1u32
+                    }
+                    i += 1u64
+                }
+                off += take
+            }
+            wo_wipe_slice(mut win[..])
+            if dots == 2u32 {
+                ok = true
+                tok_len = got_u64 - 7u64
+            }
+        }
+    }
+    if ok && want_token {
+        let tok_buf = Rt.psram_calloc(tok_len + 1u64)
+        if tok_buf == 0u64 {
+            ok = false
+        } else {
+            Rt.memcpy_raw(tok_buf, buf + 7u64, tok_len)
+            out_ptr_len[0] = tok_buf
+            out_ptr_len[1] = tok_len
+        }
+    }
+    Rt.zeroize_raw(buf, len_u64 + 1u64)
+    Rt.free_mem(buf)
+    ok
+}
+
+// ---- NVS persistence ------------------------------------------------------
+
+priv fn wo_load_config(hdr: u64) needs { Rt } {
+    let raw = std.bytes.Bytes.zeroed(WO_MAX_DOCUMENT.to_u64() + 1u64)
+    let written: [u32; 1] = [0u32; 1]
+    let err: i32 = ESP_FAIL
+    {
+        let dst = raw.slice_mut(0u64, WO_MAX_DOCUMENT.to_u64() + 1u64)
+        err = Rt.nvs_get_str(b"kvm_auth", b"oidc", mut dst, mut written[..])
+    }
+    if err == ESP_OK && written[0] > 0u32 {
+        let n = written[0].to_u64()
+        let cfg_buf = std.bytes.Bytes.zeroed(kvm_core.OIDC_CFG_BYTES)
+        let ok = false
+        {
+            let cfg_dst = cfg_buf.slice_mut(0u64, kvm_core.OIDC_CFG_BYTES)
+            let src = raw.view_range(0u64, n)
+            ok = kvm_core.oidc_json_valid_object(src) && kvm_core.oidc_cfg_read(src, mut cfg_dst)
+        }
+        if ok {
+            Rt.write_bytes(hdr + WO_OFF_CFG, cfg_buf.view_range(0u64, kvm_core.OIDC_CFG_BYTES))
+        } else {
+            Rt.memset_raw(hdr + WO_OFF_CFG, 0u8, kvm_core.OIDC_CFG_BYTES)
+        }
+    }
+    let any_en = (mem_rd_u8(hdr + WO_OFF_CFG + kvm_core.OIDC_CFG_OFF_ENABLED) != 0u8)
+        || (mem_rd_u8(hdr + WO_OFF_CFG + kvm_core.OIDC_CFG_OFF_MCP) != 0u8)
+    caps_oidc_enabled_ffi(any_en)
+}
+
+priv fn wo_save_config(clear: bool, cfg: [u8]) -> bool needs { Rt } {
+    if clear {
+        let err = Rt.nvs_erase_key(b"kvm_auth", b"oidc")
+        return err == ESP_OK || err == WO_ESP_ERR_NVS_NOT_FOUND
+    }
+    let jbuf = std.bytes.Bytes.zeroed(WO_MAX_DOCUMENT.to_u64() + 1u64)
+    let jlen: i32 = -1i32
+    {
+        let dst = jbuf.slice_mut(0u64, WO_MAX_DOCUMENT.to_u64() + 1u64)
+        jlen = kvm_core.oidc_cfg_to_json(cfg, mut dst)
+    }
+    if jlen <= 0i32 {
+        return false
+    }
+    Rt.nvs_set_str(b"kvm_auth", b"oidc", jbuf.view_range(0u64, jlen.to_u64())) == ESP_OK
+}
+
+// ---- Login worker & httpd finish helpers ----------------------------------
+
+priv fn wo_send_start(job: u64) -> bool needs { Rt } {
+    let req = mem_rd_u64(job + WO_JOB_OFF_REQ)
+    let url_ptr = mem_rd_u64(job + WO_JOB_OFF_URL_PTR)
+    let url_len = mem_rd_u32(job + WO_JOB_OFF_URL_LEN).to_u64()
+    if url_ptr == 0u64 || url_len == 0u64 {
+        let _ = wo_error(req, b"503 Service Unavailable", b"OIDC worker unavailable")
+        return false
+    }
+    let jcap = url_len * 2u64 + 128u64
+    let jptr = Rt.psram_calloc(jcap)
+    if jptr == 0u64 {
+        let _ = wo_error(req, b"503 Service Unavailable", b"OIDC worker unavailable")
+        return false
+    }
+    let ubuf = std.bytes.Bytes.zeroed(url_len + 1u64)
+    {
+        let dst = ubuf.slice_mut(0u64, url_len)
+        Rt.read_bytes(url_ptr, mut dst)
+    }
+    let jp = wh_psram_push_bytes(jptr, jcap, 0u64, b"{\"url\":")
+    jp = wh_psram_push_json_str(jptr, jcap, jp, ubuf.view_range(0u64, url_len))
+    jp = wh_psram_push_bytes(jptr, jcap, jp, b"}")
+
+    let binding: [u8; 44] = [0u8; 44]
+    Rt.read_bytes(job + WO_JOB_OFF_FLOW + kvm_core.OIDC_FLOW_OFF_BINDING, mut binding[..])
+    let cookie: [u8; 160] = [0u8; 160]
+    let cp = wh_push_bytes(mut cookie[..], 0u64, b"__Host-kvm_oidc=")
+    cp = wh_push_cstr(mut cookie[..], cp, binding[..])
+    cp = wh_push_bytes(mut cookie[..], cp, b"; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=300")
+
+    let rc = Rt.http_send_resp_ex_raw(
+        req,
+        b"200 OK",
+        b"application/json",
+        HTTP_HDR_NO_STORE,
+        b"Set-Cookie",
+        cookie[0u64..cp],
+        b"",
+        b"",
+        jptr,
+        jp,
+    )
+    wo_wipe_slice(mut binding[..])
+    wo_wipe_slice(mut cookie[..])
+    {
+        let uz = ubuf.slice_mut(0u64, url_len)
+        wo_wipe_slice(mut uz)
+    }
+    Rt.zeroize_raw(jptr, jcap)
+    Rt.free_mem(jptr)
+    rc == ESP_OK
+}
+
+priv fn wo_keep_pending(hdr: u64, job: u64) needs { Rt } {
+    let is_test = mem_rd_u8(job + WO_JOB_OFF_IS_TEST) != 0u8
+    let slot: u64 = WO_LOGIN_SLOTS
+    if !is_test {
+        slot = 0u64
+        let i: u64 = 0u64
+        while i < WO_LOGIN_SLOTS {
+            let cur = mem_rd_u64(hdr + WO_OFF_PENDING + i * 8u64)
+            if cur == 0u64 {
+                slot = i
+                break
+            }
+            let best = mem_rd_u64(hdr + WO_OFF_PENDING + slot * 8u64)
+            let cur_dl = mem_rd_i64(cur + WO_JOB_OFF_FLOW + kvm_core.OIDC_FLOW_OFF_DEADLINE_US)
+            let best_dl = mem_rd_i64(best + WO_JOB_OFF_FLOW + kvm_core.OIDC_FLOW_OFF_DEADLINE_US)
+            if cur_dl < best_dl {
+                slot = i
+            }
+            i += 1u64
+        }
+    }
+    let old = mem_rd_u64(hdr + WO_OFF_PENDING + slot * 8u64)
+    wo_release_login_job(old)
+    mem_wr_u64(job + WO_JOB_OFF_REQ, 0u64)
+    let uptr = mem_rd_u64(job + WO_JOB_OFF_URL_PTR)
+    let ulen = mem_rd_u32(job + WO_JOB_OFF_URL_LEN)
+    if uptr != 0u64 {
+        Rt.zeroize_raw(uptr, ulen.to_u64() + 1u64)
+        Rt.free_mem(uptr)
+        mem_wr_u64(job + WO_JOB_OFF_URL_PTR, 0u64)
+        mem_wr_u32(job + WO_JOB_OFF_URL_LEN, 0u32)
+    }
+    mem_wr_u64(hdr + WO_OFF_PENDING + slot * 8u64, job)
+}
+
+priv fn wo_store_preview(hdr: u64, job: u64) -> bool needs { Rt } {
+    let role = mem_rd_i32(job + WO_JOB_OFF_ID + kvm_core.OIDC_ID_OFF_ROLE)
+    let role_str = if role == WO_OIDC_ROLE_OWNER {
+        b"owner"[..]
+    } else if role == WO_OIDC_ROLE_VIEWER {
+        b"viewer"[..]
+    } else {
+        b"denied"[..]
+    }
+    let subj: [u8; 256] = [0u8; 256]
+    let user: [u8; 97] = [0u8; 97]
+    Rt.read_bytes(job + WO_JOB_OFF_ID + kvm_core.OIDC_ID_OFF_SUBJECT, mut subj[..])
+    Rt.read_bytes(job + WO_JOB_OFF_ID + kvm_core.OIDC_ID_OFF_USERNAME, mut user[..])
+    let gptr = mem_rd_u64(job + WO_JOB_OFF_GROUPS_PTR)
+    let glen = mem_rd_u32(job + WO_JOB_OFF_GROUPS_LEN).to_u64()
+
+    let cap = glen + 2048u64
+    let rptr = Rt.psram_calloc(cap)
+    if rptr == 0u64 {
+        return false
+    }
+    let p = wh_psram_push_bytes(rptr, cap, 0u64, b"{\"subject\":")
+    p = wh_psram_push_json_str(rptr, cap, p, subj[..])
+    p = wh_psram_push_bytes(rptr, cap, p, b",\"username\":")
+    p = wh_psram_push_json_str(rptr, cap, p, user[..])
+    p = wh_psram_push_bytes(rptr, cap, p, b",\"role\":")
+    p = wh_psram_push_json_str(rptr, cap, p, role_str)
+    p = wh_psram_push_bytes(rptr, cap, p, b",\"groups\":")
+    if gptr != 0u64 && glen > 0u64 && p + glen + 2u64 <= cap {
+        Rt.memcpy_raw(rptr + p, gptr, glen)
+        p += glen
+    } else {
+        p = wh_psram_push_bytes(rptr, cap, p, b"[]")
+    }
+    p = wh_psram_push_bytes(rptr, cap, p, b"}")
+
+    let old_r = mem_rd_u64(hdr + WO_OFF_RESULT_PTR)
+    let old_len = mem_rd_u32(hdr + WO_OFF_RESULT_LEN)
+    if old_r != 0u64 {
+        Rt.zeroize_raw(old_r, old_len.to_u64() + 1u64)
+        Rt.free_mem(old_r)
+    }
+    mem_wr_u64(hdr + WO_OFF_RESULT_PTR, rptr)
+    mem_wr_u32(hdr + WO_OFF_RESULT_LEN, p.to_u32())
+    Rt.memcpy_raw(hdr + WO_OFF_OWNER, job + WO_JOB_OFF_OWNER, 32u64)
+    mem_wr_i64(hdr + WO_OFF_RESULT_UNTIL_US, Rt.time_us() + WO_TEST_RESULT_TTL_US)
+    true
+}
+
+priv fn wo_submit_login(hdr: u64, req: u64, job: u64) -> i32 needs { Rt, TaskSyms } {
+    if !wo_busy_try_acquire(hdr) {
+        let is_cb = mem_rd_u64(job + WO_JOB_OFF_CODE_PTR) != 0u64
+        let is_test = mem_rd_u8(job + WO_JOB_OFF_IS_TEST) != 0u8
+        wo_release_login_job(job)
+        if is_cb {
+            return wo_redirect(
+                req,
+                if is_test { b"/#oidc-test-error"[..] } else { b"/#oidc-error"[..] },
+            )
+        }
+        return wo_error(req, b"429 Too Many Requests", b"OIDC busy")
+    }
+    let async_req: [u64; 1] = [0u64; 1]
+    if Rt.http_async_begin(req, mut async_req[..]) != ESP_OK {
+        wo_release_login_job(job)
+        wo_busy_clear(hdr)
+        return wo_error(req, b"503 Service Unavailable", b"OIDC worker unavailable")
+    }
+    mem_wr_u64(job + WO_JOB_OFF_REQ, async_req[0])
+    if !Rt.spawn_task(
+        TaskSyms.oidc_login_worker().raw(),
+        job,
+        b"oidc",
+        WO_WORKER_STACK,
+        WO_WORKER_PRIO,
+        true,
+    ) {
+        let _ = wo_error(async_req[0], b"503 Service Unavailable", b"OIDC worker unavailable")
+        let _ = Rt.http_async_complete(async_req[0])
+        wo_release_login_job(job)
+        wo_busy_clear(hdr)
+    }
+    ESP_OK
+}
+
+// ---- @c_fn workers & httpd finishers --------------------------------------
+
+@c_fn("kvm_blood_oidc_login_worker")
+pub fn oidc_login_worker_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt, TaskSyms } {
+    let job = match arg {
+        Option.Some(p) => p.raw(),
+        Option.None => 0u64,
+    }
+    if job == 0u64 {
+        return
+    }
+    let now = Rt.time_us()
+    let code_ptr = mem_rd_u64(job + WO_JOB_OFF_CODE_PTR)
+    let is_test = mem_rd_u8(job + WO_JOB_OFF_IS_TEST) != 0u8
+
+    let cfg_buf = std.bytes.Bytes.zeroed(kvm_core.OIDC_CFG_BYTES)
+    let ep_buf = std.bytes.Bytes.zeroed(kvm_core.OIDC_EP_BYTES)
+    let flow_buf = std.bytes.Bytes.zeroed(kvm_core.OIDC_FLOW_BYTES)
+    {
+        let c = cfg_buf.slice_mut(0u64, kvm_core.OIDC_CFG_BYTES)
+        let e = ep_buf.slice_mut(0u64, kvm_core.OIDC_EP_BYTES)
+        let f = flow_buf.slice_mut(0u64, kvm_core.OIDC_FLOW_BYTES)
+        Rt.read_bytes(job + WO_JOB_OFF_CFG, mut c)
+        Rt.read_bytes(job + WO_JOB_OFF_EP, mut e)
+        Rt.read_bytes(job + WO_JOB_OFF_FLOW, mut f)
+    }
+
+    if code_ptr != 0u64 {
+        let code_len = mem_rd_u32(job + WO_JOB_OFF_CODE_LEN).to_u64()
+        let code_buf = std.bytes.Bytes.zeroed(code_len + 1u64)
+        {
+            let cd = code_buf.slice_mut(0u64, code_len)
+            Rt.read_bytes(code_ptr, mut cd)
+        }
+        let id_buf = std.bytes.Bytes.zeroed(kvm_core.OIDC_ID_BYTES)
+        let gcap = if is_test { WO_GROUPS_CAP } else { 1u64 }
+        let groups_buf = std.bytes.Bytes.zeroed(gcap)
+        let ok = false
+        {
+            let id_dst = id_buf.slice_mut(0u64, kvm_core.OIDC_ID_BYTES)
+            let g_dst = groups_buf.slice_mut(0u64, gcap)
+            ok = oidc_exchange_internal(
+                cfg_buf.view_range(0u64, kvm_core.OIDC_CFG_BYTES),
+                ep_buf.view_range(0u64, kvm_core.OIDC_EP_BYTES),
+                flow_buf.view_range(0u64, kvm_core.OIDC_FLOW_BYTES),
+                code_buf.view_range(0u64, code_len),
+                now,
+                mut id_dst,
+                mut g_dst,
+                is_test,
+            )
+        }
+        {
+            let cd = code_buf.slice_mut(0u64, code_len)
+            wo_wipe_slice(mut cd)
+        }
+        if ok {
+            Rt.write_bytes(job + WO_JOB_OFF_ID, id_buf.view_range(0u64, kvm_core.OIDC_ID_BYTES))
+            if is_test {
+                let gview = groups_buf.view_range(0u64, gcap)
+                let glen = mem_cstr_len(gview)
+                if glen > 0u64 {
+                    let gptr = Rt.psram_calloc(glen + 1u64)
+                    if gptr != 0u64 {
+                        Rt.write_bytes(gptr, gview[0u64..glen])
+                        mem_wr_u64(job + WO_JOB_OFF_GROUPS_PTR, gptr)
+                        mem_wr_u32(job + WO_JOB_OFF_GROUPS_LEN, glen.to_u32())
+                    } else {
+                        ok = false
+                    }
+                } else {
+                    let gptr = Rt.psram_calloc(3u64)
+                    if gptr != 0u64 {
+                        Rt.write_bytes(gptr, b"[]")
+                        mem_wr_u64(job + WO_JOB_OFF_GROUPS_PTR, gptr)
+                        mem_wr_u32(job + WO_JOB_OFF_GROUPS_LEN, 2u32)
+                    } else {
+                        ok = false
+                    }
+                }
+            }
+        }
+        {
+            let id_dst = id_buf.slice_mut(0u64, kvm_core.OIDC_ID_BYTES)
+            wo_wipe_slice(mut id_dst)
+        }
+        mem_wr_u8(job + WO_JOB_OFF_VERIFIED, if ok { 1u8 } else { 0u8 })
+    } else {
+        let ready_url = false
+        {
+            let e = ep_buf.slice_mut(0u64, kvm_core.OIDC_EP_BYTES)
+            let f = flow_buf.slice_mut(0u64, kvm_core.OIDC_FLOW_BYTES)
+            let c = cfg_buf.view_range(0u64, kvm_core.OIDC_CFG_BYTES)
+            if oidc_discover_internal(c, mut e, now, is_test)
+                && oidc_begin_internal(mut f, Rt.time_us())
+            {
+                ready_url = true
+            }
+        }
+        if ready_url {
+            Rt.write_bytes(job + WO_JOB_OFF_EP, ep_buf.view_range(0u64, kvm_core.OIDC_EP_BYTES))
+            Rt.write_bytes(
+                job + WO_JOB_OFF_FLOW,
+                flow_buf.view_range(0u64, kvm_core.OIDC_FLOW_BYTES),
+            )
+            let url_buf = std.bytes.Bytes.zeroed(WO_URL_CAP)
+            let ulen: i32 = -1i32
+            {
+                let udst = url_buf.slice_mut(0u64, WO_URL_CAP)
+                ulen = kvm_core.oidc_authorize_url_fmt(
+                    cfg_buf.view_range(0u64, kvm_core.OIDC_CFG_BYTES),
+                    ep_buf.view_range(0u64, kvm_core.OIDC_EP_BYTES),
+                    flow_buf.view_range(0u64, kvm_core.OIDC_FLOW_BYTES),
+                    mut udst,
+                )
+            }
+            if ulen > 0i32 {
+                let ulen_u64 = ulen.to_u64()
+                let uptr = Rt.psram_calloc(ulen_u64 + 1u64)
+                if uptr != 0u64 {
+                    Rt.write_bytes(uptr, url_buf.view_range(0u64, ulen_u64))
+                    mem_wr_u64(job + WO_JOB_OFF_URL_PTR, uptr)
+                    mem_wr_u32(job + WO_JOB_OFF_URL_LEN, ulen.to_u32())
+                }
+            }
+        }
+    }
+    {
+        let f = flow_buf.slice_mut(0u64, kvm_core.OIDC_FLOW_BYTES)
+        wo_wipe_slice(mut f)
+    }
+
+    let req = mem_rd_u64(job + WO_JOB_OFF_REQ)
+    let hd = Rt.http_req_handle(req)
+    if Rt.httpd_queue_work(hd, TaskSyms.oidc_login_finish().raw(), job) != ESP_OK {
+        let _ = wo_error(req, b"503 Service Unavailable", b"OIDC worker unavailable")
+        let _ = Rt.http_async_complete(req)
+        wo_release_login_job(job)
+        let hdr = wo_hdr()
+        if hdr != 0u64 {
+            wo_busy_clear(hdr)
+        }
+    }
+}
+
+@c_fn("kvm_blood_oidc_login_finish")
+pub fn oidc_login_finish_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps } {
+    let job = match arg {
+        Option.Some(p) => p.raw(),
+        Option.None => 0u64,
+    }
+    if job == 0u64 {
+        return
+    }
+    let hdr = wo_hdr()
+    let req = mem_rd_u64(job + WO_JOB_OFF_REQ)
+    let is_test = mem_rd_u8(job + WO_JOB_OFF_IS_TEST) != 0u8
+    let owner: [u8; 32] = [0u8; 32]
+    Rt.read_bytes(job + WO_JOB_OFF_OWNER, mut owner[..])
+    let deadline = mem_rd_i64(job + WO_JOB_OFF_FLOW + kvm_core.OIDC_FLOW_OFF_DEADLINE_US)
+
+    let valid = hdr != 0u64
+        && mem_rd_u32(job + WO_JOB_OFF_GENERATION) == mem_rd_u32(hdr + WO_OFF_GENERATION)
+        && wo_ready()
+        && wo_clock_ready(hdr)
+        && (!is_test || auth_session_alive_internal(owner[..]))
+        && Rt.time_us() < deadline
+
+    let keep_job = false
+    if mem_rd_u64(job + WO_JOB_OFF_CODE_PTR) == 0u64 {
+        if valid && mem_rd_u64(job + WO_JOB_OFF_URL_PTR) != 0u64 {
+            if wo_send_start(job) {
+                wo_keep_pending(hdr, job)
+                keep_job = true
+            }
+        } else {
+            let _ = wo_error(req, b"502 Bad Gateway", b"OIDC discovery failed")
+        }
+    } else {
+        let verified = mem_rd_u8(job + WO_JOB_OFF_VERIFIED) != 0u8
+        let expires_at = mem_rd_i64(job + WO_JOB_OFF_ID + kvm_core.OIDC_ID_OFF_EXPIRES_AT)
+        let role = mem_rd_i32(job + WO_JOB_OFF_ID + kvm_core.OIDC_ID_OFF_ROLE)
+        if valid && verified && expires_at > Rt.unix_sec() {
+            if is_test {
+                if wo_store_preview(hdr, job) {
+                    let _ = wo_redirect_clear_binding(req, b"/#oidc-test")
+                } else {
+                    let _ = wo_redirect_clear_binding(req, b"/#oidc-test-error")
+                }
+            } else if role == WO_OIDC_ROLE_DENIED {
+                let _ = wo_redirect_clear_binding(req, b"/#oidc-denied")
+            } else {
+                let subj: [u8; 256] = [0u8; 256]
+                let user: [u8; 97] = [0u8; 97]
+                Rt.read_bytes(job + WO_JOB_OFF_ID + kvm_core.OIDC_ID_OFF_SUBJECT, mut subj[..])
+                Rt.read_bytes(job + WO_JOB_OFF_ID + kvm_core.OIDC_ID_OFF_USERNAME, mut user[..])
+                let slen = mem_cstr_len(subj[..])
+                let ulen = mem_cstr_len(user[..])
+                let _ = auth_oidc_login_and_redirect_internal(
+                    req,
+                    role,
+                    subj[0u64..slen],
+                    user[0u64..ulen],
+                    expires_at,
+                    b"__Host-kvm_oidc=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0",
+                    b"/#oidc-error",
+                )
+                wo_wipe_slice(mut subj[..])
+                wo_wipe_slice(mut user[..])
+            }
+        } else {
+            let target = if is_test { b"/#oidc-test-error"[..] } else { b"/#oidc-error"[..] }
+            let _ = wo_redirect_clear_binding(req, target)
+        }
+    }
+    let _ = Rt.http_async_complete(req)
+    if !keep_job {
+        wo_release_login_job(job)
+    }
+    if hdr != 0u64 {
+        wo_busy_clear(hdr)
+    }
+}
+
+@c_fn("kvm_blood_oidc_mcp_worker")
+pub fn oidc_mcp_worker_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt, TaskSyms } {
+    let job = match arg {
+        Option.Some(p) => p.raw(),
+        Option.None => 0u64,
+    }
+    if job == 0u64 {
+        return
+    }
+    let cfg_buf = std.bytes.Bytes.zeroed(kvm_core.OIDC_CFG_BYTES)
+    {
+        let c = cfg_buf.slice_mut(0u64, kvm_core.OIDC_CFG_BYTES)
+        Rt.read_bytes(job + WO_MJOB_OFF_CFG, mut c)
+    }
+    let tok_ptr = mem_rd_u64(job + WO_MJOB_OFF_TOKEN_PTR)
+    let tok_len = mem_rd_u32(job + WO_MJOB_OFF_TOKEN_LEN).to_u64()
+    let tok_buf = std.bytes.Bytes.zeroed(tok_len + 1u64)
+    if tok_ptr != 0u64 && tok_len > 0u64 {
+        let t = tok_buf.slice_mut(0u64, tok_len)
+        Rt.read_bytes(tok_ptr, mut t)
+    }
+    let scopes_out: [u8; 1] = [0u8; 1]
+    let res = oidc_verify_bearer_internal(
+        cfg_buf.view_range(0u64, kvm_core.OIDC_CFG_BYTES),
+        tok_buf.view_range(0u64, tok_len),
+        Rt.time_us(),
+        mut scopes_out[..],
+    )
+    {
+        let t = tok_buf.slice_mut(0u64, tok_len)
+        wo_wipe_slice(mut t)
+    }
+    mem_wr_i32(job + WO_MJOB_OFF_RESULT, res)
+    mem_wr_u8(job + WO_MJOB_OFF_SCOPES, scopes_out[0])
+
+    let req = mem_rd_u64(job + WO_MJOB_OFF_REQ)
+    let hd = Rt.http_req_handle(req)
+    if Rt.httpd_queue_work(hd, TaskSyms.oidc_mcp_finish().raw(), job) != ESP_OK {
+        let _ = wo_error(req, b"503 Service Unavailable", b"OIDC worker unavailable")
+        let _ = Rt.http_async_complete(req)
+        wo_release_mcp_job(job)
+        let hdr = wo_hdr()
+        if hdr != 0u64 {
+            wo_busy_clear(hdr)
+        }
+    }
+}
+
+@c_fn("kvm_blood_oidc_mcp_finish")
+pub fn oidc_mcp_finish_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps, TaskSyms } {
+    let job = match arg {
+        Option.Some(p) => p.raw(),
+        Option.None => 0u64,
+    }
+    if job == 0u64 {
+        return
+    }
+    let hdr = wo_hdr()
+    let req = mem_rd_u64(job + WO_MJOB_OFF_REQ)
+    let adopted = false
+    let valid = hdr != 0u64
+        && mem_rd_u32(job + WO_MJOB_OFF_GENERATION) == mem_rd_u32(hdr + WO_OFF_GENERATION)
+        && wo_ready()
+        && mem_rd_u8(hdr + WO_OFF_CFG + kvm_core.OIDC_CFG_OFF_MCP) != 0u8
+        && wo_clock_ready(hdr)
+        && SysDeps.setting_bool(c"agent_api")
+    let res = mem_rd_i32(job + WO_MJOB_OFF_RESULT)
+
+    if valid && res == kvm_core.OIDC_RES_VERIFIED {
+        let body_ptr = mem_rd_u64(job + WO_MJOB_OFF_BODY_PTR)
+        let body_len = mem_rd_u64(job + WO_MJOB_OFF_BODY_LEN)
+        let scopes = mem_rd_u8(job + WO_MJOB_OFF_SCOPES)
+        mem_wr_u64(job + WO_MJOB_OFF_BODY_PTR, 0u64)
+        adopted = mcp_dispatch_internal(req, body_ptr, body_len, scopes, 3u32)
+    } else {
+        let cfg_buf = std.bytes.Bytes.zeroed(kvm_core.OIDC_CFG_BYTES)
+        {
+            let c = cfg_buf.slice_mut(0u64, kvm_core.OIDC_CFG_BYTES)
+            Rt.read_bytes(job + WO_MJOB_OFF_CFG, mut c)
+        }
+        let wahdr: [u8; 320] = [0u8; 320]
+        if valid && res == kvm_core.OIDC_RES_INSUFFICIENT_SCOPE {
+            let n = kvm_core.oidc_www_authenticate_fmt(
+                cfg_buf.view_range(0u64, kvm_core.OIDC_CFG_BYTES),
+                b"insufficient_scope",
+                b"kvm:read",
+                mut wahdr[..],
+            )
+            if n > 0i32 {
+                let _ = wo_error_hdr(
+                    req,
+                    b"403 Forbidden",
+                    b"WWW-Authenticate",
+                    wahdr[0u64..n.to_u64()],
+                    b"token requires kvm:read scope",
+                )
+            } else {
+                let _ = wo_error(req, b"403 Forbidden", b"token requires kvm:read scope")
+            }
+        } else {
+            let n = kvm_core.oidc_www_authenticate_fmt(
+                cfg_buf.view_range(0u64, kvm_core.OIDC_CFG_BYTES),
+                b"invalid_token",
+                b"kvm:read",
+                mut wahdr[..],
+            )
+            if n > 0i32 {
+                let _ = wo_error_hdr(
+                    req,
+                    b"401 Unauthorized",
+                    b"WWW-Authenticate",
+                    wahdr[0u64..n.to_u64()],
+                    b"invalid or expired OAuth access token",
+                )
+            } else {
+                let _ = wo_error(req, b"401 Unauthorized", b"invalid or expired OAuth access token")
+            }
+        }
+    }
+
+    if !adopted {
+        let _ = Rt.http_async_complete(req)
+    }
+    wo_release_mcp_job(job)
+    if hdr != 0u64 {
+        wo_busy_clear(hdr)
+    }
+}
+
+// ---- REST endpoint handlers -----------------------------------------------
+
+priv fn wo_config_get(req: u64) -> i32 needs { Rt, SysDeps } {
+    if !wo_ready() || !auth_check_internal(req) {
+        return auth_challenge_internal(req)
+    }
+    let hdr = wo_hdr()
+    if hdr == 0u64 {
+        return wo_error(req, b"500 Internal Server Error", b"out of memory")
+    }
+    let cfg_buf = std.bytes.Bytes.zeroed(kvm_core.OIDC_CFG_BYTES)
+    {
+        let c = cfg_buf.slice_mut(0u64, kvm_core.OIDC_CFG_BYTES)
+        Rt.read_bytes(hdr + WO_OFF_CFG, mut c)
+    }
+    let has_issuer = mem_rd_u8(hdr + WO_OFF_CFG + kvm_core.OIDC_CFG_OFF_ISSUER) != 0u8
+    let resp_cap = WO_MAX_DOCUMENT.to_u64() + 128u64
+    let resp = std.bytes.Bytes.zeroed(resp_cap)
+    let p: u64 = 0u64
+    let ok = true
+    {
+        let dst = resp.slice_mut(0u64, resp_cap)
+        p = wh_push_bytes(mut dst, p, b"{\"config\":")
+        if has_issuer {
+            let cj = std.bytes.Bytes.zeroed(WO_MAX_DOCUMENT.to_u64() + 1u64)
+            let cj_len: i32 = -1i32
+            {
+                let cj_dst = cj.slice_mut(0u64, WO_MAX_DOCUMENT.to_u64() + 1u64)
+                cj_len = kvm_core.oidc_cfg_to_json(
+                    cfg_buf.view_range(0u64, kvm_core.OIDC_CFG_BYTES),
+                    mut cj_dst,
+                )
+            }
+            if cj_len <= 0i32 {
+                ok = false
+            } else {
+                p = wh_push_bytes(mut dst, p, cj.view_range(0u64, cj_len.to_u64()))
+            }
+        } else {
+            p = wh_push_bytes(mut dst, p, b"null")
+        }
+        p = wh_push_bytes(mut dst, p, b",\"clockReady\":")
+        p = wh_push_bool(mut dst, p, wo_clock_ready(hdr))
+        p = wh_push_bytes(mut dst, p, b"}")
+    }
+    if !ok {
+        return wo_error(req, b"500 Internal Server Error", b"out of memory")
+    }
+    wh_send_json(req, resp.view_range(0u64, p), HTTP_HDR_NO_STORE)
+}
+
+priv fn wo_config_put(req: u64) -> i32 needs { Rt, SysDeps } {
+    if !wo_ready() || !auth_check_internal(req) {
+        return auth_challenge_internal(req)
+    }
+    if auth_attempt_locked_internal() {
+        return wo_error(req, b"429 Too Many Requests", b"try again later")
+    }
+    let hdr = wo_hdr()
+    if hdr == 0u64 {
+        return wo_error(req, b"500 Internal Server Error", b"could not store OIDC settings")
+    }
+    let clen = Rt.http_content_len(req)
+    let next_cfg = std.bytes.Bytes.zeroed(kvm_core.OIDC_CFG_BYTES)
+    let clear = false
+    let valid = false
+    let password = false
+
+    if clen > 0u32 && clen <= WO_MAX_DOCUMENT {
+        let clen_u64 = clen.to_u64()
+        let body_buf = std.bytes.Bytes.zeroed(clen_u64 + 1u64)
+        let got: i32 = -1i32
+        {
+            let bdst = body_buf.slice_mut(0u64, clen_u64 + 1u64)
+            got = Rt.http_recv_body(req, mut bdst)
+        }
+        if got == clen.to_i32() {
+            let body_view = body_buf.view_range(0u64, clen_u64)
+            if kvm_core.oidc_json_valid_object(body_view) {
+                let cfg_span: [u32; 2] = [0u32; 2]
+                if wo_json_find_member(body_view, b"config", mut cfg_span[..]) {
+                    let vs = cfg_span[0].to_u64()
+                    let ve = cfg_span[1].to_u64()
+                    if ve > vs && ve <= clen_u64 {
+                        let cslice = body_view[vs..ve]
+                        if mem_bytes_eq(cslice, b"null") {
+                            clear = true
+                            valid = true
+                        } else {
+                            let ndst = next_cfg.slice_mut(0u64, kvm_core.OIDC_CFG_BYTES)
+                            valid = kvm_core.oidc_cfg_read(cslice, mut ndst)
+                        }
+                    }
+                }
+                if valid {
+                    let cur: [u8; 96] = [0u8; 96]
+                    let cur_len = kvm_core.json_obj_str(body_view, b"current", mut cur[..])
+                    if cur_len > 0i32 && cur_len < 80i32 {
+                        password = auth_oidc_password_internal(cur[0u64..cur_len.to_u64()])
+                    }
+                    wo_wipe_slice(mut cur[..])
+                }
+            }
+        }
+        {
+            let bdst = body_buf.slice_mut(0u64, clen_u64 + 1u64)
+            wo_wipe_slice(mut bdst)
+        }
+    }
+
+    if !valid {
+        return wo_error(req, b"400 Bad Request", b"invalid OIDC settings")
+    }
+    if !password {
+        return wo_error(req, b"403 Forbidden", b"the current password is wrong")
+    }
+    let next_view = next_cfg.view_range(0u64, kvm_core.OIDC_CFG_BYTES)
+    if !wo_save_config(clear, next_view) {
+        return wo_error(req, b"500 Internal Server Error", b"could not store OIDC settings")
+    }
+    oidc_cancel_pending_ffi()
+    Rt.write_bytes(hdr + WO_OFF_CFG, next_view)
+    let any_en = (next_view[kvm_core.OIDC_CFG_OFF_ENABLED] != 0u8)
+        || (next_view[kvm_core.OIDC_CFG_OFF_MCP] != 0u8)
+    caps_oidc_enabled_ffi(any_en)
+    auth_oidc_revoke_internal(Rt.http_req_handle(req))
+    wh_send_ok(req)
+}
+
+priv fn wo_start_post(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
+    let hdr = wo_hdr()
+    let marker: [u8; 8] = [0u8; 8]
+    let mlen = Rt.http_get_hdr(req, b"X-ESP-KVM", mut marker[..])
+    if hdr == 0u64 || !wo_ready() || mlen != 1i32 || marker[0] != 49u8 || !auth_origin_ok_internal(req) {
+        return wo_error(req, b"403 Forbidden", b"OIDC sign-in unavailable")
+    }
+    let clen = Rt.http_content_len(req)
+    if clen == 0u32 || clen > WO_MAX_DOCUMENT {
+        return wo_error(req, b"400 Bad Request", b"invalid OIDC request")
+    }
+    let clen_u64 = clen.to_u64()
+    let body_buf = std.bytes.Bytes.zeroed(clen_u64 + 1u64)
+    let got: i32 = -1i32
+    {
+        let bdst = body_buf.slice_mut(0u64, clen_u64 + 1u64)
+        got = Rt.http_recv_body(req, mut bdst)
+    }
+    if got != clen.to_i32() {
+        return wo_error(req, b"400 Bad Request", b"invalid OIDC request")
+    }
+    let body_view = body_buf.view_range(0u64, clen_u64)
+    if !kvm_core.oidc_json_valid_object(body_view) {
+        return wo_error(req, b"400 Bad Request", b"invalid OIDC request")
+    }
+
+    let test_span: [u32; 2] = [0u32; 2]
+    let has_test = wo_json_find_member(body_view, b"test", mut test_span[..])
+    if has_test && !auth_check_internal(req) {
+        return auth_challenge_internal(req)
+    }
+    let now = Rt.time_us()
+    wo_prune(hdr, now)
+    let next_start = mem_rd_i64(hdr + WO_OFF_NEXT_START_US)
+    if wo_busy_is_set(hdr) || (!has_test && now < next_start) {
+        return wo_error(req, b"429 Too Many Requests", b"OIDC busy")
+    }
+
+    let job = Rt.psram_calloc(WO_JOB_SIZE)
+    if job == 0u64 {
+        return wo_error(req, b"503 Service Unavailable", b"OIDC worker unavailable")
+    }
+    mem_wr_u32(job + WO_JOB_OFF_GENERATION, mem_rd_u32(hdr + WO_OFF_GENERATION))
+    mem_wr_u8(job + WO_JOB_OFF_IS_TEST, if has_test { 1u8 } else { 0u8 })
+
+    let cfg_buf = std.bytes.Bytes.zeroed(kvm_core.OIDC_CFG_BYTES)
+    let ok = false
+    if has_test {
+        let vs = test_span[0].to_u64()
+        let ve = test_span[1].to_u64()
+        let owner: [u8; 32] = [0u8; 32]
+        if ve > vs && ve <= clen_u64 {
+            let cdst = cfg_buf.slice_mut(0u64, kvm_core.OIDC_CFG_BYTES)
+            ok = kvm_core.oidc_cfg_read(body_view[vs..ve], mut cdst)
+                && auth_session_of_internal(req, mut owner[..])
+        }
+        if ok {
+            Rt.write_bytes(job + WO_JOB_OFF_CFG, cfg_buf.view_range(0u64, kvm_core.OIDC_CFG_BYTES))
+            Rt.write_bytes(job + WO_JOB_OFF_OWNER, owner[..])
+        }
+    } else {
+        {
+            let cdst = cfg_buf.slice_mut(0u64, kvm_core.OIDC_CFG_BYTES)
+            Rt.read_bytes(hdr + WO_OFF_CFG, mut cdst)
+        }
+        let cview = cfg_buf.view_range(0u64, kvm_core.OIDC_CFG_BYTES)
+        Rt.write_bytes(job + WO_JOB_OFF_CFG, cview)
+        ok = wo_json_obj_is_empty(body_view) && cview[kvm_core.OIDC_CFG_OFF_ENABLED] != 0u8
+    }
+
+    if !ok || !wo_same_console(req, cfg_buf.view_range(0u64, kvm_core.OIDC_CFG_BYTES), true) {
+        wo_release_login_job(job)
+        return wo_error(req, b"400 Bad Request", b"check OIDC settings and console origin")
+    }
+    if !wo_clock_ready(hdr) {
+        wo_release_login_job(job)
+        return wo_error(req, b"409 Conflict", b"waiting for NTP synchronization")
+    }
+    mem_wr_i64(hdr + WO_OFF_NEXT_START_US, now + WO_START_COOLDOWN_US)
+    wo_submit_login(hdr, req, job)
+}
+
+priv fn wo_callback_get(req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
+    let hdr = wo_hdr()
+    if hdr == 0u64 {
+        return wo_redirect(req, b"/#oidc-error")
+    }
+    let now = Rt.time_us()
+    wo_prune(hdr, now)
+    let binding: [u8; 44] = [0u8; 44]
+    if !wo_ready() || !wo_clock_ready(hdr) || !auth_cookie_internal(req, b"__Host-kvm_oidc", mut binding[..]) {
+        wo_wipe_slice(mut binding[..])
+        return wo_redirect(req, b"/#oidc-error")
+    }
+    let qptr = Rt.psram_calloc(WO_QUERY_MAX.to_u64() + 1u64)
+    if qptr == 0u64 {
+        wo_wipe_slice(mut binding[..])
+        return wo_redirect(req, b"/#oidc-error")
+    }
+    let qlen = Rt.http_query_str_raw(req, qptr, WO_QUERY_MAX + 1u32)
+    if qlen <= 0i32 {
+        Rt.zeroize_raw(qptr, WO_QUERY_MAX.to_u64() + 1u64)
+        Rt.free_mem(qptr)
+        wo_wipe_slice(mut binding[..])
+        return wo_redirect(req, b"/#oidc-error")
+    }
+    let qlen_u64 = qlen.to_u64()
+    let qbuf = std.bytes.Bytes.zeroed(qlen_u64 + 1u64)
+    {
+        let qdst = qbuf.slice_mut(0u64, qlen_u64)
+        Rt.read_bytes(qptr, mut qdst)
+    }
+    Rt.zeroize_raw(qptr, WO_QUERY_MAX.to_u64() + 1u64)
+    Rt.free_mem(qptr)
+
+    let code_buf = std.bytes.Bytes.zeroed(WO_QUERY_MAX.to_u64() + 1u64)
+    let state_buf: [u8; 128] = [0u8; 128]
+    let iss_buf: [u8; 256] = [0u8; 256]
+    let flags: [u8; 1] = [0u8; 1]
+    let parsed = false
+    {
+        let cdst = code_buf.slice_mut(0u64, WO_QUERY_MAX.to_u64() + 1u64)
+        parsed = kvm_core.oidc_callback_query_parse(
+            qbuf.view_range(0u64, qlen_u64),
+            mut cdst,
+            mut state_buf[..],
+            mut iss_buf[..],
+            mut flags[..],
+        )
+    }
+    {
+        let qdst = qbuf.slice_mut(0u64, qlen_u64 + 1u64)
+        wo_wipe_slice(mut qdst)
+    }
+
+    let has_code = (flags[0] & 1u8) != 0u8
+    let has_iss = (flags[0] & 2u8) != 0u8
+    let blen = mem_cstr_len(binding[..])
+    let slen = mem_cstr_len(state_buf[..])
+    let ilen = mem_cstr_len(iss_buf[..])
+    let job: u64 = 0u64
+
+    if parsed {
+        let flow_buf = std.bytes.Bytes.zeroed(kvm_core.OIDC_FLOW_BYTES)
+        let cfg_buf = std.bytes.Bytes.zeroed(kvm_core.OIDC_CFG_BYTES)
+        let i: u64 = 0u64
+        while i <= WO_LOGIN_SLOTS {
+            let p = mem_rd_u64(hdr + WO_OFF_PENDING + i * 8u64)
+            if p != 0u64 {
+                {
+                    let f = flow_buf.slice_mut(0u64, kvm_core.OIDC_FLOW_BYTES)
+                    let c = cfg_buf.slice_mut(0u64, kvm_core.OIDC_CFG_BYTES)
+                    Rt.read_bytes(p + WO_JOB_OFF_FLOW, mut f)
+                    Rt.read_bytes(p + WO_JOB_OFF_CFG, mut c)
+                }
+                let fview = flow_buf.view_range(0u64, kvm_core.OIDC_FLOW_BYTES)
+                let cview = cfg_buf.view_range(0u64, kvm_core.OIDC_CFG_BYTES)
+                let iss_off = kvm_core.OIDC_CFG_OFF_ISSUER
+                let iss_ok = !has_iss || wo_cstr_eq(iss_buf[0u64..ilen], cview[iss_off..(iss_off + 193u64)])
+                if kvm_core.oidc_flow_bound(fview, state_buf[0u64..slen], binding[0u64..blen], now)
+                    && iss_ok
+                    && wo_same_console(req, cview, false)
+                {
+                    job = p
+                    mem_wr_u64(hdr + WO_OFF_PENDING + i * 8u64, 0u64)
+                    if has_code {
+                        let cslice = code_buf.view_range(0u64, WO_QUERY_MAX.to_u64() + 1u64)
+                        let clen = mem_cstr_len(cslice)
+                        if clen > 0u64 {
+                            let cptr = Rt.psram_calloc(clen + 1u64)
+                            if cptr != 0u64 {
+                                Rt.write_bytes(cptr, cslice[0u64..clen])
+                                mem_wr_u64(job + WO_JOB_OFF_CODE_PTR, cptr)
+                                mem_wr_u32(job + WO_JOB_OFF_CODE_LEN, clen.to_u32())
+                            }
+                        }
+                    }
+                    break
+                }
+            }
+            i += 1u64
+        }
+        {
+            let f = flow_buf.slice_mut(0u64, kvm_core.OIDC_FLOW_BYTES)
+            wo_wipe_slice(mut f)
+        }
+    }
+    {
+        let cdst = code_buf.slice_mut(0u64, WO_QUERY_MAX.to_u64() + 1u64)
+        wo_wipe_slice(mut cdst)
+    }
+    wo_wipe_slice(mut state_buf[..])
+    wo_wipe_slice(mut binding[..])
+
+    let is_test = job != 0u64 && mem_rd_u8(job + WO_JOB_OFF_IS_TEST) != 0u8
+    let owner_alive = true
+    if is_test {
+        let owner: [u8; 32] = [0u8; 32]
+        Rt.read_bytes(job + WO_JOB_OFF_OWNER, mut owner[..])
+        owner_alive = auth_session_alive_internal(owner[..])
+    }
+    if job == 0u64 || mem_rd_u64(job + WO_JOB_OFF_CODE_PTR) == 0u64 || (is_test && !owner_alive) {
+        let had_job = job != 0u64
+        wo_release_login_job(job)
+        let target = if is_test { b"/#oidc-test-error"[..] } else { b"/#oidc-error"[..] }
+        if had_job {
+            return wo_redirect_clear_binding(req, target)
+        }
+        return wo_redirect(req, target)
+    }
+    wo_submit_login(hdr, req, job)
+}
+
+priv fn wo_test_get(req: u64) -> i32 needs { Rt, SysDeps } {
+    let owner: [u8; 32] = [0u8; 32]
+    if !wo_ready() || !auth_check_internal(req) || !auth_session_of_internal(req, mut owner[..]) {
+        return auth_challenge_internal(req)
+    }
+    let hdr = wo_hdr()
+    if hdr == 0u64 {
+        return wo_error(req, b"404 Not Found", b"no test for this session")
+    }
+    wo_prune(hdr, Rt.time_us())
+    let rptr = mem_rd_u64(hdr + WO_OFF_RESULT_PTR)
+    let rlen = mem_rd_u32(hdr + WO_OFF_RESULT_LEN)
+    let saved_owner: [u8; 32] = [0u8; 32]
+    Rt.read_bytes(hdr + WO_OFF_OWNER, mut saved_owner[..])
+    if rptr == 0u64 || !mem_bytes_eq(owner[..], saved_owner[..]) {
+        return wo_error(req, b"404 Not Found", b"no test for this session")
+    }
+    mem_wr_u64(hdr + WO_OFF_RESULT_PTR, 0u64)
+    mem_wr_u32(hdr + WO_OFF_RESULT_LEN, 0u32)
+    let rc = Rt.http_send_resp_raw(
+        req,
+        b"200 OK",
+        b"application/json",
+        HTTP_HDR_NO_STORE,
+        rptr,
+        rlen.to_u64(),
+    )
+    Rt.zeroize_raw(rptr, rlen.to_u64() + 1u64)
+    Rt.free_mem(rptr)
+    rc
+}
+
+priv fn wo_resource_metadata_get(req: u64) -> i32 needs { Rt, SysDeps } {
+    if !oidc_mcp_active_internal(req) {
+        return wo_error(req, b"404 Not Found", b"MCP OAuth is not enabled")
+    }
+    let hdr = wo_hdr()
+    if hdr == 0u64 {
+        return wo_error(req, b"500 Internal Server Error", b"out of memory")
+    }
+    let cfg_buf = std.bytes.Bytes.zeroed(kvm_core.OIDC_CFG_BYTES)
+    {
+        let c = cfg_buf.slice_mut(0u64, kvm_core.OIDC_CFG_BYTES)
+        Rt.read_bytes(hdr + WO_OFF_CFG, mut c)
+    }
+    let out = std.bytes.Bytes.zeroed(1024u64)
+    let n: i32 = -1i32
+    {
+        let dst = out.slice_mut(0u64, 1024u64)
+        n = kvm_core.oidc_resource_metadata_json(
+            cfg_buf.view_range(0u64, kvm_core.OIDC_CFG_BYTES),
+            mut dst,
+        )
+    }
+    if n <= 0i32 {
+        return wo_error(req, b"500 Internal Server Error", b"out of memory")
+    }
+    wh_send_json(req, out.view_range(0u64, n.to_u64()), HTTP_HDR_NO_STORE)
+}
+
+// ---- Internal Blood APIs for `web_mcp_api.blood` --------------------------
+
+pub fn oidc_mcp_active_internal(req: u64) -> bool needs { Rt, SysDeps } {
+    let hdr = wo_hdr()
+    if hdr == 0u64 {
+        return false
+    }
+    if mem_rd_u8(hdr + WO_OFF_CFG + kvm_core.OIDC_CFG_OFF_MCP) == 0u8
+        || !wo_ready()
+        || !SysDeps.setting_bool(c"agent_api")
+    {
+        return false
+    }
+    let cfg_buf = std.bytes.Bytes.zeroed(kvm_core.OIDC_CFG_BYTES)
+    {
+        let c = cfg_buf.slice_mut(0u64, kvm_core.OIDC_CFG_BYTES)
+        Rt.read_bytes(hdr + WO_OFF_CFG, mut c)
+    }
+    wo_same_console(req, cfg_buf.view_range(0u64, kvm_core.OIDC_CFG_BYTES), false)
+}
+
+pub fn oidc_mcp_challenge_internal(
+    req: u64,
+    err: [u8],
+    scope: [u8],
+    mut out: [u8],
+) -> u32 needs { Rt, SysDeps } {
+    if !oidc_mcp_active_internal(req) {
+        if out.len > 0u64 {
+            out[0] = 0u8
+        }
+        return 0u32
+    }
+    let hdr = wo_hdr()
+    if hdr == 0u64 {
+        if out.len > 0u64 {
+            out[0] = 0u8
+        }
+        return 0u32
+    }
+    let cfg_buf = std.bytes.Bytes.zeroed(kvm_core.OIDC_CFG_BYTES)
+    {
+        let c = cfg_buf.slice_mut(0u64, kvm_core.OIDC_CFG_BYTES)
+        Rt.read_bytes(hdr + WO_OFF_CFG, mut c)
+    }
+    let n = kvm_core.oidc_www_authenticate_fmt(
+        cfg_buf.view_range(0u64, kvm_core.OIDC_CFG_BYTES),
+        err,
+        scope,
+        mut out,
+    )
+    if n <= 0i32 {
+        if out.len > 0u64 {
+            out[0] = 0u8
+        }
+        return 0u32
+    }
+    n.to_u32()
+}
+
+pub fn oidc_mcp_has_jwt_bearer_internal(req: u64) -> bool needs { Rt } {
+    let dummy: [u64; 2] = [0u64; 2]
+    wo_extract_jwt_bearer(req, mut dummy[..], false)
+}
+
+pub fn oidc_mcp_verify_async_internal(
+    req: u64,
+    body_addr: u64,
+    body_len: u64,
+) -> i32 needs { Rt, SysDeps, TaskSyms } {
+    let hdr = wo_hdr()
+    if hdr == 0u64 {
+        if body_addr != 0u64 {
+            Rt.free_mem(body_addr)
+        }
+        return wo_error(req, b"503 Service Unavailable", b"OIDC worker unavailable")
+    }
+    if !wo_clock_ready(hdr) {
+        if body_addr != 0u64 {
+            Rt.free_mem(body_addr)
+        }
+        return wo_error(req, b"503 Service Unavailable", b"waiting for NTP synchronization")
+    }
+    let tok_info: [u64; 2] = [0u64; 2]
+    if !wo_extract_jwt_bearer(req, mut tok_info[..], true) {
+        if body_addr != 0u64 {
+            Rt.free_mem(body_addr)
+        }
+        return wo_error(req, b"401 Unauthorized", b"invalid bearer token")
+    }
+    let tok_ptr = tok_info[0]
+    let tok_len = tok_info[1].to_u32()
+
+    if !wo_busy_try_acquire(hdr) {
+        Rt.zeroize_raw(tok_ptr, tok_len.to_u64() + 1u64)
+        Rt.free_mem(tok_ptr)
+        if body_addr != 0u64 {
+            Rt.free_mem(body_addr)
+        }
+        return wo_error_hdr(req, b"503 Service Unavailable", b"Retry-After", b"1", b"OIDC busy")
+    }
+
+    let job = Rt.psram_calloc(WO_MCP_JOB_SIZE)
+    let async_req: [u64; 1] = [0u64; 1]
+    if job == 0u64 || Rt.http_async_begin(req, mut async_req[..]) != ESP_OK {
+        if job != 0u64 {
+            Rt.free_mem(job)
+        }
+        Rt.zeroize_raw(tok_ptr, tok_len.to_u64() + 1u64)
+        Rt.free_mem(tok_ptr)
+        if body_addr != 0u64 {
+            Rt.free_mem(body_addr)
+        }
+        wo_busy_clear(hdr)
+        return wo_error(req, b"503 Service Unavailable", b"OIDC worker unavailable")
+    }
+
+    Rt.memcpy_raw(job + WO_MJOB_OFF_CFG, hdr + WO_OFF_CFG, kvm_core.OIDC_CFG_BYTES)
+    mem_wr_u32(job + WO_MJOB_OFF_GENERATION, mem_rd_u32(hdr + WO_OFF_GENERATION))
+    mem_wr_i32(job + WO_MJOB_OFF_RESULT, kvm_core.OIDC_RES_INVALID)
+    mem_wr_u8(job + WO_MJOB_OFF_SCOPES, 0u8)
+    mem_wr_u64(job + WO_MJOB_OFF_REQ, async_req[0])
+    mem_wr_u64(job + WO_MJOB_OFF_TOKEN_PTR, tok_ptr)
+    mem_wr_u32(job + WO_MJOB_OFF_TOKEN_LEN, tok_len)
+    mem_wr_u64(job + WO_MJOB_OFF_BODY_PTR, body_addr)
+    mem_wr_u64(job + WO_MJOB_OFF_BODY_LEN, body_len)
+
+    if !Rt.spawn_task(
+        TaskSyms.oidc_mcp_worker().raw(),
+        job,
+        b"oidc_mcp",
+        WO_WORKER_STACK,
+        WO_WORKER_PRIO,
+        true,
+    ) {
+        let _ = wo_error(async_req[0], b"503 Service Unavailable", b"OIDC worker unavailable")
+        let _ = Rt.http_async_complete(async_req[0])
+        wo_release_mcp_job(job)
+        wo_busy_clear(hdr)
+    }
+    ESP_OK
+}
+
+// ---- Public C FFI exports -------------------------------------------------
+
+pub fn web_oidc_init_ffi(tls: bool) needs { Rt } {
+    let hdr = wo_ensure_hdr()
+    cap_report_msg_internal(CAP_OIDC, tls, b"OpenID Connect requires HTTPS")
+    if hdr != 0u64 && tls {
+        wo_load_config(hdr)
+    } else {
+        caps_oidc_enabled_ffi(false)
+    }
+}
+
+pub fn web_oidc_route(action: u32, req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
+    if action == 0u32 {
+        return wo_config_get(req)
+    }
+    if action == 1u32 {
+        return wo_config_put(req)
+    }
+    if action == 2u32 {
+        return wo_start_post(req)
+    }
+    if action == 3u32 {
+        return wo_callback_get(req)
+    }
+    if action == 4u32 {
+        return wo_test_get(req)
+    }
+    if action == 5u32 {
+        return wo_resource_metadata_get(req)
+    }
+    ESP_ERR_INVALID_ARG
+}
+
+pub fn oidc_provider_ptr_ffi(req: u64) -> u64 needs { Rt, SysDeps } {
+    let hdr = wo_hdr()
+    if hdr == 0u64 {
+        return 0u64
+    }
+    if mem_rd_u8(hdr + WO_OFF_CFG + kvm_core.OIDC_CFG_OFF_ENABLED) == 0u8 || !wo_ready() {
+        return 0u64
+    }
+    let cfg_buf = std.bytes.Bytes.zeroed(kvm_core.OIDC_CFG_BYTES)
+    {
+        let c = cfg_buf.slice_mut(0u64, kvm_core.OIDC_CFG_BYTES)
+        Rt.read_bytes(hdr + WO_OFF_CFG, mut c)
+    }
+    if !wo_same_console(req, cfg_buf.view_range(0u64, kvm_core.OIDC_CFG_BYTES), false) {
+        return 0u64
+    }
+    hdr + WO_OFF_CFG + kvm_core.OIDC_CFG_OFF_LABEL
+}
+
+pub fn oidc_cancel_pending_ffi() needs { Rt } {
+    let hdr = wo_hdr()
+    if hdr == 0u64 {
+        return
+    }
+    let gen = mem_rd_u32(hdr + WO_OFF_GENERATION)
+    mem_wr_u32(hdr + WO_OFF_GENERATION, wo_inc_u32(gen))
+    wo_prune(hdr, WO_INT64_MAX)
+}

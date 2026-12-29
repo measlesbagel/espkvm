@@ -1,0 +1,43 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+namespace kvm_drivers;
+
+test "XInput and XID descriptors and XID vendor control requests match Xbox protocol" {
+    let xid_d: [u8; 23] = [0u8; 23]
+    assert xid_iface_desc(0x81u8, 0x01u8, mut xid_d[..]) == 23u32
+    assert xid_d[5] == 0x58u8 && xid_d[6] == 0x42u8 && xid_d[11] == 0x81u8 && xid_d[18] == 0x01u8
+
+    let xi_d: [u8; 40] = [0u8; 40]
+    assert xinput_iface_desc(2u8, 0x83u8, 0x03u8, mut xi_d[..]) == 40u32
+    assert xi_d[2] == 2u8 && xi_d[5] == 0xFFu8 && xi_d[6] == 0x5Du8 && xi_d[15] == 0x83u8 && xi_d[22] == 0x03u8
+
+    let last: [u8; 20] = [0u8; 20]
+    last[1] = 20u8
+    last[4] = 0xAAu8
+    let ctrl: [u8; 20] = [0u8; 20]
+    assert xid_control_reply(0xC1u8, 0x06u8, 0x4200u16, 16u16, last[..], mut ctrl[..]) == 16i32
+    assert ctrl[0] == 16u8 && ctrl[1] == 0x42u8 && ctrl[6] == 20u8
+
+    assert xid_control_reply(0xC1u8, 0x01u8, 0x0100u16, 20u16, last[..], mut ctrl[..]) == 20i32
+    assert ctrl[0] == 0u8 && ctrl[1] == 20u8 && ctrl[2] == 0xFFu8 && ctrl[3] == 0u8
+
+    assert xid_control_reply(0xA1u8, 0x01u8, 0x0100u16, 20u16, last[..], mut ctrl[..]) == 20i32
+    assert ctrl[4] == 0xAAu8
+
+    assert xid_control_reply(0x21u8, 0x09u8, 0x0200u16, 6u16, last[..], mut ctrl[..]) == 6i32
+    assert xid_control_reply(0xC1u8, 0x99u8, 0x0000u16, 0u16, last[..], mut ctrl[..]) == -1i32
+}
+
+test "usb_net_retry_next backs off only when newly armed and caps at 50 ms" {
+    let d = USB_NET_RETRY_US
+    assert usb_net_retry_next(d, false) == 250u32
+    d = usb_net_retry_next(d, true)
+    assert d == 500u32
+    let i: i32 = 0i32
+    while i < 20i32 {
+        d = usb_net_retry_next(d, true)
+        i = i + 1i32
+    }
+    assert d == USB_NET_RETRY_MAX_US
+}

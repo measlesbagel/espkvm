@@ -1,0 +1,133 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Blood-native mouse jiggler: ticks once per second on esp_timer, reads
+/// `jiggle_s` dynamically, yields to real operator input, and never wakes a
+/// suspended target.
+/// Replaces components/kvm_hid/jiggler.c.
+namespace kvm_fw;
+
+// PSRAM state block layout anchored at RT_SLOT_JIGGLER (32 bytes total).
+const JG_OFF_TIMER: u64 = 0u64
+const JG_OFF_SEEN_US: u64 = 8u64
+const JG_OFF_NEXT_US: u64 = 16u64
+const JG_OFF_NUDGES: u64 = 24u64
+const JG_HDR_SIZE: u64 = 32u64
+
+const JG_TICK_US: u64 = 1_000_000u64
+
+// ---- PSRAM little-endian scalar accessors ---------------------------------
+
+// ---- Small formatting helpers ---------------------------------------------
+
+priv fn jg_buf_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
+    let w = pos
+    let i: u64 = 0u64
+    while i < src.len && w < dst.len {
+        dst[w] = src[i]
+        w += 1u64
+        i += 1u64
+    }
+    w
+}
+
+priv fn jg_buf_i32(mut dst: [u8], pos: u64, val: i32) -> u64 {
+    let w = pos
+    let v: i64 = val.to_i64()
+    if v < 0i64 {
+        if w < dst.len {
+            dst[w] = 45u8
+            w += 1u64
+        }
+        v = -v
+    }
+    let tmp: [u8; 12] = [0u8; 12]
+    let n: u64 = 0u64
+    if v == 0i64 {
+        tmp[0] = 48u8
+        n = 1u64
+    } else {
+        while v > 0i64 && n < 12u64 {
+            tmp[n] = (48i64 + (v % 10i64)).to_u8()
+            v = v / 10i64
+            n += 1u64
+        }
+    }
+    while n > 0u64 && w < dst.len {
+        n -= 1u64
+        dst[w] = tmp[n]
+        w += 1u64
+    }
+    w
+}
+
+// ---- esp_timer callback (8 KiB stack: keep locals minimal) ----------------
+
+@c_fn("kvm_blood_jiggler_tick")
+pub fn jiggler_tick_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps } {
+    let hdr = Rt.slot_get(RT_SLOT_JIGGLER)
+    if hdr == 0u64 {
+        return
+    }
+    let every_s = SysDeps.setting_int(c"jiggle_s")
+    let inp = kvm_core.JigglerInput {
+        every_s: every_s,
+        ready: SysDeps.hid_ready(),
+        suspended: Rt.usb_target_suspended(),
+        now_us: Rt.time_us(),
+        last_input_us: Rt.usb_last_input_us(),
+    }
+    let cur = kvm_core.JigglerState {
+        seen_us: mem_rd_i64(hdr + JG_OFF_SEEN_US),
+        next_us: mem_rd_i64(hdr + JG_OFF_NEXT_US),
+        nudge: false,
+    }
+    let nxt = kvm_core.jiggler_step(inp, cur)
+    mem_wr_i64(hdr + JG_OFF_SEEN_US, nxt.seen_us)
+    mem_wr_i64(hdr + JG_OFF_NEXT_US, nxt.next_us)
+    if !nxt.nudge {
+        return
+    }
+    Rt.usb_mouse_nudge(1i16, 0i16)
+    Rt.usb_mouse_nudge(-1i16, 0i16)
+    mem_wr_i64(hdr + JG_OFF_SEEN_US, Rt.usb_last_input_us())
+    let nudges = mem_rd_u32(hdr + JG_OFF_NUDGES)
+    let next_nudges = if nudges < 0xffffffffu32 { nudges + 1u32 } else { 0u32 }
+    mem_wr_u32(hdr + JG_OFF_NUDGES, next_nudges)
+}
+
+// ---- Public / C FFI API ---------------------------------------------------
+
+pub fn jiggler_nudges_internal() -> u32 needs { Rt } {
+    let hdr = Rt.slot_get(RT_SLOT_JIGGLER)
+    if hdr == 0u64 {
+        return 0u32
+    }
+    mem_rd_u32(hdr + JG_OFF_NUDGES)
+}
+
+pub fn jiggler_start_ffi() needs { Rt, SysDeps, TaskSyms } {
+    if Rt.slot_get(RT_SLOT_JIGGLER) != 0u64 {
+        return
+    }
+    let hdr = Rt.psram_calloc(JG_HDR_SIZE)
+    if hdr == 0u64 {
+        Rt.log(RT_LOG_WARN, b"jiggler", b"could not start the jiggler timer")
+        return
+    }
+    let timer = Rt.timer_new(TaskSyms.jiggler_tick().raw(), 0u64, b"jiggler")
+    if timer == 0u64 || Rt.timer_start_periodic(timer, JG_TICK_US) != ESP_OK {
+        Rt.free_mem(hdr)
+        Rt.log(RT_LOG_WARN, b"jiggler", b"could not start the jiggler timer")
+        return
+    }
+    mem_wr_u64(hdr + JG_OFF_TIMER, timer)
+    Rt.slot_set(RT_SLOT_JIGGLER, hdr)
+
+    let msg: [u8; 48] = [0u8; 48]
+    let mp: u64 = 0u64
+    mp = jg_buf_bytes(mut msg[..], mp, b"ready (jiggle_s=")
+    mp = jg_buf_i32(mut msg[..], mp, SysDeps.setting_int(c"jiggle_s"))
+    mp = jg_buf_bytes(mut msg[..], mp, b")")
+    Rt.log(RT_LOG_INFO, b"jiggler", msg[0u64..mp])
+}

@@ -1,0 +1,49 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Unit and property tests for Blood EDID patching and bridge timing validation.
+namespace kvm_drivers;
+
+test "edid_apply_id encodes PnP maker, LE product/serial, 0xFC name, and valid checksum" {
+    let block: [u8; 128] = [0u8; 128]
+    // Place an 0xFC monitor name descriptor at slot 2 (offset 90).
+    block[90] = 0u8
+    block[91] = 0u8
+    block[92] = 0u8
+    block[93] = 0xfcu8
+
+    let mfr = std.bytes.of_str("EKV")
+    let name = std.bytes.of_str("ALBIPES")
+    let ov = EdidOverride { has_product: true, product: 0x1234u16, has_serial: true, serial: 0x89abcdefu32 }
+    assert edid_apply_id(mut block[..], mfr.view_of(), ov, name.view_of())
+    assert edid_block_checksum_ok(block[..])
+
+    // 'E'=5, 'K'=11, 'V'=22 -> (5<<10)|(11<<5)|22 = 0x1576
+    assert block[8] == 0x15u8 && block[9] == 0x76u8
+    assert block[10] == 0x34u8 && block[11] == 0x12u8
+    assert block[12] == 0xefu8 && block[15] == 0x89u8
+    // Descriptor text: "ALBIPES\n     "
+    assert block[95] == 65u8 && block[101] == 83u8 && block[102] == 0x0au8 && block[103] == 0x20u8
+
+    assert bridge_timings_valid(BridgeLock { tmds: true, sync: true }, 1920u16, 1080u16, 2640u16, 2250u16)
+    assert !bridge_timings_valid(BridgeLock { tmds: false, sync: true }, 1920u16, 1080u16, 2640u16, 2250u16)
+    assert !bridge_timings_valid(BridgeLock { tmds: true, sync: true }, 1920u16, 1080u16, 1920u16, 2250u16)
+}
+
+test "edid_apply_id always produces zero mod-256 checksum" (seed: u64, mut random: std.Tape) {
+    let block: [u8; 128] = [0u8; 128]
+    for i in 0u64..128u64 {
+        block[i] = random.pick(256u64).to_u8()
+    }
+    let mfr: [u8; 3] = [
+        (65u64 + random.pick(26u64)).to_u8(),
+        (65u64 + random.pick(26u64)).to_u8(),
+        (65u64 + random.pick(26u64)).to_u8(),
+    ]
+    let prod: u16 = random.pick(65536u64).to_u16()
+    let ser: u32 = random.pick(65536u64).to_u32()
+    let empty: [u8; 0] = []
+    let ov = EdidOverride { has_product: true, product: prod, has_serial: true, serial: ser }
+    assert edid_apply_id(mut block[..], mfr[..], ov, empty[..])
+    assert edid_block_checksum_ok(block[..])
+}

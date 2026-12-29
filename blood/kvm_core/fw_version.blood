@@ -1,0 +1,47 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood firmware version parser/comparator (`v1.2.3`, `v.1.2.3`, `v1.2`).
+namespace kvm_core;
+
+@budget(max_heap_allocs: 0)
+priv fn parse_fw_ver(v: [u8]) -> Option<(u64, u64, u64)> {
+    let slen: u64 = 0u64
+    while slen < v.len && v[slen] != 0u8 { slen += 1u64 }
+    if slen < 2u64 || v[0] != 118u8 { return .None } // 'v'
+    let p: u64 = 1u64
+    if p < slen && v[p] == 46u8 { p += 1u64 } // optional '.'
+    let nums: [u64; 3] = [0u64, 0u64, 0u64]
+    for i in 0u64..3u64 {
+        if p >= slen || v[p] < 48u8 || v[p] > 57u8 { return .None }
+        let acc: u64 = 0u64
+        while p < slen && v[p] >= 48u8 && v[p] <= 57u8 {
+            acc = acc * 10u64 + (v[p] - 48u8).to_u64()
+            if acc > 1_000_000_000u64 { return .None }
+            p += 1u64
+        }
+        nums[i] = acc
+        if p == slen {
+            if i >= 1u64 { return .Some((nums[0], nums[1], nums[2])) }
+            return .None
+        }
+        if v[p] != 46u8 || i == 2u64 { return .None }
+        p += 1u64
+    }
+    .None
+}
+
+/// Compare two ESP-KVM firmware version strings (`v1.2.3`, `v.0.99.4`, `v1.2`).
+/// Returns `Some(-1 | 0 | 1)`, or `None` if either is malformed.
+@budget(max_heap_allocs: 0)
+pub fn fw_version_cmp(a: [u8], b: [u8]) -> Option<i32> {
+    match (parse_fw_ver(a), parse_fw_ver(b)) {
+        (Option.Some((a0, a1, a2)), Option.Some((b0, b1, b2))) => {
+            if a0 != b0 { return .Some(if a0 < b0 { -1i32 } else { 1i32 }) }
+            if a1 != b1 { return .Some(if a1 < b1 { -1i32 } else { 1i32 }) }
+            if a2 != b2 { return .Some(if a2 < b2 { -1i32 } else { 1i32 }) }
+            .Some(0i32)
+        }
+        _ => .None,
+    }
+}

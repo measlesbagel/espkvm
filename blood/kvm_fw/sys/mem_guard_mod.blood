@@ -1,0 +1,485 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood internal RAM guard: tracks socket activity, protects async
+/// response sockets, sheds idle HTTP connections under internal RAM pressure,
+/// and reports low-memory state as JSON.
+/// Replaces `components/kvm_web/mem_guard.c`.
+namespace kvm_fw;
+
+// PSRAM state block layout anchored at `RT_SLOT_MEM_GUARD` (384 bytes total).
+// 0..40:   mg: [i64; 5] ([0]=low_since, [1]=ok_since, [2]=last_shed,
+//          [3]=low_free, [4]=failed_at_start)
+// 40..44:  closed: u32
+// 44..48:  started: u32
+// 48..52:  sock_off: i32
+// 52..56:  max_socks: i32 (clamped to <= 64)
+// 64..96:  async_fds: [i32; 8] (initialized to -1, protected by RT_CRIT_MEM)
+// 96..352: io_ms: [u32; 64] (protected by RT_CRIT_MEM)
+const MG_STATE_BYTES: u64 = 384u64
+const MG_OFF_MG: u64 = 0u64
+const MG_OFF_CLOSED: u64 = 40u64
+const MG_OFF_STARTED: u64 = 44u64
+const MG_OFF_SOCK_OFF: u64 = 48u64
+const MG_OFF_MAX_SOCKS: u64 = 52u64
+const MG_OFF_ASYNC_FDS: u64 = 64u64
+const MG_OFF_IO_MS: u64 = 96u64
+
+const MG_ASYNC_MAX: u64 = 8u64
+const MG_SOCK_MAX: i32 = 64i32
+const MG_TASK_STACK: u32 = 8192u32
+const MG_TASK_PRIO: i32 = 7i32
+const MG_LOG_ALLOC_EVERY_US: i64 = 10000000i64
+const MG_LOG_SHED_EVERY_US: i64 = 30000000i64
+
+// ---- Little-endian PSRAM accessors ----------------------------------------
+
+priv fn mg_write_state(hdr: u64, mg: [i64], closed: u32) needs { Rt } {
+    let raw: [u8; 44] = [0u8; 44]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let v = mg[i].to_u64()
+        let o = i * 8u64
+        raw[o] = (v & 0xffu64).to_u8()
+        raw[o + 1u64] = ((v >> 8u64) & 0xffu64).to_u8()
+        raw[o + 2u64] = ((v >> 16u64) & 0xffu64).to_u8()
+        raw[o + 3u64] = ((v >> 24u64) & 0xffu64).to_u8()
+        raw[o + 4u64] = ((v >> 32u64) & 0xffu64).to_u8()
+        raw[o + 5u64] = ((v >> 40u64) & 0xffu64).to_u8()
+        raw[o + 6u64] = ((v >> 48u64) & 0xffu64).to_u8()
+        raw[o + 7u64] = ((v >> 56u64) & 0xffu64).to_u8()
+        i += 1u64
+    }
+    raw[40] = (closed & 0xffu32).to_u8()
+    raw[41] = ((closed >> 8u32) & 0xffu32).to_u8()
+    raw[42] = ((closed >> 16u32) & 0xffu32).to_u8()
+    raw[43] = ((closed >> 24u32) & 0xffu32).to_u8()
+
+    Rt.crit_enter(RT_CRIT_MEM)
+    Rt.write_bytes(hdr + MG_OFF_MG, raw[..])
+    Rt.crit_exit(RT_CRIT_MEM)
+}
+
+// ---- Zero-heap formatting helpers -----------------------------------------
+
+priv fn mg_put_byte(mut dst: [u8], pos: u64, b: u8) -> u64 {
+    if dst.len == 0u64 || pos + 1u64 >= dst.len {
+        if dst.len > 0u64 {
+            let end = if pos < dst.len { pos } else { dst.len - 1u64 }
+            dst[end] = 0u8
+            return end
+        }
+        return 0u64
+    }
+    dst[pos] = b
+    dst[pos + 1u64] = 0u8
+    pos + 1u64
+}
+
+priv fn mg_put_str(mut dst: [u8], pos: u64, lit: str) -> u64 {
+    wh_push_str(mut dst, pos, lit)
+}
+
+priv fn mg_put_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
+    wh_push_bytes(mut dst, pos, src)
+}
+
+priv fn mg_put_u64(mut dst: [u8], pos: u64, val: u64) -> u64 {
+    wh_push_u64(mut dst, pos, val)
+}
+
+priv fn mg_put_i64(mut dst: [u8], pos: u64, val: i64) -> u64 {
+    wh_push_i64(mut dst, pos, val)
+}
+
+priv fn mg_put_hex32(mut dst: [u8], pos: u64, val: u32) -> u64 {
+    let tmp: [u8; 8] = [0u8; 8]
+    let d: u64 = 0u64
+    if val == 0u32 {
+        tmp[0] = 48u8
+        d = 1u64
+    } else {
+        let cur = val
+        while cur > 0u32 && d < 8u64 {
+            tmp[d] = std.enc.hex_digit_lower(cur.to_u64())
+            cur = cur >> 4u32
+            d += 1u64
+        }
+    }
+    let w = pos
+    let k = d
+    while k > 0u64 {
+        k -= 1u64
+        w = mg_put_byte(mut dst, w, tmp[k])
+    }
+    w
+}
+
+// ---- Async-socket table & idle-socket shedding ----------------------------
+
+// Caller must hold `RT_CRIT_MEM`.
+priv fn mg_find_async_slot(hdr: u64, fd: i32) -> i32 needs { Rt } {
+    let i: u64 = 0u64
+    while i < MG_ASYNC_MAX {
+        if mem_rd_i32(hdr + MG_OFF_ASYNC_FDS + i * 4u64) == fd {
+            return i.to_i32()
+        }
+        i += 1u64
+    }
+    -1i32
+}
+
+// Caller must hold `RT_CRIT_MEM`.
+priv fn mg_find_free_async_slot(hdr: u64) -> i32 needs { Rt } {
+    let i: u64 = 0u64
+    while i < MG_ASYNC_MAX {
+        if mem_rd_i32(hdr + MG_OFF_ASYNC_FDS + i * 4u64) < 0i32 {
+            return i.to_i32()
+        }
+        i += 1u64
+    }
+    -1i32
+}
+
+priv fn mg_async_has(hdr: u64, fd: i32) -> bool needs { Rt } {
+    Rt.crit_enter(RT_CRIT_MEM)
+    let slot = mg_find_async_slot(hdr, fd)
+    Rt.crit_exit(RT_CRIT_MEM)
+    slot >= 0i32
+}
+
+priv fn mg_socket_idle(hdr: u64, fd: i32, now_ms: u32) -> bool needs { Rt } {
+    let idx = fd - mem_rd_i32(hdr + MG_OFF_SOCK_OFF)
+    let max_s = mem_rd_i32(hdr + MG_OFF_MAX_SOCKS)
+    if idx < 0i32 || idx >= max_s {
+        return false
+    }
+    let off = MG_OFF_IO_MS + idx.to_u64() * 4u64
+    Rt.crit_enter(RT_CRIT_MEM)
+    let last_ms = mem_rd_u32(hdr + off)
+    Rt.crit_exit(RT_CRIT_MEM)
+    kvm_core.mem_guard_socket_idle(last_ms, now_ms)
+}
+
+priv fn mg_shed(hdr: u64) -> u32 needs { Rt } {
+    let hd = Rt.web_httpd()
+    if hd == 0u64 {
+        return 0u32
+    }
+    let fds: [i32; 64] = [0i32; 64]
+    let n = Rt.httpd_list_http_fds(hd, mut fds[..]).to_u64()
+    let closed: u32 = 0u32
+    let now_ms = Rt.time_ms()
+    let i: u64 = 0u64
+    while i < n && i < 64u64 {
+        let fd = fds[i]
+        if !mg_async_has(hdr, fd)
+            && mg_socket_idle(hdr, fd, now_ms)
+            && Rt.httpd_close_fd(hd, fd)
+        {
+            closed += 1u32
+        }
+        i += 1u64
+    }
+    closed
+}
+
+// ---- Background monitor task ----------------------------------------------
+
+priv fn mg_log_alloc_failed(
+    delta: u32,
+    last_size: u32,
+    last_caps: u32,
+    fn_name: [u8],
+    free_kb: u64,
+    largest_kb: u64,
+) needs { Rt } {
+    let msg: [u8; 192] = [0u8; 192]
+    let p = mg_put_u64(mut msg[..], 0u64, delta.to_u64())
+    p = mg_put_bytes(mut msg[..], p, b" allocation(s) failed, the last ")
+    p = mg_put_u64(mut msg[..], p, last_size.to_u64())
+    p = mg_put_bytes(mut msg[..], p, b" bytes caps 0x")
+    p = mg_put_hex32(mut msg[..], p, last_caps)
+    p = mg_put_bytes(mut msg[..], p, b" in ")
+    p = mg_put_bytes(mut msg[..], p, fn_name)
+    p = mg_put_bytes(mut msg[..], p, b"; internal ")
+    p = mg_put_u64(mut msg[..], p, free_kb)
+    p = mg_put_bytes(mut msg[..], p, b" KB free, largest ")
+    p = mg_put_u64(mut msg[..], p, largest_kb)
+    p = mg_put_bytes(mut msg[..], p, b" KB")
+    Rt.log(RT_LOG_WARN, b"mem", msg[0u64..p])
+}
+
+priv fn mg_log_entered_low(free_kb: u64) needs { Rt } {
+    let msg: [u8; 128] = [0u8; 128]
+    let p = mg_put_bytes(mut msg[..], 0u64, b"internal RAM low: ")
+    p = mg_put_u64(mut msg[..], p, free_kb)
+    p = mg_put_bytes(
+        mut msg[..],
+        p,
+        b" KB free; closing connections that only carry requests, streams stay",
+    )
+    Rt.log(RT_LOG_WARN, b"mem", msg[0u64..p])
+}
+
+priv fn mg_log_shed(unlogged: u32, free_kb: u64) needs { Rt } {
+    let msg: [u8; 128] = [0u8; 128]
+    let p = mg_put_bytes(mut msg[..], 0u64, b"closed ")
+    p = mg_put_u64(mut msg[..], p, unlogged.to_u64())
+    p = mg_put_bytes(mut msg[..], p, b" idle connection(s) to free memory; internal ")
+    p = mg_put_u64(mut msg[..], p, free_kb)
+    p = mg_put_bytes(mut msg[..], p, b" KB free")
+    Rt.log(RT_LOG_WARN, b"mem", msg[0u64..p])
+}
+
+priv fn mg_log_recovered(
+    free_kb: u64,
+    elapsed_s: i64,
+    lowest_kb: u64,
+    closed: u32,
+    failed: u32,
+) needs { Rt } {
+    let msg: [u8; 160] = [0u8; 160]
+    let p = mg_put_bytes(mut msg[..], 0u64, b"internal RAM back: ")
+    p = mg_put_u64(mut msg[..], p, free_kb)
+    p = mg_put_bytes(mut msg[..], p, b" KB free after ")
+    p = mg_put_i64(mut msg[..], p, elapsed_s)
+    p = mg_put_bytes(mut msg[..], p, b" s; lowest ")
+    p = mg_put_u64(mut msg[..], p, lowest_kb)
+    p = mg_put_bytes(mut msg[..], p, b" KB, ")
+    p = mg_put_u64(mut msg[..], p, closed.to_u64())
+    p = mg_put_bytes(mut msg[..], p, b" connection(s) closed, ")
+    p = mg_put_u64(mut msg[..], p, failed.to_u64())
+    p = mg_put_bytes(mut msg[..], p, b" allocation(s) failed")
+    Rt.log(RT_LOG_INFO, b"mem", msg[0u64..p])
+}
+
+@c_fn("kvm_blood_mem_guard_task")
+pub fn mem_guard_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
+    let hdr = Rt.slot_get(RT_SLOT_MEM_GUARD)
+    if hdr == 0u64 {
+        return
+    }
+    let seen_small: u32 = 0u32
+    let seen_any: u32 = 0u32
+    let last_log: i64 = 0i64
+    let last_shed_log: i64 = 0i64
+    let unlogged: u32 = 0u32
+    let closed_total: u32 = 0u32
+    let mg: [i64; 5] = [0i64; 5]
+    let snap_u32: [u32; 4] = [0u32; 4]
+    let fn_buf: [u8; 48] = [0u8; 48]
+    let fn_len: [u32; 1] = [0u32; 1]
+
+    while true {
+        let sleep_ms: u32 = if mg[0] != 0i64 { 250u32 } else { 500u32 }
+        Rt.sleep_ms(sleep_ms)
+        auth_sweep_internal(Rt.web_httpd())
+
+        let now = Rt.time_us()
+        let free_now = Rt.internal_free_bytes()
+        let free_kb = free_now / 1024u64
+        Rt.alloc_fail_snapshot(mut snap_u32[..], mut fn_buf[..], mut fn_len[..])
+        let any = snap_u32[0]
+        let small = snap_u32[1]
+        let new_small = small != seen_small
+
+        if any != seen_any && (now - last_log) >= MG_LOG_ALLOC_EVERY_US {
+            last_log = now
+            let delta: u32 = if any >= seen_any { any - seen_any } else { 0u32 }
+            let fl = fn_len[0].to_u64()
+            let fn_use = if fl <= 48u64 { fl } else { 48u64 }
+            let largest_kb = Rt.internal_largest_bytes() / 1024u64
+            mg_log_alloc_failed(delta, snap_u32[2], snap_u32[3], fn_buf[0u64..fn_use], free_kb, largest_kb)
+            seen_any = any
+        }
+        seen_small = small
+
+        let act = kvm_core.mem_guard_step(now, free_now.to_u32(), any, new_small, mut mg[..])
+        if (act & kvm_core.MEM_ACT_ENTERED_LOW) != 0u32 {
+            closed_total = 0u32
+            mg_write_state(hdr, mg[..], closed_total)
+            mg_log_entered_low(free_kb)
+        }
+        if (act & kvm_core.MEM_ACT_DO_SHED) != 0u32 {
+            let n = mg_shed(hdr)
+            closed_total += n
+            unlogged += n
+        }
+        if mg[0] != 0i64 && unlogged != 0u32 && (now - last_shed_log) >= MG_LOG_SHED_EVERY_US {
+            mg_log_shed(unlogged, free_kb)
+            unlogged = 0u32
+            last_shed_log = now
+        }
+        if (act & kvm_core.MEM_ACT_RECOVERED) != 0u32 {
+            let dt = now - mg[0]
+            let elapsed_s: i64 = if dt > 0i64 && dt < 4000000000i64 {
+                (dt.to_u32() / 1000000u32).to_i64()
+            } else if dt > 0i64 {
+                (dt >> 20i64)
+            } else {
+                0i64
+            }
+            let lowest_kb: u64 = if mg[3] > 0i64 { mg[3].to_u64() / 1024u64 } else { 0u64 }
+            let start_f = mg[4].to_u32()
+            let failed_delta: u32 = if any >= start_f { any - start_f } else { 0u32 }
+            mg_log_recovered(free_kb, elapsed_s, lowest_kb, closed_total, failed_delta)
+            mg[0] = 0i64
+        }
+        mg_write_state(hdr, mg[..], closed_total)
+    }
+}
+
+// ---- Exported FFI entry points --------------------------------------------
+
+@export("kvm_blood_mem_svc_io_note")
+pub fn mem_io_note_ffi(fd: i32) needs { Rt } {
+    let hdr = Rt.slot_get(RT_SLOT_MEM_GUARD)
+    if hdr == 0u64 {
+        return
+    }
+    let idx = fd - mem_rd_i32(hdr + MG_OFF_SOCK_OFF)
+    let max_s = mem_rd_i32(hdr + MG_OFF_MAX_SOCKS)
+    if idx < 0i32 || idx >= max_s {
+        return
+    }
+    let raw_ms = Rt.time_ms()
+    let ms = if raw_ms == 0u32 { 1u32 } else { raw_ms }
+    let off = MG_OFF_IO_MS + idx.to_u64() * 4u64
+    Rt.crit_enter(RT_CRIT_MEM)
+    mem_wr_u32(hdr + off, ms)
+    Rt.crit_exit(RT_CRIT_MEM)
+}
+
+pub fn mem_io_forget_ffi(fd: i32) needs { Rt } {
+    let hdr = Rt.slot_get(RT_SLOT_MEM_GUARD)
+    if hdr == 0u64 {
+        return
+    }
+    let idx = fd - mem_rd_i32(hdr + MG_OFF_SOCK_OFF)
+    let max_s = mem_rd_i32(hdr + MG_OFF_MAX_SOCKS)
+    if idx < 0i32 || idx >= max_s {
+        return
+    }
+    let off = MG_OFF_IO_MS + idx.to_u64() * 4u64
+    Rt.crit_enter(RT_CRIT_MEM)
+    mem_wr_u32(hdr + off, 0u32)
+    Rt.crit_exit(RT_CRIT_MEM)
+}
+
+@export("kvm_blood_mem_svc_async_mark")
+pub fn mem_async_mark_ffi(fd: i32, on: bool) needs { Rt } {
+    if fd < 0i32 {
+        return
+    }
+    let hdr = Rt.slot_get(RT_SLOT_MEM_GUARD)
+    if hdr == 0u64 {
+        return
+    }
+    Rt.crit_enter(RT_CRIT_MEM)
+    if on {
+        let slot = mg_find_free_async_slot(hdr)
+        if slot >= 0i32 {
+            mem_wr_i32(hdr + MG_OFF_ASYNC_FDS + slot.to_u64() * 4u64, fd)
+        }
+    } else {
+        let slot = mg_find_async_slot(hdr, fd)
+        if slot >= 0i32 {
+            mem_wr_i32(hdr + MG_OFF_ASYNC_FDS + slot.to_u64() * 4u64, -1i32)
+        }
+    }
+    Rt.crit_exit(RT_CRIT_MEM)
+}
+
+pub fn mem_guard_start_ffi() needs { Rt, TaskSyms } {
+    if Rt.slot_get(RT_SLOT_MEM_GUARD) != 0u64 {
+        return
+    }
+    let hdr = Rt.psram_calloc(MG_STATE_BYTES)
+    if hdr == 0u64 {
+        Rt.log(RT_LOG_ERR, b"mem", b"no guard task")
+        return
+    }
+    let sock_off = Rt.lwip_sock_offset()
+    let raw_max = Rt.lwip_max_sockets()
+    let max_socks: i32 = if raw_max < 0i32 {
+        0i32
+    } else if raw_max > MG_SOCK_MAX {
+        MG_SOCK_MAX
+    } else {
+        raw_max
+    }
+    mem_wr_i32(hdr + MG_OFF_SOCK_OFF, sock_off)
+    mem_wr_i32(hdr + MG_OFF_MAX_SOCKS, max_socks)
+    mem_wr_u32(hdr + MG_OFF_STARTED, 1u32)
+    let i: u64 = 0u64
+    while i < MG_ASYNC_MAX {
+        mem_wr_i32(hdr + MG_OFF_ASYNC_FDS + i * 4u64, -1i32)
+        i += 1u64
+    }
+
+    Rt.crit_enter(RT_CRIT_MEM)
+    let raced = Rt.slot_get(RT_SLOT_MEM_GUARD)
+    if raced == 0u64 {
+        Rt.slot_set(RT_SLOT_MEM_GUARD, hdr)
+    }
+    Rt.crit_exit(RT_CRIT_MEM)
+    if raced != 0u64 {
+        Rt.free_mem(hdr)
+        return
+    }
+
+    Rt.alloc_fail_install()
+    let fn_addr = TaskSyms.mem_guard_task().raw()
+    let ok = Rt.spawn_task(fn_addr, 0u64, b"mem_guard", MG_TASK_STACK, MG_TASK_PRIO, true)
+    if !ok {
+        let ok_dram = Rt.spawn_task(fn_addr, 0u64, b"mem_guard", MG_TASK_STACK, MG_TASK_PRIO, false)
+        if !ok_dram {
+            Rt.log(RT_LOG_ERR, b"mem", b"no guard task")
+        }
+    }
+}
+
+pub fn mem_guard_json_ffi(mut out: [u8]) -> i32 needs { Rt } {
+    if out.len == 0u64 {
+        return 0i32
+    }
+    let hdr = Rt.slot_get(RT_SLOT_MEM_GUARD)
+    if hdr == 0u64 {
+        return mg_put_bytes(mut out, 0u64, b"null").to_i32()
+    }
+    Rt.crit_enter(RT_CRIT_MEM)
+    let since = mem_rd_i64(hdr + MG_OFF_MG)
+    let low_free = mem_rd_i64(hdr + MG_OFF_MG + 24u64)
+    let failed_at_start = mem_rd_i64(hdr + MG_OFF_MG + 32u64)
+    let closed = mem_rd_u32(hdr + MG_OFF_CLOSED)
+    Rt.crit_exit(RT_CRIT_MEM)
+
+    if since == 0i64 {
+        return mg_put_bytes(mut out, 0u64, b"null").to_i32()
+    }
+    let secs = (Rt.time_us() - since) / 1000000i64
+    let free_kb = Rt.internal_free_bytes() / 1024u64
+    let lowest_kb: u64 = if low_free > 0i64 { low_free.to_u64() / 1024u64 } else { 0u64 }
+
+    let snap_u32: [u32; 4] = [0u32; 4]
+    let fn_tmp: [u8; 4] = [0u8; 4]
+    let fl_tmp: [u32; 1] = [0u32; 1]
+    Rt.alloc_fail_snapshot(mut snap_u32[..], mut fn_tmp[..], mut fl_tmp[..])
+    let any = snap_u32[0]
+    let start_f = failed_at_start.to_u32()
+    let failed: u32 = if any >= start_f { any - start_f } else { 0u32 }
+
+    let p = mg_put_str(mut out, 0u64, "{\"seconds\":")
+    p = mg_put_i64(mut out, p, secs)
+    p = mg_put_str(mut out, p, ",\"freeKb\":")
+    p = mg_put_u64(mut out, p, free_kb)
+    p = mg_put_str(mut out, p, ",\"lowestKb\":")
+    p = mg_put_u64(mut out, p, lowest_kb)
+    p = mg_put_str(mut out, p, ",\"closed\":")
+    p = mg_put_u64(mut out, p, closed.to_u64())
+    p = mg_put_str(mut out, p, ",\"failed\":")
+    p = mg_put_u64(mut out, p, failed.to_u64())
+    p = mg_put_byte(mut out, p, 125u8)
+    p.to_i32()
+}

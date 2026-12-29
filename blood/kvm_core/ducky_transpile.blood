@@ -1,0 +1,377 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood Hak5 DuckyScript -> ESP-KVM native runbook transpiler (zero heap).
+/// Backing `components/kvm_runbook/runbook_script.c`.
+namespace kvm_core;
+
+pub const DUCKY_ERR_OVERFLOW: i32 = -1i32
+pub const DUCKY_ERR_DEF_DELAY: i32 = -2i32
+pub const DUCKY_ERR_REPEAT_RANGE: i32 = -3i32
+pub const DUCKY_ERR_REPEAT_EMPTY: i32 = -4i32
+pub const DUCKY_ERR_ASCII: i32 = -5i32
+pub const DUCKY_ERR_DELAY: i32 = -6i32
+pub const DUCKY_ERR_MULTI_KEY: i32 = -7i32
+pub const DUCKY_ERR_UNKNOWN_KEY: i32 = -8i32
+pub const DUCKY_ERR_EMPTY_KEY: i32 = -9i32
+
+@budget(max_heap_allocs: 0)
+priv fn dk_span_eq(src: [u8], s: u64, e: u64, want: str) -> bool {
+    if e < s || (e - s) != want.len { return false }
+    for i in 0u64..want.len {
+        if src[s + i] != want.byte(i) { return false }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dk_push_byte(mut out: [u8], pos: u64, b: u8) -> i64 {
+    if pos >= out.len { return -1i64 }
+    out[pos] = b
+    (pos + 1u64).to_i64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dk_push_str(mut out: [u8], pos: u64, s: str) -> i64 {
+    if pos + s.len > out.len { return -1i64 }
+    for i in 0u64..s.len {
+        out[pos + i] = s.byte(i)
+    }
+    (pos + s.len).to_i64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dk_push_span(mut out: [u8], pos: u64, src: [u8], s: u64, e: u64) -> i64 {
+    let n = e - s
+    if pos + n > out.len { return -1i64 }
+    for i in 0u64..n {
+        out[pos + i] = src[s + i]
+    }
+    (pos + n).to_i64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dk_push_u32(mut out: [u8], pos: u64, val: u32) -> i64 {
+    let tmp: [u8; 10] = [0u8; 10]
+    let n: u64 = 0u64
+    let v = val
+    if v == 0u32 {
+        return dk_push_byte(mut out, pos, 48u8)
+    }
+    while v > 0u32 && n < 10u64 {
+        tmp[n] = (48u32 + (v % 10u32)).to_u8()
+        v = v / 10u32
+        n += 1u64
+    }
+    if pos + n > out.len { return -1i64 }
+    for i in 0u64..n {
+        out[pos + i] = tmp[n - 1u64 - i]
+    }
+    (pos + n).to_i64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dk_mod_name(src: [u8], s: u64, e: u64) -> str {
+    if dk_span_eq(src, s, e, "CTRL") || dk_span_eq(src, s, e, "CONTROL") { return "ctrl" }
+    if dk_span_eq(src, s, e, "SHIFT") { return "shift" }
+    if dk_span_eq(src, s, e, "ALT") { return "alt" }
+    if dk_span_eq(src, s, e, "GUI")
+        || dk_span_eq(src, s, e, "WINDOWS")
+        || dk_span_eq(src, s, e, "COMMAND")
+    {
+        return "gui"
+    }
+    ""
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dk_named_key(src: [u8], s: u64, e: u64) -> str {
+    if dk_span_eq(src, s, e, "ENTER") { return "enter" }
+    if dk_span_eq(src, s, e, "ESCAPE") || dk_span_eq(src, s, e, "ESC") { return "esc" }
+    if dk_span_eq(src, s, e, "TAB") { return "tab" }
+    if dk_span_eq(src, s, e, "SPACE") { return "space" }
+    if dk_span_eq(src, s, e, "BACKSPACE") { return "backspace" }
+    if dk_span_eq(src, s, e, "DELETE") || dk_span_eq(src, s, e, "DEL") { return "delete" }
+    if dk_span_eq(src, s, e, "INSERT") { return "insert" }
+    if dk_span_eq(src, s, e, "HOME") { return "home" }
+    if dk_span_eq(src, s, e, "END") { return "end" }
+    if dk_span_eq(src, s, e, "PAGEUP") { return "pageup" }
+    if dk_span_eq(src, s, e, "PAGEDOWN") { return "pagedown" }
+    if dk_span_eq(src, s, e, "UP") || dk_span_eq(src, s, e, "UPARROW") { return "up" }
+    if dk_span_eq(src, s, e, "DOWN") || dk_span_eq(src, s, e, "DOWNARROW") { return "down" }
+    if dk_span_eq(src, s, e, "LEFT") || dk_span_eq(src, s, e, "LEFTARROW") { return "left" }
+    if dk_span_eq(src, s, e, "RIGHT") || dk_span_eq(src, s, e, "RIGHTARROW") { return "right" }
+    if dk_span_eq(src, s, e, "CAPSLOCK") { return "capslock" }
+    if dk_span_eq(src, s, e, "SCROLLLOCK") { return "scrolllock" }
+    if dk_span_eq(src, s, e, "PRINTSCREEN") { return "printscreen" }
+    if dk_span_eq(src, s, e, "PAUSE") || dk_span_eq(src, s, e, "BREAK") { return "pause" }
+    ""
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dk_is_f_key(src: [u8], s: u64, e: u64) -> u32 {
+    let n = e - s
+    if n < 2u64 || n > 3u64 { return 0u32 }
+    if src[s] != 70u8 && src[s] != 102u8 { return 0u32 } // 'F' / 'f'
+    match rb_parse_u32_range(src, s + 1u64, e, 1u32, 12u32) {
+        .Some(v) => v
+        .None => 0u32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dk_is_single_alnum(src: [u8], s: u64, e: u64) -> u8 {
+    if e - s != 1u64 { return 0u8 }
+    let c = src[s]
+    if c >= 65u8 && c <= 90u8 { return c + 32u8 }
+    if (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) { return c }
+    0u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dk_emit_delay(mut out: [u8], pos: u64, ms: u32) -> i64 {
+    let p = dk_push_str(mut out, pos, "delay ")
+    if p < 0i64 { return -1i64 }
+    let p2 = dk_push_u32(mut out, p.to_u64(), ms)
+    if p2 < 0i64 { return -1i64 }
+    dk_push_byte(mut out, p2.to_u64(), 10u8)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dk_set_err(mut err_info: [u32], line_no: u32, tok_s: u32, tok_len: u32) {
+    if err_info.len >= 3u64 {
+        err_info[0] = line_no
+        err_info[1] = tok_s
+        err_info[2] = tok_len
+    }
+}
+
+/// Emit one trimmed DuckyScript line `src[ls..le]` into `out` starting at `pos`.
+/// Returns updated `pos >= 0`, or negative `DUCKY_ERR_*`.
+@budget(max_heap_allocs: 0)
+priv fn dk_emit_line(
+    src: [u8],
+    ls: u64,
+    le: u64,
+    def_delay: u32,
+    line_no: u32,
+    mut out: [u8],
+    pos: u64,
+    mut err_info: [u32],
+) -> i64 {
+    // First word = src[ls..ve], rest = src[rs..le]
+    let ve = ls
+    while ve < le && src[ve] != 32u8 && src[ve] != 9u8 { ve += 1u64 }
+    let rs = ve
+    while rs < le && (src[rs] == 32u8 || src[rs] == 9u8) { rs += 1u64 }
+
+    if dk_span_eq(src, ls, ve, "REM")
+        || dk_span_eq(src, ls, ve, "DEFAULT_DELAY")
+        || dk_span_eq(src, ls, ve, "DEFAULTDELAY")
+    {
+        return pos.to_i64()
+    }
+
+    let is_str = dk_span_eq(src, ls, ve, "STRING")
+    let is_strln = dk_span_eq(src, ls, ve, "STRINGLN")
+    if is_str || is_strln {
+        let p: i64 = pos.to_i64()
+        if rs < le {
+            for i in rs..le {
+                let c = src[i]
+                if c < 0x20u8 || c > 0x7eu8 {
+                    dk_set_err(mut err_info, line_no, 0u32, 0u32)
+                    return DUCKY_ERR_ASCII.to_i64()
+                }
+            }
+            p = dk_push_str(mut out, p.to_u64(), "type ")
+            if p < 0i64 { return DUCKY_ERR_OVERFLOW.to_i64() }
+            p = dk_push_span(mut out, p.to_u64(), src, rs, le)
+            if p < 0i64 { return DUCKY_ERR_OVERFLOW.to_i64() }
+            p = dk_push_byte(mut out, p.to_u64(), 10u8)
+            if p < 0i64 { return DUCKY_ERR_OVERFLOW.to_i64() }
+        }
+        if is_strln {
+            p = dk_push_str(mut out, p.to_u64(), "key enter\n")
+            if p < 0i64 { return DUCKY_ERR_OVERFLOW.to_i64() }
+        }
+        if def_delay > 0u32 {
+            p = dk_emit_delay(mut out, p.to_u64(), def_delay)
+            if p < 0i64 { return DUCKY_ERR_OVERFLOW.to_i64() }
+        }
+        return p
+    }
+
+    if dk_span_eq(src, ls, ve, "DELAY") {
+        let ms: u32 = match rb_parse_u32_range(src, rs, le, 1u32, 60000u32) {
+            .Some(v) => v
+            .None => {
+                dk_set_err(mut err_info, line_no, 0u32, 0u32)
+                return DUCKY_ERR_DELAY.to_i64()
+            }
+        }
+        let p = dk_emit_delay(mut out, pos, ms)
+        return if p < 0i64 { DUCKY_ERR_OVERFLOW.to_i64() } else { p }
+    }
+
+    // Chord or key line: collect modifiers + at most one key.
+    let p = dk_push_str(mut out, pos, "key ")
+    if p < 0i64 { return DUCKY_ERR_OVERFLOW.to_i64() }
+    let mod_count: u32 = 0u32
+    let key_kind: u8 = 0u8 // 0=none, 1=alnum, 2=f_key, 3=named
+    let key_alnum: u8 = 0u8
+    let key_fnum: u32 = 0u32
+    let key_s: u64 = 0u64
+    let key_e: u64 = 0u64
+
+    let cur = ls
+    while cur < le {
+        while cur < le && (src[cur] == 32u8 || src[cur] == 9u8) { cur += 1u64 }
+        if cur >= le { break }
+        let ts = cur
+        while cur < le && src[cur] != 32u8 && src[cur] != 9u8 { cur += 1u64 }
+        let te = cur
+
+        let m = dk_mod_name(src, ts, te)
+        if m.len > 0u64 {
+            if mod_count > 0u32 {
+                p = dk_push_byte(mut out, p.to_u64(), 43u8) // '+'
+                if p < 0i64 { return DUCKY_ERR_OVERFLOW.to_i64() }
+            }
+            p = dk_push_str(mut out, p.to_u64(), m)
+            if p < 0i64 { return DUCKY_ERR_OVERFLOW.to_i64() }
+            mod_count += 1u32
+            continue
+        }
+        if key_kind != 0u8 {
+            dk_set_err(mut err_info, line_no, 0u32, 0u32)
+            return DUCKY_ERR_MULTI_KEY.to_i64()
+        }
+        let al = dk_is_single_alnum(src, ts, te)
+        if al != 0u8 {
+            key_kind = 1u8
+            key_alnum = al
+            continue
+        }
+        let fk = dk_is_f_key(src, ts, te)
+        if fk != 0u32 {
+            key_kind = 2u8
+            key_fnum = fk
+            continue
+        }
+        let nk = dk_named_key(src, ts, te)
+        if nk.len > 0u64 {
+            key_kind = 3u8
+            key_s = ts
+            key_e = te
+            continue
+        }
+        dk_set_err(mut err_info, line_no, ts.to_u32(), (te - ts).to_u32())
+        return DUCKY_ERR_UNKNOWN_KEY.to_i64()
+    }
+
+    if key_kind == 0u8 && mod_count == 0u32 {
+        dk_set_err(mut err_info, line_no, 0u32, 0u32)
+        return DUCKY_ERR_EMPTY_KEY.to_i64()
+    }
+    if key_kind != 0u8 {
+        if mod_count > 0u32 {
+            p = dk_push_byte(mut out, p.to_u64(), 43u8) // '+'
+            if p < 0i64 { return DUCKY_ERR_OVERFLOW.to_i64() }
+        }
+        if key_kind == 1u8 {
+            p = dk_push_byte(mut out, p.to_u64(), key_alnum)
+        } else if key_kind == 2u8 {
+            p = dk_push_byte(mut out, p.to_u64(), 102u8) // 'f'
+            if p >= 0i64 {
+                p = dk_push_u32(mut out, p.to_u64(), key_fnum)
+            }
+        } else {
+            p = dk_push_str(mut out, p.to_u64(), dk_named_key(src, key_s, key_e))
+        }
+        if p < 0i64 { return DUCKY_ERR_OVERFLOW.to_i64() }
+    }
+    p = dk_push_byte(mut out, p.to_u64(), 10u8)
+    if p < 0i64 { return DUCKY_ERR_OVERFLOW.to_i64() }
+
+    if def_delay > 0u32 {
+        p = dk_emit_delay(mut out, p.to_u64(), def_delay)
+        if p < 0i64 { return DUCKY_ERR_OVERFLOW.to_i64() }
+    }
+    p
+}
+
+/// Translate an entire DuckyScript `src` into native runbook lines inside `out`.
+/// Returns byte count written (`>= 0`) on success, or negative `DUCKY_ERR_*`.
+@budget(max_heap_allocs: 0)
+pub fn rb_ducky_translate(src: [u8], mut out: [u8], mut err_info: [u32]) -> i32 {
+    dk_set_err(mut err_info, 0u32, 0u32, 0u32)
+    let pos: u64 = 0u64
+    let def_delay: u32 = 0u32
+    let prev_s: u64 = 0u64
+    let prev_e: u64 = 0u64
+    let line_no: u32 = 0u32
+    let i: u64 = 0u64
+
+    while i < src.len {
+        line_no += 1u32
+        let raw_s = i
+        while i < src.len && src[i] != 10u8 { i += 1u64 }
+        let raw_e = i
+        if i < src.len && src[i] == 10u8 { i += 1u64 }
+
+        // Trim whitespace and CR
+        let ls = raw_s
+        while ls < raw_e && (src[ls] == 32u8 || src[ls] == 9u8 || src[ls] == 13u8) { ls += 1u64 }
+        let le = raw_e
+        while le > ls && (src[le - 1u64] == 32u8 || src[le - 1u64] == 9u8 || src[le - 1u64] == 13u8) {
+            le -= 1u64
+        }
+        if ls == le { continue }
+
+        let ve = ls
+        while ve < le && src[ve] != 32u8 && src[ve] != 9u8 { ve += 1u64 }
+        let rs = ve
+        while rs < le && (src[rs] == 32u8 || src[rs] == 9u8) { rs += 1u64 }
+
+        if dk_span_eq(src, ls, ve, "REM") { continue }
+        if dk_span_eq(src, ls, ve, "DEFAULT_DELAY") || dk_span_eq(src, ls, ve, "DEFAULTDELAY") {
+            match rb_parse_u32_range(src, rs, le, 0u32, 60000u32) {
+                .Some(v) => { def_delay = v }
+                .None => {
+                    dk_set_err(mut err_info, line_no, 0u32, 0u32)
+                    return DUCKY_ERR_DEF_DELAY
+                }
+            }
+            continue
+        }
+        if dk_span_eq(src, ls, ve, "REPEAT") {
+            let times: u32 = match rb_parse_u32_range(src, rs, le, 1u32, 1000u32) {
+                .Some(v) => v
+                .None => {
+                    dk_set_err(mut err_info, line_no, 0u32, 0u32)
+                    return DUCKY_ERR_REPEAT_RANGE
+                }
+            }
+            if prev_s == prev_e {
+                dk_set_err(mut err_info, line_no, 0u32, 0u32)
+                return DUCKY_ERR_REPEAT_EMPTY
+            }
+            let r: u32 = 0u32
+            while r < times {
+                let np = dk_emit_line(src, prev_s, prev_e, def_delay, line_no, mut out, pos, mut err_info)
+                if np < 0i64 { return np.to_i32() }
+                pos = np.to_u64()
+                r += 1u32
+            }
+            continue
+        }
+
+        let np = dk_emit_line(src, ls, le, def_delay, line_no, mut out, pos, mut err_info)
+        if np < 0i64 { return np.to_i32() }
+        pos = np.to_u64()
+        prev_s = ls
+        prev_e = le
+    }
+    pos.to_i32()
+}

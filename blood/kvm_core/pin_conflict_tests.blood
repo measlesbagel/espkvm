@@ -1,0 +1,106 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Unit and property tests for `kvm_core` GPIO pin conflict detection.
+namespace kvm_core;
+
+priv fn mk_flag(changing: bool, fixed: bool, role: u8) -> u8 {
+    let f: u8 = (role & kvm_shared.PIN_FLAG_BUS_MASK) << kvm_shared.PIN_FLAG_BUS_SHIFT
+    if changing { f = f | kvm_shared.PIN_FLAG_CHANGING }
+    if fixed { f = f | kvm_shared.PIN_FLAG_FIXED_HELD }
+    f
+}
+
+test "pin bus role classification and shared I2C lines" {
+    let dsda = pin_bus_role(std.bytes.of_str("disp_sda").view_of())
+    let rsda = pin_bus_role(std.bytes.of_str("rtc_sda").view_of())
+    let dscl = pin_bus_role(std.bytes.of_str("disp_scl").view_of())
+    let rscl = pin_bus_role(std.bytes.of_str("rtc_scl").view_of())
+    let other = pin_bus_role(std.bytes.of_str("atx_pwr_gpio").view_of())
+
+    assert dsda == kvm_shared.PIN_BUS_DISP_SDA && rsda == kvm_shared.PIN_BUS_RTC_SDA
+    assert dscl == kvm_shared.PIN_BUS_DISP_SCL && rscl == kvm_shared.PIN_BUS_RTC_SCL
+    assert other == kvm_shared.PIN_BUS_NONE
+
+    assert pin_roles_share_bus(dsda, rsda) && pin_roles_share_bus(rsda, dsda)
+    assert pin_roles_share_bus(dscl, rscl) && pin_roles_share_bus(rscl, dscl)
+    assert !pin_roles_share_bus(dsda, rscl) && !pin_roles_share_bus(dsda, dsda) && !pin_roles_share_bus(other, other)
+}
+
+test "pin conflict precedence: fixed hardware beats duplicate settings and stored clashes stay allowed" {
+    // Fixed hardware beats setting clash.
+    let gpios_both: [i32; 2] = [50i32, 50i32]
+    let flags_both: [u8; 2] = [
+        mk_flag(false, true, kvm_shared.PIN_BUS_NONE),
+        mk_flag(true, true, kvm_shared.PIN_BUS_NONE),
+    ]
+    let r_both = find_pin_conflict(gpios_both, flags_both)
+    assert r_both.kind == kvm_shared.PIN_CONFLICT_FIXED && r_both.mine_idx == 1i32
+
+    // Changing setting is reported as mine regardless of array order.
+    let gpios_dup: [i32; 2] = [22i32, 22i32]
+    let flags_first: [u8; 2] = [
+        mk_flag(true, false, kvm_shared.PIN_BUS_NONE),
+        mk_flag(false, false, kvm_shared.PIN_BUS_NONE),
+    ]
+    let r_first = find_pin_conflict(gpios_dup, flags_first)
+    assert r_first.kind == kvm_shared.PIN_CONFLICT_SETTING && r_first.mine_idx == 0i32 && r_first.theirs_idx == 1i32
+
+    let flags_second: [u8; 2] = [
+        mk_flag(false, false, kvm_shared.PIN_BUS_NONE),
+        mk_flag(true, false, kvm_shared.PIN_BUS_NONE),
+    ]
+    let r_second = find_pin_conflict(gpios_dup, flags_second)
+    assert r_second.kind == kvm_shared.PIN_CONFLICT_SETTING && r_second.mine_idx == 1i32 && r_second.theirs_idx == 0i32
+
+    // Stored clash does not block changing an unrelated pin.
+    let gpios_stored: [i32; 3] = [22i32, 22i32, 33i32]
+    let flags_stored: [u8; 3] = [
+        mk_flag(false, false, kvm_shared.PIN_BUS_NONE),
+        mk_flag(false, false, kvm_shared.PIN_BUS_NONE),
+        mk_flag(true, false, kvm_shared.PIN_BUS_NONE),
+    ]
+    assert find_pin_conflict(gpios_stored, flags_stored).kind == kvm_shared.PIN_CONFLICT_NONE
+
+    // Shared OLED/RTC I2C bus passes, crossed SDA/SCL clashes.
+    let gpios_bus: [i32; 4] = [26i32, 27i32, 26i32, 27i32]
+    let flags_bus: [u8; 4] = [
+        mk_flag(false, false, kvm_shared.PIN_BUS_DISP_SDA),
+        mk_flag(false, false, kvm_shared.PIN_BUS_DISP_SCL),
+        mk_flag(true, false, kvm_shared.PIN_BUS_RTC_SDA),
+        mk_flag(true, false, kvm_shared.PIN_BUS_RTC_SCL),
+    ]
+    assert find_pin_conflict(gpios_bus, flags_bus).kind == kvm_shared.PIN_CONFLICT_NONE
+
+    let gpios_cross: [i32; 2] = [26i32, 26i32]
+    let flags_cross: [u8; 2] = [
+        mk_flag(false, false, kvm_shared.PIN_BUS_DISP_SDA),
+        mk_flag(true, false, kvm_shared.PIN_BUS_RTC_SCL),
+    ]
+    assert find_pin_conflict(gpios_cross, flags_cross).kind == kvm_shared.PIN_CONFLICT_SETTING
+}
+
+test "pin conflict never fires when no claim is changing or all pins are unassigned" (seed: u64, mut random: std.Tape) {
+    let gpios: [i32; 4] = [
+        random.pick(6u64).to_i32() - 1i32,
+        random.pick(6u64).to_i32() - 1i32,
+        random.pick(6u64).to_i32() - 1i32,
+        random.pick(6u64).to_i32() - 1i32,
+    ]
+    let flags_none_changing: [u8; 4] = [
+        mk_flag(false, random.pick(2u64) == 1u64, random.pick(5u64).to_u8()),
+        mk_flag(false, random.pick(2u64) == 1u64, random.pick(5u64).to_u8()),
+        mk_flag(false, random.pick(2u64) == 1u64, random.pick(5u64).to_u8()),
+        mk_flag(false, random.pick(2u64) == 1u64, random.pick(5u64).to_u8()),
+    ]
+    assert find_pin_conflict(gpios, flags_none_changing).kind == kvm_shared.PIN_CONFLICT_NONE
+
+    let unset: [i32; 4] = [-1i32, -1i32, -1i32, -1i32]
+    let flags_all_changing: [u8; 4] = [
+        mk_flag(true, true, kvm_shared.PIN_BUS_NONE),
+        mk_flag(true, true, kvm_shared.PIN_BUS_NONE),
+        mk_flag(true, true, kvm_shared.PIN_BUS_NONE),
+        mk_flag(true, true, kvm_shared.PIN_BUS_NONE),
+    ]
+    assert find_pin_conflict(unset, flags_all_changing).kind == kvm_shared.PIN_CONFLICT_NONE
+}

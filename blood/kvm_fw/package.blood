@@ -1,0 +1,31 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Consolidated ESP-KVM Blood firmware package (`libkvm_blood.a` + `kvm_blood.h`).
+Package {
+    name: "kvm_fw"
+    version: "0.1.0"
+    src: "."
+    entry: "kvm_fw.main"
+    caps: []
+    deps: [
+        Dep { name: "kvm_shared" }
+        Dep { name: "kvm_core" }
+        Dep { name: "kvm_drivers" }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "app_main",
+            "kvm_blood_*",
+            "kvm_rt_*",
+            "kvm_setting_*",
+            "kvm_usb_*",
+            "kvm_wol_*",
+            "kvm_log_*",
+            "usb_hid_*",
+            "capture_*",
+            "fw_*",
+            "esp_restart",
+        ]
+    }
+}

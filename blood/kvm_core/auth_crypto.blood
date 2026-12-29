@@ -1,0 +1,550 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood authentication cryptography, HTTP auth policy guards, and
+/// virtual-media filename/URL-decode security guards (zero heap allocations):
+/// - RFC 2104 HMAC-SHA256 (`auth_hmac_sha256`) with precomputed midstates
+/// - RFC 8018 PBKDF2-HMAC-SHA256 (`auth_pbkdf2_sha256`)
+/// - RFC 5869 HKDF-Expand-SHA256 (`auth_hkdf_expand_sha256`, 1 block <= 32 B)
+/// - Constant-time byte comparison (`auth_equal_ct`)
+/// - Lowercase hex encoder (`auth_hex_encode`)
+/// - Cookie header extractor (`auth_cookie_extract`)
+/// - Same-origin host authority check (`auth_origin_matches_host`)
+/// - 2FA recovery code normalizer (`auth_rc_normalize`)
+/// - Lockout backoff calculator (`auth_lockout_ms`)
+/// - Tailscale/session/2FA/write-verdict/self-test auth guards
+/// - View-only endpoint allowlist (`auth_path_is`, `auth_view_allowed`)
+/// - Virtual media filename gate (`storage_image_name_ok`) & `%XX` decoder (`storage_url_decode`)
+namespace kvm_core;
+
+pub const AUTH_METHOD_GET: u8 = 0u8
+pub const AUTH_METHOD_POST: u8 = 1u8
+pub const AUTH_METHOD_DELETE: u8 = 2u8
+
+@budget(max_heap_allocs: 0)
+priv fn sha256_iv(mut h: [u32]) {
+    h[0] = 0x6a09_e667u32
+    h[1] = 0xbb67_ae85u32
+    h[2] = 0x3c6e_f372u32
+    h[3] = 0xa54f_f53au32
+    h[4] = 0x510e_527fu32
+    h[5] = 0x9b05_688cu32
+    h[6] = 0x1f83_d9abu32
+    h[7] = 0x5be0_cd19u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sha256_finish_from(mut h: [u32], msg: [u8], prefix_bytes: u64, mut out: [u8]) {
+    let blk: [u8; 64] = [0u8; 64]
+    let fill: u64 = 0u64
+    for i in 0u64..msg.len {
+        blk[fill] = msg[i]
+        fill += 1u64
+        if fill == 64u64 {
+            sha256_compress_block(mut h[..], blk[..])
+            fill = 0u64
+        }
+    }
+    blk[fill] = 0x80u8
+    fill += 1u64
+    if fill == 64u64 {
+        sha256_compress_block(mut h[..], blk[..])
+        fill = 0u64
+    }
+    while fill != 56u64 {
+        blk[fill] = 0u8
+        fill += 1u64
+        if fill == 64u64 {
+            sha256_compress_block(mut h[..], blk[..])
+            fill = 0u64
+        }
+    }
+    let bits: u64 = (prefix_bytes + msg.len) * 8u64
+    for i in 0u64..8u64 {
+        blk[56u64 + i] = ((bits >> (56u64 - 8u64 * i)) & 0xffu64).to_u8()
+    }
+    sha256_compress_block(mut h[..], blk[..])
+    for i in 0u64..8u64 {
+        out[i * 4u64] = ((h[i] >> 24u32) & 0xffu32).to_u8()
+        out[i * 4u64 + 1u64] = ((h[i] >> 16u32) & 0xffu32).to_u8()
+        out[i * 4u64 + 2u64] = ((h[i] >> 8u32) & 0xffu32).to_u8()
+        out[i * 4u64 + 3u64] = (h[i] & 0xffu32).to_u8()
+    }
+}
+
+/// Fast path for hashing exactly 32 bytes after a precomputed 64-byte midstate
+/// (96 bytes total = 768 bits = 0x0300). Single SHA-256 compression!
+@budget(max_heap_allocs: 0)
+priv fn sha256_finish_32_after_64(mid: [u32], msg32: [u8], mut out: [u8]) {
+    let h: [u32; 8] = [0u32; 8]
+    for i in 0u64..8u64 { h[i] = mid[i] }
+    let blk: [u8; 64] = [0u8; 64]
+    for i in 0u64..32u64 { blk[i] = msg32[i] }
+    blk[32] = 0x80u8
+    blk[62] = 0x03u8
+    blk[63] = 0x00u8
+    sha256_compress_block(mut h[..], blk[..])
+    for i in 0u64..8u64 {
+        out[i * 4u64] = ((h[i] >> 24u32) & 0xffu32).to_u8()
+        out[i * 4u64 + 1u64] = ((h[i] >> 16u32) & 0xffu32).to_u8()
+        out[i * 4u64 + 2u64] = ((h[i] >> 8u32) & 0xffu32).to_u8()
+        out[i * 4u64 + 3u64] = (h[i] & 0xffu32).to_u8()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hmac_init_midstates(key: [u8], mut ipad_h: [u32], mut opad_h: [u32]) {
+    let kblk: [u8; 64] = [0u8; 64]
+    if key.len > 64u64 {
+        let _ = oidc_sha256(key, mut kblk[0u64..32u64])
+    } else {
+        for i in 0u64..key.len { kblk[i] = key[i] }
+    }
+    let pad: [u8; 64] = [0u8; 64]
+    sha256_iv(mut ipad_h)
+    for i in 0u64..64u64 { pad[i] = kblk[i] ^ 0x36u8 }
+    sha256_compress_block(mut ipad_h, pad[..])
+
+    sha256_iv(mut opad_h)
+    for i in 0u64..64u64 { pad[i] = kblk[i] ^ 0x5cu8 }
+    sha256_compress_block(mut opad_h, pad[..])
+
+    for i in 0u64..64u64 {
+        kblk[i] = 0u8
+        pad[i] = 0u8
+    }
+}
+
+/// RFC 2104 HMAC-SHA256. Writes 32-byte MAC into `out[0..32]`.
+@budget(max_heap_allocs: 0)
+pub fn auth_hmac_sha256(key: [u8], msg: [u8], mut out: [u8]) -> bool {
+    if out.len < 32u64 { return false }
+    let ipad_h: [u32; 8] = [0u32; 8]
+    let opad_h: [u32; 8] = [0u32; 8]
+    hmac_init_midstates(key, mut ipad_h[..], mut opad_h[..])
+    let inner: [u8; 32] = [0u8; 32]
+    sha256_finish_from(mut ipad_h[..], msg, 64u64, mut inner[..])
+    sha256_finish_32_after_64(opad_h[..], inner[..], mut out)
+    for i in 0u64..8u64 {
+        ipad_h[i] = 0u32
+        opad_h[i] = 0u32
+    }
+    for i in 0u64..32u64 { inner[i] = 0u8 }
+    true
+}
+
+/// RFC 5869 HKDF-Expand (single block, `out.len` in 1..=32, `info.len <= 159`).
+@budget(max_heap_allocs: 0)
+pub fn auth_hkdf_expand_sha256(prk: [u8], info: [u8], mut out: [u8]) -> bool {
+    if prk.len != 32u64 || out.len == 0u64 || out.len > 32u64 || info.len > 159u64 {
+        return false
+    }
+    let buf: [u8; 160] = [0u8; 160]
+    for i in 0u64..info.len { buf[i] = info[i] }
+    buf[info.len] = 1u8
+    let mac: [u8; 32] = [0u8; 32]
+    if !auth_hmac_sha256(prk, buf[0u64..info.len + 1u64], mut mac[..]) {
+        return false
+    }
+    for i in 0u64..out.len { out[i] = mac[i] }
+    for i in 0u64..32u64 { mac[i] = 0u8 }
+    true
+}
+
+/// RFC 8018 section 5.2 PBKDF2-HMAC-SHA256.
+/// Precomputes HMAC ipad/opad midstates once (2 SHA-256 compressions per iteration).
+@budget(max_heap_allocs: 0)
+pub fn auth_pbkdf2_sha256(
+    password: [u8],
+    salt: [u8],
+    iterations: u32,
+    mut out: [u8],
+) -> bool {
+    let out_len = out.len
+    if out_len == 0u64 || iterations == 0u32 || salt.len > 64u64 {
+        return false
+    }
+    let ipad_h: [u32; 8] = [0u32; 8]
+    let opad_h: [u32; 8] = [0u32; 8]
+    hmac_init_midstates(password, mut ipad_h[..], mut opad_h[..])
+
+    let seed: [u8; 68] = [0u8; 68]
+    for i in 0u64..salt.len { seed[i] = salt[i] }
+    let seed_len = salt.len + 4u64
+
+    let h_tmp: [u32; 8] = [0u32; 8]
+    let inner: [u8; 32] = [0u8; 32]
+    let u: [u8; 32] = [0u8; 32]
+    let acc: [u8; 32] = [0u8; 32]
+
+    let done: u64 = 0u64
+    let block_idx: u32 = 1u32
+    while done < out_len {
+        seed[salt.len] = ((block_idx >> 24u32) & 0xffu32).to_u8()
+        seed[salt.len + 1u64] = ((block_idx >> 16u32) & 0xffu32).to_u8()
+        seed[salt.len + 2u64] = ((block_idx >> 8u32) & 0xffu32).to_u8()
+        seed[salt.len + 3u64] = (block_idx & 0xffu32).to_u8()
+
+        // U1 = HMAC(password, salt || INT_32_BE(block_idx))
+        for i in 0u64..8u64 { h_tmp[i] = ipad_h[i] }
+        sha256_finish_from(mut h_tmp[..], seed[0u64..seed_len], 64u64, mut inner[..])
+        sha256_finish_32_after_64(opad_h[..], inner[..], mut u[..])
+        for i in 0u64..32u64 { acc[i] = u[i] }
+
+        // Ui = HMAC(password, Ui-1), XOR-accumulated
+        let iter: u32 = 1u32
+        while iter < iterations {
+            sha256_finish_32_after_64(ipad_h[..], u[..], mut inner[..])
+            sha256_finish_32_after_64(opad_h[..], inner[..], mut u[..])
+            for b in 0u64..32u64 { acc[b] = acc[b] ^ u[b] }
+            iter += 1u32
+        }
+
+        let rem = out_len - done
+        let take = if rem < 32u64 { rem } else { 32u64 }
+        for i in 0u64..take { out[done + i] = acc[i] }
+        done += take
+        block_idx += 1u32
+    }
+
+    for i in 0u64..8u64 {
+        ipad_h[i] = 0u32
+        opad_h[i] = 0u32
+        h_tmp[i] = 0u32
+    }
+    for i in 0u64..32u64 {
+        inner[i] = 0u8
+        u[i] = 0u8
+        acc[i] = 0u8
+    }
+    true
+}
+
+/// Constant-time slice equality.
+@budget(max_heap_allocs: 0)
+pub fn auth_equal_ct(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    let diff: u8 = 0u8
+    for i in 0u64..a.len {
+        diff = diff | (a[i] ^ b[i])
+    }
+    diff == 0u8
+}
+
+/// Lowercase hex encode `src` into NUL-terminated `out`. Returns written char count or 0.
+@budget(max_heap_allocs: 0)
+pub fn auth_hex_encode(src: [u8], mut out: [u8]) -> u32 {
+    let need = src.len * 2u64 + 1u64
+    if out.len < need { return 0u32 }
+    for i in 0u64..src.len {
+        out[i * 2u64] = std.enc.hex_digit_lower((src[i] >> 4u8).to_u64())
+        out[i * 2u64 + 1u64] = std.enc.hex_digit_lower(src[i].to_u64())
+    }
+    out[src.len * 2u64] = 0u8
+    (src.len * 2u64).to_u32()
+}
+
+/// Extract `name=<value>` from a `Cookie:` header into NUL-terminated `out`.
+/// Returns value length, or -1 if absent or too long for `out`.
+@budget(max_heap_allocs: 0)
+pub fn auth_cookie_extract(header: [u8], name: [u8], mut out: [u8]) -> i32 {
+    if name.len == 0u64 || out.len == 0u64 { return -1i32 }
+    let n = header.len
+    let p: u64 = 0u64
+    while p < n {
+        while p < n && (header[p] == 32u8 || header[p] == 59u8) { // ' ' or ';'
+            p += 1u64
+        }
+        if p >= n { break }
+        let matched = (p + name.len < n) && (header[p + name.len] == 61u8) // '='
+        if matched {
+            let k: u64 = 0u64
+            while k < name.len {
+                if header[p + k] != name[k] {
+                    matched = false
+                    break
+                }
+                k += 1u64
+            }
+        }
+        if matched {
+            let start = p + name.len + 1u64
+            let end = start
+            while end < n && header[end] != 59u8 { // ';'
+                end += 1u64
+            }
+            let vlen = end - start
+            if vlen >= out.len { return -1i32 }
+            for i in 0u64..vlen { out[i] = header[start + i] }
+            out[vlen] = 0u8
+            return vlen.to_i32()
+        }
+        while p < n && header[p] != 59u8 { p += 1u64 }
+    }
+    -1i32
+}
+
+/// Strip optional `scheme://` from `origin` and compare exact authority to `host`.
+@budget(max_heap_allocs: 0)
+pub fn auth_origin_matches_host(origin: [u8], host: [u8]) -> bool {
+    let start: u64 = 0u64
+    if origin.len >= 3u64 {
+        let i: u64 = 0u64
+        while i + 2u64 < origin.len {
+            if origin[i] == 58u8 && origin[i + 1u64] == 47u8 && origin[i + 2u64] == 47u8 {
+                start = i + 3u64
+                break
+            }
+            i += 1u64
+        }
+    }
+    let rem = origin.len - start
+    if rem != host.len { return false }
+    for i in 0u64..rem {
+        if origin[start + i] != host[i] { return false }
+    }
+    true
+}
+
+/// Normalize a 2FA recovery code (`XXXX-XXXX` or `XXXXXXXX`, any case, ignoring '-' and ' ')
+/// into 8 uppercase chars + NUL in `out[0..9]`.
+@budget(max_heap_allocs: 0)
+pub fn auth_rc_normalize(src: [u8], mut out: [u8]) -> bool {
+    if out.len < 9u64 { return false }
+    let o: u64 = 0u64
+    for i in 0u64..src.len {
+        let c = src[i]
+        if c == 45u8 || c == 32u8 { continue } // '-' or ' '
+        if o == 8u64 { return false }
+        out[o] = if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c }
+        o += 1u64
+    }
+    out[o] = 0u8
+    o == 8u64
+}
+
+/// Compute lockout duration in milliseconds after `failures` consecutive wrong attempts:
+/// 0 for <= 3, then 500ms doubling up to 15000ms.
+@budget(max_heap_allocs: 0)
+pub fn auth_lockout_ms(failures: u32) -> u32 {
+    if failures <= 3u32 { return 0u32 }
+    let shift = if failures - 4u32 > 5u32 { 5u32 } else { failures - 4u32 }
+    let ms = 500u32 << shift
+    if ms > 15000u32 { 15000u32 } else { ms }
+}
+
+/// Exact URI path match stopping at end-of-string or '?'.
+@budget(max_heap_allocs: 0)
+pub fn auth_path_is(uri: [u8], path: str) -> bool {
+    let plen = path.len
+    if uri.len < plen { return false }
+    for i in 0u64..plen {
+        if uri[i] != path.byte(i) { return false }
+    }
+    uri.len == plen || uri[plen] == 63u8 // '?'
+}
+
+/// View-only session allowlist (slim P4 Ethernet build). `method`: 0=GET, 1=POST, 2=DELETE.
+@budget(max_heap_allocs: 0)
+pub fn auth_view_allowed(method: u8, uri: [u8]) -> bool {
+    if method == AUTH_METHOD_GET {
+        return auth_path_is(uri, "/api/capabilities")
+            || auth_path_is(uri, "/api/v1/auth/session")
+            || auth_path_is(uri, "/api/v1/video/status")
+            || auth_path_is(uri, "/api/v1/video/frame.jpg")
+            || auth_path_is(uri, "/api/v1/system/info")
+            || auth_path_is(uri, "/api/v1/system/memory")
+            || auth_path_is(uri, "/api/v1/system/usbprobe")
+            || auth_path_is(uri, "/api/v1/system/install")
+            || auth_path_is(uri, "/api/v1/settings")
+            || auth_path_is(uri, "/api/v1/settings/schema")
+            || auth_path_is(uri, "/api/v1/profiles")
+            || auth_path_is(uri, "/api/v1/screen/text")
+            || auth_path_is(uri, "/api/v1/storage/images")
+            || auth_path_is(uri, "/api/v1/storage/fetch")
+            || auth_path_is(uri, "/api/v1/runbooks/status")
+            || auth_path_is(uri, "/api/v1/schedules/status")
+            || auth_path_is(uri, "/api/v1/notify/status")
+            || auth_path_is(uri, "/api/v1/serial")
+            || auth_path_is(uri, "/api/v1/serial/log")
+            || auth_path_is(uri, "/api/v1/netlog")
+            || auth_path_is(uri, "/api/v1/netlog/log")
+            || auth_path_is(uri, "/api/v1/tls")
+            || auth_path_is(uri, "/api/v1/pins")
+            || auth_path_is(uri, "/ws")
+            || auth_path_is(uri, "/video")
+            || auth_path_is(uri, "/serial")
+            || auth_path_is(uri, "/stream")
+    }
+    if method == AUTH_METHOD_POST {
+        return auth_path_is(uri, "/api/v1/auth/logout")
+    }
+    false
+}
+
+/// Routes reachable while the default password is still in force.
+@budget(max_heap_allocs: 0)
+pub fn auth_must_change_allowed(uri: [u8]) -> bool {
+    auth_path_is(uri, "/api/v1/auth/session")
+        || auth_path_is(uri, "/api/v1/auth/password")
+        || auth_path_is(uri, "/api/v1/auth/logout")
+        || auth_path_is(uri, "/api/v1/auth/login")
+}
+
+pub const AUTH_WRITE_MEANT: u8 = 0u8
+pub const AUTH_WRITE_FOREIGN_ORIGIN: u8 = 1u8
+pub const AUTH_WRITE_UNMARKED: u8 = 2u8
+
+/// CSRF / intentional-write verdict.
+/// `flags`: bit 0 = is_write_method (POST/PUT/DELETE), bit 1 = origin_ok,
+/// bit 2 = has_console_header, bit 3 = has_json_content_type.
+@budget(max_heap_allocs: 0)
+pub fn auth_write_verdict(flags: u32) -> u8 {
+    if (flags & 1u32) == 0u32 { return AUTH_WRITE_MEANT }
+    if (flags & 2u32) == 0u32 { return AUTH_WRITE_FOREIGN_ORIGIN }
+    if (flags & 12u32) != 0u32 { return AUTH_WRITE_MEANT }
+    AUTH_WRITE_UNMARKED
+}
+
+/// Resolve Unix clock for TOTP verification: prefer valid device clock
+/// (`>= 2025-01-01`), else browser clock in `[2025-01-01, 2100-01-01)`, else 0.
+@budget(max_heap_allocs: 0)
+pub fn auth_code_time(device_sec: i64, browser_sec: i64) -> u64 {
+    if device_sec >= 1735689600i64 { return device_sec.to_u64() }
+    if browser_sec >= 1735689600i64 && browser_sec < 4102444800i64 {
+        return browser_sec.to_u64()
+    }
+    0u64
+}
+
+/// Pick a session slot: first expired/free slot (`(live_mask & (1 << i)) == 0`),
+/// else the least-recently-used slot (minimum `used_us[i]`).
+@budget(max_heap_allocs: 0)
+pub fn auth_session_pick_slot(live_mask: u32, used_us: [i64]) -> u32 {
+    if used_us.len == 0u64 { return 0u32 }
+    for i in 0u64..used_us.len {
+        if ((live_mask >> i.to_u32()) & 1u32) == 0u32 {
+            return i.to_u32()
+        }
+    }
+    let best: u64 = 0u64
+    let quietest = used_us[0]
+    for i in 1u64..used_us.len {
+        if used_us[i] < quietest {
+            quietest = used_us[i]
+            best = i
+        }
+    }
+    best.to_u32()
+}
+
+/// Format 8 random bytes into one paper-safe recovery code (no 0/O/1/I):
+/// `out_raw[0..9]` = `"XXXXXXXX\0"`, `out_fmt[0..10]` = `"XXXX-XXXX\0"`.
+@budget(max_heap_allocs: 0)
+pub fn auth_rc_format_code(rnd8: [u8], mut out_raw: [u8], mut out_fmt: [u8]) -> bool {
+    if rnd8.len < 8u64 || out_raw.len < 9u64 || out_fmt.len < 10u64 { return false }
+    let abc = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    for k in 0u64..8u64 {
+        let ch = abc.byte((rnd8[k] & 31u8).to_u64())
+        out_raw[k] = ch
+        out_fmt[if k < 4u64 { k } else { k + 1u64 }] = ch
+    }
+    out_raw[8] = 0u8
+    out_fmt[4] = 45u8 // '-'
+    out_fmt[9] = 0u8
+    true
+}
+
+/// Constant-time scan of `table` (8 x 16-byte recovery-code hashes, all-zero = used)
+/// for `hash16`. Returns matching slot `0..7` or `-1` without short-circuiting.
+@budget(max_heap_allocs: 0)
+pub fn auth_rc_find_match(table: [u8], hash16: [u8]) -> i32 {
+    if table.len < 128u64 || hash16.len < 16u64 { return -1i32 }
+    let hit: i32 = -1i32
+    for slot in 0u64..8u64 {
+        let base = slot * 16u64
+        let nonzero: u8 = 0u8
+        let diff: u8 = 0u8
+        for j in 0u64..16u64 {
+            let tb = table[base + j]
+            nonzero |= tb
+            diff |= tb ^ hash16[j]
+        }
+        if nonzero != 0u8 && diff == 0u8 && hit < 0i32 {
+            hit = slot.to_i32()
+        }
+    }
+    hit
+}
+
+/// RFC 6070 PBKDF2-HMAC-SHA256 power-on self-test (`"password"`, `"salt"`, 4096 iters).
+@budget(max_heap_allocs: 0)
+pub fn auth_pbkdf2_self_test() -> bool {
+    let pw: [u8; 8] = [112u8, 97u8, 115u8, 115u8, 119u8, 111u8, 114u8, 100u8] // "password"
+    let salt: [u8; 4] = [115u8, 97u8, 108u8, 116u8] // "salt"
+    let expected: [u8; 32] = [
+        0xc5u8, 0xe4u8, 0x78u8, 0xd5u8, 0x92u8, 0x88u8, 0xc8u8, 0x41u8,
+        0xaau8, 0x53u8, 0x0du8, 0xb6u8, 0x84u8, 0x5cu8, 0x4cu8, 0x8du8,
+        0x96u8, 0x28u8, 0x93u8, 0xa0u8, 0x01u8, 0xceu8, 0x4eu8, 0x11u8,
+        0xa4u8, 0x96u8, 0x38u8, 0x73u8, 0xaau8, 0x98u8, 0x13u8, 0x4au8,
+    ]
+    let out: [u8; 32] = [0u8; 32]
+    if !auth_pbkdf2_sha256(pw[..], salt[..], 4096u32, mut out[..]) {
+        return false
+    }
+    auth_equal_ct(out[..], expected[..])
+}
+
+// --- Virtual media filename & URL-decode security guards -------------------
+
+pub const STORAGE_IMAGE_NAME_MAX: u64 = 63u64
+
+/// Gate between web requests and `/sd/<name>`: non-empty, <= 63 bytes,
+/// no control chars (< 0x20), no FAT/JSON/path chars `/\"*:<>?|`, no `..`.
+@budget(max_heap_allocs: 0)
+pub fn storage_image_name_ok(name: [u8]) -> bool {
+    if name.len == 0u64 || name.len > STORAGE_IMAGE_NAME_MAX { return false }
+    let prev_dot = false
+    for i in 0u64..name.len {
+        let b = name[i]
+        if b < 0x20u8 { return false }
+        if b == 47u8 || b == 92u8 || b == 34u8 || b == 42u8 || b == 58u8
+            || b == 60u8 || b == 62u8 || b == 63u8 || b == 124u8 {
+            return false
+        }
+        if b == 46u8 {
+            if prev_dot { return false }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+    }
+    true
+}
+
+/// Decode `%XX` escapes from `src` into NUL-terminated `out` (leaving '+' literal).
+/// Returns decoded byte count (excluding NUL).
+@budget(max_heap_allocs: 0)
+pub fn storage_url_decode(src: [u8], mut out: [u8]) -> u32 {
+    if out.len == 0u64 { return 0u32 }
+    let max_o = out.len - 1u64
+    let o: u64 = 0u64
+    let i: u64 = 0u64
+    while i < src.len && o < max_o {
+        if src[i] == 37u8 && i + 2u64 < src.len {
+            let hi = hex_nibble_i32(src[i + 1u64])
+            let lo = hex_nibble_i32(src[i + 2u64])
+            if hi >= 0i32 && lo >= 0i32 {
+                out[o] = ((hi << 4i32) | lo).to_u8()
+                o += 1u64
+                i += 3u64
+                continue
+            }
+        }
+        out[o] = src[i]
+        o += 1u64
+        i += 1u64
+    }
+    out[o] = 0u8
+    o.to_u32()
+}

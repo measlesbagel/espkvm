@@ -1,0 +1,537 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood HTTP/HTTPS server lifecycle, route registration, static/embedded
+/// console asset serving, ETag revalidation, security headers, and port-80
+/// HTTPS redirect (replaces `components/kvm_web/http_server.c`).
+namespace kvm_fw;
+
+priv const HS_STATE_BYTES: u64 = 40u64
+priv const HS_OFF_HTTPD: u64 = 0u64
+priv const HS_OFF_REDIRECT: u64 = 8u64
+priv const HS_OFF_CA_PTR: u64 = 16u64
+priv const HS_OFF_CA_LEN: u64 = 24u64
+
+priv const HS_METH_GET: i32 = 0i32
+priv const HS_METH_POST: i32 = 1i32
+priv const HS_METH_PUT: i32 = 2i32
+priv const HS_METH_DELETE: i32 = 3i32
+
+// Embedded asset IDs matching `kvm_rt_http_asset_span`.
+priv const HS_ASSET_NEXT_HTML: u32 = 0u32
+priv const HS_ASSET_NEXT_WASM: u32 = 1u32
+priv const HS_ASSET_FAVICON: u32 = 2u32
+priv const HS_ASSET_MANIFEST: u32 = 3u32
+priv const HS_ASSET_SW_JS: u32 = 4u32
+priv const HS_ASSET_ICON_192: u32 = 5u32
+priv const HS_ASSET_ICON_512: u32 = 6u32
+
+// Extra flags for `Rt.http_send_resp_ex_raw`.
+priv const HS_HDR_NO_CACHE: u32 = 2u32
+priv const HS_HDR_GZIP: u32 = 4u32
+
+priv fn hs_ensure_state() -> u64 needs { Rt } {
+    let cur = Rt.slot_get(RT_SLOT_HTTP_SERVER)
+    if cur != 0u64 {
+        return cur
+    }
+    let fresh = Rt.psram_calloc(HS_STATE_BYTES)
+    if fresh == 0u64 {
+        return 0u64
+    }
+    Rt.slot_set(RT_SLOT_HTTP_SERVER, fresh)
+    fresh
+}
+
+priv fn hs_send_embedded_gz(req: u64, ct: [u8], asset_id: u32) -> i32 needs { Rt } {
+    let ver: [u8; 40] = [0u8; 40]
+    let vlen = Rt.app_version(mut ver[..]).to_u64()
+    let sha: [u8; 32] = [0u8; 32]
+    let _ = Rt.app_sha256(mut sha[..])
+
+    let etag: [u8; 96] = [0u8; 96]
+    let ep = wh_push_bytes(mut etag[..], 0u64, b"\"")
+    ep = wh_push_bytes(mut etag[..], ep, ver[0u64..vlen])
+    ep = wh_push_bytes(mut etag[..], ep, b"-")
+    ep = mem_push_hex2_z(mut etag[..], ep, sha[0])
+    ep = mem_push_hex2_z(mut etag[..], ep, sha[1])
+    ep = mem_push_hex2_z(mut etag[..], ep, sha[2])
+    ep = mem_push_hex2_z(mut etag[..], ep, sha[3])
+    ep = wh_push_bytes(mut etag[..], ep, b"\"")
+
+    let inm: [u8; 96] = [0u8; 96]
+    let inm_rc = Rt.http_get_hdr(req, b"If-None-Match", mut inm[..])
+    if inm_rc >= 0i32 && mem_bytes_eq(inm[0u64..inm_rc.to_u64()], etag[0u64..ep]) {
+        return Rt.http_send_resp_ex_raw(
+            req,
+            b"304 Not Modified",
+            b"",
+            HS_HDR_NO_CACHE,
+            b"ETag",
+            etag[0u64..ep],
+            b"",
+            b"",
+            0u64,
+            0u64,
+        )
+    }
+
+    let span: [u64; 2] = [0u64; 2]
+    Rt.http_asset_span(asset_id, mut span[..])
+    Rt.http_send_resp_ex_raw(
+        req,
+        b"200 OK",
+        ct,
+        HS_HDR_NO_CACHE | HS_HDR_GZIP,
+        b"ETag",
+        etag[0u64..ep],
+        b"",
+        b"",
+        span[0],
+        span[1],
+    )
+}
+
+priv fn hs_send_asset_plain(req: u64, ct: [u8], cache_ctrl: [u8], asset_id: u32) -> i32 needs { Rt } {
+    let span: [u64; 2] = [0u64; 2]
+    Rt.http_asset_span(asset_id, mut span[..])
+    Rt.http_send_resp_ex_raw(
+        req,
+        b"200 OK",
+        ct,
+        0u32,
+        b"Cache-Control",
+        cache_ctrl,
+        b"",
+        b"",
+        span[0],
+        span[1],
+    )
+}
+
+priv fn hs_send_cert(req: u64) -> i32 needs { Rt } {
+    let st = Rt.slot_get(RT_SLOT_HTTP_SERVER)
+    let ca_ptr = if st != 0u64 { mem_rd_u64(st + HS_OFF_CA_PTR) } else { 0u64 }
+    let ca_len = if st != 0u64 { mem_rd_u64(st + HS_OFF_CA_LEN) } else { 0u64 }
+    if ca_ptr == 0u64 || ca_len == 0u64 {
+        return wh_send_json_err(req, b"404 Not Found", b"no certificate (TLS is off)")
+    }
+    Rt.http_send_resp_ex_raw(
+        req,
+        b"200 OK",
+        b"application/x-x509-ca-cert",
+        0u32,
+        b"Content-Disposition",
+        b"attachment; filename=\"espkvm-ca.crt\"",
+        b"",
+        b"",
+        ca_ptr,
+        ca_len,
+    )
+}
+
+/// Unified HTTP/WebSocket route dispatcher invoked by the single C `httpd` trampoline.
+@export("kvm_blood_http_dispatch")
+pub fn http_dispatch_ffi(route_id: u32, req: u64) -> i32 needs { Rt, SysDeps, TaskSyms } {
+    // Non-WS, non-auth routes get the standard security headers once up front.
+    if route_id < 100u32 {
+        Rt.http_set_sec_headers(req)
+    }
+
+    if route_id == 0u32 {
+        return hs_send_embedded_gz(req, b"text/html", HS_ASSET_NEXT_HTML)
+    }
+    if route_id == 1u32 {
+        return hs_send_embedded_gz(req, b"application/wasm", HS_ASSET_NEXT_WASM)
+    }
+    if route_id == 2u32 {
+        return hs_send_asset_plain(req, b"image/x-icon", b"public, max-age=86400", HS_ASSET_FAVICON)
+    }
+    if route_id == 3u32 {
+        return hs_send_cert(req)
+    }
+    if route_id == 4u32 {
+        return hs_send_asset_plain(
+            req,
+            b"application/manifest+json",
+            b"public, max-age=86400",
+            HS_ASSET_MANIFEST,
+        )
+    }
+    if route_id == 5u32 {
+        return hs_send_asset_plain(req, b"application/javascript", b"no-cache", HS_ASSET_SW_JS)
+    }
+    if route_id == 6u32 {
+        return hs_send_asset_plain(req, b"image/png", b"public, max-age=86400", HS_ASSET_ICON_192)
+    }
+    if route_id == 7u32 {
+        return hs_send_asset_plain(req, b"image/png", b"public, max-age=86400", HS_ASSET_ICON_512)
+    }
+    if route_id == 8u32 {
+        return video_stream_get_ffi(req)
+    }
+    if route_id >= 10u32 && route_id <= 27u32 {
+        return web_system_route(route_id - 10u32, req)
+    }
+    if route_id >= 30u32 && route_id <= 35u32 {
+        return web_update_route(route_id - 30u32, req)
+    }
+    if route_id >= 40u32 && route_id <= 42u32 {
+        return web_tls_route(route_id - 40u32, req)
+    }
+    if route_id >= 45u32 && route_id <= 49u32 {
+        return web_mcp_route(route_id - 45u32, req)
+    }
+    if route_id >= 50u32 && route_id <= 56u32 {
+        return web_hid_route(route_id - 50u32, req)
+    }
+    if route_id >= 60u32 && route_id <= 67u32 {
+        return web_automation_route(route_id - 60u32, req)
+    }
+    if route_id >= 70u32 && route_id <= 75u32 {
+        return web_profiles_route(route_id - 70u32, req)
+    }
+    if route_id >= 81u32 && route_id <= 83u32 {
+        return web_serial_route(route_id - 80u32, req)
+    }
+    if route_id == 85u32 {
+        return ws_viewers_get_ffi(req)
+    }
+    if route_id == 86u32 {
+        return web_storage_images_get(req)
+    }
+    if route_id == 87u32 {
+        return web_screentext_get(req)
+    }
+    if route_id == 88u32 {
+        return web_usb_get(req, Rt.http_usb_net_compiled())
+    }
+    if route_id >= 90u32 && route_id <= 95u32 {
+        return web_oidc_route(route_id - 90u32, req)
+    }
+    if route_id >= 100u32 && route_id <= 108u32 {
+        return auth_route_ffi(route_id - 100u32, req)
+    }
+    if route_id == 200u32 {
+        return web_serial_route(0u32, req)
+    }
+    if route_id == 201u32 {
+        return media_ws_handler_ffi(req)
+    }
+    if route_id == 202u32 {
+        return video_ws_handler_ffi(req)
+    }
+    if route_id == 203u32 {
+        return ws_input_handler_ffi(req)
+    }
+    ESP_FAIL
+}
+
+/// Default HTTP error handler adding security headers before the error reply.
+@export("kvm_blood_http_err_handler")
+pub fn http_err_handler_ffi(req: u64, err_code: i32) -> i32 needs { Rt } {
+    Rt.http_set_sec_headers(req)
+    let _ = Rt.http_send_err_code(req, err_code)
+    ESP_FAIL
+}
+
+/// Port-80 redirect handler sending `308 Permanent Redirect` to `https://<Host><uri>`.
+@export("kvm_blood_http_redirect_handler")
+pub fn http_redirect_handler_ffi(req: u64) -> i32 needs { Rt } {
+    let host: [u8; 80] = [0u8; 80]
+    let hlen = Rt.http_get_hdr(req, b"Host", mut host[..])
+    if hlen <= 0i32 {
+        return Rt.http_send_custom_err(req, b"400 Bad Request", b"no Host header")
+    }
+    let uri: [u8; 160] = [0u8; 160]
+    let ulen = Rt.http_req_uri(req, mut uri[..]).to_u64()
+    let loc: [u8; 160] = [0u8; 160]
+    let n = kvm_core.http_https_redirect(
+        host[0u64..hlen.to_u64()],
+        uri[0u64..ulen],
+        mut loc[0u64..159u64],
+    ).to_u64()
+    if n == 0u64 {
+        return Rt.http_send_custom_err(req, b"400 Bad Request", b"request too long to redirect")
+    }
+    Rt.http_send_resp_ex_raw(
+        req,
+        b"308 Permanent Redirect",
+        b"",
+        0u32,
+        b"Location",
+        loc[0u64..n],
+        b"",
+        b"",
+        0u64,
+        0u64,
+    )
+}
+
+priv fn hs_reg(hd: u64, method: i32, uri: [u8], route_id: u32, is_ws: bool) needs { Rt } {
+    let err = Rt.httpd_register_route(hd, method, uri, route_id, is_ws)
+    if err != ESP_OK {
+        let ename: [u8; 40] = [0u8; 40]
+        let elen = Rt.err_name(err, mut ename[..]).to_u64()
+        let msg: [u8; 144] = [0u8; 144]
+        let p = wh_push_bytes(mut msg[..], 0u64, b"route ")
+        p = wh_push_bytes(mut msg[..], p, uri)
+        p = wh_push_bytes(mut msg[..], p, b" NOT registered: ")
+        p = wh_push_bytes(mut msg[..], p, ename[0u64..elen])
+        p = wh_push_bytes(mut msg[..], p, b" - raise max_uri_handlers")
+        Rt.log(RT_LOG_ERR, b"web", msg[0u64..p])
+    }
+}
+
+priv fn hs_register_all_routes(h: u64, tls: bool) needs { Rt, TaskSyms } {
+    Rt.httpd_register_err_handlers(h)
+
+    hs_reg(h, HS_METH_GET, b"/", 0u32, false)
+    hs_reg(h, HS_METH_GET, b"/app.wasm", 1u32, false)
+    hs_reg(h, HS_METH_GET, b"/next", 0u32, false)
+    hs_reg(h, HS_METH_GET, b"/next/app.wasm", 1u32, false)
+    hs_reg(h, HS_METH_GET, b"/favicon.ico", 2u32, false)
+    hs_reg(h, HS_METH_GET, b"/cert.pem", 3u32, false)
+    hs_reg(h, HS_METH_GET, b"/manifest.webmanifest", 4u32, false)
+    hs_reg(h, HS_METH_GET, b"/sw.js", 5u32, false)
+    hs_reg(h, HS_METH_GET, b"/icon-192.png", 6u32, false)
+    hs_reg(h, HS_METH_GET, b"/icon-512.png", 7u32, false)
+    hs_reg(h, HS_METH_GET, b"/stream", 8u32, false)
+
+    hs_reg(h, HS_METH_GET, b"/api/capabilities", 10u32, false)
+    hs_reg(h, HS_METH_GET, b"/api/v1/settings/schema", 11u32, false)
+    hs_reg(h, HS_METH_GET, b"/api/v1/pins", 12u32, false)
+    hs_reg(h, HS_METH_GET, b"/api/v1/video/status", 17u32, false)
+    hs_reg(h, HS_METH_GET, b"/api/v1/viewers", 85u32, false)
+    hs_reg(h, HS_METH_GET, b"/api/v1/system/info", 18u32, false)
+    hs_reg(h, HS_METH_GET, b"/api/v1/system/usbprobe", 19u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/system/update", 30u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/system/update/keep", 33u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/system/update/rollback", 34u32, false)
+    hs_reg(h, HS_METH_GET, b"/api/v1/system/log", 20u32, false)
+    hs_reg(h, HS_METH_GET, b"/api/v1/video/timing", 21u32, false)
+    if Rt.coredump_enabled() {
+        hs_reg(h, HS_METH_GET, b"/api/v1/system/coredump", 22u32, false)
+        hs_reg(h, HS_METH_DELETE, b"/api/v1/system/coredump", 23u32, false)
+    }
+    hs_reg(h, HS_METH_POST, b"/api/v1/settings/reset", 27u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/system/restart", 24u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/system/boot-slot", 35u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/system/install", 31u32, false)
+    hs_reg(h, HS_METH_GET, b"/api/v1/system/install", 32u32, false)
+    hs_reg(h, HS_METH_GET, b"/api/v1/tls", 40u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/auth/token", 13u32, false)
+    hs_reg(h, HS_METH_DELETE, b"/api/v1/auth/token", 14u32, false)
+    hs_reg(h, HS_METH_GET, b"/api/v1/auth/agent-token", 47u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/auth/agent-token", 48u32, false)
+    hs_reg(h, HS_METH_DELETE, b"/api/v1/auth/agent-token", 49u32, false)
+    hs_reg(h, HS_METH_POST, b"/mcp", 45u32, false)
+    hs_reg(h, HS_METH_GET, b"/mcp", 46u32, false)
+    hs_reg(h, HS_METH_DELETE, b"/mcp", 46u32, false)
+    hs_reg(h, HS_METH_PUT, b"/api/v1/tls/cert", 41u32, false)
+    hs_reg(h, HS_METH_DELETE, b"/api/v1/tls/cert", 42u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/power/wake", 25u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/power/usb", 26u32, false)
+    hs_reg(h, HS_METH_GET, b"/api/v1/settings", 15u32, false)
+    hs_reg(h, HS_METH_PUT, b"/api/v1/settings", 16u32, false)
+    hs_reg(h, HS_METH_GET, b"/api/v1/storage/images", 86u32, false)
+    hs_reg(h, HS_METH_GET, b"/api/v1/video/frame.jpg", 50u32, false)
+    hs_reg(h, HS_METH_GET, b"/api/v1/screen/text", 87u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/hid/move", 52u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/hid/click", 53u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/hid/key", 54u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/hid/type", 56u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/hid/pad", 55u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/hid/reattach", 51u32, false)
+    hs_reg(h, HS_METH_GET, b"/api/v1/runbooks/status", 60u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/runbooks/run", 61u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/runbooks/stop", 62u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/video/reconnect", 63u32, false)
+    hs_reg(h, HS_METH_GET, b"/api/v1/schedules/status", 64u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/schedules/run", 65u32, false)
+    hs_reg(h, HS_METH_GET, b"/api/v1/notify/status", 66u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/notify/test", 67u32, false)
+    hs_reg(h, HS_METH_GET, b"/api/v1/profiles", 70u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/profiles", 71u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/profiles/update", 72u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/profiles/delete", 73u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/profiles/select", 74u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/profiles/dismiss", 75u32, false)
+    hs_reg(h, HS_METH_GET, b"/api/v1/serial", 81u32, false)
+    hs_reg(h, HS_METH_GET, b"/api/v1/serial/log", 82u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/serial/send", 83u32, false)
+    hs_reg(h, HS_METH_GET, b"/api/v1/usb", 88u32, false)
+
+    hs_reg(h, HS_METH_GET, b"/serial", 200u32, true)
+    if media_ws_init_ffi() != ESP_OK {
+        Rt.log(RT_LOG_WARN, b"web", b"media socket: no memory")
+    }
+    hs_reg(h, HS_METH_GET, b"/ws/media", 201u32, true)
+
+    // Auth endpoints.
+    hs_reg(h, HS_METH_GET, b"/api/v1/auth/session", 100u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/auth/login", 101u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/auth/logout", 102u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/auth/password", 103u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/auth/viewer", 104u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/auth/2fa/begin", 105u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/auth/2fa/enable", 106u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/auth/2fa/disable", 107u32, false)
+    hs_reg(h, HS_METH_POST, b"/api/v1/auth/2fa/recovery", 108u32, false)
+
+    if Rt.http_oidc_compiled() {
+        web_oidc_init_ffi(tls)
+        if tls {
+            hs_reg(h, HS_METH_GET, b"/api/v1/auth/oidc", 90u32, false)
+            hs_reg(h, HS_METH_PUT, b"/api/v1/auth/oidc", 91u32, false)
+            hs_reg(h, HS_METH_POST, b"/api/v1/auth/oidc/start", 92u32, false)
+            hs_reg(h, HS_METH_GET, b"/api/v1/auth/oidc/callback", 93u32, false)
+            hs_reg(h, HS_METH_GET, b"/api/v1/auth/oidc/test", 94u32, false)
+            hs_reg(h, HS_METH_GET, b"/.well-known/oauth-protected-resource", 95u32, false)
+            hs_reg(h, HS_METH_GET, b"/.well-known/oauth-protected-resource/mcp", 95u32, false)
+        }
+    }
+
+    hs_reg(h, HS_METH_GET, b"/video", 202u32, true)
+    hs_reg(h, HS_METH_GET, b"/ws", 203u32, true)
+}
+
+priv fn hs_store_ca_pem(st: u64, ca_ptr: u64, ca_len: u64) needs { Rt } {
+    if st == 0u64 {
+        return
+    }
+    let old = mem_rd_u64(st + HS_OFF_CA_PTR)
+    if old != 0u64 {
+        Rt.free_mem(old)
+        mem_wr_u64(st + HS_OFF_CA_PTR, 0u64)
+        mem_wr_u64(st + HS_OFF_CA_LEN, 0u64)
+    }
+    if ca_ptr == 0u64 || ca_len == 0u64 {
+        return
+    }
+    // `ca_len` from tls_identity_get includes trailing NUL; store exact PEM text length.
+    let copy_len = Rt.cstr_len(ca_ptr)
+    if copy_len == 0u64 {
+        return
+    }
+    let dup = Rt.psram_calloc(copy_len + 1u64)
+    if dup != 0u64 {
+        Rt.memcpy_raw(dup, ca_ptr, copy_len)
+        mem_wr_u64(st + HS_OFF_CA_PTR, dup)
+        mem_wr_u64(st + HS_OFF_CA_LEN, copy_len)
+    }
+}
+
+priv fn hs_try_start_https(st: u64) -> u64 needs { Rt, TaskSyms } {
+    let allow_byo = true
+    let attempt: u32 = 0u32
+    while attempt < 2u32 {
+        let ptrs: [u64; 3] = [0u64; 3]
+        let meta: [u64; 4] = [0u64; 4]
+        let cert_err = tls_identity_get_ffi(allow_byo, mut ptrs[..], mut meta[..])
+        if cert_err != ESP_OK {
+            let ename: [u8; 40] = [0u8; 40]
+            let elen = Rt.err_name(cert_err, mut ename[..]).to_u64()
+            let msg: [u8; 96] = [0u8; 96]
+            let p = wh_push_bytes(mut msg[..], 0u64, b"no certificate could be generated (")
+            p = wh_push_bytes(mut msg[..], p, ename[0u64..elen])
+            p = wh_push_bytes(mut msg[..], p, b")")
+            cap_report_msg_internal(CAP_HTTPS, false, msg[0u64..p])
+            return 0u64
+        }
+
+        hs_store_ca_pem(st, ptrs[2], meta[2])
+        let was_byo = meta[3] != 0u64
+
+        let out_err: [i32; 1] = [0i32; 1]
+        let h = Rt.httpd_start_server(true, ptrs[0], meta[0], ptrs[1], meta[1], mut out_err[..])
+        tls_identity_free_ffi(ptrs[0], ptrs[1], ptrs[2])
+
+        if h != 0u64 && out_err[0] == ESP_OK {
+            cap_report_ok_internal(CAP_HTTPS)
+            let redir = Rt.httpd_start_redirect()
+            if st != 0u64 {
+                mem_wr_u64(st + HS_OFF_REDIRECT, redir)
+            }
+            if redir == 0u64 {
+                Rt.log(RT_LOG_WARN, b"web", b"no redirect server on port 80")
+            }
+            if was_byo {
+                Rt.log(RT_LOG_INFO, b"web", b"serving on https://, port 80 redirects (operator certificate)")
+            } else {
+                Rt.log(RT_LOG_INFO, b"web", b"serving on https://, port 80 redirects")
+            }
+            return h
+        }
+
+        let ename: [u8; 40] = [0u8; 40]
+        let elen = Rt.err_name(out_err[0], mut ename[..]).to_u64()
+        let msg: [u8; 96] = [0u8; 96]
+        let p = wh_push_bytes(mut msg[..], 0u64, b"httpd_ssl_start: ")
+        p = wh_push_bytes(mut msg[..], p, ename[0u64..elen])
+        Rt.log(RT_LOG_ERR, b"web", msg[0u64..p])
+
+        if was_byo {
+            Rt.log(
+                RT_LOG_ERR,
+                b"web",
+                b"the operator certificate was rejected; falling back to self-signed",
+            )
+            allow_byo = false
+            attempt += 1u32
+        } else {
+            let rmsg: [u8; 96] = [0u8; 96]
+            let rp = wh_push_bytes(mut rmsg[..], 0u64, b"the TLS server did not start (")
+            rp = wh_push_bytes(mut rmsg[..], rp, ename[0u64..elen])
+            rp = wh_push_bytes(mut rmsg[..], rp, b")")
+            cap_report_msg_internal(CAP_HTTPS, false, rmsg[0u64..rp])
+            return 0u64
+        }
+    }
+    0u64
+}
+
+/// Start the Blood-owned HTTP/HTTPS server, register all routes, and return the
+/// `httpd_handle_t` (or 0 on fatal startup failure).
+pub fn http_server_start_internal() -> u64 needs { Rt, SysDeps, TaskSyms } {
+    if !ws_server_init_ffi() {
+        return 0u64
+    }
+    if auth_init_ffi() != ESP_OK {
+        Rt.log(
+            RT_LOG_ERR,
+            b"web",
+            b"authentication could not be initialised; refusing to start the server",
+        )
+        return 0u64
+    }
+
+    let st = hs_ensure_state()
+    let h: u64 = 0u64
+    if cfg_bool_internal(b"sec_https") {
+        h = hs_try_start_https(st)
+    } else {
+        cap_report_ok_internal(CAP_HTTPS)
+    }
+
+    let tls = h != 0u64
+    if h == 0u64 {
+        let out_err: [i32; 1] = [0i32; 1]
+        h = Rt.httpd_start_server(false, 0u64, 0u64, 0u64, 0u64, mut out_err[..])
+        if h == 0u64 {
+            Rt.log(RT_LOG_ERR, b"web", b"httpd_start")
+            return 0u64
+        }
+    }
+
+    if st != 0u64 {
+        mem_wr_u64(st + HS_OFF_HTTPD, h)
+    }
+    ws_set_httpd_ffi(h)
+    mem_guard_start_ffi()
+    video_ws_init_ffi(h)
+    Rt.http_wire_hid_leds()
+    hs_register_all_routes(h, tls)
+    h
+}
+

@@ -1,0 +1,112 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood settings validation, visibility rules, USB-network policy,
+/// legacy URL migration check, and RFC 8259 JSON string escaper (zero heap).
+namespace kvm_core;
+
+// `cfg_show_if_matches` flag bits matching `KVM_SF_SHOW_IN` / `KVM_SF_SHOW_NE`.
+pub const CFG_SHOW_IN: u32 = 1u32
+pub const CFG_SHOW_NE: u32 = 2u32
+
+// `cfg_usb_net_verdict` input flags & return verdicts.
+pub const CFG_NET_RESULT: u32 = 1u32
+pub const CFG_NET_WAS: u32 = 2u32
+pub const CFG_NET_TRIAL: u32 = 4u32
+
+pub const CFG_NET_OK: u32 = 0u32
+pub const CFG_NET_ERR_HELD: u32 = 1u32
+pub const CFG_NET_ERR_DEFAULT_BLOCKS: u32 = 2u32
+pub const CFG_NET_ERR_NET_BLOCKS: u32 = 3u32
+
+// `cfg_usb_net_auth_ok` input flags.
+pub const CFG_AUTH_NET: u32 = 1u32
+pub const CFG_AUTH_TRIAL: u32 = 2u32
+pub const CFG_AUTH_LOGIN: u32 = 4u32
+
+/// Escape `src` for inclusion inside a JSON string (`\"`, `\\`, `\u00xx` for `< 0x20`).
+/// Always NUL-terminates `dst` when `dst.len > 0` and never splits an escape sequence.
+/// Returns bytes written excluding NUL.
+@budget(max_heap_allocs: 0)
+pub fn json_escape_full(src: [u8], mut dst: [u8]) -> u32 {
+    if dst.len == 0u64 { return 0u32 }
+    let o: u64 = 0u64
+    for i in 0u64..src.len {
+        let c = src[i]
+        if c == 34u8 || c == 92u8 {
+            if o + 3u64 > dst.len { break }
+            dst[o] = 92u8
+            dst[o + 1u64] = c
+            o += 2u64
+        } else if c < 0x20u8 {
+            if o + 7u64 > dst.len { break }
+            dst[o] = 92u8      // '\'
+            dst[o + 1u64] = 117u8 // 'u'
+            dst[o + 2u64] = 48u8  // '0'
+            dst[o + 3u64] = 48u8  // '0'
+            dst[o + 4u64] = std.enc.hex_digit_lower((c >> 4u8).to_u64())
+            dst[o + 5u64] = std.enc.hex_digit_lower(c.to_u64())
+            o += 6u64
+        } else {
+            if o + 2u64 > dst.len { break }
+            dst[o] = c
+            o += 1u64
+        }
+    }
+    dst[o] = 0u8
+    o.to_u32()
+}
+
+/// True when `url` starts with the retired GitHub Pages update prefix.
+@budget(max_heap_allocs: 0)
+pub fn cfg_is_legacy_update_url(url: [u8]) -> bool {
+    let pfx = "https://espkvm.github.io/espkvm/"
+    if url.len < pfx.len { return false }
+    for i in 0u64..pfx.len {
+        if url[i] != pfx.byte(i) { return false }
+    }
+    true
+}
+
+/// Evaluate one `showIf` visibility predicate (`eq`, `ne`, `in`, `notIn`).
+@budget(max_heap_allocs: 0)
+pub fn cfg_show_if_matches(val: i32, visible_val: i32, flags: u32) -> bool {
+    let eq = if (flags & CFG_SHOW_IN) != 0u32 {
+        val >= 0i32 && val < 31i32 && ((visible_val.to_u32() & (1u32 << val.to_u32())) != 0u32)
+    } else {
+        val == visible_val
+    }
+    if (flags & CFG_SHOW_NE) != 0u32 { !eq } else { eq }
+}
+
+/// Validate that `usb_net` fits alongside Default's `usb_legacy` / `usb_pad` mode.
+@budget(max_heap_allocs: 0)
+pub fn cfg_usb_net_verdict(flags: u32, legacy: i32, pad: i32) -> u32 {
+    let net = (flags & CFG_NET_RESULT) != 0u32
+    let was = (flags & CFG_NET_WAS) != 0u32
+    let on_trial = (flags & CFG_NET_TRIAL) != 0u32
+    let held = !net && (was || on_trial)
+    if !net && !held { return CFG_NET_OK }
+    if usb_net_fits(legacy, pad) { return CFG_NET_OK }
+    if held { return CFG_NET_ERR_HELD }
+    if !was { CFG_NET_ERR_DEFAULT_BLOCKS } else { CFG_NET_ERR_NET_BLOCKS }
+}
+
+/// Validate that enabling (or keeping on trial) `usb_net` always requires console login.
+@budget(max_heap_allocs: 0)
+pub fn cfg_usb_net_auth_ok(flags: u32) -> bool {
+    let net = (flags & CFG_AUTH_NET) != 0u32
+    let on_trial = (flags & CFG_AUTH_TRIAL) != 0u32
+    let auth = (flags & CFG_AUTH_LOGIN) != 0u32
+    !((net || on_trial) && !auth)
+}
+
+/// Validate an integer or boolean setting value against its bounds.
+@budget(max_heap_allocs: 0)
+pub fn cfg_int_in_range(val: i32, is_bool: bool, min_v: i32, max_v: i32) -> bool {
+    if is_bool {
+        val == 0i32 || val == 1i32
+    } else {
+        val >= min_v && val <= max_v
+    }
+}

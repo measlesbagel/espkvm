@@ -1,0 +1,284 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Blood-native input-to-picture timing log backed by PSRAM.
+/// Replaces components/kvm_timing/kvm_timing.c.
+namespace kvm_fw;
+
+const TM_INPUTS_U32: u32 = 256u32
+const TM_FRAMES_U32: u32 = 1024u32
+
+// PSRAM log block layout (36880 B total, pointed to by RT_SLOT_TIMING).
+// Header (16 B): n_in: u32 (0), n_fr: u32 (4), pad (8..16).
+const TM_OFF_N_IN: u64 = 0u64
+const TM_OFF_N_FR: u64 = 4u64
+
+// inputs[256]: 16 B each (us: i64, fn: u8, id: u8, b0: u8, pad 5 B) at 16..4112.
+const TM_OFF_INPUTS: u64 = 16u64
+const TM_INPUT_STRIDE: u64 = 16u64
+const TM_IN_OFF_US: u64 = 0u64
+const TM_IN_OFF_FN: u64 = 8u64
+const TM_IN_OFF_ID: u64 = 9u64
+const TM_IN_OFF_B0: u64 = 10u64
+
+// frames[1024]: 32 B each (seq: u32, pad 4 B, src_us: i64, at_us: i64, sent_us: i64)
+// at 4112..36880.
+const TM_OFF_FRAMES: u64 = 4112u64
+const TM_FRAME_STRIDE: u64 = 32u64
+const TM_FR_OFF_SEQ: u64 = 0u64
+const TM_FR_OFF_SRC_US: u64 = 8u64
+const TM_FR_OFF_AT_US: u64 = 16u64
+const TM_FR_OFF_SENT_US: u64 = 24u64
+
+const TM_LOG_BYTES: u64 = 36880u64
+const TM_SENT_LOOKBACK: u32 = 8u32
+
+priv fn tm_get_u32_le(src: [u8], off: u64) -> u32 {
+    src[off].to_u32()
+        | (src[off + 1u64].to_u32() << 8u32)
+        | (src[off + 2u64].to_u32() << 16u32)
+        | (src[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn tm_get_i64_le(src: [u8], off: u64) -> i64 {
+    let lo = tm_get_u32_le(src, off).to_u64()
+    let hi = tm_get_u32_le(src, off + 4u64).to_u64()
+    (lo | (hi << 32u64)).to_i64()
+}
+
+priv fn tm_flush_chunk(out: u64, out_pos: u64, max_out: u64, chunk: [u8], len: u64) -> u64 needs { Rt } {
+    if len == 0u64 || out_pos >= max_out {
+        return out_pos
+    }
+    let avail = max_out - out_pos
+    let take = if len < avail { len } else { avail }
+    Rt.write_bytes(out + out_pos, chunk[0u64..take])
+    out_pos + take
+}
+
+pub fn timing_start() -> i32 needs { Rt } {
+    let l = Rt.slot_get(RT_SLOT_TIMING)
+    if l == 0u64 {
+        let nl = Rt.psram_calloc(TM_LOG_BYTES)
+        if nl == 0u64 {
+            return ESP_ERR_NO_MEM
+        }
+        l = nl
+    }
+    Rt.crit_enter(RT_CRIT_TIMING)
+    mem_wr_u32(l + TM_OFF_N_IN, 0u32)
+    mem_wr_u32(l + TM_OFF_N_FR, 0u32)
+    Rt.slot_set(RT_SLOT_TIMING, l)
+    Rt.crit_exit(RT_CRIT_TIMING)
+    ESP_OK
+}
+
+pub fn timing_stop() needs { Rt } {
+    Rt.crit_enter(RT_CRIT_TIMING)
+    let l = Rt.slot_get(RT_SLOT_TIMING)
+    Rt.slot_set(RT_SLOT_TIMING, 0u64)
+    Rt.crit_exit(RT_CRIT_TIMING)
+    if l != 0u64 {
+        Rt.free_mem(l)
+    }
+}
+
+@overflow(wrap)
+priv fn tm_inc_u32(v: u32) -> u32 {
+    v + 1u32
+}
+
+@export("kvm_blood_timing_input")
+pub fn timing_input(fn_id: u8, id: u8, b0: u8, us: i64) {
+    provide { Rt, std.Unsafe } {
+        if Rt.slot_get(RT_SLOT_TIMING) == 0u64 {
+            return
+        }
+        Rt.crit_enter(RT_CRIT_TIMING)
+        let l = Rt.slot_get(RT_SLOT_TIMING)
+        if l != 0u64 {
+            let n = ptr_rd<u32>(l, TM_OFF_N_IN)
+            let idx = (n & (TM_INPUTS_U32 - 1u32)).to_u64()
+            let off = TM_OFF_INPUTS + idx * TM_INPUT_STRIDE
+            ptr_wr<i64>(l, off + TM_IN_OFF_US, us)
+            ptr_wr<u8>(l, off + TM_IN_OFF_FN, fn_id)
+            ptr_wr<u8>(l, off + TM_IN_OFF_ID, id)
+            ptr_wr<u8>(l, off + TM_IN_OFF_B0, b0)
+            ptr_wr<u32>(l, TM_OFF_N_IN, tm_inc_u32(n))
+        }
+        Rt.crit_exit(RT_CRIT_TIMING)
+    }
+}
+
+pub fn timing_frame(seq: u32, src_us: i64, at_us: i64) needs { Rt, std.Unsafe } {
+    if Rt.slot_get(RT_SLOT_TIMING) == 0u64 {
+        return
+    }
+    Rt.crit_enter(RT_CRIT_TIMING)
+    let l = Rt.slot_get(RT_SLOT_TIMING)
+    if l != 0u64 {
+        let n = ptr_rd<u32>(l, TM_OFF_N_FR)
+        let idx = (n & (TM_FRAMES_U32 - 1u32)).to_u64()
+        let off = TM_OFF_FRAMES + idx * TM_FRAME_STRIDE
+        ptr_wr<u32>(l, off + TM_FR_OFF_SEQ, seq)
+        ptr_wr<i64>(l, off + TM_FR_OFF_SRC_US, src_us)
+        ptr_wr<i64>(l, off + TM_FR_OFF_AT_US, at_us)
+        ptr_wr<i64>(l, off + TM_FR_OFF_SENT_US, 0i64)
+        ptr_wr<u32>(l, TM_OFF_N_FR, tm_inc_u32(n))
+    }
+    Rt.crit_exit(RT_CRIT_TIMING)
+}
+
+pub fn timing_sent(seq: u32, us: i64) needs { Rt, std.Unsafe } {
+    if Rt.slot_get(RT_SLOT_TIMING) == 0u64 {
+        return
+    }
+    Rt.crit_enter(RT_CRIT_TIMING)
+    let l = Rt.slot_get(RT_SLOT_TIMING)
+    if l != 0u64 {
+        let n_fr = ptr_rd<u32>(l, TM_OFF_N_FR)
+        let lim = if n_fr < TM_SENT_LOOKBACK { n_fr } else { TM_SENT_LOOKBACK }
+        let k: u32 = 0u32
+        while k < lim {
+            let idx = ((n_fr - 1u32 - k) & (TM_FRAMES_U32 - 1u32)).to_u64()
+            let off = TM_OFF_FRAMES + idx * TM_FRAME_STRIDE
+            if ptr_rd<u32>(l, off + TM_FR_OFF_SEQ) == seq {
+                if ptr_rd<i64>(l, off + TM_FR_OFF_SENT_US) == 0i64 {
+                    ptr_wr<i64>(l, off + TM_FR_OFF_SENT_US, us)
+                }
+                break
+            }
+            k += 1u32
+        }
+    }
+    Rt.crit_exit(RT_CRIT_TIMING)
+}
+
+pub fn timing_json() -> u64 needs { Rt } {
+    let c = Rt.psram_calloc(TM_LOG_BYTES)
+    if c == 0u64 {
+        return 0u64
+    }
+    Rt.crit_enter(RT_CRIT_TIMING)
+    let s = Rt.slot_get(RT_SLOT_TIMING)
+    let running = s != 0u64
+    if running {
+        Rt.memcpy_raw(c, s, TM_LOG_BYTES)
+    }
+    Rt.crit_exit(RT_CRIT_TIMING)
+
+    let n_in = mem_rd_u32(c + TM_OFF_N_IN)
+    let n_fr = mem_rd_u32(c + TM_OFF_N_FR)
+    let ni = if n_in < TM_INPUTS_U32 { n_in } else { TM_INPUTS_U32 }
+    let nf = if n_fr < TM_FRAMES_U32 { n_fr } else { TM_FRAMES_U32 }
+    let cap: u64 = 96u64 + ni.to_u64() * 48u64 + nf.to_u64() * 80u64
+    let out = Rt.psram_calloc(cap)
+    if out == 0u64 {
+        Rt.free_mem(c)
+        return 0u64
+    }
+
+    let max_out = cap - 1u64
+    let out_pos: u64 = 0u64
+    let io_buf: [u8; 512] = [0u8; 512]
+    let chunk: [u8; 512] = [0u8; 512]
+    let p: u64 = 0u64
+
+    p = wh_push_bytes(mut chunk[..], p, b"{\"running\":")
+    p = wh_push_bool(mut chunk[..], p, running)
+    p = wh_push_bytes(mut chunk[..], p, b",\"now\":")
+    p = wh_push_i64(mut chunk[..], p, Rt.time_us())
+    p = wh_push_bytes(mut chunk[..], p, b",\"inputs\":[")
+
+    let k: u32 = 0u32
+    while k < ni {
+        let idx = (n_in - ni + k) % TM_INPUTS_U32
+        let contig = TM_INPUTS_U32 - idx
+        let rem = ni - k
+        let batch = if rem < contig { rem } else { contig }
+        if batch > 32u32 {
+            batch = 32u32
+        }
+        let base = c + TM_OFF_INPUTS + idx.to_u64() * TM_INPUT_STRIDE
+        Rt.read_bytes(base, mut io_buf[0u64..(batch.to_u64() * TM_INPUT_STRIDE)])
+        let j: u32 = 0u32
+        while j < batch {
+            if p + 64u64 > 512u64 {
+                out_pos = tm_flush_chunk(out, out_pos, max_out, chunk[..], p)
+                p = 0u64
+            }
+            let off = j.to_u64() * TM_INPUT_STRIDE
+            let us = tm_get_i64_le(io_buf[..], off + TM_IN_OFF_US)
+            if k + j > 0u32 {
+                p = wh_push_bytes(mut chunk[..], p, b",")
+            }
+            p = wh_push_bytes(mut chunk[..], p, b"[")
+            p = wh_push_i64(mut chunk[..], p, us)
+            p = wh_push_bytes(mut chunk[..], p, b",")
+            p = wh_push_u64(mut chunk[..], p, io_buf[off + TM_IN_OFF_FN].to_u64())
+            p = wh_push_bytes(mut chunk[..], p, b",")
+            p = wh_push_u64(mut chunk[..], p, io_buf[off + TM_IN_OFF_ID].to_u64())
+            p = wh_push_bytes(mut chunk[..], p, b",")
+            p = wh_push_u64(mut chunk[..], p, io_buf[off + TM_IN_OFF_B0].to_u64())
+            p = wh_push_bytes(mut chunk[..], p, b"]")
+            j += 1u32
+        }
+        k += batch
+    }
+
+    if p + 24u64 > 512u64 {
+        out_pos = tm_flush_chunk(out, out_pos, max_out, chunk[..], p)
+        p = 0u64
+    }
+    p = wh_push_bytes(mut chunk[..], p, b"],\"frames\":[")
+
+    k = 0u32
+    while k < nf {
+        let idx = (n_fr - nf + k) % TM_FRAMES_U32
+        let contig = TM_FRAMES_U32 - idx
+        let rem = nf - k
+        let batch = if rem < contig { rem } else { contig }
+        if batch > 16u32 {
+            batch = 16u32
+        }
+        let base = c + TM_OFF_FRAMES + idx.to_u64() * TM_FRAME_STRIDE
+        Rt.read_bytes(base, mut io_buf[0u64..(batch.to_u64() * TM_FRAME_STRIDE)])
+        let j: u32 = 0u32
+        while j < batch {
+            if p + 96u64 > 512u64 {
+                out_pos = tm_flush_chunk(out, out_pos, max_out, chunk[..], p)
+                p = 0u64
+            }
+            let off = j.to_u64() * TM_FRAME_STRIDE
+            let seq = tm_get_u32_le(io_buf[..], off + TM_FR_OFF_SEQ)
+            let src_us = tm_get_i64_le(io_buf[..], off + TM_FR_OFF_SRC_US)
+            let at_us = tm_get_i64_le(io_buf[..], off + TM_FR_OFF_AT_US)
+            let sent_us = tm_get_i64_le(io_buf[..], off + TM_FR_OFF_SENT_US)
+            if k + j > 0u32 {
+                p = wh_push_bytes(mut chunk[..], p, b",")
+            }
+            p = wh_push_bytes(mut chunk[..], p, b"[")
+            p = wh_push_u64(mut chunk[..], p, seq.to_u64())
+            p = wh_push_bytes(mut chunk[..], p, b",")
+            p = wh_push_i64(mut chunk[..], p, src_us)
+            p = wh_push_bytes(mut chunk[..], p, b",")
+            p = wh_push_i64(mut chunk[..], p, at_us)
+            p = wh_push_bytes(mut chunk[..], p, b",")
+            p = wh_push_i64(mut chunk[..], p, sent_us)
+            p = wh_push_bytes(mut chunk[..], p, b"]")
+            j += 1u32
+        }
+        k += batch
+    }
+
+    if p + 4u64 > 512u64 {
+        out_pos = tm_flush_chunk(out, out_pos, max_out, chunk[..], p)
+        p = 0u64
+    }
+    p = wh_push_bytes(mut chunk[..], p, b"]}")
+    out_pos = tm_flush_chunk(out, out_pos, max_out, chunk[..], p)
+    Rt.wr_u8(out + out_pos, 0u8)
+
+    Rt.free_mem(c)
+    out
+}

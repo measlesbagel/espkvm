@@ -7,7 +7,6 @@
  */
 #pragma once
 
-#include <stddef.h>
 
 /* What a profile's rule asks for. "" means "any". */
 typedef struct {
@@ -23,12 +22,3 @@ typedef struct {
     const char *usb_os;
 } kvm_prof_seen_t;
 
-/**
- * How well @p r fits @p s: -1 when it does not, else 2 for the CEC part plus 1
- * for the USB part. The CEC part fits when the name or the vendor does. An
- * empty rule fits nothing.
- */
-int kvm_prof_rule_score(const kvm_prof_rule_t *r, const kvm_prof_seen_t *s);
-
-/** The index of the best rule, the first of equals; -1 when none fits. */
-int kvm_prof_pick(const kvm_prof_rule_t *rules, size_t n, const kvm_prof_seen_t *s);

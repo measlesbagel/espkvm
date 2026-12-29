@@ -1,0 +1,135 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Unit tests for pure-Blood screen text thresholding, hashing, mark joining, UTF-8, and search.
+namespace kvm_core;
+
+test "screentext fnv1a, cell bitmap thresholding, utf8 serialization, and case-insensitive search" {
+    let pat: [u8; 4] = [0x00u8, 0xffu8, 0xaau8, 0x55u8]
+    assert screentext_fnv1a(pat[..]) != 0u32
+
+    // Build an 8x4 UYVY cell with dark top half (luma 20) and bright bottom half (luma 220).
+    let px: [u8; 64] = [128u8; 64]
+    for y in 0u64..4u64 {
+        let luma: u8 = if y < 2u64 { 20u8 } else { 220u8 }
+        for x in 0u64..8u64 {
+            px[y * 16u64 + x * 2u64 + 1u64] = luma
+        }
+    }
+    let bm: [u8; 4] = [0u8; 4]
+    assert screentext_cell_bitmap(px[..], 16u32, ST_FMT_UYVY, 0u32, 0u32, 4u8, mut bm[..])
+    assert bm[0] == 0x00u8 && bm[1] == 0x00u8 && bm[2] == 0xffu8 && bm[3] == 0xffu8
+
+    // Grid UTF-8 + search: "BIOS  \n" + "F2─OK \n"
+    let cells: [u16; 12] = [
+        66u16, 73u16, 79u16, 83u16, 32u16, 32u16,
+        70u16, 50u16, 0x2500u16, 79u16, 75u16, 32u16,
+    ]
+    let utf8: [u8; 32] = [0u8; 32]
+    let n = screentext_to_utf8(cells[..], 6u16, 2u16, mut utf8[..])
+    assert n == 13u32 // "BIOS\n" (5) + "F2" (2) + 0x2500 (3) + "OK\n" (3)
+    assert utf8[0] == 66u8 && utf8[4] == 10u8 && utf8[7] == 0xe2u8
+    assert screentext_has(cells[..], 6u16, 2u16, std.bytes.of_str("bios").view_of())
+    assert !screentext_has(cells[..], 6u16, 2u16, std.bytes.of_str("uefi").view_of())
+
+    // Mark joining: mark col 1 and col 4 -> cols 2,3 get filled too.
+    let marks: [u8; 2] = [0x12u8, 0u8] // bits 1 and 4
+    screentext_finalize_marks(cells[..], mut marks[..], 6u16, 2u16, 2u32, 9u32)
+    assert marks[0] == 0x1eu8
+
+    // Mode checks: 720x400 (80x25 of 9x16), 1920x1080 (240x67), 2560x1440 (too wide).
+    assert screentext_mode_ok(720u32, 400u32, 128u16)
+    assert screentext_mode_ok(1920u32, 1080u32, 240u16)
+    assert !screentext_mode_ok(1920u32, 1080u32, 128u16)
+    assert !screentext_mode_ok(2560u32, 1440u32, 240u16)
+
+    // Binary search over packed 8-byte LE (hash: u32, cp: u16, pad: u16) font entries.
+    let font: [u8; 16] = [
+        0x10u8, 0x00u8, 0x00u8, 0x00u8, 0x41u8, 0x00u8, 0u8, 0u8,
+        0x20u8, 0x00u8, 0x00u8, 0x00u8, 0x42u8, 0x00u8, 0u8, 0u8,
+    ]
+    assert screentext_glyph_lookup(font[..], 0x10u32) == 0x41u16
+    assert screentext_glyph_lookup(font[..], 0x20u32) == 0x42u16
+    assert screentext_glyph_lookup(font[..], 0x15u32) == 0u16
+}
+
+test "screentext frame signature parity across empty, small, and strided buffers" {
+    let pat: [u8; 4] = [0x00u8, 0xffu8, 0xaau8, 0x55u8]
+    // Empty buffer returns FNV-1a offset basis.
+    assert screentext_frame_sig(pat[0u64..0u64]) == 0x811c_9dc5u32
+    // Small buffer (< 512 bytes) uses stride 1, matching screentext_fnv1a.
+    assert screentext_frame_sig(pat[..]) == screentext_fnv1a(pat[..])
+
+    let small: [u8; 511] = [0u8; 511]
+    small[0] = 0x12u8
+    small[255] = 0x34u8
+    small[510] = 0x56u8
+    assert screentext_frame_sig(small[..]) == screentext_fnv1a(small[..])
+
+    // 2048 bytes -> step = (2048 / 512) | 1 = 5.
+    let big: [u8; 2048] = [0u8; 2048]
+    let base = screentext_frame_sig(big[..])
+    big[4] = 0x99u8
+    assert screentext_frame_sig(big[..]) == base
+    big[5] = 0x42u8
+    assert screentext_frame_sig(big[..]) != base
+    let with_s5 = screentext_frame_sig(big[..])
+    big[2045] = 0x77u8
+    assert screentext_frame_sig(big[..]) != with_s5
+}
+
+test "screentext watch phrase splitter trims, folds case, skips empties, and caps at 63" {
+    let phrase: [u8; 64] = [0u8; 64]
+    let lower: [u8; 64] = [0u8; 64]
+    let next: [u64; 1] = [0u64; 1]
+
+    // Empty input.
+    let empty = std.bytes.of_str("")
+    assert screentext_watch_next_phrase(empty.view_of(), 0u64, mut phrase[..], mut lower[..], mut next[..]) == 0u64
+    assert next[0] == 0u64
+
+    // Only commas and whitespace.
+    let blanks = std.bytes.of_str(" , , \t , ")
+    let blanks_v = blanks.view_of()
+    assert screentext_watch_next_phrase(blanks_v, 0u64, mut phrase[..], mut lower[..], mut next[..]) == 0u64
+    assert next[0] == blanks_v.len
+
+    // Leading space stripped, trailing space/tab stripped, leading tab preserved.
+    let list_b = std.bytes.of_str("  PANIC \t , , \tError  ,OK,")
+    let list = list_b.view_of()
+    let n1 = screentext_watch_next_phrase(list, 0u64, mut phrase[..], mut lower[..], mut next[..])
+    assert n1 == 5u64
+    assert phrase[0] == 80u8 && phrase[4] == 67u8
+    assert lower[0] == 112u8 && lower[4] == 99u8
+
+    let n2 = screentext_watch_next_phrase(list, next[0], mut phrase[..], mut lower[..], mut next[..])
+    assert n2 == 6u64
+    assert phrase[0] == 9u8 && phrase[1] == 69u8 && phrase[5] == 114u8
+    assert lower[0] == 9u8 && lower[1] == 101u8 && lower[5] == 114u8
+
+    let n3 = screentext_watch_next_phrase(list, next[0], mut phrase[..], mut lower[..], mut next[..])
+    assert n3 == 2u64
+    assert phrase[0] == 79u8 && phrase[1] == 75u8
+    assert lower[0] == 111u8 && lower[1] == 107u8
+
+    assert screentext_watch_next_phrase(list, next[0], mut phrase[..], mut lower[..], mut next[..]) == 0u64
+
+    // Embedded NUL stops scanning.
+    let nul_b = std.bytes.of_str("Alpha\0,Beta")
+    let nul_list = nul_b.view_of()
+    let a1 = screentext_watch_next_phrase(nul_list, 0u64, mut phrase[..], mut lower[..], mut next[..])
+    assert a1 == 5u64 && lower[0] == 97u8 && lower[4] == 97u8
+    assert screentext_watch_next_phrase(nul_list, next[0], mut phrase[..], mut lower[..], mut next[..]) == 0u64
+
+    // 70-byte phrase is capped to 63 bytes, while next offset advances past comma.
+    let long_buf: [u8; 72] = [65u8; 72]
+    long_buf[70] = 44u8
+    long_buf[71] = 90u8
+    let l1 = screentext_watch_next_phrase(long_buf[..], 0u64, mut phrase[..], mut lower[..], mut next[..])
+    assert l1 == 63u64
+    assert phrase[0] == 65u8 && phrase[62] == 65u8
+    assert lower[0] == 97u8 && lower[62] == 97u8
+    assert next[0] == 71u64
+    let l2 = screentext_watch_next_phrase(long_buf[..], next[0], mut phrase[..], mut lower[..], mut next[..])
+    assert l2 == 1u64 && phrase[0] == 90u8 && lower[0] == 122u8
+}

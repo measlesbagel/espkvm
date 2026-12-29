@@ -23,6 +23,7 @@
 #include <stdint.h>
 
 #include "esp_err.h"
+#include "kvm_blood.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -91,6 +92,11 @@ typedef enum {
     USB_HID_POWER_NO_ANSWER, /**< wake signal sent, the target did not answer in 3 s */
 } usb_hid_power_t;
 
+#ifndef __cplusplus
+_Static_assert(USB_HID_POWER_NO_ANSWER == 2,
+               "USB_HID_POWER_NO_ANSWER must match Blood sched_mod.blood");
+#endif
+
 /**
  * Turn the target on over USB, the way a keyboard key does on a board whose
  * BIOS allows it. Sends the USB wake signal even when the target did not ask
@@ -132,54 +138,11 @@ void usb_hid_mouse_nudge(int16_t dx, int16_t dy);
  */
 int64_t usb_hid_last_input_us(void);
 
-/**
- * Start the mouse jiggler, if `jiggle_s` asks for one.
- *
- * A nudge of one pixel and straight back, so the target counts it as activity
- * and nothing on screen moves. Runs on the device rather than in the console
- * because the point of it is a machine left alone - a browser tab that is closed
- * would take a console-side jiggler with it.
- */
-void usb_hid_jiggler_start(void);
-
-/** How many nudges it has sent since boot - what makes it testable. */
-uint32_t usb_hid_jiggler_nudges(void);
-
 /** Boot keyboard report: modifier bitmap plus up to six key usages. */
 void usb_hid_keyboard(uint8_t modifier, const uint8_t keycode[6]);
-/** VNC keyboard state, merged with the console and released independently. */
-void usb_hid_vnc_keyboard(uint8_t modifier, const uint8_t keycode[6]);
-/** VNC pointer state, merged with console buttons and released independently. */
-void usb_hid_vnc_mouse_abs(uint8_t buttons, uint16_t x, uint16_t y, int8_t wheel, int8_t pan);
-/** Clear VNC keys and buttons without moving the pointer. */
-void usb_hid_vnc_release(void);
 
 /** Consumer control usage (volume, media, power). 0 releases. */
 void usb_hid_consumer(uint16_t usage);
-
-/** One report on its way to the target, as a recording's subtitles see it. */
-typedef enum {
-    USB_HID_OBS_KEYBOARD,
-    USB_HID_OBS_MOUSE_ABS, /**< x, y are 0..USB_HID_ABS_MAX */
-    USB_HID_OBS_MOUSE_REL,
-    USB_HID_OBS_CONSUMER,
-} usb_hid_obs_type_t;
-
-typedef struct {
-    usb_hid_obs_type_t type;
-    uint8_t modifier;
-    uint8_t keys[6];
-    uint8_t buttons;
-    uint16_t x, y;
-    uint16_t usage;
-} usb_hid_obs_t;
-
-/**
- * Be told about every keyboard, mouse and media-key report the device sends,
- * whoever sent it - the console, the REST API, a runbook. Called on the
- * sender's task, so it must only copy the report and return. NULL to stop.
- */
-void usb_hid_set_observer(void (*cb)(const usb_hid_obs_t *report));
 
 /**
  * Release every key and button.
@@ -187,7 +150,6 @@ void usb_hid_set_observer(void (*cb)(const usb_hid_obs_t *report));
  * cannot be left stuck on the target with no way to clear it.
  */
 void usb_hid_release_all(void);
-/** Release console-owned input while preserving an independent VNC key state. */
 void usb_hid_release_console(void);
 
 /** Is a gamepad part of the USB device (the usb_pad setting, from boot)? */

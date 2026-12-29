@@ -1,0 +1,234 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood HTTP/TLS/OTA/memory runtime guards (zero heap):
+/// - TLS handshake token-bucket rate limiter (`components/kvm_web/tls_guard.c`)
+/// - Internal RAM low-memory hysteresis & idle-socket shedding (`components/kvm_web/mem_guard.c`)
+/// - OTA trial window validation, watchdog margin, and countdown (`components/kvm_web/ota_trial.c`)
+/// - HTTP->HTTPS redirect builder & browser clock sanity check (`components/kvm_web/http_server.c`)
+namespace kvm_core;
+
+// --- TLS handshake token bucket --------------------------------------------
+
+const TLS_BUDGET_US_PER_S: i64 = 300000i64
+pub const TLS_BURST_US: i64 = 3000000i64
+const TLS_RESUME_US: i64 = 1000000i64
+const TLS_MAX_CHARGE_US: i64 = 1000000i64
+const TLS_QUIET_US: i64 = 10000000i64
+
+// Return bitmask flags for `tls_guard_hello`.
+pub const TLS_ACT_ALLOW: u32 = 1u32
+pub const TLS_ACT_QUIET_ON: u32 = 2u32
+pub const TLS_ACT_RECOVERED: u32 = 4u32
+
+// State layout (`len >= 7`):
+// [0] credit_us, [1] refill_at, [2] start_us, [3] refused_at,
+// [4] refused_count, [5] refusing (0/1), [6] recovered_count (output)
+
+@budget(max_heap_allocs: 0)
+pub fn tls_guard_hello(now_us: i64, mut st: [i64]) -> u32 {
+    if st.len < 7u64 { return TLS_ACT_ALLOW }
+    if st[1] != 0i64 && now_us > st[1] {
+        let delta = now_us - st[1]
+        if delta >= 10000000i64 {
+            st[0] = TLS_BURST_US
+        } else {
+            st[0] = st[0] + (delta * TLS_BUDGET_US_PER_S) / 1000000i64
+            if st[0] > TLS_BURST_US {
+                st[0] = TLS_BURST_US
+            }
+        }
+    }
+    st[1] = now_us
+    st[6] = 0i64
+
+    if st[0] <= 0i64 || (st[5] != 0i64 && st[0] < TLS_RESUME_US) {
+        let act: u32 = if st[4] == 0i64 { TLS_ACT_QUIET_ON } else { 0u32 }
+        st[4] = st[4] + 1i64
+        st[5] = 1i64
+        st[3] = now_us
+        return act
+    }
+
+    st[5] = 0i64
+    let act: u32 = TLS_ACT_ALLOW
+    if st[4] != 0i64 && now_us - st[3] > TLS_QUIET_US {
+        st[6] = st[4]
+        st[4] = 0i64
+        act |= TLS_ACT_RECOVERED
+    }
+    st[2] = now_us
+    act
+}
+
+@budget(max_heap_allocs: 0)
+pub fn tls_guard_finish(now_us: i64, mut st: [i64]) {
+    if st.len < 3u64 || st[2] == 0i64 { return }
+    let raw = now_us - st[2]
+    st[2] = 0i64
+    let spent = if raw < 0i64 {
+        0i64
+    } else if raw > TLS_MAX_CHARGE_US {
+        TLS_MAX_CHARGE_US
+    } else {
+        raw
+    }
+    st[0] = st[0] - spent
+}
+
+// --- Internal RAM guard hysteresis & socket idle shedding ------------------
+
+const MEM_LOW_FREE: u32 = 16384u32
+const MEM_OK_FREE: u32 = 24576u32
+const MEM_OK_FOR_US: i64 = 30000000i64
+const MEM_SHED_EVERY_US: i64 = 5000000i64
+const MEM_IDLE_MS: u32 = 3000u32
+
+pub const MEM_ACT_ENTERED_LOW: u32 = 1u32
+pub const MEM_ACT_DO_SHED: u32 = 2u32
+pub const MEM_ACT_RECOVERED: u32 = 4u32
+
+// State layout (`len >= 5`):
+// [0] low_since, [1] ok_since, [2] last_shed, [3] low_free, [4] failed_at_start
+
+@budget(max_heap_allocs: 0)
+pub fn mem_guard_step(
+    now_us: i64,
+    free_now: u32,
+    failed_any: u32,
+    new_small_fail: bool,
+    mut st: [i64],
+) -> u32 {
+    if st.len < 5u64 { return 0u32 }
+    let short_now = free_now < MEM_LOW_FREE || new_small_fail
+    let act: u32 = 0u32
+    if short_now {
+        if st[0] == 0i64 {
+            st[0] = now_us
+            st[3] = free_now.to_i64()
+            st[4] = failed_any.to_i64()
+            act |= MEM_ACT_ENTERED_LOW
+        }
+        if free_now.to_i64() < st[3] {
+            st[3] = free_now.to_i64()
+        }
+        st[1] = 0i64
+        if now_us - st[2] >= MEM_SHED_EVERY_US {
+            st[2] = now_us
+            act |= MEM_ACT_DO_SHED
+        }
+    } else if st[0] != 0i64 {
+        if free_now < MEM_OK_FREE {
+            st[1] = 0i64
+        } else if st[1] == 0i64 {
+            st[1] = now_us
+        } else if now_us - st[1] >= MEM_OK_FOR_US {
+            act |= MEM_ACT_RECOVERED
+        }
+    }
+    act
+}
+
+@budget(max_heap_allocs: 0)
+pub fn mem_guard_socket_idle(last_ms: u32, now_ms: u32) -> bool {
+    if last_ms == 0u32 { return false }
+    let elapsed: u32 = if now_ms >= last_ms {
+        now_ms - last_ms
+    } else {
+        // Concurrent web_io_note() on the other core may advance last_ms past
+        // a slightly earlier now_ms snapshot; treat small ahead skew as active.
+        let ahead = last_ms - now_ms
+        if ahead < 60000u32 { return false }
+        (0xffffffffu32 - last_ms) + now_ms + 1u32
+    }
+    elapsed >= MEM_IDLE_MS
+}
+
+// --- OTA trial window & watchdog math --------------------------------------
+
+pub const OTA_TRIAL_MIN_S: u32 = 30u32
+pub const OTA_TRIAL_MAX_S: u32 = 3600u32
+
+@budget(max_heap_allocs: 0)
+pub fn ota_trial_secs_ok(seconds: u32) -> bool {
+    seconds == 0u32 || (seconds >= OTA_TRIAL_MIN_S && seconds <= OTA_TRIAL_MAX_S)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ota_trial_watchdog_secs(seconds: u32) -> u32 {
+    if seconds == 0u32 { return 0u32 }
+    seconds + seconds / 4u32 + 60u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ota_trial_left_secs(deadline_us: i64, now_us: i64) -> u32 {
+    if deadline_us == 0i64 { return 0u32 }
+    let left = deadline_us - now_us
+    if left <= 0i64 { return 1u32 }
+    ((left + 999999i64) / 1000000i64).to_u32()
+}
+
+// --- HTTP->HTTPS redirect builder & browser clock guard --------------------
+
+const CLOCK_MIN_EPOCH: i64 = 1735689600i64
+const CLOCK_MAX_EPOCH: i64 = 4102444800i64
+
+@budget(max_heap_allocs: 0)
+pub fn http_clock_accept(now_sec: i64, client_sec: i64) -> bool {
+    now_sec < CLOCK_MIN_EPOCH
+        && client_sec >= CLOCK_MIN_EPOCH
+        && client_sec <= CLOCK_MAX_EPOCH
+}
+
+/// Build `"https://<host-without-port><uri>"` into `dst` (not NUL-terminated).
+/// Returns byte count written, or `0` on invalid host or overflow.
+@budget(max_heap_allocs: 0)
+pub fn http_https_redirect(host: [u8], uri: [u8], mut dst: [u8]) -> u32 {
+    if host.len == 0u64 { return 0u32 }
+    // Strip trailing :port unless inside IPv6 brackets [::1]:80.
+    let host_end: u64 = host.len
+    let in_bracket = host[0] == 91u8 // '['
+    for i in 0u64..host.len {
+        let c = host[i]
+        if c == 13u8 || c == 10u8 || c == 32u8 { return 0u32 }
+        if !in_bracket && c == 58u8 { // ':'
+            host_end = i
+            break
+        }
+        if in_bracket && c == 93u8 { // ']'
+            if i + 1u64 < host.len && host[i + 1u64] == 58u8 {
+                host_end = i + 1u64
+                break
+            }
+        }
+    }
+    if host_end == 0u64 { return 0u32 }
+
+    let prefix = "https://"
+    let use_slash = uri.len == 0u64
+    let uri_len = if use_slash { 1u64 } else { uri.len }
+    let need = prefix.len + host_end + uri_len
+    if need > dst.len { return 0u32 }
+
+    let o: u64 = 0u64
+    for i in 0u64..prefix.len {
+        dst[o] = prefix.byte(i)
+        o += 1u64
+    }
+    for i in 0u64..host_end {
+        dst[o] = host[i]
+        o += 1u64
+    }
+    if use_slash {
+        dst[o] = 47u8 // '/'
+        o += 1u64
+    } else {
+        for i in 0u64..uri.len {
+            let c = uri[i]
+            if c == 13u8 || c == 10u8 { return 0u32 }
+            dst[o] = c
+            o += 1u64
+        }
+    }
+    o.to_u32()
+}

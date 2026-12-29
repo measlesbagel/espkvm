@@ -1,0 +1,258 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Shared Blood-native HTTP/JSON response and formatting helpers for all
+/// Blood REST handlers (`web_*_api.blood`). Zero `cJSON`.
+namespace kvm_fw;
+
+/// Append raw bytes into `buf` starting at `pos`, keeping room for a trailing NUL.
+pub fn wh_push_bytes(mut buf: [u8], pos: u64, src: [u8]) -> u64 {
+    if buf.len == 0u64 {
+        return 0u64
+    }
+    let lim = buf.len - 1u64
+    let w = if pos < lim { pos } else { lim }
+    let i: u64 = 0u64
+    while i < src.len && w < lim {
+        buf[w] = src[i]
+        w += 1u64
+        i += 1u64
+    }
+    buf[w] = 0u8
+    w
+}
+
+/// Append a NUL-terminated byte slice (stops at first 0u8).
+pub fn wh_push_cstr(mut buf: [u8], pos: u64, src: [u8]) -> u64 {
+    let n: u64 = 0u64
+    while n < src.len && src[n] != 0u8 {
+        n += 1u64
+    }
+    wh_push_bytes(mut buf, pos, src[0u64..n])
+}
+
+/// Append a Blood `str` into `buf`.
+pub fn wh_push_str(mut buf: [u8], pos: u64, s: str) -> u64 {
+    if buf.len == 0u64 {
+        return 0u64
+    }
+    let lim = buf.len - 1u64
+    let w = if pos < lim { pos } else { lim }
+    let i: u64 = 0u64
+    while i < s.len && w < lim {
+        buf[w] = s.byte(i)
+        w += 1u64
+        i += 1u64
+    }
+    buf[w] = 0u8
+    w
+}
+
+/// Append `"true"` or `"false"`.
+pub fn wh_push_bool(mut buf: [u8], pos: u64, v: bool) -> u64 {
+    if v {
+        wh_push_bytes(mut buf, pos, b"true")
+    } else {
+        wh_push_bytes(mut buf, pos, b"false")
+    }
+}
+
+/// Append unsigned decimal `u64` (fast-pathing values <= u32::MAX on RV32).
+pub fn wh_push_u64(mut buf: [u8], pos: u64, v: u64) -> u64 {
+    let tmp: [u8; 24] = [0u8; 24]
+    let n: u64 = 0u64
+    if v <= 4294967295u64 {
+        let x: u32 = v.to_u32()
+        if x == 0u32 {
+            tmp[0] = 48u8
+            n = 1u64
+        } else {
+            while x > 0u32 {
+                tmp[n] = (48u32 + (x % 10u32)).to_u8()
+                n += 1u64
+                x /= 10u32
+            }
+        }
+    } else {
+        let x = v
+        while x > 0u64 {
+            tmp[n] = (48u64 + (x % 10u64)).to_u8()
+            n += 1u64
+            x /= 10u64
+        }
+    }
+    let lim = if buf.len > 0u64 { buf.len - 1u64 } else { 0u64 }
+    let w = if pos < lim { pos } else { lim }
+    let r = n
+    while r > 0u64 && w < lim {
+        r -= 1u64
+        buf[w] = tmp[r]
+        w += 1u64
+    }
+    if buf.len > 0u64 {
+        buf[w] = 0u8
+    }
+    w
+}
+
+/// Append signed decimal `i64` (handles `INT64_MIN` safely).
+pub fn wh_push_i64(mut buf: [u8], pos: u64, v: i64) -> u64 {
+    if v == -9223372036854775808i64 {
+        return wh_push_bytes(mut buf, pos, b"-9223372036854775808")
+    }
+    if v < 0i64 {
+        let p = wh_push_bytes(mut buf, pos, b"-")
+        return wh_push_u64(mut buf, p, (0i64 - v).to_u64())
+    }
+    wh_push_u64(mut buf, pos, v.to_u64())
+}
+
+/// Append a JSON-escaped, double-quoted string (`"..."`) using `kvm_core.json_escape_full`.
+pub fn wh_push_json_str(mut buf: [u8], pos: u64, src: [u8]) -> u64 {
+    let n: u64 = 0u64
+    while n < src.len && src[n] != 0u8 {
+        n += 1u64
+    }
+    let blen = buf.len
+    let w = wh_push_bytes(mut buf, pos, b"\"")
+    if w + 2u64 < blen {
+        let added = kvm_core.json_escape_full(src[0u64..n], mut buf[w..(blen - 1u64)]).to_u64()
+        w += added
+    }
+    wh_push_bytes(mut buf, w, b"\"")
+}
+
+/// Append bytes directly into a PSRAM buffer at `base + pos` (keeping room for NUL).
+pub fn wh_psram_push_bytes(base: u64, cap: u64, pos: u64, src: [u8]) -> u64 needs { Rt } {
+    if cap == 0u64 || pos >= cap - 1u64 || src.len == 0u64 {
+        return pos
+    }
+    let avail = (cap - 1u64) - pos
+    let take = if src.len < avail { src.len } else { avail }
+    Rt.write_bytes_z(base + pos, src[0u64..take])
+    pos + take
+}
+
+/// Append a JSON-escaped quoted string into a PSRAM buffer (chunked, zero heap).
+pub fn wh_psram_push_json_str(base: u64, cap: u64, pos: u64, src: [u8]) -> u64 needs { Rt } {
+    let w = wh_psram_push_bytes(base, cap, pos, b"\"")
+    let n: u64 = 0u64
+    while n < src.len && src[n] != 0u8 {
+        n += 1u64
+    }
+    let esc: [u8; 128] = [0u8; 128]
+    let i: u64 = 0u64
+    while i < n {
+        let chunk_end = if i + 16u64 < n { i + 16u64 } else { n }
+        let elen = kvm_core.json_escape_full(src[i..chunk_end], mut esc[..]).to_u64()
+        w = wh_psram_push_bytes(base, cap, w, esc[0u64..elen])
+        i = chunk_end
+    }
+    wh_psram_push_bytes(base, cap, w, b"\"")
+}
+
+/// Append `"true"` or `"false"` directly into a PSRAM buffer.
+pub fn wh_psram_push_bool(base: u64, cap: u64, pos: u64, v: bool) -> u64 needs { Rt } {
+    if v {
+        wh_psram_push_bytes(base, cap, pos, b"true")
+    } else {
+        wh_psram_push_bytes(base, cap, pos, b"false")
+    }
+}
+
+/// Append unsigned decimal `u64` directly into a PSRAM buffer.
+pub fn wh_psram_push_u64(base: u64, cap: u64, pos: u64, v: u64) -> u64 needs { Rt } {
+    let num: [u8; 24] = [0u8; 24]
+    let nlen = wh_push_u64(mut num[..], 0u64, v)
+    wh_psram_push_bytes(base, cap, pos, num[0u64..nlen])
+}
+
+/// Append signed decimal `i64` directly into a PSRAM buffer.
+pub fn wh_psram_push_i64(base: u64, cap: u64, pos: u64, v: i64) -> u64 needs { Rt } {
+    let num: [u8; 24] = [0u8; 24]
+    let nlen = wh_push_i64(mut num[..], 0u64, v)
+    wh_psram_push_bytes(base, cap, pos, num[0u64..nlen])
+}
+
+/// Append a NUL-terminated byte slice directly into a PSRAM buffer.
+pub fn wh_psram_push_cstr(base: u64, cap: u64, pos: u64, src: [u8]) -> u64 needs { Rt } {
+    let n: u64 = 0u64
+    while n < src.len && src[n] != 0u8 {
+        n += 1u64
+    }
+    wh_psram_push_bytes(base, cap, pos, src[0u64..n])
+}
+
+/// Send a heap-allocated NUL-terminated JSON string and free it (`NULL` => 500).
+pub fn wh_send_owned_json(req: u64, json_ptr: u64) -> i32 needs { Rt } {
+    if json_ptr == 0u64 {
+        return wh_send_json_err(req, b"500 Internal Server Error", b"out of memory")
+    }
+    let len = Rt.cstr_len(json_ptr)
+    let rc = Rt.http_send_resp_raw(
+        req,
+        b"200 OK",
+        b"application/json",
+        HTTP_HDR_NO_STORE,
+        json_ptr,
+        len,
+    )
+    Rt.free_mem(json_ptr)
+    rc
+}
+
+/// Gate for read-only viewing endpoints: valid session OR valid viewing token.
+pub fn wh_viewing_allowed(req: u64, mut out_err: [i32]) -> bool needs { Rt } {
+    if auth_check_internal(req) || auth_token_ok_internal(req) {
+        return true
+    }
+    let rc = auth_challenge_internal(req)
+    if out_err.len > 0u64 {
+        out_err[0] = rc
+    }
+    false
+}
+
+/// Send `200 OK` with `{"ok":true}` and `Cache-Control: no-store`.
+pub fn wh_send_ok(req: u64) -> i32 needs { Rt } {
+    Rt.http_send_resp(req, b"200 OK", b"application/json", HTTP_HDR_NO_STORE, b"{\"ok\":true}")
+}
+
+/// Send `{"error":"<escaped>"}` with the given HTTP status line.
+pub fn wh_send_json_err(req: u64, status: [u8], msg: [u8]) -> i32 needs { Rt } {
+    let body: [u8; 256] = [0u8; 256]
+    let p = wh_push_bytes(mut body[..], 0u64, b"{\"error\":")
+    p = wh_push_json_str(mut body[..], p, msg)
+    p = wh_push_bytes(mut body[..], p, b"}")
+    Rt.http_send_resp(req, status, b"application/json", 0u32, body[0u64..p])
+}
+
+/// Send `200 OK` JSON response (`flags`: `HTTP_HDR_NO_STORE` or `0u32`).
+pub fn wh_send_json(req: u64, body: [u8], flags: u32) -> i32 needs { Rt } {
+    Rt.http_send_resp(req, b"200 OK", b"application/json", flags, body)
+}
+
+/// Shared gate for agent/CUA endpoints: valid session AND `agent_api` setting enabled.
+/// On `false`, the response has already been sent and its status stored in `out_err[0]`.
+pub fn wh_agent_allowed(req: u64, mut out_err: [i32]) -> bool needs { Rt, SysDeps } {
+    if !auth_check_internal(req) {
+        let rc = auth_challenge_internal(req)
+        if out_err.len > 0u64 {
+            out_err[0] = rc
+        }
+        return false
+    }
+    if !SysDeps.setting_bool(c"agent_api") {
+        let rc = wh_send_json_err(
+            req,
+            b"403 Forbidden",
+            b"the agent API is off (enable it in Settings > Security)",
+        )
+        if out_err.len > 0u64 {
+            out_err[0] = rc
+        }
+        return false
+    }
+    true
+}
+

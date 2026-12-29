@@ -6,6 +6,9 @@
 
 #include "capture.h"
 #include "capture_pixfmt.h"
+#include "kvm_blood.h"
+#include "screentext.h"
+#include "screentext_store.h"
 #include "driver/isp_core.h"
 #include "esp_cam_ctlr.h"
 #include "esp_cam_ctlr_csi.h"
@@ -141,21 +144,64 @@ esp_err_t capture_hw_apply_mode(capture_ctx_t *c, uint32_t hres, uint32_t vres);
 
 /*
  * Offer the frame about to be encoded to the text-screen reader. Cheap and
- * silent unless the mode is a character grid and the picture has settled; see
- * capture_screentext.c. Capture task only.
+ * silent unless the mode is a character grid and the picture has settled; policy
+ * and watch matching live in Blood (screentext_mod.blood). Capture task only.
  */
-void capture_screentext_tick(capture_ctx_t *c, const void *frame);
+/** True when capture_screentext_tick() will read pixels from this frame. */
+static inline bool capture_screentext_needs_frame(const capture_ctx_t *c)
+{
+    return c && kvm_blood_cap_st_needs_frame(c->hres, c->vres);
+}
+
+static inline void capture_screentext_tick(capture_ctx_t *c, const void *frame)
+{
+    if (!c || !frame) {
+        return;
+    }
+    uint32_t gen = 0;
+    if (!kvm_blood_cap_st_should_scan((const uint8_t *)frame, c->frame_bytes, c->hres, c->vres,
+                                      &gen, 1)) {
+        return;
+    }
+    screentext_grid_t *grid = screentext_scratch();
+    if (!grid) {
+        return;
+    }
+    const screentext_frame_t f = {
+        .pixels = (const uint8_t *)frame,
+        .fmt = (capture_pixfmt_bytes() == 3) ? SCREENTEXT_FMT_RGB888
+               : capture_pixfmt()->luma_first ? SCREENTEXT_FMT_YUYV
+                                              : SCREENTEXT_FMT_UYVY,
+        .width = c->hres,
+        .height = c->vres,
+        .stride = c->hres * capture_pixfmt_bytes(),
+    };
+    const bool got = screentext_scan(&f, grid);
+    kvm_blood_cap_st_commit(got, gen);
+}
 
 /* Drop what was read: the picture it came from is gone (signal lost). */
-void capture_screentext_forget(void);
+static inline void capture_screentext_forget(void)
+{
+    kvm_blood_cap_st_forget();
+}
 
 /*
  * Watching for a screen that has become one flat colour - a Windows stop
  * screen, a blanked output, a desktop that died into its background. Cheap
  * enough to run on every frame in every mode, which is the point: the text
- * reader cannot see any of those. See capture_flat.c.
+ * reader cannot see any of those. State lives in Blood (`video_frame_mod.blood`).
  */
-void capture_flat_tick(capture_ctx_t *c, const void *frame);
+static inline void capture_flat_tick(capture_ctx_t *c, const void *frame)
+{
+    if (!c || !frame) {
+        return;
+    }
+    const uint64_t pixels = (uint64_t)c->hres * (uint64_t)c->vres;
+    const uint8_t bpp = (uint8_t)capture_pixfmt_bytes();
+    const uint8_t luma_off = capture_pixfmt()->luma_first ? 0u : 1u;
+    kvm_blood_flat_tick((const uint8_t *)frame, (size_t)(pixels * bpp), pixels, bpp, luma_off);
+}
 
 /*
  * Read the newest frame while nothing is being encoded: hold it so the CSI DMA
@@ -166,29 +212,25 @@ void capture_flat_tick(capture_ctx_t *c, const void *frame);
 typedef void (*capture_frame_fn_t)(capture_ctx_t *c, const void *frame);
 bool capture_read_newest(capture_ctx_t *c, capture_frame_fn_t fn);
 
-/* A small picture for a status display, scaled from this frame when one is
- * asked for. Capture task only. See capture_thumb.c. */
-void capture_thumb_tick(capture_ctx_t *c, const void *frame);
-/* The same with nobody watching: reads the newest frame itself. */
-void capture_thumb_idle(capture_ctx_t *c);
-/** A display picture is asked for and not answered yet, or the pictures
-    come as a stream and the next is near. */
-bool capture_thumb_wanted(void);
-
 /* A screenshot asked for while H.264 runs is encoded from this frame. Capture
  * task only; costs nothing unless one is waiting. See capture_snapshot.c. */
 void capture_snapshot_tick(capture_ctx_t *c, const void *frame);
 void capture_snapshot_usb_started(void);
-bool capture_vnc_snapshot_wanted(void);
 
 /** Is a still picture waiting to be taken from the next frame? */
 bool capture_snapshot_wanted(void);
 
 /** Forget it, the way capture_screentext_forget() does when the signal goes. */
-void capture_flat_forget(void);
+static inline void capture_flat_forget(void)
+{
+    kvm_blood_flat_forget();
+}
 
 /** How long the screen has been one colour, in ms; 0 when it is not. */
-uint32_t capture_flat_ms(void);
+static inline uint32_t capture_flat_ms(void)
+{
+    return kvm_blood_flat_ms();
+}
 
 /** Ask whoever holds spare PSRAM to give it back. False when nobody listens. */
 bool capture_release_memory(bool failed);
@@ -198,17 +240,29 @@ bool capture_release_memory(bool failed);
 bool h264_ref_pool_ready(void);
 
 /** Whether the flat colour is black or nearly. Meaningful while flat. */
-bool capture_flat_dark(void);
+static inline bool capture_flat_dark(void)
+{
+    return kvm_blood_flat_dark();
+}
 
 /*
  * Read the screen with no viewer connected, for the watch. Cheap and silent
  * unless the operator asked for a watch and the target is showing text.
  * Capture task only.
  */
-void capture_screentext_idle(capture_ctx_t *c);
+static inline void capture_screentext_idle(capture_ctx_t *c)
+{
+    if (!c || !c->signal_present) {
+        return;
+    }
+    if (!kvm_blood_cap_st_idle_due(c->hres, c->vres)) {
+        return;
+    }
+    (void)capture_read_newest(c, capture_screentext_tick);
+}
 
-/* Subscribe to the settings the watch depends on. Call once, before capture. */
-void capture_screentext_init(void);
+/* Watch setting changes are routed directly in Blood (boot.blood). */
+static inline void capture_screentext_init(void) {}
 
 /**
  * After HDMI loss (host sleep): stop CSI, HDMI HPD cycle, re-kick TC358743 MIPI, P4 bridge regs, esp_cam start.
@@ -325,13 +379,6 @@ typedef struct {
 
 const capture_codec_t *capture_codec_mjpeg(void);
 
-#if CONFIG_KVM_ENABLE_USB_VIDEO
-const capture_codec_t *capture_codec_usb(void);
-bool capture_usb_wanted(void);
-bool capture_usb_running(void);
-void capture_usb_update_status(kvm_video_status_t *status);
-#endif
-
 /** Report the MJPEG capability at start-up (opens and frees the JPEG engine). */
 void capture_mjpeg_probe(void);
 const capture_codec_t *capture_codec_h264(void);
@@ -353,9 +400,6 @@ void capture_loop_run(capture_ctx_t *c);
 /** Open the hardware H.264 encoder once to find out whether this chip has a
  *  working one, and record the answer in the capability registry. */
 void capture_h264_probe(void);
-
-/** Predicted H.264 frame rate ceiling at a given size, 0 before probing. */
-uint32_t capture_h264_estimated_fps(uint32_t w, uint32_t h);
 
 /* ---- telemetry, owned by capture.c ------------------------------------- */
 

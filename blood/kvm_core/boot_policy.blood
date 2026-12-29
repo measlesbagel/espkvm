@@ -1,0 +1,174 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood boot orchestrator policy, crash-loop boot guard, and setting-change
+/// dispatch rules (zero heap, host-testable without ESP-IDF).
+namespace kvm_core;
+
+pub const BOOT_GUARD_MAGIC: u32 = 0x42473031u32
+pub const BOOT_GUARD_TRIES: u8 = 4u8
+pub const BOOT_GUARD_HEALTHY_MS: u32 = 60000u32
+
+pub const BOOT_STAGE_NONE: u32 = 0u32
+pub const BOOT_STAGE_APP_MAIN: u32 = 1u32
+pub const BOOT_STAGE_CONFIRMED: u32 = 2u32
+pub const BOOT_STAGE_UP: u32 = 3u32
+
+// ESP-IDF esp_reset_reason_t values that indicate an abnormal crash/watchdog reset.
+const RST_PANIC: i32 = 4i32
+const RST_INT_WDT: i32 = 5i32
+const RST_TASK_WDT: i32 = 6i32
+const RST_WDT: i32 = 7i32
+
+// Setting-change dispatch bits consumed by the Blood boot orchestrator.
+pub const SETTING_ACT_LOG_LEVEL: u32 = 1u32
+pub const SETTING_ACT_MEDIA: u32 = 2u32
+pub const SETTING_ACT_SERIAL: u32 = 4u32
+pub const SETTING_ACT_MQTT_APPLY: u32 = 8u32
+pub const SETTING_ACT_MQTT_NOTIFY: u32 = 16u32
+
+// Media reconciliation flags and actions.
+pub const MEDIA_FLAG_ENABLED: u32 = 1u32
+pub const MEDIA_FLAG_BROWSER_INSERTED: u32 = 2u32
+
+pub const MEDIA_ACT_EJECT: i32 = 0i32
+pub const MEDIA_ACT_MOUNT_URL: i32 = 1i32
+pub const MEDIA_ACT_KEEP_BROWSER: i32 = 2i32
+
+// Boot-guard actions.
+pub const BOOT_GUARD_PROCEED: i32 = 0i32
+pub const BOOT_GUARD_SWAP: i32 = 1i32
+
+/// True when `rst_reason` matches an ESP-IDF panic or watchdog reset.
+@budget(max_heap_allocs: 0)
+pub fn boot_is_crash_reset(rst_reason: i32) -> bool {
+    rst_reason == RST_PANIC
+        || rst_reason == RST_INT_WDT
+        || rst_reason == RST_TASK_WDT
+        || rst_reason == RST_WDT
+}
+
+/// Evaluate RTC NOINIT boot-guard state and decide whether to swap OTA slots.
+/// `out_state` receives `[next_magic, next_tries, next_swapped]` when `len >= 3`.
+/// Returns `BOOT_GUARD_SWAP` when 4 consecutive crash resets occurred and a swap
+/// has not yet been attempted, otherwise `BOOT_GUARD_PROCEED`.
+@budget(max_heap_allocs: 0)
+pub fn boot_guard_step(
+    magic: u32,
+    tries: u8,
+    swapped: u8,
+    rst_reason: i32,
+    mut out_state: [u32],
+) -> i32 {
+    let cur_tries: u8 = if magic == BOOT_GUARD_MAGIC { tries } else { 0u8 }
+    let cur_swapped: u8 = if magic == BOOT_GUARD_MAGIC { swapped } else { 0u8 }
+
+    let next_tries: u8 = if boot_is_crash_reset(rst_reason) {
+        if cur_tries < 255u8 { cur_tries + 1u8 } else { 255u8 }
+    } else {
+        0u8
+    }
+
+    let action = if next_tries >= BOOT_GUARD_TRIES && cur_swapped == 0u8 {
+        BOOT_GUARD_SWAP
+    } else {
+        BOOT_GUARD_PROCEED
+    }
+
+    if out_state.len >= 3u64 {
+        out_state[0] = BOOT_GUARD_MAGIC
+        out_state[1] = next_tries.to_u32()
+        out_state[2] = cur_swapped.to_u32()
+    }
+    action
+}
+
+/// Clamp `log_level` setting index to `0..=3` (`error`, `warn`, `info`, `debug`),
+/// defaulting out-of-range values to `2` (`info`).
+@budget(max_heap_allocs: 0)
+pub fn boot_log_level_clamp(choice: i32) -> i32 {
+    if choice >= 0i32 && choice <= 3i32 { choice } else { 2i32 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bp_starts_with(a: [u8], prefix: str) -> bool {
+    if a.len < prefix.len { return false }
+    for i in 0u64..prefix.len {
+        if a[i] != prefix.byte(i) { return false }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bp_ascii_lower(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+/// Decide whether a URL virtual media image should present as CD-ROM (`true`)
+/// or writable disk (`false`). `msc_mode`: 0=auto, 1=cdrom, 2=disk.
+@budget(max_heap_allocs: 0)
+pub fn boot_url_is_cdrom(msc_mode: i32, url: [u8]) -> bool {
+    if msc_mode == 1i32 { return true }
+    if msc_mode == 2i32 { return false }
+    if url.len == 0u64 { return true }
+    let end: u64 = url.len
+    for i in 0u64..url.len {
+        if url[i] == 63u8 { // '?'
+            end = i
+            break
+        }
+    }
+    if end < 4u64 { return false }
+    url[end - 4u64] == 46u8 // '.'
+        && bp_ascii_lower(url[end - 3u64]) == 105u8 // 'i'
+        && bp_ascii_lower(url[end - 2u64]) == 115u8 // 's'
+        && bp_ascii_lower(url[end - 1u64]) == 111u8 // 'o'
+}
+
+/// Decide the USB MSC reconciliation action for network virtual media (`@url` / `@browser`).
+/// `flags`: bit 0 = `MEDIA_FLAG_ENABLED`, bit 1 = `MEDIA_FLAG_BROWSER_INSERTED`.
+@budget(max_heap_allocs: 0)
+pub fn boot_media_action(flags: u32, image: [u8]) -> i32 {
+    if (flags & MEDIA_FLAG_ENABLED) == 0u32 || image.len == 0u64 {
+        return MEDIA_ACT_EJECT
+    }
+    if bytes_eq(image, "@url") {
+        return MEDIA_ACT_MOUNT_URL
+    }
+    if bytes_eq(image, "@browser") {
+        return if (flags & MEDIA_FLAG_BROWSER_INSERTED) != 0u32 {
+            MEDIA_ACT_KEEP_BROWSER
+        } else {
+            MEDIA_ACT_EJECT
+        }
+    }
+    MEDIA_ACT_EJECT
+}
+
+/// Compute the bitmask of subsystem reactions required when setting `key` changes.
+@budget(max_heap_allocs: 0)
+pub fn boot_setting_change_mask(key: [u8]) -> u32 {
+    let all = bytes_eq(key, "*")
+    let mask: u32 = 0u32
+    if all || bytes_eq(key, "log_level") {
+        mask |= SETTING_ACT_LOG_LEVEL
+    }
+    if all
+        || bytes_eq(key, "msc_enable")
+        || bytes_eq(key, "msc_image")
+        || bytes_eq(key, "msc_mode")
+        || bytes_eq(key, "msc_url")
+    {
+        mask |= SETTING_ACT_MEDIA
+    }
+    if all || bp_starts_with(key, "ser_") {
+        mask |= SETTING_ACT_SERIAL
+    }
+    if all || bp_starts_with(key, "mqtt_") {
+        mask |= SETTING_ACT_MQTT_APPLY
+    }
+    if bytes_eq(key, "pwr_wol_mac") || bytes_eq(key, "runbooks_json") {
+        mask |= SETTING_ACT_MQTT_NOTIFY
+    }
+    mask
+}

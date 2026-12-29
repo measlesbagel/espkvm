@@ -1,0 +1,208 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Host unit and property tests for `kvm_console`.
+namespace kvm_console;
+
+test "toggle_usb_fn excludes conflicting mouse modes" {
+    let kbd = kvm_shared.usb_fn_bit(kvm_shared.USB_FN_KEYBOARD)
+    let ptr = kvm_shared.usb_fn_bit(kvm_shared.USB_FN_POINTER)
+    let rel = kvm_shared.usb_fn_bit(kvm_shared.USB_FN_REL_MOUSE)
+
+    let m1 = toggle_usb_fn(kbd | ptr, kvm_shared.USB_FN_REL_MOUSE)
+    assert m1 == (kbd | rel)
+
+    let m2 = toggle_usb_fn(m1, kvm_shared.USB_FN_POINTER)
+    assert m2 == (kbd | ptr)
+
+    let m3 = toggle_usb_fn(m2, kvm_shared.USB_FN_POINTER)
+    assert m3 == kbd
+
+    // Out-of-range id leaves valid bits untouched.
+    assert toggle_usb_fn(m3 | 0x8000_0000u32, 99u32) == kbd
+}
+
+test "plan_usb reports exact trim on overflow" {
+    let all = usb_all_mask()
+    let p = plan_usb(all, true)
+    assert !p.req_fits
+    assert p.in_max == 7i32
+    assert p.fifo_max_bytes == 4096i32
+    assert p.req_in_used == 10i32
+    assert p.eff_in_used <= p.in_max
+    assert p.eff_fifo_bytes <= p.fifo_max_bytes
+    assert (p.effective | p.dropped) == all
+    assert (p.effective & p.dropped) == 0u32
+}
+
+test "pct_of rounds and clamps negatives" {
+    assert pct_of(0i32, 4096i32) == 0i32
+    assert pct_of(-5i32, 7i32) == 0i32
+    assert pct_of(5i32, 0i32) == 0i32
+    assert pct_of(7i32, 7i32) == 100i32
+    assert pct_of(2048i32, 4096i32) == 50i32
+    assert pct_of(10i32, 7i32) == 143i32
+}
+
+test "plan_usb effective mask always fits and partitions requested" (seed: u64, mut random: std.Tape) {
+    let raw: u32 = random.pick(1u64 << kvm_shared.USB_FN_COUNT.to_u64()).to_u32()
+    let hs: bool = random.pick(2u64) == 1u64
+    let p = plan_usb(raw, hs)
+
+    assert (p.effective | p.dropped) == p.requested
+    assert (p.effective & p.dropped) == 0u32
+    let check_b = kvm_core.compute_usb_budget(p.effective, hs)
+    assert check_b.fits
+    assert check_b.in_used == p.eff_in_used
+    assert check_b.fifo_used * 4i32 == p.eff_fifo_bytes
+    if p.req_fits {
+        assert p.dropped == 0u32
+        assert p.effective == p.requested
+    }
+}
+
+test "vt terminal renders ANSI SGR colors, escapes HTML, and tracks cursor" {
+    let h = kvm_ui_vt_new(24u32, 80u32)
+    assert h != 0u64
+    defer { let _ = kvm_ui_vt_free(h) }
+
+    // Feed colored text plus HTML-special characters and move cursor.
+    let sample = b"\x1b[32;1mOK\x1b[0m <tag>&\"q\"\r\nline2"
+    assert kvm_ui_vt_feed(h, sample)
+
+    let meta: [u32; 8] = [0u32; 8]
+    assert kvm_ui_vt_meta(h, mut meta[..])
+    assert meta[0] == 24u32 && meta[1] == 80u32
+    assert meta[2] == 1u32 && meta[3] == 5u32
+    assert meta[4] == 1u32 && meta[5] == 0u32
+
+    let html_buf: [u8; 4096] = [0u8; 4096]
+    let html_len = kvm_ui_vt_render_html(h, 50u32, mut html_buf[..])
+    assert html_len > 20u32 && html_len <= 4096u32
+    let html_bytes = std.bytes.Bytes.with_capacity(html_len.to_u64())
+    let hi: u64 = 0u64
+    while hi < html_len.to_u64() {
+        html_bytes.push_byte(html_buf[hi])
+        hi += 1u64
+    }
+    let html_s = match try html_bytes.to_str() {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+    assert html_s.contains("vt-screen")
+    assert html_s.contains("OK")
+    assert html_s.contains("&lt;tag&gt;&amp;&quot;q&quot;")
+    assert html_s.contains("line2")
+    assert html_s.contains("font-weight")
+}
+
+test "vt terminal encodes keys with live DECCKM, alt-screen, paste, and DSR reply" {
+    let h = kvm_ui_vt_new(24u32, 80u32)
+    assert h != 0u64
+    defer { let _ = kvm_ui_vt_free(h) }
+
+    let out: [u8; 64] = [0u8; 64]
+
+    // Normal mode Up arrow -> ESC [ A
+    let n1 = kvm_ui_vt_encode_key(h, VT_KEY_UP, 0u32, 0u8, mut out[..])
+    assert n1 == 3u32 && out[0] == 27u8 && out[1] == '[' && out[2] == 'A'
+
+    // Ctrl+C -> 0x03
+    let n2 = kvm_ui_vt_encode_key(h, VT_KEY_CHAR, 99u32, 4u8, mut out[..])
+    assert n2 == 1u32 && out[0] == 3u8
+
+    // Enable DECCKM (?1h), alt screen (?1049h), bracketed paste (?2004h), query CPR (6n)
+    assert kvm_ui_vt_feed(h, b"\x1b[?1h\x1b[?1049h\x1b[?2004h\x1b[6n")
+
+    let meta: [u32; 8] = [0u32; 8]
+    assert kvm_ui_vt_meta(h, mut meta[..])
+    assert meta[5] == 1u32 // alt screen
+    assert meta[7] == 1u32 // bracketed paste
+
+    // Application cursor Up arrow -> ESC O A
+    let n3 = kvm_ui_vt_encode_key(h, VT_KEY_UP, 0u32, 0u8, mut out[..])
+    assert n3 == 3u32 && out[0] == 27u8 && out[1] == 'O' && out[2] == 'A'
+
+    // Bracketed paste wraps payload with ESC[200~ ... ESC[201~
+    let np = kvm_ui_vt_encode_paste(h, b"hi", mut out[..])
+    assert np == 14u32 && out[0] == 27u8 && out[5] == '~' && out[6] == 'h' && out[7] == 'i'
+
+    // CPR reply ESC[1;1R drained
+    let nr = kvm_ui_vt_drain_reply(h, mut out[..])
+    assert nr == 6u32 && out[0] == 27u8 && out[1] == '[' && out[5] == 'R'
+
+    // Resize & reset
+    assert kvm_ui_vt_resize(h, 30u32, 100u32)
+    assert kvm_ui_vt_meta(h, mut meta[..])
+    assert meta[0] == 30u32 && meta[1] == 100u32
+    assert kvm_ui_vt_reset(h)
+    assert kvm_ui_vt_meta(h, mut meta[..])
+    assert meta[5] == 0u32
+
+    // DOM key encoding directly via UTF-8 string
+    let nd1 = kvm_ui_vt_encode_dom_key(h, b"ArrowUp", 0u8, mut out[..])
+    assert nd1 == 3u32 && out[0] == 27u8 && out[1] == '[' && out[2] == 'A'
+    let nd2 = kvm_ui_vt_encode_dom_key(h, b"F12", 0u8, mut out[..])
+    assert nd2 > 0u32 && out[0] == 27u8
+    let nd3 = kvm_ui_vt_encode_dom_key(h, b"c", 4u8, mut out[..])
+    assert nd3 == 1u32 && out[0] == 3u8
+    assert kvm_ui_vt_encode_dom_key(h, b"Shift", 0u8, mut out[..]) == 0u32
+    assert kvm_ui_vt_encode_dom_key(h, b"F36", 0u8, mut out[..]) == 0u32
+}
+
+test "v7 /ws/media, /serial, /video, validators, and formatters" {
+    let tok: [u8; 16] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+    let buf: [u8; 128] = [0u8; 128]
+    let an = kvm_ui_media_encode_attach(1u8, 734003200u64, tok[..], b"debian.iso", mut buf[..])
+    assert an == 36u32 && buf[0] == 0x01u8 && buf[1] == 1u8 && buf[26] == 'd' && buf[35] == 'o'
+
+    assert kvm_ui_media_encode_data_hdr(0x12345678u32, mut buf[..]) == 5u32
+    assert buf[0] == 0x02u8 && buf[1] == 0x78u8 && buf[4] == 0x12u8
+    assert kvm_ui_media_encode_failed(7u32, mut buf[..]) == 5u32 && buf[0] == 0x03u8 && buf[1] == 7u8
+    assert kvm_ui_media_encode_detach(mut buf[..]) == 1u32 && buf[0] == 0x04u8
+
+    // Decode MWS_OP_READ (id=9, offset=4096, len=65536) and MWS_OP_STATE (4 = Ejected)
+    let rmsg: [u8; 17] = [
+        0x81u8,
+        9u8, 0u8, 0u8, 0u8,
+        0u8, 0x10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 1u8, 0u8,
+    ]
+    let out3: [u64; 3] = [0u64; 3]
+    assert kvm_ui_media_decode(rmsg[..], mut out3[..]) == 0x81u8
+    assert out3[0] == 9u64 && out3[1] == 4096u64 && out3[2] == 65536u64
+    assert kvm_ui_media_read_valid(100000u64, 4096u64, 65536u32)
+    assert !kvm_ui_media_read_valid(100000u64, 50000u64, 65536u32)
+    assert !kvm_ui_media_read_valid(100000u64, 0u64, 65537u32)
+
+    let smsg: [u8; 2] = [0x82u8, 4u8]
+    assert kvm_ui_media_decode(smsg[..], mut out3[..]) == 0x82u8 && out3[0] == 4u64
+    let sl = kvm_ui_media_state_label(4u8, mut buf[..])
+    assert sl == 7u32 && buf[0] == 'E' && buf[6] == 'd'
+
+    // /serial encoders
+    assert kvm_ui_serial_encode_sub(mut buf[..]) == 1u32 && buf[0] == 0x01u8
+    assert kvm_ui_serial_encode_tx(b"hi", mut buf[..]) == 3u32 && buf[0] == 0x02u8 && buf[1] == 'h'
+
+    // /video seq wrap & avc1 string
+    assert kvm_ui_video_step_seq(0u8, 0u32, 0u32) == 0u8
+    assert kvm_ui_video_step_seq(1u8, 0u32, 1u32) == 0u8
+    assert kvm_ui_video_step_seq(1u8, 0u32, 2u32) == 1u8
+    assert kvm_ui_video_step_seq(1u8, 0xffff_ffffu32, 0u32) == 0u8
+    assert kvm_ui_video_step_seq(1u8, 5u32, 5u32) == 2u8
+    assert kvm_ui_h264_fmt_avc1(0x42e028u32, mut buf[..]) == 11u32 && buf[0] == 'a' && buf[10] == '8'
+    assert kvm_ui_h264_fmt_avc1(0u32, mut buf[..]) == 11u32 && buf[10] == 'f'
+
+    // UTF-8 paste validator counts 4-byte emoji as 1 bad scalar and tolerates CRLF
+    assert kvm_ui_hid_validate_ascii_text(b"hello\r\nworld\t!") == 0u32
+    assert kvm_ui_hid_validate_ascii_text(b"a\xf0\x9f\x9a\x80b") == 1u32
+
+    // Byte & duration formatters + settings showIf
+    let bl = kvm_ui_fmt_bytes(1536u64, mut buf[..])
+    assert bl == 7u32 && buf[0] == '1' && buf[1] == '.' && buf[2] == '5'
+    let dl = kvm_ui_fmt_duration(3660u32, mut buf[..])
+    assert dl == 5u32 && buf[0] == '1' && buf[1] == 'h'
+    assert kvm_ui_cfg_show_if_matches(2i32, 2i32, 0u32)
+    assert !kvm_ui_cfg_show_if_matches(2i32, 2i32, kvm_core.CFG_SHOW_NE)
+    assert kvm_ui_cfg_int_in_range(50i32, 0u8, 10i32, 100i32)
+}

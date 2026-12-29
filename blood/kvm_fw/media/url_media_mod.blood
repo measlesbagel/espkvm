@@ -1,0 +1,894 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood virtual media from an HTTP/HTTPS URL (`kvm_url_media.h`).
+///
+/// One task owns all network I/O: it opens the URL with a 1-byte Range probe,
+/// inserts the virtual media source, and serves the media task's reads over a
+/// kept-alive connection with single-chunk (256 KiB) read-ahead.
+///
+/// Replaces `components/kvm_web/url_media.c`.
+namespace kvm_fw;
+
+// Sizing, timeout, retry, and task constants matching `url_media.c`.
+priv const UM_URL_MAX: u64 = 512u64
+priv const UM_MSG_MAX: u64 = 96u64
+priv const UM_HTTP_BUF: i32 = 16384i32
+priv const UM_HTTP_TIMEOUT_MS: i32 = 6000i32
+priv const UM_MAX_REDIRECTS: i32 = 5i32
+priv const UM_READ_TRIES: i32 = 3i32
+priv const UM_READ_AHEAD: u32 = 262144u32
+priv const UM_RETRY_FIRST_MS: u32 = 3000u32
+priv const UM_RETRY_MS: u32 = 15000u32
+priv const UM_TASK_STACK: u32 = 12288u32
+priv const UM_TASK_PRIO: i32 = 5i32
+
+// State codes stored in PSRAM header.
+priv const UM_ST_OFF: u8 = 0u8
+priv const UM_ST_CONNECTING: u8 = 1u8
+priv const UM_ST_READY: u8 = 2u8
+priv const UM_ST_ERROR: u8 = 3u8
+
+// Command queue opcodes.
+priv const UM_CMD_SELECT: u32 = 0u32
+priv const UM_CMD_READ: u32 = 1u32
+priv const UM_CMD_WAKE: u32 = 2u32
+priv const UM_CMD_BYTES: u32 = 48u32
+
+// Command packet byte offsets (48 bytes, little-endian).
+priv const UM_CMD_OFF_KIND: u64 = 0u64
+priv const UM_CMD_OFF_GEN: u64 = 4u64
+priv const UM_CMD_OFF_OFF: u64 = 8u64
+priv const UM_CMD_OFF_BUF: u64 = 16u64
+priv const UM_CMD_OFF_LEN: u64 = 24u64
+priv const UM_CMD_OFF_WAITER: u64 = 40u64
+
+// State block PSRAM layout anchored at `RT_SLOT_URL_MEDIA` (768 bytes total).
+priv const UM_OFF_MU: u64 = 0u64
+priv const UM_OFF_QUEUE: u64 = 8u64
+priv const UM_OFF_LIVE_CONN: u64 = 16u64
+priv const UM_OFF_AHEAD_BUF: u64 = 24u64
+priv const UM_OFF_AHEAD_OFF: u64 = 32u64
+priv const UM_OFF_AHEAD_LEN: u64 = 40u64
+priv const UM_OFF_GEN: u64 = 44u64
+priv const UM_OFF_SIZE: u64 = 48u64
+priv const UM_OFF_CDROM: u64 = 56u64
+priv const UM_OFF_STATE: u64 = 57u64
+priv const UM_OFF_CANCEL: u64 = 58u64
+priv const UM_OFF_READ_RES: u64 = 60u64
+priv const UM_OFF_KIND_CSTR: u64 = 64u64
+priv const UM_OFF_MSG: u64 = 72u64
+priv const UM_OFF_URL: u64 = 168u64
+priv const UM_HDR_SIZE: u64 = 768u64
+
+// Per-connection PSRAM struct layout (576 bytes total).
+priv const UM_COFF_HTTP: u64 = 0u64
+priv const UM_COFF_SIZE: u64 = 8u64
+priv const UM_COFF_NO_CHACHA: u64 = 16u64
+priv const UM_COFF_REUSE: u64 = 17u64
+priv const UM_COFF_CLOSED: u64 = 18u64
+priv const UM_COFF_IDLE: u64 = 19u64
+priv const UM_COFF_SCRATCH: u64 = 20u64
+priv const UM_COFF_URL: u64 = 24u64
+priv const UM_CONN_SIZE: u64 = 576u64
+
+// ---- Wrapping arithmetic helpers ------------------------------------------
+
+@overflow(wrap)
+priv fn um_tick_add(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn um_tick_diff(a: u32, b: u32) -> i32 {
+    (a - b).to_i32()
+}
+
+@overflow(wrap)
+priv fn um_next_gen(g: u32) -> u32 {
+    let n = g + 1u32
+    if n == 0u32 { 1u32 } else { n }
+}
+
+// ---- Little-endian PSRAM & packet accessors -------------------------------
+
+priv fn um_pack_u32(mut buf: [u8], off: u64, val: u32) {
+    if off + 4u64 > buf.len {
+        return
+    }
+    buf[off] = (val & 0xffu32).to_u8()
+    buf[off + 1u64] = ((val >> 8u32) & 0xffu32).to_u8()
+    buf[off + 2u64] = ((val >> 16u32) & 0xffu32).to_u8()
+    buf[off + 3u64] = ((val >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn um_unpack_u32(buf: [u8], off: u64) -> u32 {
+    if off + 4u64 > buf.len {
+        return 0u32
+    }
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn um_pack_u64(mut buf: [u8], off: u64, val: u64) {
+    if off + 8u64 > buf.len {
+        return
+    }
+    buf[off] = (val & 0xffu64).to_u8()
+    buf[off + 1u64] = ((val >> 8u64) & 0xffu64).to_u8()
+    buf[off + 2u64] = ((val >> 16u64) & 0xffu64).to_u8()
+    buf[off + 3u64] = ((val >> 24u64) & 0xffu64).to_u8()
+    buf[off + 4u64] = ((val >> 32u64) & 0xffu64).to_u8()
+    buf[off + 5u64] = ((val >> 40u64) & 0xffu64).to_u8()
+    buf[off + 6u64] = ((val >> 48u64) & 0xffu64).to_u8()
+    buf[off + 7u64] = ((val >> 56u64) & 0xffu64).to_u8()
+}
+
+priv fn um_unpack_u64(buf: [u8], off: u64) -> u64 {
+    if off + 8u64 > buf.len {
+        return 0u64
+    }
+    buf[off].to_u64()
+        | (buf[off + 1u64].to_u64() << 8u64)
+        | (buf[off + 2u64].to_u64() << 16u64)
+        | (buf[off + 3u64].to_u64() << 24u64)
+        | (buf[off + 4u64].to_u64() << 32u64)
+        | (buf[off + 5u64].to_u64() << 40u64)
+        | (buf[off + 6u64].to_u64() << 48u64)
+        | (buf[off + 7u64].to_u64() << 56u64)
+}
+
+// ---- Spinlock-synchronized flag accessors (cancel, closed, idle) ----------
+
+priv fn um_is_cancelled(hdr: u64) -> bool needs { Rt } {
+    Rt.crit_enter(RT_CRIT_URL_MEDIA)
+    let v = mem_rd_u8(hdr + UM_OFF_CANCEL) != 0u8
+    Rt.crit_exit(RT_CRIT_URL_MEDIA)
+    v
+}
+
+priv fn um_set_cancelled(hdr: u64, flag: bool) needs { Rt } {
+    Rt.crit_enter(RT_CRIT_URL_MEDIA)
+    mem_wr_u8(hdr + UM_OFF_CANCEL, if flag { 1u8 } else { 0u8 })
+    Rt.crit_exit(RT_CRIT_URL_MEDIA)
+}
+
+priv fn um_conn_closed(conn: u64) -> bool needs { Rt } {
+    Rt.crit_enter(RT_CRIT_URL_MEDIA)
+    let v = mem_rd_u8(conn + UM_COFF_CLOSED) != 0u8
+    Rt.crit_exit(RT_CRIT_URL_MEDIA)
+    v
+}
+
+priv fn um_conn_set_closed(conn: u64, flag: bool) needs { Rt } {
+    Rt.crit_enter(RT_CRIT_URL_MEDIA)
+    mem_wr_u8(conn + UM_COFF_CLOSED, if flag { 1u8 } else { 0u8 })
+    Rt.crit_exit(RT_CRIT_URL_MEDIA)
+}
+
+priv fn um_conn_idle(conn: u64) -> bool needs { Rt } {
+    Rt.crit_enter(RT_CRIT_URL_MEDIA)
+    let v = mem_rd_u8(conn + UM_COFF_IDLE) != 0u8
+    Rt.crit_exit(RT_CRIT_URL_MEDIA)
+    v
+}
+
+priv fn um_conn_set_idle(conn: u64, flag: bool) needs { Rt } {
+    Rt.crit_enter(RT_CRIT_URL_MEDIA)
+    mem_wr_u8(conn + UM_COFF_IDLE, if flag { 1u8 } else { 0u8 })
+    Rt.crit_exit(RT_CRIT_URL_MEDIA)
+}
+
+// ---- Small byte & formatting helpers --------------------------------------
+
+priv fn um_copy_cstr(mut dst: [u8], src: [u8]) {
+    if dst.len == 0u64 {
+        return
+    }
+    let lim = dst.len - 1u64
+    let i: u64 = 0u64
+    while i < src.len && i < lim && src[i] != 0u8 {
+        dst[i] = src[i]
+        i += 1u64
+    }
+    dst[i] = 0u8
+}
+
+priv fn um_buf_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
+    wh_push_bytes(mut dst, pos, src)
+}
+
+priv fn um_buf_u64(mut dst: [u8], pos: u64, val: u64) -> u64 {
+    wh_push_u64(mut dst, pos, val)
+}
+
+priv fn um_buf_i64(mut dst: [u8], pos: u64, val: i64) -> u64 {
+    wh_push_i64(mut dst, pos, val)
+}
+
+priv fn um_is_https(url: [u8]) -> bool {
+    url.len >= 8u64
+        && url[0] == 104u8
+        && url[1] == 116u8
+        && url[2] == 116u8
+        && url[3] == 112u8
+        && url[4] == 115u8
+        && url[5] == 58u8
+        && url[6] == 47u8
+        && url[7] == 47u8
+}
+
+priv fn um_log_read_connect(off: u64) needs { Rt } {
+    let msg: [u8; 64] = [0u8; 64]
+    let p = um_buf_bytes(mut msg[..], 0u64, b"read at ")
+    p = um_buf_u64(mut msg[..], p, off)
+    p = um_buf_bytes(mut msg[..], p, b": could not connect")
+    Rt.log(RT_LOG_WARN, b"url_media", msg[0u64..p])
+}
+
+priv fn um_log_read_status(off: u64, status: i64, clen: i64) needs { Rt } {
+    let msg: [u8; 112] = [0u8; 112]
+    let p = um_buf_bytes(mut msg[..], 0u64, b"read at ")
+    p = um_buf_u64(mut msg[..], p, off)
+    p = um_buf_bytes(mut msg[..], p, b": the server answered ")
+    p = um_buf_i64(mut msg[..], p, status)
+    p = um_buf_bytes(mut msg[..], p, b" with ")
+    p = um_buf_i64(mut msg[..], p, clen)
+    p = um_buf_bytes(mut msg[..], p, b" bytes")
+    Rt.log(RT_LOG_WARN, b"url_media", msg[0u64..p])
+}
+
+priv fn um_log_read_broke(off: u64) needs { Rt } {
+    let msg: [u8; 64] = [0u8; 64]
+    let p = um_buf_bytes(mut msg[..], 0u64, b"read at ")
+    p = um_buf_u64(mut msg[..], p, off)
+    p = um_buf_bytes(mut msg[..], p, b": the connection broke")
+    Rt.log(RT_LOG_WARN, b"url_media", msg[0u64..p])
+}
+
+priv fn um_log_open_fail(why: [u8]) needs { Rt } {
+    let msg: [u8; 128] = [0u8; 128]
+    let p = um_buf_bytes(mut msg[..], 0u64, b"cannot open the image: ")
+    p = um_buf_bytes(mut msg[..], p, why)
+    Rt.log(RT_LOG_WARN, b"url_media", msg[0u64..p])
+}
+
+// ---- HTTP connection & Range request helpers ------------------------------
+
+priv fn um_drop(conn: u64) needs { Rt } {
+    if conn == 0u64 {
+        return
+    }
+    let h = mem_rd_u64(conn + UM_COFF_HTTP)
+    if h != 0u64 {
+        Rt.url_http_drop(h)
+        mem_wr_u64(conn + UM_COFF_HTTP, 0u64)
+    }
+    mem_wr_u8(conn + UM_COFF_REUSE, 0u8)
+}
+
+priv fn um_open_http(conn: u64) -> u64 needs { Rt } {
+    let url: [u8; 512] = [0u8; 512]
+    let ulen = Rt.cstr_read(conn + UM_COFF_URL, mut url[..]).to_u64()
+    let no_chacha = mem_rd_u8(conn + UM_COFF_NO_CHACHA) != 0u8
+    Rt.url_http_open(url[0u64..ulen], UM_HTTP_TIMEOUT_MS, UM_HTTP_BUF, no_chacha)
+}
+
+/// Send a Range request and fetch headers, following redirects.
+/// `out_meta`: `[0]=status, [1]=clen, [2]=range_first, [3]=range_total`.
+priv fn um_request(
+    conn: u64,
+    off: u64,
+    len: u32,
+    mut out_meta: [i64],
+) -> i32 needs { Rt } {
+    let hop: i32 = 0i32
+    while true {
+        let h = mem_rd_u64(conn + UM_COFF_HTTP)
+        if h == 0u64 {
+            h = um_open_http(conn)
+            if h == 0u64 {
+                um_drop(conn)
+                return ESP_ERR_NO_MEM
+            }
+            mem_wr_u64(conn + UM_COFF_HTTP, h)
+        }
+        let reuse = mem_rd_u8(conn + UM_COFF_REUSE) != 0u8
+        let err = Rt.url_http_request(h, off, len, reuse, mut out_meta)
+        if err != ESP_OK {
+            // A kept-alive connection the server closed meanwhile: retry once on a fresh one.
+            let was_reused = mem_rd_u8(conn + UM_COFF_REUSE) != 0u8
+            um_drop(conn)
+            if was_reused {
+                hop += 1i32
+                continue
+            }
+            return err
+        }
+        mem_wr_u8(conn + UM_COFF_REUSE, 0u8)
+        let status = out_meta[0]
+        if status < 300i64 || status >= 400i64 {
+            return ESP_OK
+        }
+        if hop >= UM_MAX_REDIRECTS {
+            out_meta[0] = -1i64
+            return ESP_OK
+        }
+        Rt.url_http_redirect(h)
+        hop += 1i32
+    }
+    ESP_FAIL
+}
+
+priv fn um_read_body(conn: u64, dst_addr: u64, len: u32) -> i32 needs { Rt } {
+    let h = mem_rd_u64(conn + UM_COFF_HTTP)
+    if h == 0u64 {
+        return ESP_FAIL
+    }
+    let got: u32 = 0u32
+    while got < len {
+        let n = Rt.url_http_read_raw(h, dst_addr + got.to_u64(), len - got)
+        if n <= 0i32 {
+            return ESP_FAIL
+        }
+        got += n.to_u32()
+    }
+    let persist = Rt.url_http_is_persistent(h)
+    mem_wr_u8(conn + UM_COFF_REUSE, if persist { 1u8 } else { 0u8 })
+    if !persist {
+        Rt.url_http_close(h)
+    }
+    ESP_OK
+}
+
+priv fn um_range_read(
+    hdr: u64,
+    conn: u64,
+    off: u64,
+    buf_addr: u64,
+    len: u32,
+) -> i32 needs { Rt } {
+    let meta: [i64; 4] = [0i64, -1i64, -1i64, -1i64]
+    let attempt: i32 = 0i32
+    while attempt < UM_READ_TRIES && !um_is_cancelled(hdr) {
+        if attempt > 0i32 {
+            Rt.sleep_ms((500i32 * attempt).to_u32())
+        }
+        meta[0] = 0i64
+        meta[1] = -1i64
+        meta[2] = -1i64
+        meta[3] = -1i64
+        if um_request(conn, off, len, mut meta[..]) != ESP_OK {
+            um_log_read_connect(off)
+            attempt += 1i32
+            continue
+        }
+        if meta[0] != 206i64 || meta[1] != len.to_i64() || meta[2] != off.to_i64() {
+            um_log_read_status(off, meta[0], meta[1])
+            um_drop(conn)
+            attempt += 1i32
+            continue
+        }
+        if um_read_body(conn, buf_addr, len) == ESP_OK {
+            return ESP_OK
+        }
+        um_log_read_broke(off)
+        um_drop(conn)
+        attempt += 1i32
+    }
+    ESP_ERR_TIMEOUT
+}
+
+/// Probe `url` once with a 1-byte Range request to discover size and Range support.
+priv fn um_open_url(url: [u8], mut why: [u8], mut out_size: [u64]) -> u64 needs { Rt } {
+    let conn = Rt.psram_calloc(UM_CONN_SIZE)
+    if conn == 0u64 {
+        let _ = um_buf_bytes(mut why, 0u64, b"out of memory")
+        return 0u64
+    }
+    Rt.cstr_write(conn + UM_COFF_URL, UM_URL_MAX, url)
+    let meta: [i64; 4] = [0i64, -1i64, -1i64, -1i64]
+    let err = um_request(conn, 0u64, 1u32, mut meta[..])
+    if err != ESP_OK && um_is_https(url) {
+        Rt.log(RT_LOG_INFO, b"url_media", b"no ChaCha20 there; trying the default cipher suites")
+        mem_wr_u8(conn + UM_COFF_NO_CHACHA, 1u8)
+        meta[0] = 0i64
+        meta[1] = -1i64
+        meta[2] = -1i64
+        meta[3] = -1i64
+        err = um_request(conn, 0u64, 1u32, mut meta[..])
+    }
+
+    let status = meta[0]
+    let clen = meta[1]
+    let range_total = meta[3]
+    if err != ESP_OK {
+        let ename: [u8; 32] = [0u8; 32]
+        let elen = Rt.err_name(err, mut ename[..]).to_u64()
+        let p = um_buf_bytes(mut why, 0u64, b"could not connect (")
+        p = um_buf_bytes(mut why, p, ename[0u64..elen])
+        let _ = um_buf_bytes(mut why, p, b")")
+    } else if status == -1i64 {
+        let _ = um_buf_bytes(mut why, 0u64, b"too many redirects")
+    } else if status == 200i64 {
+        let _ = um_buf_bytes(
+            mut why,
+            0u64,
+            b"the server cannot send part of a file (no HTTP Range support)",
+        )
+    } else if status != 206i64 {
+        let p = um_buf_bytes(mut why, 0u64, b"the server answered ")
+        let _ = um_buf_i64(mut why, p, status)
+    } else if range_total <= 0i64 {
+        let _ = um_buf_bytes(mut why, 0u64, b"the server did not say how big the image is")
+    } else if clen != 1i64 || um_read_body(conn, conn + UM_COFF_SCRATCH, 1u32) != ESP_OK {
+        let _ = um_buf_bytes(mut why, 0u64, b"the server sent a broken answer")
+    } else {
+        let sz = range_total.to_u64()
+        mem_wr_u64(conn + UM_COFF_SIZE, sz)
+        if out_size.len > 0u64 {
+            out_size[0] = sz
+        }
+        return conn
+    }
+    um_drop(conn)
+    Rt.free_mem(conn)
+    0u64
+}
+
+priv fn um_serve_read(hdr: u64, cmd: [u8]) needs { Rt } {
+    let off = um_unpack_u64(cmd, UM_CMD_OFF_OFF)
+    let buf_addr = um_unpack_u64(cmd, UM_CMD_OFF_BUF)
+    let len = um_unpack_u32(cmd, UM_CMD_OFF_LEN)
+    let waiter = um_unpack_u64(cmd, UM_CMD_OFF_WAITER)
+
+    let r: i32 = ESP_FAIL
+    let conn = mem_rd_u64(hdr + UM_OFF_LIVE_CONN)
+    if conn != 0u64 && !um_conn_closed(conn) {
+        um_conn_set_idle(conn, false)
+        let ahead_len = mem_rd_u32(hdr + UM_OFF_AHEAD_LEN)
+        let ahead_off = mem_rd_u64(hdr + UM_OFF_AHEAD_OFF)
+        let ahead_buf = mem_rd_u64(hdr + UM_OFF_AHEAD_BUF)
+        if ahead_len != 0u32
+            && ahead_buf != 0u64
+            && off >= ahead_off
+            && off + len.to_u64() <= ahead_off + ahead_len.to_u64()
+        {
+            Rt.memcpy_raw(buf_addr, ahead_buf + (off - ahead_off), len.to_u64())
+            r = ESP_OK
+        } else {
+            r = um_range_read(hdr, conn, off, buf_addr, len)
+        }
+    }
+    mem_wr_i32(hdr + UM_OFF_READ_RES, r)
+    Rt.task_notify_give(waiter)
+
+    // Whole sequential chunk: prefetch the next chunk while USB serves this one,
+    // unless another command is already queued.
+    mem_wr_u32(hdr + UM_OFF_AHEAD_LEN, 0u32)
+    let next = off + len.to_u64()
+    let q = mem_rd_u64(hdr + UM_OFF_QUEUE)
+    if r != ESP_OK
+        || conn == 0u64
+        || len != UM_READ_AHEAD
+        || next >= mem_rd_u64(conn + UM_COFF_SIZE)
+        || Rt.queue_waiting(q) != 0u32
+    {
+        return
+    }
+    let ahead = mem_rd_u64(hdr + UM_OFF_AHEAD_BUF)
+    if ahead == 0u64 {
+        ahead = Rt.psram_calloc(UM_READ_AHEAD.to_u64())
+        if ahead == 0u64 {
+            return
+        }
+        mem_wr_u64(hdr + UM_OFF_AHEAD_BUF, ahead)
+    }
+    let rem = mem_rd_u64(conn + UM_COFF_SIZE) - next
+    let n: u32 = if rem < UM_READ_AHEAD.to_u64() { rem.to_u32() } else { UM_READ_AHEAD }
+    if um_range_read(hdr, conn, next, ahead, n) == ESP_OK {
+        mem_wr_u64(hdr + UM_OFF_AHEAD_OFF, next)
+        mem_wr_u32(hdr + UM_OFF_AHEAD_LEN, n)
+    }
+}
+
+// ---- Media source callbacks & worker task (`@c_fn`, ILP32-safe ABI) -------
+
+@c_fn("kvm_blood_url_src_read")
+pub fn url_src_read_cb(
+    _ctx: Option<std.ffi.Ptr<u8>>,
+    off: u64,
+    buf_ptr: Option<std.ffi.Ptr<u8>>,
+    len: u32,
+) -> i32 needs { Rt } {
+    let buf_addr = match buf_ptr {
+        Option.Some(p) => p.raw(),
+        Option.None => 0u64,
+    }
+    let hdr = Rt.slot_get(RT_SLOT_URL_MEDIA)
+    if hdr == 0u64 {
+        return ESP_FAIL
+    }
+    let q = mem_rd_u64(hdr + UM_OFF_QUEUE)
+    if q == 0u64 {
+        return ESP_FAIL
+    }
+    mem_wr_i32(hdr + UM_OFF_READ_RES, ESP_FAIL)
+    let cmd: [u8; 48] = [0u8; 48]
+    um_pack_u32(mut cmd[..], UM_CMD_OFF_KIND, UM_CMD_READ)
+    um_pack_u64(mut cmd[..], UM_CMD_OFF_OFF, off)
+    um_pack_u64(mut cmd[..], UM_CMD_OFF_BUF, buf_addr)
+    um_pack_u32(mut cmd[..], UM_CMD_OFF_LEN, len)
+    um_pack_u64(mut cmd[..], UM_CMD_OFF_WAITER, Rt.task_current_handle())
+    let _ = Rt.queue_send(q, cmd[..], -1i32)
+    let _ = Rt.task_notify_take(-1i32)
+    mem_rd_i32(hdr + UM_OFF_READ_RES)
+}
+
+@c_fn("kvm_blood_url_src_close")
+pub fn url_src_close_cb(ctx: Option<std.ffi.Ptr<u8>>) needs { Rt } {
+    let conn = match ctx {
+        Option.Some(p) => p.raw(),
+        Option.None => 0u64,
+    }
+    if conn != 0u64 {
+        um_conn_set_closed(conn, true)
+    }
+    let hdr = Rt.slot_get(RT_SLOT_URL_MEDIA)
+    if hdr == 0u64 {
+        return
+    }
+    let q = mem_rd_u64(hdr + UM_OFF_QUEUE)
+    if q != 0u64 {
+        let cmd: [u8; 48] = [0u8; 48]
+        um_pack_u32(mut cmd[..], UM_CMD_OFF_KIND, UM_CMD_WAKE)
+        let _ = Rt.queue_send_nowait(q, cmd[..])
+    }
+}
+
+@c_fn("kvm_blood_url_src_idle")
+pub fn url_src_idle_cb(ctx: Option<std.ffi.Ptr<u8>>) needs { Rt } {
+    let conn = match ctx {
+        Option.Some(p) => p.raw(),
+        Option.None => 0u64,
+    }
+    if conn != 0u64 {
+        um_conn_set_idle(conn, true)
+    }
+    let hdr = Rt.slot_get(RT_SLOT_URL_MEDIA)
+    if hdr == 0u64 {
+        return
+    }
+    let q = mem_rd_u64(hdr + UM_OFF_QUEUE)
+    if q != 0u64 {
+        let cmd: [u8; 48] = [0u8; 48]
+        um_pack_u32(mut cmd[..], UM_CMD_OFF_KIND, UM_CMD_WAKE)
+        let _ = Rt.queue_send_nowait(q, cmd[..])
+    }
+}
+
+@c_fn("kvm_blood_url_src_cancel")
+pub fn url_src_cancel_cb() needs { Rt } {
+    let hdr = Rt.slot_get(RT_SLOT_URL_MEDIA)
+    if hdr != 0u64 {
+        um_set_cancelled(hdr, true)
+    }
+}
+
+@c_fn("kvm_blood_url_media_task")
+pub fn url_media_task_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt, TaskSyms } {
+    let hdr = match arg {
+        Option.Some(p) => p.raw(),
+        Option.None => Rt.slot_get(RT_SLOT_URL_MEDIA),
+    }
+    if hdr == 0u64 {
+        return
+    }
+    let mu = mem_rd_u64(hdr + UM_OFF_MU)
+    let q = mem_rd_u64(hdr + UM_OFF_QUEUE)
+    let want_gen: u32 = 0u32
+    let retry_at: u32 = 0u32
+    let had_fail = false
+    let cmd: [u8; 48] = [0u8; 48]
+    let url: [u8; 512] = [0u8; 512]
+    let why: [u8; 96] = [0u8; 96]
+    let name: [u8; 64] = [0u8; 64]
+    let sz_out: [u64; 1] = [0u64; 1]
+
+    while true {
+        let wait: i32 = -1i32
+        if want_gen != 0u32 {
+            let left = um_tick_diff(retry_at, Rt.ticks_ms())
+            wait = if left > 0i32 { left } else { 0i32 }
+        }
+        if Rt.queue_recv(q, mut cmd[..], wait) {
+            let kind = um_unpack_u32(cmd[..], UM_CMD_OFF_KIND)
+            if kind == UM_CMD_READ {
+                um_serve_read(hdr, cmd[..])
+            } else if kind == UM_CMD_SELECT {
+                // Only the newest selection's command takes it up (after its eject).
+                let cmd_gen = um_unpack_u32(cmd[..], UM_CMD_OFF_GEN)
+                Rt.mutex_lock(mu)
+                let cur_gen = mem_rd_u32(hdr + UM_OFF_GEN)
+                let newest = cmd_gen == cur_gen
+                if newest {
+                    want_gen = if mem_rd_u8(hdr + UM_OFF_URL) != 0u8 { cur_gen } else { 0u32 }
+                }
+                Rt.mutex_unlock(mu)
+                if newest {
+                    retry_at = Rt.ticks_ms()
+                    had_fail = false
+                }
+            }
+        }
+
+        let live = mem_rd_u64(hdr + UM_OFF_LIVE_CONN)
+        if live != 0u64 && um_conn_closed(live) {
+            um_drop(live)
+            Rt.free_mem(live)
+            mem_wr_u64(hdr + UM_OFF_LIVE_CONN, 0u64)
+            mem_wr_u32(hdr + UM_OFF_AHEAD_LEN, 0u32)
+        } else if live != 0u64 && um_conn_idle(live) && mem_rd_u64(live + UM_COFF_HTTP) != 0u64 {
+            Rt.log(RT_LOG_INFO, b"url_media", b"the target is not reading; closing the connection")
+            um_drop(live)
+            mem_wr_u32(hdr + UM_OFF_AHEAD_LEN, 0u32)
+        }
+
+        if want_gen == 0u32 || um_tick_diff(Rt.ticks_ms(), retry_at) < 0i32 {
+            continue
+        }
+
+        Rt.mutex_lock(mu)
+        if want_gen != mem_rd_u32(hdr + UM_OFF_GEN) {
+            want_gen = 0u32
+            Rt.mutex_unlock(mu)
+            continue
+        }
+        let ulen = Rt.cstr_read(hdr + UM_OFF_URL, mut url[..]).to_u64()
+        let cdrom = mem_rd_u8(hdr + UM_OFF_CDROM) != 0u8
+        Rt.mutex_unlock(mu)
+
+        why[0] = 0u8
+        sz_out[0] = 0u64
+        let c = um_open_url(url[0u64..ulen], mut why[..], mut sz_out[..])
+        let size = sz_out[0]
+        let why_len = mem_cstr_len(why[..])
+
+        Rt.mutex_lock(mu)
+        let still = want_gen == mem_rd_u32(hdr + UM_OFF_GEN)
+        if still && c != 0u64 {
+            let nlen = kvm_core.url_media_name_from_url(
+                url[0u64..ulen],
+                mut name[0u64..63u64],
+            ).to_u64()
+            name[nlen] = 0u8
+            let meta_u64: [u64; 9] = [
+                hdr,
+                c,
+                size,
+                TaskSyms.url_src_read().raw(),
+                0u64,
+                TaskSyms.url_src_close().raw(),
+                TaskSyms.url_src_idle().raw(),
+                TaskSyms.url_src_cancel().raw(),
+                hdr + UM_OFF_KIND_CSTR,
+            ]
+            let meta_u32: [u32; 2] = [
+                if cdrom { 1u32 } else { 0u32 },
+                UM_READ_AHEAD,
+            ]
+            um_set_cancelled(hdr, false)
+            if Rt.url_media_insert(meta_u64[..], meta_u32[..], name[0u64..nlen]) == ESP_OK {
+                mem_wr_u64(hdr + UM_OFF_LIVE_CONN, c)
+                mem_wr_u8(hdr + UM_OFF_STATE, UM_ST_READY)
+                mem_wr_u8(hdr + UM_OFF_MSG, 0u8)
+                mem_wr_u64(hdr + UM_OFF_SIZE, size)
+                c = 0u64
+            } else {
+                mem_wr_u8(hdr + UM_OFF_STATE, UM_ST_ERROR)
+                Rt.cstr_write(hdr + UM_OFF_MSG, UM_MSG_MAX, b"the image is too small")
+            }
+            want_gen = 0u32
+        } else if still {
+            mem_wr_u8(hdr + UM_OFF_STATE, UM_ST_ERROR)
+            Rt.cstr_write(hdr + UM_OFF_MSG, UM_MSG_MAX, why[0u64..why_len])
+        } else {
+            want_gen = 0u32
+        }
+        Rt.mutex_unlock(mu)
+
+        if c != 0u64 {
+            um_drop(c)
+            Rt.free_mem(c)
+        }
+        if !still {
+            continue
+        }
+        if want_gen != 0u32 {
+            um_log_open_fail(why[0u64..why_len])
+            let delay: u32 = if had_fail { UM_RETRY_MS } else { UM_RETRY_FIRST_MS }
+            had_fail = true
+            retry_at = um_tick_add(Rt.ticks_ms(), delay)
+        }
+    }
+}
+
+// ---- Startup & lock initialization ----------------------------------------
+
+/// Lazily create and publish the select lock via CAS; concurrent creators
+/// destroy their loser mutex and return the winning handle.
+priv fn um_select_lock() -> u64 needs { Rt } {
+    let m = Rt.slot_get(RT_SLOT_URL_MEDIA_LOCK)
+    if m != 0u64 {
+        return m
+    }
+    let made = Rt.mutex_new()
+    if made == 0u64 {
+        return 0u64
+    }
+    if Rt.slot_cas(RT_SLOT_URL_MEDIA_LOCK, 0u64, made) {
+        return made
+    }
+    Rt.mutex_delete(made)
+    Rt.slot_get(RT_SLOT_URL_MEDIA_LOCK)
+}
+
+/// Allocate the state block, queue, and worker task. Caller holds select lock.
+priv fn um_start() -> bool needs { Rt, TaskSyms } {
+    let hdr = Rt.slot_get(RT_SLOT_URL_MEDIA)
+    if hdr != 0u64 && mem_rd_u64(hdr + UM_OFF_QUEUE) != 0u64 {
+        return true
+    }
+    if hdr == 0u64 {
+        let alloc = Rt.psram_calloc(UM_HDR_SIZE)
+        if alloc == 0u64 {
+            return false
+        }
+        let mu = Rt.mutex_new()
+        if mu == 0u64 {
+            Rt.free_mem(alloc)
+            return false
+        }
+        mem_wr_u64(alloc + UM_OFF_MU, mu)
+        mem_wr_u8(alloc + UM_OFF_STATE, UM_ST_OFF)
+        Rt.cstr_write(alloc + UM_OFF_KIND_CSTR, 8u64, b"URL")
+        Rt.slot_set(RT_SLOT_URL_MEDIA, alloc)
+        hdr = alloc
+    }
+    let q = Rt.queue_new(4u32, UM_CMD_BYTES)
+    if q == 0u64 {
+        return false
+    }
+    mem_wr_u64(hdr + UM_OFF_QUEUE, q)
+    if !Rt.spawn_task(
+        TaskSyms.url_media_task().raw(),
+        hdr,
+        b"url_media",
+        UM_TASK_STACK,
+        UM_TASK_PRIO,
+        true,
+    ) {
+        mem_wr_u64(hdr + UM_OFF_QUEUE, 0u64)
+        Rt.queue_delete(q)
+        return false
+    }
+    true
+}
+
+// ---- Internal & C FFI API -------------------------------------------------
+
+pub fn url_media_status_internal(
+    mut out_state: [u8],
+    mut out_msg: [u8],
+    mut out_size: [u64],
+) needs { Rt } {
+    um_copy_cstr(mut out_state, b"off")
+    if out_msg.len > 0u64 {
+        out_msg[0] = 0u8
+    }
+    if out_size.len > 0u64 {
+        out_size[0] = 0u64
+    }
+    let hdr = Rt.slot_get(RT_SLOT_URL_MEDIA)
+    if hdr == 0u64 {
+        return
+    }
+    let mu = mem_rd_u64(hdr + UM_OFF_MU)
+    if mu == 0u64 {
+        return
+    }
+    let st: u8 = UM_ST_OFF
+    let sz: u64 = 0u64
+    let mbuf: [u8; 96] = [0u8; 96]
+    Rt.mutex_lock(mu)
+    st = mem_rd_u8(hdr + UM_OFF_STATE)
+    sz = mem_rd_u64(hdr + UM_OFF_SIZE)
+    Rt.read_bytes(hdr + UM_OFF_MSG, mut mbuf[..])
+    Rt.mutex_unlock(mu)
+
+    if st == UM_ST_CONNECTING {
+        um_copy_cstr(mut out_state, b"connecting")
+    } else if st == UM_ST_READY {
+        um_copy_cstr(mut out_state, b"ready")
+    } else if st == UM_ST_ERROR {
+        um_copy_cstr(mut out_state, b"error")
+    } else {
+        um_copy_cstr(mut out_state, b"off")
+    }
+    um_copy_cstr(mut out_msg, mbuf[..])
+    if out_size.len > 0u64 {
+        out_size[0] = sz
+    }
+}
+
+@export("kvm_blood_url_media_select")
+pub fn url_media_select_ffi(url: [u8], cdrom: bool) needs { Rt, TaskSyms } {
+    let ulen = mem_cstr_len(url)
+    let empty = ulen == 0u64
+    if empty && Rt.slot_get(RT_SLOT_URL_MEDIA_LOCK) == 0u64 {
+        return
+    }
+    let lock = um_select_lock()
+    if lock == 0u64 {
+        Rt.log(RT_LOG_ERR, b"url_media", b"no memory for the URL media task")
+        return
+    }
+    Rt.mutex_lock(lock)
+    let cur_hdr = Rt.slot_get(RT_SLOT_URL_MEDIA)
+    let has_queue = cur_hdr != 0u64 && mem_rd_u64(cur_hdr + UM_OFF_QUEUE) != 0u64
+    if !has_queue && empty {
+        Rt.mutex_unlock(lock)
+        return
+    }
+    if !um_start() {
+        Rt.mutex_unlock(lock)
+        Rt.log(RT_LOG_ERR, b"url_media", b"no memory for the URL media task")
+        return
+    }
+    let hdr = Rt.slot_get(RT_SLOT_URL_MEDIA)
+    let mu = mem_rd_u64(hdr + UM_OFF_MU)
+    let q = mem_rd_u64(hdr + UM_OFF_QUEUE)
+
+    // Advance selection generation before ejecting so any in-flight open for
+    // an older selection cannot insert after this eject.
+    Rt.mutex_lock(mu)
+    Rt.cstr_write(hdr + UM_OFF_URL, UM_URL_MAX, url[0u64..ulen])
+    mem_wr_u8(hdr + UM_OFF_CDROM, if cdrom { 1u8 } else { 0u8 })
+    let gen = um_next_gen(mem_rd_u32(hdr + UM_OFF_GEN))
+    mem_wr_u32(hdr + UM_OFF_GEN, gen)
+    mem_wr_u8(hdr + UM_OFF_STATE, if !empty { UM_ST_CONNECTING } else { UM_ST_OFF })
+    mem_wr_u8(hdr + UM_OFF_MSG, 0u8)
+    mem_wr_u64(hdr + UM_OFF_SIZE, 0u64)
+    Rt.mutex_unlock(mu)
+
+    Rt.url_media_eject(hdr)
+
+    let cmd: [u8; 48] = [0u8; 48]
+    um_pack_u32(mut cmd[..], UM_CMD_OFF_KIND, UM_CMD_SELECT)
+    um_pack_u32(mut cmd[..], UM_CMD_OFF_GEN, gen)
+    let _ = Rt.queue_send(q, cmd[..], -1i32)
+    Rt.mutex_unlock(lock)
+
+    if !empty {
+        let name: [u8; 64] = [0u8; 64]
+        let nlen = kvm_core.url_media_name_from_url(
+            url[0u64..ulen],
+            mut name[0u64..63u64],
+        ).to_u64()
+        let msg: [u8; 80] = [0u8; 80]
+        let p = um_buf_bytes(mut msg[..], 0u64, b"opening ")
+        p = um_buf_bytes(mut msg[..], p, name[0u64..nlen])
+        Rt.log(RT_LOG_INFO, b"url_media", msg[0u64..p])
+    }
+}
+
+@export("kvm_blood_url_media_status")
+pub fn url_media_status_ffi(
+    mut out_state: [u8],
+    mut out_msg: [u8],
+    mut out_size: [u64],
+) needs { Rt } {
+    url_media_status_internal(mut out_state, mut out_msg, mut out_size)
+}
