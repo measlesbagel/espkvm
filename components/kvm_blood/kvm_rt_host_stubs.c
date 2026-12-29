@@ -241,4 +241,16 @@ __attribute__((weak)) void capture_status_add_sent(uint32_t send_us, uint32_t to
     (void)send_us;
     (void)total_us;
 }
+__attribute__((weak)) void kvm_usb_hw_disconnect(void) {}
+__attribute__((weak)) bool kvm_usb_hw_connect(void) { return false; }
+__attribute__((weak)) uint32_t kvm_usb_hw_state(void) { return 0; }
+__attribute__((weak)) void kvm_usb_hw_msc_set_sense(uint8_t lun, uint8_t key, uint8_t asc,
+                                                    uint8_t ascq)
+{
+    (void)lun;
+    (void)key;
+    (void)asc;
+    (void)ascq;
+}
+__attribute__((weak)) void kvm_usb_hw_msc_async_done(int32_t res) { (void)res; }
 #endif

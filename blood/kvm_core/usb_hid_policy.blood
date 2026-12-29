@@ -1,0 +1,993 @@
+// SPDX-FileCopyrightText: 2026 Evgenij Spitsyn and ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood, zero-heap USB HID initialization planning, configuration and
+/// device descriptor builders, MSC SCSI helpers, enumeration probe recording,
+/// re-attach watchdog state machine, and HID mouse coalescing.
+/// Matches `components/kvm_hid/usb_hid.c` and `components/kvm_hid/xinput.c`.
+namespace kvm_core;
+
+// Gamepad modes (`usb_pad` setting projection).
+pub const USB_PAD_OFF: u8 = 0u8
+pub const USB_PAD_ADDED: u8 = 1u8
+pub const USB_PAD_ALONE: u8 = 2u8
+
+// Gamepad kinds.
+pub const USB_PAD_HORI: u8 = 0u8
+pub const USB_PAD_XINPUT: u8 = 1u8
+pub const USB_PAD_XID: u8 = 2u8
+
+// USB identity name modes (`usb_name` setting).
+pub const USB_NAME_ESPKVM: i32 = 0i32
+pub const USB_NAME_PLAIN: i32 = 1i32
+pub const USB_NAME_CUSTOM: i32 = 2i32
+
+// String preset codes returned by `usb_build_device_desc`.
+pub const USB_STR_KVM: u8 = 0u8
+pub const USB_STR_PLAIN: u8 = 1u8
+pub const USB_STR_CUSTOM: u8 = 2u8
+pub const USB_STR_HORI: u8 = 3u8
+pub const USB_STR_XINPUT: u8 = 4u8
+pub const USB_STR_XID: u8 = 5u8
+
+// Error flag bits OR'd into `usb_build_device_desc` return value.
+pub const USB_DESC_BAD_VID: u8 = 0x80u8
+pub const USB_DESC_BAD_PID: u8 = 0x40u8
+
+// Limits, timing, and watchdog constants.
+pub const USB_PROBE_MAX: u64 = 80u64
+pub const USB_DESC_MAX: u64 = 320u64
+pub const USB_REATTACH_MS: u32 = 100u32
+pub const USB_REATTACH_LONG_MS: u32 = 1000u32
+pub const USB_WD_MAX_TRIES: i32 = 3i32
+
+// Watchdog action bits returned by `usb_watchdog_step`.
+pub const USB_WD_ACT_ARM_TIMER: u32 = 1u32
+pub const USB_WD_ACT_REATTACH: u32 = 2u32
+pub const USB_WD_ACT_LOG_NO_BUS: u32 = 4u32
+pub const USB_WD_ACT_LOG_BUS_BACK: u32 = 8u32
+pub const USB_WD_ACT_LOG_RETRY: u32 = 16u32
+
+// Packed HID queue message layout (`USB_HID_MSG_BYTES`).
+pub const USB_HID_MSG_BYTES: u64 = 24u64
+pub const USB_MSG_MOUSE_ABS: u8 = 0u8
+pub const USB_MSG_MOUSE_REL: u8 = 1u8
+pub const USB_MSG_KEY: u8 = 2u8
+pub const USB_MSG_CONSUMER: u8 = 3u8
+pub const USB_MSG_PAD: u8 = 4u8
+pub const USB_MSG_RELEASE_ALL: u8 = 5u8
+
+// MSC TEST UNIT READY action codes.
+pub const USB_MSC_TUR_READY: u8 = 0u8
+pub const USB_MSC_TUR_CHANGED: u8 = 1u8
+pub const USB_MSC_TUR_NO_MEDIUM: u8 = 2u8
+
+// Private USB constants matching TinyUSB / `usb_hid.c` / `xinput.c`.
+priv const KVM_USB_VID: u16 = 0x303Au16
+priv const KVM_USB_PID: u16 = 0x4012u16
+priv const KVM_USB_PID_CDC: u16 = 0x4013u16
+priv const KVM_USB_PID_AUDIO_BIT: u16 = 0x0020u16
+priv const KVM_USB_PID_NET_BIT: u16 = 0x0040u16
+
+priv const TUSB_CLASS_MISC: u8 = 0xEFu8
+priv const MISC_SUBCLASS_COMMON: u8 = 0x02u8
+priv const MISC_PROTOCOL_IAD: u8 = 0x01u8
+
+priv const ITF_PAD_ADDED: u8 = 2u8
+priv const STR_CDC: u8 = 8u8
+
+@budget(max_heap_allocs: 0)
+priv fn up_write_u16_le(mut out: [u8], pos: u64, v: u16) {
+    out[pos] = (v & 0x00FFu16).to_u8()
+    out[pos + 1u64] = (v >> 8u16).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn up_write_i32_le(mut out: [u8], pos: u64, v: i32) {
+    let u = v.to_u32()
+    out[pos] = (u & 0xFFu32).to_u8()
+    out[pos + 1u64] = ((u >> 8u32) & 0xFFu32).to_u8()
+    out[pos + 2u64] = ((u >> 16u32) & 0xFFu32).to_u8()
+    out[pos + 3u64] = ((u >> 24u32) & 0xFFu32).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn up_read_i32_le(buf: [u8], pos: u64) -> i32 {
+    let u: u32 = buf[pos].to_u32()
+        | (buf[pos + 1u64].to_u32() << 8u32)
+        | (buf[pos + 2u64].to_u32() << 16u32)
+        | (buf[pos + 3u64].to_u32() << 24u32)
+    u.to_i32()
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn up_add_i32_wrap(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+@budget(max_heap_allocs: 0)
+priv fn up_i8_to_i32(b: u8) -> i32 {
+    let v = b.to_i32()
+    if v >= 128i32 { v - 256i32 } else { v }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn up_clamp_wheel(v: i32) -> u8 {
+    let c = if v > 127i32 { 127i32 } else if v < -127i32 { -127i32 } else { v }
+    (c & 0xFFi32).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn up_emit_hid_in(
+    mut out: [u8],
+    pos: u64,
+    itf: u8,
+    stridx: u8,
+    boot_proto: u8,
+    rdesc_len: u16,
+    ep_in: u8,
+    ep_size: u16,
+    interval: u8,
+) -> u64 {
+    if out.len < pos + 25u64 { return 0u64 }
+    let subclass: u8 = if boot_proto != 0u8 { 1u8 } else { 0u8 }
+    // Interface descriptor (9 bytes)
+    out[pos + 0u64] = 9u8
+    out[pos + 1u64] = 0x04u8
+    out[pos + 2u64] = itf
+    out[pos + 3u64] = 0u8
+    out[pos + 4u64] = 1u8
+    out[pos + 5u64] = 3u8
+    out[pos + 6u64] = subclass
+    out[pos + 7u64] = boot_proto
+    out[pos + 8u64] = stridx
+    // HID class descriptor (9 bytes)
+    out[pos + 9u64] = 9u8
+    out[pos + 10u64] = 0x21u8
+    out[pos + 11u64] = 0x11u8
+    out[pos + 12u64] = 0x01u8
+    out[pos + 13u64] = 0u8
+    out[pos + 14u64] = 1u8
+    out[pos + 15u64] = 0x22u8
+    up_write_u16_le(mut out, pos + 16u64, rdesc_len)
+    // Interrupt IN endpoint descriptor (7 bytes)
+    out[pos + 18u64] = 7u8
+    out[pos + 19u64] = 0x05u8
+    out[pos + 20u64] = ep_in
+    out[pos + 21u64] = 3u8
+    up_write_u16_le(mut out, pos + 22u64, ep_size)
+    out[pos + 24u64] = interval
+    25u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn up_emit_hid_inout(
+    mut out: [u8],
+    pos: u64,
+    itf: u8,
+    stridx: u8,
+    boot_proto: u8,
+    rdesc_len: u16,
+    ep_out: u8,
+    ep_in: u8,
+    ep_size: u16,
+    interval: u8,
+) -> u64 {
+    if out.len < pos + 32u64 { return 0u64 }
+    let subclass: u8 = if boot_proto != 0u8 { 1u8 } else { 0u8 }
+    // Interface descriptor (9 bytes)
+    out[pos + 0u64] = 9u8
+    out[pos + 1u64] = 0x04u8
+    out[pos + 2u64] = itf
+    out[pos + 3u64] = 0u8
+    out[pos + 4u64] = 2u8
+    out[pos + 5u64] = 3u8
+    out[pos + 6u64] = subclass
+    out[pos + 7u64] = boot_proto
+    out[pos + 8u64] = stridx
+    // HID class descriptor (9 bytes)
+    out[pos + 9u64] = 9u8
+    out[pos + 10u64] = 0x21u8
+    out[pos + 11u64] = 0x11u8
+    out[pos + 12u64] = 0x01u8
+    out[pos + 13u64] = 0u8
+    out[pos + 14u64] = 1u8
+    out[pos + 15u64] = 0x22u8
+    up_write_u16_le(mut out, pos + 16u64, rdesc_len)
+    // Interrupt OUT endpoint descriptor (7 bytes)
+    out[pos + 18u64] = 7u8
+    out[pos + 19u64] = 0x05u8
+    out[pos + 20u64] = ep_out
+    out[pos + 21u64] = 3u8
+    up_write_u16_le(mut out, pos + 22u64, ep_size)
+    out[pos + 24u64] = interval
+    // Interrupt IN endpoint descriptor (7 bytes)
+    out[pos + 25u64] = 7u8
+    out[pos + 26u64] = 0x05u8
+    out[pos + 27u64] = ep_in
+    out[pos + 28u64] = 3u8
+    up_write_u16_le(mut out, pos + 29u64, ep_size)
+    out[pos + 31u64] = interval
+    32u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn up_emit_xid(mut out: [u8], pos: u64, ep_in: u8, ep_out: u8) -> u64 {
+    if out.len < pos + 23u64 { return 0u64 }
+    let d: [u8; 23] = [
+        0x09u8, 0x04u8, 0x00u8, 0x00u8, 0x02u8, 0x58u8, 0x42u8, 0x00u8, 0x00u8,
+        0x07u8, 0x05u8, ep_in, 0x03u8, 0x20u8, 0x00u8, 0x04u8,
+        0x07u8, 0x05u8, ep_out, 0x03u8, 0x20u8, 0x00u8, 0x04u8,
+    ]
+    for i in 0u64..23u64 {
+        out[pos + i] = d[i]
+    }
+    23u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn up_emit_xinput(mut out: [u8], pos: u64, itf: u8, ep_in: u8, ep_out: u8) -> u64 {
+    if out.len < pos + 40u64 { return 0u64 }
+    let d: [u8; 40] = [
+        0x09u8, 0x04u8, itf, 0x00u8, 0x02u8, 0xFFu8, 0x5Du8, 0x01u8, 0x00u8,
+        0x11u8, 0x21u8, 0x00u8, 0x01u8, 0x01u8, 0x25u8, ep_in, 0x14u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x13u8, ep_out, 0x08u8, 0x00u8, 0x00u8,
+        0x07u8, 0x05u8, ep_in, 0x03u8, 0x20u8, 0x00u8, 0x01u8,
+        0x07u8, 0x05u8, ep_out, 0x03u8, 0x20u8, 0x00u8, 0x08u8,
+    ]
+    for i in 0u64..40u64 {
+        out[pos + i] = d[i]
+    }
+    40u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn up_emit_msc(mut out: [u8], pos: u64, itf: u8, stridx: u8, ep_out: u8, ep_in: u8, bulk: u16) -> u64 {
+    if out.len < pos + 23u64 { return 0u64 }
+    // Interface descriptor (9 bytes): class 8 (MSC), subclass 6 (SCSI), proto 0x50 (BOT)
+    out[pos + 0u64] = 9u8
+    out[pos + 1u64] = 0x04u8
+    out[pos + 2u64] = itf
+    out[pos + 3u64] = 0u8
+    out[pos + 4u64] = 2u8
+    out[pos + 5u64] = 8u8
+    out[pos + 6u64] = 6u8
+    out[pos + 7u64] = 0x50u8
+    out[pos + 8u64] = stridx
+    // Bulk OUT endpoint descriptor (7 bytes)
+    out[pos + 9u64] = 7u8
+    out[pos + 10u64] = 0x05u8
+    out[pos + 11u64] = ep_out
+    out[pos + 12u64] = 2u8
+    up_write_u16_le(mut out, pos + 13u64, bulk)
+    out[pos + 15u64] = 0u8
+    // Bulk IN endpoint descriptor (7 bytes)
+    out[pos + 16u64] = 7u8
+    out[pos + 17u64] = 0x05u8
+    out[pos + 18u64] = ep_in
+    out[pos + 19u64] = 2u8
+    up_write_u16_le(mut out, pos + 20u64, bulk)
+    out[pos + 22u64] = 0u8
+    23u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn up_emit_cdc(
+    mut out: [u8],
+    pos: u64,
+    itf: u8,
+    stridx: u8,
+    ep_notif: u8,
+    ep_notif_size: u16,
+    ep_out: u8,
+    ep_in: u8,
+    bulk: u16,
+) -> u64 {
+    if out.len < pos + 66u64 { return 0u64 }
+    let data_itf: u8 = itf + 1u8
+    // Interface Association Descriptor (8 bytes)
+    out[pos + 0u64] = 8u8
+    out[pos + 1u64] = 0x0Bu8
+    out[pos + 2u64] = itf
+    out[pos + 3u64] = 2u8
+    out[pos + 4u64] = 2u8
+    out[pos + 5u64] = 2u8
+    out[pos + 6u64] = 0u8
+    out[pos + 7u64] = 0u8
+    // CDC Control Interface (9 bytes)
+    out[pos + 8u64] = 9u8
+    out[pos + 9u64] = 0x04u8
+    out[pos + 10u64] = itf
+    out[pos + 11u64] = 0u8
+    out[pos + 12u64] = 1u8
+    out[pos + 13u64] = 2u8
+    out[pos + 14u64] = 2u8
+    out[pos + 15u64] = 0u8
+    out[pos + 16u64] = stridx
+    // CDC Header Functional Descriptor (5 bytes): bcdCDC = 0x0120 LE
+    out[pos + 17u64] = 5u8
+    out[pos + 18u64] = 0x24u8
+    out[pos + 19u64] = 0x00u8
+    out[pos + 20u64] = 0x20u8
+    out[pos + 21u64] = 0x01u8
+    // CDC Call Management Functional Descriptor (5 bytes)
+    out[pos + 22u64] = 5u8
+    out[pos + 23u64] = 0x24u8
+    out[pos + 24u64] = 0x01u8
+    out[pos + 25u64] = 0u8
+    out[pos + 26u64] = data_itf
+    // CDC ACM Functional Descriptor (4 bytes): capabilities = 6
+    out[pos + 27u64] = 4u8
+    out[pos + 28u64] = 0x24u8
+    out[pos + 29u64] = 0x02u8
+    out[pos + 30u64] = 6u8
+    // CDC Union Functional Descriptor (5 bytes)
+    out[pos + 31u64] = 5u8
+    out[pos + 32u64] = 0x24u8
+    out[pos + 33u64] = 0x06u8
+    out[pos + 34u64] = itf
+    out[pos + 35u64] = data_itf
+    // Notification Interrupt IN Endpoint (7 bytes)
+    out[pos + 36u64] = 7u8
+    out[pos + 37u64] = 0x05u8
+    out[pos + 38u64] = ep_notif
+    out[pos + 39u64] = 3u8
+    up_write_u16_le(mut out, pos + 40u64, ep_notif_size)
+    out[pos + 42u64] = 1u8
+    // CDC Data Interface (9 bytes)
+    out[pos + 43u64] = 9u8
+    out[pos + 44u64] = 0x04u8
+    out[pos + 45u64] = data_itf
+    out[pos + 46u64] = 0u8
+    out[pos + 47u64] = 2u8
+    out[pos + 48u64] = 10u8
+    out[pos + 49u64] = 0u8
+    out[pos + 50u64] = 0u8
+    out[pos + 51u64] = 0u8
+    // Bulk OUT Endpoint (7 bytes)
+    out[pos + 52u64] = 7u8
+    out[pos + 53u64] = 0x05u8
+    out[pos + 54u64] = ep_out
+    out[pos + 55u64] = 2u8
+    up_write_u16_le(mut out, pos + 56u64, bulk)
+    out[pos + 58u64] = 0u8
+    // Bulk IN Endpoint (7 bytes)
+    out[pos + 59u64] = 7u8
+    out[pos + 60u64] = 0x05u8
+    out[pos + 61u64] = ep_in
+    out[pos + 62u64] = 2u8
+    up_write_u16_le(mut out, pos + 63u64, bulk)
+    out[pos + 65u64] = 0u8
+    66u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn up_copy_space_padded(src: [u8], mut dst: [u8], width: u64) {
+    let copying: bool = true
+    for i in 0u64..width {
+        if copying && i < src.len {
+            let c = src[i]
+            if c == 0u8 {
+                copying = false
+                dst[i] = 32u8
+            } else {
+                dst[i] = c
+            }
+        } else {
+            dst[i] = 32u8
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn up_copy_str_padded(s: str, mut dst: [u8], width: u64) {
+    for i in 0u64..width {
+        dst[i] = if i < s.len { s.byte(i) } else { 32u8 }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn up_cstr_eq(a: [u8], b: [u8]) -> bool {
+    let i: u64 = 0u64
+    let done: bool = false
+    while !done {
+        let ca: u8 = if i < a.len { a[i] } else { 0u8 }
+        let cb: u8 = if i < b.len { b[i] } else { 0u8 }
+        if ca != cb { return false }
+        if ca == 0u8 {
+            done = true
+        } else {
+            i += 1u64
+        }
+    }
+    true
+}
+
+/// Plan USB HID/pad/MSC/CDC initialization state from user settings.
+/// `flags`: bit 0 = `usb_legacy`, bit 1 = `msc_enable`.
+/// Writes 13 `i32` slots to `out`:
+/// `[pad_mode, pad_kind, kbd_only, rel_mode, inst_kbd, inst_ptr, inst_rel,
+///   inst_pad, xinput_en, xinput_is_xid, fns_on, dropped, (with_msc | with_cdc<<1)]`.
+@budget(max_heap_allocs: 0)
+pub fn usb_plan_init(
+    pad_setting: i32,
+    flags: u32,
+    serial_mode: i32,
+    mouse_mode: i32,
+    mut out: [i32],
+) {
+    if out.len < 13u64 { return }
+    let legacy: bool = (flags & 1u32) != 0u32
+    let msc_en: bool = (flags & 2u32) != 0u32
+
+    let pad_mode: i32 = if pad_setting == 1i32 || pad_setting == 3i32 {
+        1i32
+    } else if pad_setting == 2i32 || pad_setting == 4i32 || pad_setting == 5i32 {
+        2i32
+    } else {
+        0i32
+    }
+    let pad_kind: i32 = if pad_setting == 5i32 {
+        2i32
+    } else if pad_setting >= 3i32 {
+        1i32
+    } else {
+        0i32
+    }
+    let kbd_only: bool = pad_mode != 2i32 && legacy
+    if kbd_only {
+        pad_mode = 0i32
+    }
+
+    let inst_kbd: i32 = 0i32
+    let inst_ptr: i32 = 1i32
+    let inst_rel: i32 = -1i32
+    let inst_pad: i32 = -1i32
+    if pad_mode == 2i32 {
+        inst_kbd = -1i32
+        inst_ptr = -1i32
+        inst_pad = 0i32
+    } else if kbd_only {
+        inst_ptr = -1i32
+        inst_pad = -1i32
+    } else if pad_mode == 1i32 {
+        inst_pad = 2i32
+    }
+    if pad_kind != 0i32 {
+        inst_pad = -1i32
+    }
+
+    let xinput_en: bool = pad_mode != 0i32 && pad_kind != 0i32
+    let xinput_is_xid: bool = pad_kind == 2i32
+    let rel_mode: bool = !kbd_only && pad_mode != 2i32 && mouse_mode == 1i32
+
+    let raw_fns: u32 = usb_fns_from_settings(
+        if legacy { 1i32 } else { 0i32 },
+        pad_setting,
+        if msc_en { 1i32 } else { 0i32 },
+        serial_mode,
+        0i32,
+        false,
+        0i32,
+        if rel_mode { 1i32 } else { 0i32 },
+    )
+    let (fns_on, dropped) = usb_budget_trim(raw_fns, true)
+    if (dropped & kvm_shared.usb_fn_bit(kvm_shared.USB_FN_PAD)) != 0u32 {
+        pad_mode = 0i32
+        inst_pad = -1i32
+        xinput_en = false
+        xinput_is_xid = false
+    }
+
+    let with_msc: bool = (fns_on & kvm_shared.usb_fn_bit(kvm_shared.USB_FN_MSC)) != 0u32
+    let with_cdc: bool = (fns_on & kvm_shared.usb_fn_bit(kvm_shared.USB_FN_SERIAL)) != 0u32
+    let class_bits: i32 = (if with_msc { 1i32 } else { 0i32 })
+        | (if with_cdc { 2i32 } else { 0i32 })
+
+    out[0] = pad_mode
+    out[1] = pad_kind
+    out[2] = if kbd_only { 1i32 } else { 0i32 }
+    out[3] = if rel_mode { 1i32 } else { 0i32 }
+    out[4] = inst_kbd
+    out[5] = inst_ptr
+    out[6] = inst_rel
+    out[7] = inst_pad
+    out[8] = if xinput_en { 1i32 } else { 0i32 }
+    out[9] = if xinput_is_xid { 1i32 } else { 0i32 }
+    out[10] = fns_on.to_i32()
+    out[11] = dropped.to_i32()
+    out[12] = class_bits
+}
+
+/// Assemble the USB configuration descriptor matching `build_config_descriptor()` in `usb_hid.c`.
+/// `flags`: bit 0 = `full_speed`, bit 1 = `kbd_only`, bit 2 = `rel_mode`.
+/// `desc_lens` (`len >= 4`): `[kbd_rdesc_len, ptr_abs_rdesc_len, ptr_rel_rdesc_len, pad_rdesc_len]`.
+/// Returns total descriptor length in bytes, or `0` if `desc_lens` or `out` is too small.
+@budget(max_heap_allocs: 0)
+pub fn usb_build_config_desc(
+    flags: u32,
+    pad_mode: u8,
+    pad_kind: u8,
+    fns_in: u32,
+    hid_ep_size: u16,
+    desc_lens: [u16],
+    mut out: [u8],
+) -> u32 {
+    if desc_lens.len < 4u64 || out.len < 9u64 { return 0u32 }
+    let full_speed: bool = (flags & 1u32) != 0u32
+    let kbd_only: bool = (flags & 2u32) != 0u32
+    let rel_mode: bool = (flags & 4u32) != 0u32
+
+    let kbd_rlen: u16 = desc_lens[0]
+    let ptr_abs_rlen: u16 = desc_lens[1]
+    let ptr_rel_rlen: u16 = desc_lens[2]
+    let pad_rlen: u16 = desc_lens[3]
+
+    // Config header (9 bytes): wTotalLength and bNumInterfaces patched at end.
+    out[0] = 9u8
+    out[1] = 0x02u8
+    out[2] = 0u8
+    out[3] = 0u8
+    out[4] = 0u8
+    out[5] = 1u8
+    out[6] = 0u8
+    out[7] = 0xA0u8
+    out[8] = 250u8
+
+    let n: u64 = 9u64
+    let ifaces: u8 = 0u8
+    let ep_in: u8 = 0x83u8
+    let ep_out: u8 = 0x01u8
+    let bulk: u16 = if full_speed { 64u16 } else { 512u16 }
+    let fns: u32 = fns_in
+
+    if pad_mode == USB_PAD_ALONE {
+        let w: u64 = if pad_kind == USB_PAD_XINPUT {
+            up_emit_xinput(mut out, n, 0u8, 0x81u8, 0x01u8)
+        } else if pad_kind == USB_PAD_XID {
+            up_emit_xid(mut out, n, 0x81u8, 0x02u8)
+        } else {
+            up_emit_hid_inout(mut out, n, 0u8, 0u8, 0u8, pad_rlen, 0x01u8, 0x81u8, 64u16, 4u8)
+        }
+        if w == 0u64 { return 0u32 }
+        n += w
+        ifaces = 1u8
+        fns = 0u32
+    } else if kbd_only {
+        let w: u64 = up_emit_hid_in(mut out, n, 0u8, 4u8, 1u8, kbd_rlen, 0x81u8, 8u16, 10u8)
+        if w == 0u64 { return 0u32 }
+        n += w
+        ifaces = 1u8
+        fns = 0u32
+    } else {
+        let hid_interval: u8 = if full_speed { 1u8 } else { 4u8 }
+        let w0: u64 = up_emit_hid_in(mut out, n, 0u8, 4u8, 1u8, kbd_rlen, 0x81u8, hid_ep_size, hid_interval)
+        if w0 == 0u64 { return 0u32 }
+        n += w0
+        let ptr_str: u8 = if rel_mode { 6u8 } else { 5u8 }
+        let ptr_rlen: u16 = if rel_mode { ptr_rel_rlen } else { ptr_abs_rlen }
+        let w1: u64 = up_emit_hid_in(mut out, n, 1u8, ptr_str, 0u8, ptr_rlen, 0x82u8, hid_ep_size, hid_interval)
+        if w1 == 0u64 { return 0u32 }
+        n += w1
+        ifaces = 2u8
+    }
+
+    if (fns & kvm_shared.usb_fn_bit(kvm_shared.USB_FN_PAD)) != 0u32 {
+        let w: u64 = if pad_kind == USB_PAD_XINPUT {
+            up_emit_xinput(mut out, n, ITF_PAD_ADDED, ep_in, ep_out)
+        } else {
+            up_emit_hid_inout(mut out, n, ITF_PAD_ADDED, 0u8, 0u8, pad_rlen, ep_out, ep_in, 64u16, 4u8)
+        }
+        if w == 0u64 { return 0u32 }
+        n += w
+        ep_in += 1u8
+        ep_out += 1u8
+        ifaces += 1u8
+    }
+
+    if (fns & kvm_shared.usb_fn_bit(kvm_shared.USB_FN_MSC)) != 0u32 {
+        let w: u64 = up_emit_msc(mut out, n, ifaces, 7u8, ep_out, ep_in, bulk)
+        if w == 0u64 { return 0u32 }
+        n += w
+        ep_in += 1u8
+        ep_out += 1u8
+        ifaces += 1u8
+    }
+
+    if (fns & kvm_shared.usb_fn_bit(kvm_shared.USB_FN_SERIAL)) != 0u32 {
+        let w: u64 = up_emit_cdc(mut out, n, ifaces, STR_CDC, ep_in, 16u16, ep_out, ep_in + 1u8, bulk)
+        if w == 0u64 { return 0u32 }
+        n += w
+        ep_in += 2u8
+        ep_out += 1u8
+        ifaces += 2u8
+    }
+
+    up_write_u16_le(mut out, 2u64, n.to_u16())
+    out[4] = ifaces
+    n.to_u32()
+}
+
+/// Build the 18-byte USB device descriptor and return the string preset code OR'd
+/// with `USB_DESC_BAD_VID` / `USB_DESC_BAD_PID` if custom hex IDs were non-empty and invalid.
+/// `flags`: bit 0 = `with_cdc`, bit 1 = `with_audio`, bit 2 = `with_net`.
+@budget(max_heap_allocs: 0)
+pub fn usb_build_device_desc(
+    pad_mode: u8,
+    pad_kind: u8,
+    flags: u32,
+    usb_name_mode: i32,
+    bcd_device: u16,
+    ep0_size: u8,
+    vid_str: [u8],
+    pid_str: [u8],
+    mut out_desc18: [u8],
+) -> u8 {
+    if out_desc18.len < 18u64 { return 0u8 }
+    let with_cdc: bool = (flags & 1u32) != 0u32
+    let with_audio: bool = (flags & 2u32) != 0u32
+    let with_net: bool = (flags & 4u32) != 0u32
+    let with_iad: bool = with_cdc || with_audio || with_net
+
+    let bcd_usb: u16 = 0x0200u16
+    let dev_class: u8 = 0u8
+    let dev_subclass: u8 = 0u8
+    let dev_proto: u8 = 0u8
+    let vid: u16 = KVM_USB_VID
+    let pid: u16 = KVM_USB_PID
+    let bcd_dev: u16 = bcd_device
+    let i_mfr: u8 = 1u8
+    let i_prod: u8 = 2u8
+    let i_ser: u8 = 3u8
+    let err_bits: u8 = 0u8
+
+    if with_iad {
+        dev_class = TUSB_CLASS_MISC
+        dev_subclass = MISC_SUBCLASS_COMMON
+        dev_proto = MISC_PROTOCOL_IAD
+        let base_pid: u16 = if with_cdc { KVM_USB_PID_CDC } else { KVM_USB_PID }
+        pid = base_pid
+            | (if with_audio { KVM_USB_PID_AUDIO_BIT } else { 0u16 })
+            | (if with_net { KVM_USB_PID_NET_BIT } else { 0u16 })
+    }
+
+    if usb_name_mode == USB_NAME_CUSTOM {
+        let pv: i32 = hid_parse_usb_id(vid_str)
+        if pv >= 0i32 {
+            vid = pv.to_u16()
+        } else if vid_str.len > 0u64 {
+            err_bits = err_bits | USB_DESC_BAD_VID
+        }
+        let pp: i32 = hid_parse_usb_id(pid_str)
+        if pp >= 0i32 {
+            pid = pp.to_u16()
+        } else if pid_str.len > 0u64 {
+            err_bits = err_bits | USB_DESC_BAD_PID
+        }
+    }
+
+    let preset: u8 = if usb_name_mode == USB_NAME_CUSTOM {
+        USB_STR_CUSTOM
+    } else if usb_name_mode == USB_NAME_PLAIN {
+        USB_STR_PLAIN
+    } else {
+        USB_STR_KVM
+    }
+
+    if pad_mode != USB_PAD_OFF {
+        if pad_kind == USB_PAD_HORI {
+            bcd_usb = 0x0200u16
+            dev_class = 0u8
+            dev_subclass = 0u8
+            dev_proto = 0u8
+            vid = 0x0F0Du16
+            pid = 0x0092u16
+            bcd_dev = 0x0100u16
+            i_mfr = 1u8
+            i_prod = 2u8
+            i_ser = 3u8
+            preset = USB_STR_HORI
+        } else if pad_kind == USB_PAD_XID {
+            bcd_usb = 0x0110u16
+            dev_class = 0u8
+            dev_subclass = 0u8
+            dev_proto = 0u8
+            vid = 0x045Eu16
+            pid = 0x0289u16
+            bcd_dev = 0x0121u16
+            i_mfr = 0u8
+            i_prod = 0u8
+            i_ser = 0u8
+            preset = USB_STR_XID
+        } else {
+            bcd_usb = 0x0200u16
+            if pad_mode == USB_PAD_ADDED {
+                dev_class = 0u8
+                dev_subclass = 0u8
+                dev_proto = 0u8
+            } else {
+                dev_class = 0xFFu8
+                dev_subclass = 0xFFu8
+                dev_proto = 0xFFu8
+            }
+            vid = 0x045Eu16
+            pid = 0x028Eu16
+            bcd_dev = 0x0114u16
+            i_mfr = 1u8
+            i_prod = 2u8
+            i_ser = 3u8
+            preset = USB_STR_XINPUT
+        }
+        if pad_mode == USB_PAD_ADDED && with_iad {
+            dev_class = TUSB_CLASS_MISC
+            dev_subclass = MISC_SUBCLASS_COMMON
+            dev_proto = MISC_PROTOCOL_IAD
+        }
+    }
+
+    out_desc18[0] = 18u8
+    out_desc18[1] = 0x01u8
+    up_write_u16_le(mut out_desc18, 2u64, bcd_usb)
+    out_desc18[4] = dev_class
+    out_desc18[5] = dev_subclass
+    out_desc18[6] = dev_proto
+    out_desc18[7] = ep0_size
+    up_write_u16_le(mut out_desc18, 8u64, vid)
+    up_write_u16_le(mut out_desc18, 10u64, pid)
+    up_write_u16_le(mut out_desc18, 12u64, bcd_dev)
+    out_desc18[14] = i_mfr
+    out_desc18[15] = i_prod
+    out_desc18[16] = i_ser
+    out_desc18[17] = 1u8
+    preset | err_bits
+}
+
+/// Fill space-padded SCSI INQUIRY vendor (8 bytes) and product (16 bytes) names.
+@budget(max_heap_allocs: 0)
+pub fn usb_msc_names(
+    usb_name_mode: i32,
+    cdrom: bool,
+    cust_mfr: [u8],
+    cust_prod: [u8],
+    mut out_vendor8: [u8],
+    mut out_product16: [u8],
+) {
+    if out_vendor8.len >= 8u64 {
+        if usb_name_mode == USB_NAME_CUSTOM {
+            up_copy_space_padded(cust_mfr, mut out_vendor8, 8u64)
+        } else if usb_name_mode == USB_NAME_PLAIN {
+            up_copy_str_padded("Generic ", mut out_vendor8, 8u64)
+        } else {
+            up_copy_str_padded("ESP-KVM ", mut out_vendor8, 8u64)
+        }
+    }
+    if out_product16.len >= 16u64 {
+        if usb_name_mode == USB_NAME_CUSTOM {
+            up_copy_space_padded(cust_prod, mut out_product16, 16u64)
+        } else if usb_name_mode == USB_NAME_PLAIN {
+            if cdrom {
+                up_copy_str_padded("USB CD-ROM      ", mut out_product16, 16u64)
+            } else {
+                up_copy_str_padded("USB Disk        ", mut out_product16, 16u64)
+            }
+        } else {
+            up_copy_str_padded("Virtual Media   ", mut out_product16, 16u64)
+        }
+    }
+}
+
+/// Record a USB host enumeration descriptor request into `probes`, resetting the trace
+/// when a device-descriptor request (`kind == 0`) arrives after strings (`kind == 2`).
+@budget(max_heap_allocs: 0)
+pub fn usb_probe_record(mut probes: [u16], cur_n: u32, kind: u32, index: u16) -> u32 {
+    let cap: u64 = if probes.len < USB_PROBE_MAX { probes.len } else { USB_PROBE_MAX }
+    let n: u64 = if cur_n.to_u64() < cap { cur_n.to_u64() } else { cap }
+    if kind == 0u32 {
+        for i in 0u64..n {
+            if (probes[i] >> 12u16) == 2u16 {
+                n = 0u64
+                break
+            }
+        }
+    }
+    if n < cap {
+        probes[n] = (((kind & 0x0Fu32) << 12u32).to_u16()) | (index & 0x0FFFu16)
+        n += 1u64
+    }
+    n.to_u32()
+}
+
+/// Return the re-attach watchdog delay in microseconds for attempt index `tries` (`0..=2`),
+/// or `0` when out of range.
+@budget(max_heap_allocs: 0)
+pub fn usb_watchdog_arm_delay(tries: i32) -> i64 {
+    match tries {
+        0i32 => 10_000_000i64
+        1i32 => 20_000_000i64
+        2i32 => 40_000_000i64
+        _ => 0i64
+    }
+}
+
+/// Advance the USB enumeration watchdog state machine matching `watchdog_cb()` in `usb_hid.c`.
+/// `flags`: bit 0 = `mounted`, bit 1 = `connected`, bit 2 = `no_bus_said`.
+/// Writes `out_state[0..4] = [next_tries, next_no_bus_said, next_probe, delay_us]`.
+@budget(max_heap_allocs: 0)
+pub fn usb_watchdog_step(
+    flags: u32,
+    tries: i32,
+    last_probe: u32,
+    cur_probe: u32,
+    mut out_state: [i64],
+) -> u32 {
+    if out_state.len < 4u64 { return 0u32 }
+    let mounted: bool = (flags & 1u32) != 0u32
+    let connected: bool = (flags & 2u32) != 0u32
+    let no_bus_said: bool = (flags & 4u32) != 0u32
+
+    let next_tries: i32 = tries
+    let next_no_bus: i64 = if no_bus_said { 1i64 } else { 0i64 }
+    let next_probe: i64 = last_probe.to_i64()
+    let delay_us: i64 = 0i64
+    let act: u32 = 0u32
+
+    if !mounted {
+        if !connected {
+            if !no_bus_said {
+                act = act | USB_WD_ACT_LOG_NO_BUS
+                next_no_bus = 1i64
+            }
+            let idx: i32 = if tries < 0i32 {
+                0i32
+            } else if tries < USB_WD_MAX_TRIES {
+                tries
+            } else {
+                USB_WD_MAX_TRIES - 1i32
+            }
+            delay_us = usb_watchdog_arm_delay(idx)
+            next_probe = cur_probe.to_i64()
+            act = act | USB_WD_ACT_ARM_TIMER
+        } else {
+            if no_bus_said {
+                act = act | USB_WD_ACT_LOG_BUS_BACK
+                next_no_bus = 0i64
+            }
+            if cur_probe == last_probe {
+                act = act | USB_WD_ACT_LOG_RETRY | USB_WD_ACT_REATTACH
+            }
+            if tries >= 0i32 && tries < USB_WD_MAX_TRIES {
+                delay_us = usb_watchdog_arm_delay(tries)
+                next_tries = tries + 1i32
+                next_probe = cur_probe.to_i64()
+                act = act | USB_WD_ACT_ARM_TIMER
+            }
+        }
+    }
+
+    out_state[0] = next_tries.to_i64()
+    out_state[1] = next_no_bus
+    out_state[2] = next_probe
+    out_state[3] = delay_us
+    act
+}
+
+/// Fold a newer 24-byte packed HID mouse message into a pending one.
+/// Returns `false` when the messages cannot be coalesced (different types, non-mouse,
+/// solo nudge, button edge, or held-button drag).
+@budget(max_heap_allocs: 0)
+pub fn usb_hid_merge_mouse(mut acc: [u8], add: [u8]) -> bool {
+    if acc.len < USB_HID_MSG_BYTES || add.len < USB_HID_MSG_BYTES { return false }
+    let t: u8 = acc[0]
+    if t != add[0] { return false }
+    if t != USB_MSG_MOUSE_ABS && t != USB_MSG_MOUSE_REL { return false }
+    if acc[1] != 0u8 || add[1] != 0u8 { return false }
+    if acc[2] != add[2] || acc[2] != 0u8 { return false }
+
+    if t == USB_MSG_MOUSE_ABS {
+        let wheel: i32 = up_i8_to_i32(acc[7]) + up_i8_to_i32(add[7])
+        let pan: i32 = up_i8_to_i32(acc[8]) + up_i8_to_i32(add[8])
+        acc[3] = add[3]
+        acc[4] = add[4]
+        acc[5] = add[5]
+        acc[6] = add[6]
+        acc[7] = up_clamp_wheel(wheel)
+        acc[8] = up_clamp_wheel(pan)
+        return true
+    }
+
+    let dx: i32 = up_add_i32_wrap(up_read_i32_le(acc, 4u64), up_read_i32_le(add, 4u64))
+    let dy: i32 = up_add_i32_wrap(up_read_i32_le(acc, 8u64), up_read_i32_le(add, 8u64))
+    let wheel: i32 = up_i8_to_i32(acc[12]) + up_i8_to_i32(add[12])
+    let pan: i32 = up_i8_to_i32(acc[13]) + up_i8_to_i32(add[13])
+    up_write_i32_le(mut acc, 4u64, dx)
+    up_write_i32_le(mut acc, 8u64, dy)
+    acc[12] = up_clamp_wheel(wheel)
+    acc[13] = up_clamp_wheel(pan)
+    true
+}
+
+/// FNV-1a media identifier matching `media_id()` in `usb_hid.c`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn usb_msc_media_id(name: [u8], block_count: u64) -> u32 {
+    let h: u32 = 2166136261u32
+    for i in 0u64..name.len {
+        let c = name[i]
+        if c == 0u8 { break }
+        h = (h ^ c.to_u32()) * 16777619u32
+    }
+    h ^ block_count.to_u32()
+}
+
+/// Decide the SCSI TEST UNIT READY response matching `tud_msc_test_unit_ready_cb()`.
+/// `flags`: bit 0 = `seen_valid`, bit 1 = `prev_present`, bit 2 = `prev_cdrom`,
+/// bit 3 = `cur_present`, bit 4 = `cur_cdrom`.
+@budget(max_heap_allocs: 0)
+pub fn usb_msc_tur_action(
+    flags: u32,
+    prev_bs: u32,
+    cur_bs: u32,
+    prev_bc: u64,
+    cur_bc: u64,
+    prev_name: [u8],
+    cur_name: [u8],
+) -> u8 {
+    let seen_valid: bool = (flags & 1u32) != 0u32
+    let prev_present: bool = (flags & 2u32) != 0u32
+    let prev_cdrom: bool = (flags & 4u32) != 0u32
+    let cur_present: bool = (flags & 8u32) != 0u32
+    let cur_cdrom: bool = (flags & 16u32) != 0u32
+
+    let changed: bool = seen_valid
+        && (cur_present != prev_present
+            || cur_cdrom != prev_cdrom
+            || cur_bs != prev_bs
+            || cur_bc != prev_bc
+            || !up_cstr_eq(prev_name, cur_name))
+    if changed && cur_present {
+        USB_MSC_TUR_CHANGED
+    } else if !cur_present {
+        USB_MSC_TUR_NO_MEDIUM
+    } else {
+        USB_MSC_TUR_READY
+    }
+}
+
+/// Compute SCSI sense `[key, asc, ascq]` for an async MSC read/write completion.
+/// Returns `true` when an error sense was written to `out_sense3`.
+@budget(max_heap_allocs: 0)
+pub fn usb_msc_done_sense(
+    result: i32,
+    is_write: bool,
+    no_medium_err: i32,
+    mut out_sense3: [u8],
+) -> bool {
+    if result == no_medium_err {
+        if out_sense3.len >= 3u64 {
+            out_sense3[0] = 2u8
+            out_sense3[1] = 0x3Au8
+            out_sense3[2] = 0x00u8
+        }
+        true
+    } else if result < 0i32 {
+        if out_sense3.len >= 3u64 {
+            out_sense3[0] = 3u8
+            out_sense3[1] = if is_write { 0x03u8 } else { 0x11u8 }
+            out_sense3[2] = 0x00u8
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// Patch a fixed-format SCSI REQUEST SENSE response buffer with the saved error sense.
+@budget(max_heap_allocs: 0)
+pub fn usb_msc_patch_sense(own_sense: bool, sense3: [u8], mut buf: [u8]) {
+    if own_sense && sense3.len >= 3u64 && buf.len >= 14u64 {
+        buf[2] = (buf[2] & 0xF0u8) | (sense3[0] & 0x0Fu8)
+        buf[12] = sense3[1]
+        buf[13] = sense3[2]
+    }
+}

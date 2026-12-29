@@ -49,8 +49,9 @@ pub const RT_SLOT_VIDEO_FRAME: u32 = 38u32
 pub const RT_SLOT_VF_SEQ: u32 = 39u32
 pub const RT_SLOT_ETHERNET: u32 = 40u32
 pub const RT_SLOT_CAP_STATUS: u32 = 41u32
+pub const RT_SLOT_USB_HID: u32 = 42u32
 
-// Spinlock IDs in `kvm_rt_crit_enter/exit` (0..15).
+// Spinlock IDs in `kvm_rt_crit_enter/exit` (0..23).
 pub const RT_CRIT_TIMING: u32 = 0u32
 pub const RT_CRIT_MEDIA: u32 = 1u32
 pub const RT_CRIT_OTA: u32 = 2u32
@@ -67,6 +68,8 @@ pub const RT_CRIT_BOARD: u32 = 12u32
 pub const RT_CRIT_VF_WAITERS: u32 = 13u32
 pub const RT_CRIT_VF_VIEWERS: u32 = 14u32
 pub const RT_CRIT_CAP_STATUS: u32 = 15u32
+pub const RT_CRIT_USB_HID: u32 = 16u32
+pub const RT_CRIT_USB_MSC: u32 = 17u32
 
 // Log levels matching `kvm_rt_log`.
 pub const RT_LOG_ERR: i32 = 1i32
@@ -759,6 +762,12 @@ shareable extern service SysDeps {
     fn capture_is_flat_over(ms: u32) -> bool = "capture_is_flat_over";
     fn capture_status_flat(mut out: [u32]) = "capture_status_get_flat";
     fn capture_snapshot_jpeg_alloc(max_bytes: u32, mut out_len: u32) -> u64 = "capture_snapshot_jpeg_alloc";
+
+    fn usb_hw_disconnect() = "kvm_usb_hw_disconnect";
+    fn usb_hw_connect() -> bool = "kvm_usb_hw_connect";
+    fn usb_hw_state() -> u32 = "kvm_usb_hw_state";
+    fn usb_hw_msc_set_sense(lun: u8, key: u8, asc: u8, ascq: u8) = "kvm_usb_hw_msc_set_sense";
+    fn usb_hw_msc_async_done(res: i32) = "kvm_usb_hw_msc_async_done";
 }
 
 shareable extern service TaskSyms {
@@ -864,4 +873,12 @@ shareable extern service TaskSyms {
     fn eth_ip4_ident_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
     @c_symbol("kvm_blood_eth_start_task")
     fn eth_start_task() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_usb_reconnect_cb")
+    fn usb_reconnect_cb() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_usb_watchdog_cb")
+    fn usb_watchdog_cb() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_usb_msc_read_done")
+    fn usb_msc_read_done() -> std.ffi.CFn<fn(i32, Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("kvm_blood_usb_msc_write_done")
+    fn usb_msc_write_done() -> std.ffi.CFn<fn(i32, Option<std.ffi.Ptr<u8>>) -> ()>;
 }
