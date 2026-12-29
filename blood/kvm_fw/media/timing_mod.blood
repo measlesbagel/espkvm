@@ -51,60 +51,17 @@ priv fn tm_put_u64_le(mut dst: [u8], off: u64, val: u64) {
     dst[off + 7u64] = ((val >> 56u64) & 0xffu64).to_u8()
 }
 
-priv fn tm_chunk_byte(mut dst: [u8], pos: u64, b: u8) -> u64 {
-    if pos >= dst.len {
-        return pos
-    }
-    dst[pos] = b
-    pos + 1u64
+priv fn tm_get_u32_le(src: [u8], off: u64) -> u32 {
+    src[off].to_u32()
+        | (src[off + 1u64].to_u32() << 8u32)
+        | (src[off + 2u64].to_u32() << 16u32)
+        | (src[off + 3u64].to_u32() << 24u32)
 }
 
-priv fn tm_chunk_str(mut dst: [u8], pos: u64, lit: str) -> u64 {
-    let w = pos
-    let i: u64 = 0u64
-    while i < lit.len && w < dst.len {
-        dst[w] = lit.byte(i)
-        w += 1u64
-        i += 1u64
-    }
-    w
-}
-
-priv fn tm_chunk_u64(mut dst: [u8], pos: u64, val: u64) -> u64 {
-    let tmp: [u8; 20] = [0u8; 20]
-    let d: u64 = 0u64
-    if val == 0u64 {
-        tmp[0] = 48u8
-        d = 1u64
-    } else {
-        let cur = val
-        while cur > 0u64 && d < 20u64 {
-            tmp[d] = (48u64 + (cur % 10u64)).to_u8()
-            cur = cur / 10u64
-            d += 1u64
-        }
-    }
-    let w = pos
-    let k = d
-    while k > 0u64 && w < dst.len {
-        k -= 1u64
-        dst[w] = tmp[k]
-        w += 1u64
-    }
-    w
-}
-
-priv fn tm_chunk_i64(mut dst: [u8], pos: u64, val: i64) -> u64 {
-    if val < 0i64 {
-        let w = tm_chunk_byte(mut dst, pos, 45u8)
-        let mag: u64 = if val == (-9223372036854775807i64 - 1i64) {
-            9223372036854775808u64
-        } else {
-            (0i64 - val).to_u64()
-        }
-        return tm_chunk_u64(mut dst, w, mag)
-    }
-    tm_chunk_u64(mut dst, pos, val.to_u64())
+priv fn tm_get_i64_le(src: [u8], off: u64) -> i64 {
+    let lo = tm_get_u32_le(src, off).to_u64()
+    let hi = tm_get_u32_le(src, off + 4u64).to_u64()
+    (lo | (hi << 32u64)).to_i64()
 }
 
 priv fn tm_flush_chunk(out: u64, out_pos: u64, max_out: u64, chunk: [u8], len: u64) -> u64 needs { Rt } {
@@ -237,84 +194,104 @@ pub fn timing_json() -> u64 needs { Rt } {
 
     let max_out = cap - 1u64
     let out_pos: u64 = 0u64
-    let chunk: [u8; 160] = [0u8; 160]
+    let io_buf: [u8; 512] = [0u8; 512]
+    let chunk: [u8; 512] = [0u8; 512]
     let p: u64 = 0u64
 
-    p = tm_chunk_str(mut chunk[..], p, "{\"running\":")
-    if running {
-        p = tm_chunk_str(mut chunk[..], p, "true")
-    } else {
-        p = tm_chunk_str(mut chunk[..], p, "false")
-    }
-    p = tm_chunk_str(mut chunk[..], p, ",\"now\":")
-    p = tm_chunk_i64(mut chunk[..], p, Rt.time_us())
-    p = tm_chunk_str(mut chunk[..], p, ",\"inputs\":[")
-    out_pos = tm_flush_chunk(out, out_pos, max_out, chunk[..], p)
+    p = wh_push_bytes(mut chunk[..], p, b"{\"running\":")
+    p = wh_push_bool(mut chunk[..], p, running)
+    p = wh_push_bytes(mut chunk[..], p, b",\"now\":")
+    p = wh_push_i64(mut chunk[..], p, Rt.time_us())
+    p = wh_push_bytes(mut chunk[..], p, b",\"inputs\":[")
 
-    let in_rec: [u8; 16] = [0u8; 16]
     let k: u32 = 0u32
     while k < ni {
-        let idx = ((n_in - ni + k) % TM_INPUTS_U32).to_u64()
-        let base = c + TM_OFF_INPUTS + idx * TM_INPUT_STRIDE
-        Rt.read_bytes(base, mut in_rec[..])
-        let us = (in_rec[0].to_u64()
-            | (in_rec[1].to_u64() << 8u64)
-            | (in_rec[2].to_u64() << 16u64)
-            | (in_rec[3].to_u64() << 24u64)
-            | (in_rec[4].to_u64() << 32u64)
-            | (in_rec[5].to_u64() << 40u64)
-            | (in_rec[6].to_u64() << 48u64)
-            | (in_rec[7].to_u64() << 56u64)).to_i64()
-        p = 0u64
-        if k > 0u32 {
-            p = tm_chunk_byte(mut chunk[..], p, 44u8)
+        let idx = (n_in - ni + k) % TM_INPUTS_U32
+        let contig = TM_INPUTS_U32 - idx
+        let rem = ni - k
+        let batch = if rem < contig { rem } else { contig }
+        if batch > 32u32 {
+            batch = 32u32
         }
-        p = tm_chunk_byte(mut chunk[..], p, 91u8)
-        p = tm_chunk_i64(mut chunk[..], p, us)
-        p = tm_chunk_byte(mut chunk[..], p, 44u8)
-        p = tm_chunk_u64(mut chunk[..], p, in_rec[TM_IN_OFF_FN].to_u64())
-        p = tm_chunk_byte(mut chunk[..], p, 44u8)
-        p = tm_chunk_u64(mut chunk[..], p, in_rec[TM_IN_OFF_ID].to_u64())
-        p = tm_chunk_byte(mut chunk[..], p, 44u8)
-        p = tm_chunk_u64(mut chunk[..], p, in_rec[TM_IN_OFF_B0].to_u64())
-        p = tm_chunk_byte(mut chunk[..], p, 93u8)
-        out_pos = tm_flush_chunk(out, out_pos, max_out, chunk[..], p)
-        k += 1u32
+        let base = c + TM_OFF_INPUTS + idx.to_u64() * TM_INPUT_STRIDE
+        Rt.read_bytes(base, mut io_buf[0u64..(batch.to_u64() * TM_INPUT_STRIDE)])
+        let j: u32 = 0u32
+        while j < batch {
+            if p + 64u64 > 512u64 {
+                out_pos = tm_flush_chunk(out, out_pos, max_out, chunk[..], p)
+                p = 0u64
+            }
+            let off = j.to_u64() * TM_INPUT_STRIDE
+            let us = tm_get_i64_le(io_buf[..], off + TM_IN_OFF_US)
+            if k + j > 0u32 {
+                p = wh_push_bytes(mut chunk[..], p, b",")
+            }
+            p = wh_push_bytes(mut chunk[..], p, b"[")
+            p = wh_push_i64(mut chunk[..], p, us)
+            p = wh_push_bytes(mut chunk[..], p, b",")
+            p = wh_push_u64(mut chunk[..], p, io_buf[off + TM_IN_OFF_FN].to_u64())
+            p = wh_push_bytes(mut chunk[..], p, b",")
+            p = wh_push_u64(mut chunk[..], p, io_buf[off + TM_IN_OFF_ID].to_u64())
+            p = wh_push_bytes(mut chunk[..], p, b",")
+            p = wh_push_u64(mut chunk[..], p, io_buf[off + TM_IN_OFF_B0].to_u64())
+            p = wh_push_bytes(mut chunk[..], p, b"]")
+            j += 1u32
+        }
+        k += batch
     }
 
-    p = tm_chunk_str(mut chunk[..], 0u64, "],\"frames\":[")
-    out_pos = tm_flush_chunk(out, out_pos, max_out, chunk[..], p)
+    if p + 24u64 > 512u64 {
+        out_pos = tm_flush_chunk(out, out_pos, max_out, chunk[..], p)
+        p = 0u64
+    }
+    p = wh_push_bytes(mut chunk[..], p, b"],\"frames\":[")
 
     k = 0u32
     while k < nf {
-        let idx = ((n_fr - nf + k) % TM_FRAMES_U32).to_u64()
-        let base = c + TM_OFF_FRAMES + idx * TM_FRAME_STRIDE
-        let seq = mem_rd_u32(base + TM_FR_OFF_SEQ)
-        let src_us = mem_rd_i64(base + TM_FR_OFF_SRC_US)
-        let at_us = mem_rd_i64(base + TM_FR_OFF_AT_US)
-        let sent_us = mem_rd_i64(base + TM_FR_OFF_SENT_US)
-        p = 0u64
-        if k > 0u32 {
-            p = tm_chunk_byte(mut chunk[..], p, 44u8)
+        let idx = (n_fr - nf + k) % TM_FRAMES_U32
+        let contig = TM_FRAMES_U32 - idx
+        let rem = nf - k
+        let batch = if rem < contig { rem } else { contig }
+        if batch > 16u32 {
+            batch = 16u32
         }
-        p = tm_chunk_byte(mut chunk[..], p, 91u8)
-        p = tm_chunk_u64(mut chunk[..], p, seq.to_u64())
-        p = tm_chunk_byte(mut chunk[..], p, 44u8)
-        p = tm_chunk_i64(mut chunk[..], p, src_us)
-        p = tm_chunk_byte(mut chunk[..], p, 44u8)
-        p = tm_chunk_i64(mut chunk[..], p, at_us)
-        p = tm_chunk_byte(mut chunk[..], p, 44u8)
-        p = tm_chunk_i64(mut chunk[..], p, sent_us)
-        p = tm_chunk_byte(mut chunk[..], p, 93u8)
-        out_pos = tm_flush_chunk(out, out_pos, max_out, chunk[..], p)
-        k += 1u32
+        let base = c + TM_OFF_FRAMES + idx.to_u64() * TM_FRAME_STRIDE
+        Rt.read_bytes(base, mut io_buf[0u64..(batch.to_u64() * TM_FRAME_STRIDE)])
+        let j: u32 = 0u32
+        while j < batch {
+            if p + 96u64 > 512u64 {
+                out_pos = tm_flush_chunk(out, out_pos, max_out, chunk[..], p)
+                p = 0u64
+            }
+            let off = j.to_u64() * TM_FRAME_STRIDE
+            let seq = tm_get_u32_le(io_buf[..], off + TM_FR_OFF_SEQ)
+            let src_us = tm_get_i64_le(io_buf[..], off + TM_FR_OFF_SRC_US)
+            let at_us = tm_get_i64_le(io_buf[..], off + TM_FR_OFF_AT_US)
+            let sent_us = tm_get_i64_le(io_buf[..], off + TM_FR_OFF_SENT_US)
+            if k + j > 0u32 {
+                p = wh_push_bytes(mut chunk[..], p, b",")
+            }
+            p = wh_push_bytes(mut chunk[..], p, b"[")
+            p = wh_push_u64(mut chunk[..], p, seq.to_u64())
+            p = wh_push_bytes(mut chunk[..], p, b",")
+            p = wh_push_i64(mut chunk[..], p, src_us)
+            p = wh_push_bytes(mut chunk[..], p, b",")
+            p = wh_push_i64(mut chunk[..], p, at_us)
+            p = wh_push_bytes(mut chunk[..], p, b",")
+            p = wh_push_i64(mut chunk[..], p, sent_us)
+            p = wh_push_bytes(mut chunk[..], p, b"]")
+            j += 1u32
+        }
+        k += batch
     }
 
-    p = tm_chunk_str(mut chunk[..], 0u64, "]}")
+    if p + 4u64 > 512u64 {
+        out_pos = tm_flush_chunk(out, out_pos, max_out, chunk[..], p)
+        p = 0u64
+    }
+    p = wh_push_bytes(mut chunk[..], p, b"]}")
     out_pos = tm_flush_chunk(out, out_pos, max_out, chunk[..], p)
-
-    let nul: [u8; 1] = [0u8; 1]
-    Rt.write_bytes(out + out_pos, nul[..])
+    Rt.wr_u8(out + out_pos, 0u8)
 
     Rt.free_mem(c)
     out
