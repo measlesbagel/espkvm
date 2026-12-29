@@ -373,7 +373,7 @@ priv fn mq_publish_state(hdr: u64) needs { Rt, SysDeps } {
     if !mq_is_connected(hdr) {
         return
     }
-    let body: [u8; 1536] = [0u8; 1536]
+    let body: [u8; 1792] = [0u8; 1792]
     let blen = mq_build_state_json(mut body[..])
     let topic: [u8; 96] = [0u8; 96]
     let tlen = mq_read_state_cstr(hdr, MQ_OFF_STATE_TOPIC, mut topic[..])
@@ -488,7 +488,8 @@ priv fn mq_disco_emit_line(hdr: u64, line: [u8]) needs { Rt } {
         return
     }
     let kind: u8 = if line[0] >= 48u8 { line[0] - 48u8 } else { 0u8 }
-    let s1 = mq_disco_field_end(line, 0u64) + 1u64
+    let e0 = mq_disco_field_end(line, 0u64)
+    let s1 = if e0 < line.len { e0 + 1u64 } else { line.len }
     let e1 = mq_disco_field_end(line, s1)
     let obj = line[s1..e1]
 

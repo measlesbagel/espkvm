@@ -463,7 +463,7 @@ priv fn nt_send_hook(slot: u64) -> u8 needs { Rt, SysDeps } {
     let log_ptr = mem_rd_u64(slot + NT_P_OFF_LOGTAIL_PTR)
     let log_len = mem_rd_u32(slot + NT_P_OFF_LOGTAIL_LEN).to_u64()
 
-    let json_cap: u64 = 1024u64 + log_len * 6u64
+    let json_cap: u64 = (tlen + blen + hlen + log_len) * 6u64 + 256u64
     let json_ptr = Rt.psram_calloc(json_cap)
     if json_ptr == 0u64 {
         return kvm_core.NOTIFY_SEND_RETRY
@@ -550,13 +550,16 @@ priv fn nt_build_ntfy_url(title: [u8], extra: [u8], mut out_url: [u8]) -> u64 ne
     }
     let enc_title: [u8; 244] = [0u8; 244]
     let et_len = kvm_core.dav_enc_segment(title, mut enc_title[..]).to_u64()
+    let need = tlen + 1u64 + 6u64 + et_len + extra.len
+    if need >= NT_NTFY_URL_MAX || need >= out_url.len {
+        return 0u64
+    }
     let ts = topic_buf.view_range(0u64, tlen)
     let p = wh_push_bytes(mut out_url, 0u64, ts)
     p = nt_push_byte(mut out_url, p, if nt_bytes_has_byte(ts, 63u8) { 38u8 } else { 63u8 })
     p = wh_push_bytes(mut out_url, p, b"title=")
     p = wh_push_bytes(mut out_url, p, enc_title[0u64..et_len])
-    p = wh_push_bytes(mut out_url, p, extra)
-    if p > 0u64 && p < NT_NTFY_URL_MAX { p } else { 0u64 }
+    wh_push_bytes(mut out_url, p, extra)
 }
 
 priv fn nt_log_ntfy_status(status: i32) needs { Rt } {

@@ -65,8 +65,11 @@ pub fn screentext_cell_bitmap(
 
     if fmt == ST_FMT_UYVY || fmt == ST_FMT_YUYV {
         let luma_off: u32 = if fmt == ST_FMT_UYVY { 1u32 } else { 0u32 }
-        let base0_u64 = py.to_u64() * stride.to_u64() + px.to_u64() * 2u64 + luma_off.to_u64()
-        let last_end = base0_u64 + (ch - 1u64) * stride.to_u64() + 15u64
+        let row0 = py.to_u64() * stride.to_u64()
+        let span = (ch - 1u64) * stride.to_u64()
+        if row0 > 0xffff_ffffu64 || span > 0xffff_ffffu64 { return false }
+        let base0_u64 = row0 + px.to_u64() * 2u64 + luma_off.to_u64()
+        let last_end = base0_u64 + span + 15u64
         if last_end > pixels.len || last_end > 0xffff_ffffu64 { return false }
 
         // Pass 1: find min/max luma directly in pixels (avoids 192 B stack zero-fill
@@ -129,8 +132,11 @@ pub fn screentext_cell_bitmap(
     }
 
     // RGB888 / BGR888 fallback: 2-pass direct scan without a 192 B stack buffer.
-    let base0_u64 = py.to_u64() * stride.to_u64() + px.to_u64() * 3u64
-    let last_end = base0_u64 + (ch - 1u64) * stride.to_u64() + 24u64
+    let row0 = py.to_u64() * stride.to_u64()
+    let span = (ch - 1u64) * stride.to_u64()
+    if row0 > 0xffff_ffffu64 || span > 0xffff_ffffu64 { return false }
+    let base0_u64 = row0 + px.to_u64() * 3u64
+    let last_end = base0_u64 + span + 24u64
     if last_end > pixels.len || last_end > 0xffff_ffffu64 { return false }
     let base0 = base0_u64.to_u32()
     let lo: u8 = 255u8
@@ -342,7 +348,7 @@ pub fn screentext_glyph_lookup(font: [u8], hash: u32) -> u16 {
     let hi: u32 = (font.len >> 3u64).to_u32()
     while lo < hi {
         let mid: u32 = lo + ((hi - lo) >> 1u32)
-        let off = (mid << 3u32).to_u64()
+        let off = mid.to_u64() << 3u64
         let h = st_read_u32_le(font, off)
         if h == hash {
             return st_read_u16_le(font, off + 4u64)

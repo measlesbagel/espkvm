@@ -87,7 +87,7 @@ pub fn vws_send_decide(flags: u32, now_us: i64, window: i64, mut st: [i64]) -> u
 pub fn vws_send_avg_update(prev_avg_us: i64, sample_us: i64) -> i64 {
     // Truncating divide-by-4 via shift avoids a libgcc __divdi3 call every video frame on RV32.
     let diff = sample_us - prev_avg_us
-    let step = if diff >= 0i64 { diff >> 2i64 } else { 0i64 - ((0i64 - diff) >> 2i64) }
+    let step = if diff >= 0i64 { diff >> 2i64 } else { (diff + 3i64) >> 2i64 }
     prev_avg_us + step
 }
 

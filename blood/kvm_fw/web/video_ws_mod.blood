@@ -34,7 +34,7 @@ const VWS_ST_OFF_MARKS: u64 = 32656u64
 const VWS_ST_GRID_BYTES: u64 = 34696u64
 const VWS_HIGHLIGHT_MAX: u64 = 128u64
 
-// PSRAM state block anchored at `RT_SLOT_VIDEO_WS` (2432 bytes total).
+// PSRAM state block anchored at `RT_SLOT_VIDEO_WS` (2464 bytes total).
 // 0..8:      httpd: u64
 // 8..16:     xmit_mu: u64
 // 16..24:    video_mu: u64
