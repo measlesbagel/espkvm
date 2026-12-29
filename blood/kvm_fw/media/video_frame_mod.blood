@@ -128,6 +128,14 @@ pub fn vf_payload_internal() -> i32 needs { Rt } {
     mem_rd_i32(st + VF_OFF_PAYLOAD)
 }
 
+pub fn vf_slot_count_internal() -> i32 needs { Rt } {
+    let st = Rt.slot_get(RT_SLOT_VIDEO_FRAME)
+    if st == 0u64 {
+        return 0i32
+    }
+    mem_rd_i32(st + VF_OFF_SLOTS)
+}
+
 pub fn vf_viewer_count_internal() -> i32 needs { Rt } {
     let st = Rt.slot_get(RT_SLOT_VIDEO_FRAME)
     if st == 0u64 {

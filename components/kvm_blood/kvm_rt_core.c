@@ -480,6 +480,11 @@ int64_t kvm_rt_time_us(void)
 #endif
 }
 
+uint32_t kvm_rt_time_ms(void)
+{
+    return (uint32_t)((uint64_t)kvm_rt_time_us() / 1000ULL);
+}
+
 int64_t kvm_rt_unix_sec(void)
 {
     return (int64_t)time(NULL);

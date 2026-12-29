@@ -118,6 +118,32 @@ priv fn vws_u16_le(buf: [u8], off: u64) -> u16 {
     (buf[off].to_u32() | (buf[off + 1u64].to_u32() << 8u32)).to_u16()
 }
 
+priv fn vws_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn vws_i64_le(buf: [u8], off: u64) -> i64 {
+    let lo = vws_u32_le(buf, off).to_u64()
+    let hi = vws_u32_le(buf, off + 4u64).to_u64()
+    (lo | (hi << 32u64)).to_i64()
+}
+
+priv fn vws_put_u32_le(mut buf: [u8], off: u64, v: u32) {
+    buf[off] = (v & 0xffu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn vws_put_i64_le(mut buf: [u8], off: u64, v: i64) {
+    let u = v.to_u64()
+    vws_put_u32_le(mut buf, off, (u & 0xffff_ffffu64).to_u32())
+    vws_put_u32_le(mut buf, off + 4u64, (u >> 32u64).to_u32())
+}
+
 priv fn vws_hdr() -> u64 needs { Rt } {
     Rt.slot_get(RT_SLOT_VIDEO_WS)
 }
@@ -1160,11 +1186,14 @@ pub fn vws_sender_task_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps }
     let packet: u64 = 0u64
     let packet_cap: u64 = 0u64
     let last_seq: u32 = 0u32
+    let cached_w: u16 = 0u16
+    let cached_h: u16 = 0u16
 
     let f_u64: [u64; 6] = [0u64; 6]
     let f_i64: [i64; 2] = [0i64; 2]
     let vflat: [u32; 7] = [0u32; 7]
     let hdr_bytes: [u8; 12] = [0u8; 12]
+    let slot_raw: [u8; 48] = [0u8; 48]
     let dec_st: [i64; 4] = [0i64; 4]
     let log_buf: [u8; 96] = [0u8; 96]
 
@@ -1197,82 +1226,50 @@ pub fn vws_sender_task_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps }
         let missed = last_seq != 0u32 && vws_wrap_sub_u32(f_seq, last_seq) > 1u32
         last_seq = f_seq
 
-        let packet_len = kvm_shared.VIDEO_HDR_LEN + data_len
-        if packet_cap < packet_len {
-            let grown = Rt.psram_realloc(packet, packet_len)
-            if grown == 0u64 {
-                vf_release_internal(slot)
-                Rt.sleep_ms(50u32)
-                continue
-            }
-            packet = grown
-            packet_cap = packet_len
-        }
-
-        SysDeps.capture_status_flat(mut vflat[..])
-        let width = (vflat[1] & 0xffffu32).to_u16()
-        let height = (vflat[2] & 0xffffu32).to_u16()
-        let pts_ms = ((Rt.time_us() / 1000i64).to_u64() & 0xffffu64).to_u16()
-
-        // Exact 12-byte kvm_video_hdr_t layout (components/kvm_proto/include/kvm_proto.h):
-        //   0: magic (0x4b), 1: payload type, 2..3: width LE, 4..5: height LE,
-        //   6..9: seq LE, 10..11: pts_ms LE.
-        hdr_bytes[0] = kvm_shared.VIDEO_MAGIC
-        hdr_bytes[1] = f_payload.to_u8()
-        hdr_bytes[2] = (width & 0xffu16).to_u8()
-        hdr_bytes[3] = (width >> 8u16).to_u8()
-        hdr_bytes[4] = (height & 0xffu16).to_u8()
-        hdr_bytes[5] = (height >> 8u16).to_u8()
-        hdr_bytes[6] = (f_seq & 0xffu32).to_u8()
-        hdr_bytes[7] = ((f_seq >> 8u32) & 0xffu32).to_u8()
-        hdr_bytes[8] = ((f_seq >> 16u32) & 0xffu32).to_u8()
-        hdr_bytes[9] = ((f_seq >> 24u32) & 0xffu32).to_u8()
-        hdr_bytes[10] = (pts_ms & 0xffu16).to_u8()
-        hdr_bytes[11] = (pts_ms >> 8u16).to_u8()
-        Rt.write_bytes(packet, hdr_bytes[..])
-        if data_len > 0u64 {
-            Rt.memcpy_raw(packet + kvm_shared.VIDEO_HDR_LEN, data_addr, data_len)
-        }
-        vf_release_internal(slot)
-
+        // Run flow-control decision BEFORE any frame copy so skipped frames
+        // never copy payload bytes or allocate PSRAM. Batch the 48 B slot
+        // read/write into 2 FFI calls instead of 14 scalar mem_rd/mem_wr calls.
+        let send_t0 = Rt.time_us()
         Rt.mutex_lock(mu)
-        if !vws_sender_owns_locked(hdr, idx, fd, gen) {
+        let sb = vws_slot_addr(hdr, idx)
+        Rt.read_bytes(sb, mut slot_raw[..])
+        let owns_now = vws_u32_le(slot_raw[..], VWS_S_FD).to_i32() == fd
+            && vws_u32_le(slot_raw[..], VWS_S_GEN) == gen
+        if !owns_now {
             Rt.mutex_unlock(mu)
+            vf_release_internal(slot)
             break
         }
-        let sb = vws_slot_addr(hdr, idx)
+        let solo_viewer = mem_rd_u8(hdr + VWS_OFF_VIDEO_COUNT) == 1u8
         let is_h264 = f_payload == VWS_PAYLOAD_H264
         let window: i64 = if is_h264 {
             kvm_core.VWS_ACK_WINDOW_H264
         } else {
             kvm_shared.VIDEO_ACK_WINDOW.to_i64()
         }
-        let acks_on = mem_rd_u8(sb + VWS_S_ACKS) != 0u8
+        let acks_on = slot_raw[VWS_S_ACKS] != 0u8
         let flags: u32 = (if missed { kvm_core.VWS_FLAG_MISSED } else { 0u32 })
             | (if is_h264 { kvm_core.VWS_FLAG_H264 } else { 0u32 })
             | (if keyframe { kvm_core.VWS_FLAG_KEYFRAME } else { 0u32 })
             | (if acks_on { kvm_core.VWS_FLAG_ACKS } else { 0u32 })
 
-        let need_key_b = mem_rd_u8(sb + VWS_S_NEED_KEY) != 0u8
-        let ack_lost_b = mem_rd_u8(sb + VWS_S_ACK_LOST) != 0u8
-        dec_st[0] = mem_rd_i32(sb + VWS_S_UNACKED).to_i64()
-        dec_st[1] = mem_rd_i64(sb + VWS_S_SENT_AT)
+        let need_key_b = slot_raw[VWS_S_NEED_KEY] != 0u8
+        let ack_lost_b = slot_raw[VWS_S_ACK_LOST] != 0u8
+        dec_st[0] = vws_u32_le(slot_raw[..], VWS_S_UNACKED).to_i32().to_i64()
+        dec_st[1] = vws_i64_le(slot_raw[..], VWS_S_SENT_AT)
         dec_st[2] = (if need_key_b { kvm_core.VWS_ST_NEED_KEY } else { 0i64 })
             | (if ack_lost_b { kvm_core.VWS_ST_ACK_LOST } else { 0i64 })
-        dec_st[3] = mem_rd_i64(sb + VWS_S_SEND_T0)
+        dec_st[3] = vws_i64_le(slot_raw[..], VWS_S_SEND_T0)
 
-        let act = kvm_core.vws_send_decide(flags, Rt.time_us(), window, mut dec_st[..])
-        mem_wr_i32(sb + VWS_S_UNACKED, dec_st[0].to_i32())
-        mem_wr_i64(sb + VWS_S_SENT_AT, dec_st[1])
-        mem_wr_u8(
-            sb + VWS_S_NEED_KEY,
-            if (dec_st[2] & kvm_core.VWS_ST_NEED_KEY) != 0i64 { 1u8 } else { 0u8 },
-        )
-        mem_wr_u8(
-            sb + VWS_S_ACK_LOST,
-            if (dec_st[2] & kvm_core.VWS_ST_ACK_LOST) != 0i64 { 1u8 } else { 0u8 },
-        )
-        mem_wr_i64(sb + VWS_S_SEND_T0, dec_st[3])
+        let act = kvm_core.vws_send_decide(flags, send_t0, window, mut dec_st[..])
+        vws_put_u32_le(mut slot_raw[..], VWS_S_UNACKED, dec_st[0].to_i32().to_u32())
+        vws_put_i64_le(mut slot_raw[..], VWS_S_SENT_AT, dec_st[1])
+        slot_raw[VWS_S_NEED_KEY] =
+            if (dec_st[2] & kvm_core.VWS_ST_NEED_KEY) != 0i64 { 1u8 } else { 0u8 }
+        slot_raw[VWS_S_ACK_LOST] =
+            if (dec_st[2] & kvm_core.VWS_ST_ACK_LOST) != 0i64 { 1u8 } else { 0u8 }
+        vws_put_i64_le(mut slot_raw[..], VWS_S_SEND_T0, dec_st[3])
+        Rt.write_bytes(sb, slot_raw[..])
         let do_send = (act & kvm_core.VWS_ACT_SEND) != 0u32
         let do_repair = (act & kvm_core.VWS_ACT_REPAIR) != 0u32
         Rt.mutex_unlock(mu)
@@ -1281,19 +1278,88 @@ pub fn vws_sender_task_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps }
             vf_req_repair_keyframe_internal()
         }
         if !do_send {
+            vf_release_internal(slot)
             continue
         }
 
-        let send_t0 = Rt.time_us()
-        let send_r = ws_send_frame_raw_internal(
-            server,
-            fd,
-            VWS_WS_TYPE_BINARY,
-            packet,
-            packet_len,
-        )
-        let send_ms = (Rt.time_us() - send_t0) / 1000i64
-        if send_ms > 500i64 {
+        // Refresh cached resolution on keyframes (mode changes always force a
+        // keyframe) or before the first frame, avoiding a spinlock every P-frame.
+        if keyframe || cached_w == 0u16 {
+            SysDeps.capture_status_flat(mut vflat[..])
+            cached_w = (vflat[1] & 0xffffu32).to_u16()
+            cached_h = (vflat[2] & 0xffffu32).to_u16()
+        }
+        let pts_ms = (Rt.time_ms() & 0xffffu32).to_u16()
+
+        // Exact 12-byte kvm_video_hdr_t layout (components/kvm_proto/include/kvm_proto.h):
+        //   0: magic (0x4b), 1: payload type, 2..3: width LE, 4..5: height LE,
+        //   6..9: seq LE, 10..11: pts_ms LE.
+        hdr_bytes[0] = kvm_shared.VIDEO_MAGIC
+        hdr_bytes[1] = f_payload.to_u8()
+        hdr_bytes[2] = (cached_w & 0xffu16).to_u8()
+        hdr_bytes[3] = (cached_w >> 8u16).to_u8()
+        hdr_bytes[4] = (cached_h & 0xffu16).to_u8()
+        hdr_bytes[5] = (cached_h >> 8u16).to_u8()
+        hdr_bytes[6] = (f_seq & 0xffu32).to_u8()
+        hdr_bytes[7] = ((f_seq >> 8u32) & 0xffu32).to_u8()
+        hdr_bytes[8] = ((f_seq >> 16u32) & 0xffu32).to_u8()
+        hdr_bytes[9] = ((f_seq >> 24u32) & 0xffu32).to_u8()
+        hdr_bytes[10] = (pts_ms & 0xffu16).to_u8()
+        hdr_bytes[11] = (pts_ms >> 8u16).to_u8()
+
+        // Zero-copy path: with 1 viewer and >= 3 frame slots, send directly
+        // from the pinned slot using its 128 B headroom (slots 1 & 2 ping-pong
+        // freely for the encoder even if this viewer stalls). Multi-viewer or
+        // 2-slot fallback copies into a private PSRAM buffer with 32 B headroom
+        // so both paths emit a single coalesced RFC6455 write.
+        let send_r: i32 = ESP_FAIL
+        if solo_viewer && vf_slot_count_internal() >= 3i32 {
+            send_r = ws_send_video_raw_internal(
+                server,
+                fd,
+                hdr_bytes[..],
+                data_addr,
+                data_len,
+                true,
+            )
+            vf_release_internal(slot)
+        } else {
+            let need_cap = 32u64 + data_len
+            if packet_cap < need_cap {
+                let grown = Rt.psram_realloc(packet, need_cap)
+                if grown == 0u64 {
+                    vf_release_internal(slot)
+                    Rt.sleep_ms(50u32)
+                    continue
+                }
+                packet = grown
+                packet_cap = need_cap
+            }
+            let payload_dst = packet + 32u64
+            if data_len > 0u64 {
+                Rt.memcpy_raw(payload_dst, data_addr, data_len)
+            }
+            vf_release_internal(slot)
+            send_r = ws_send_video_raw_internal(
+                server,
+                fd,
+                hdr_bytes[..],
+                payload_dst,
+                data_len,
+                true,
+            )
+        }
+
+        let send_t1 = Rt.time_us()
+        let send_dur_us = if send_t1 > send_t0 { send_t1 - send_t0 } else { 0i64 }
+        if send_dur_us > 500000i64 {
+            let clamped_us: u32 = if send_dur_us < 4000000000i64 {
+                send_dur_us.to_u32()
+            } else {
+                4000000000u32
+            }
+            let slow_ms = clamped_us / 1000u32
+            let packet_len = kvm_shared.VIDEO_HDR_LEN + data_len
             let lp = wh_push_bytes(mut log_buf[..], 0u64, b"slow video send fd=")
             lp = wh_push_i64(mut log_buf[..], lp, fd.to_i64())
             lp = wh_push_bytes(mut log_buf[..], lp, b" len=")
@@ -1301,7 +1367,7 @@ pub fn vws_sender_task_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps }
             lp = wh_push_bytes(mut log_buf[..], lp, b" key=")
             lp = wh_push_u64(mut log_buf[..], lp, if keyframe { 1u64 } else { 0u64 })
             lp = wh_push_bytes(mut log_buf[..], lp, b" took ")
-            lp = wh_push_i64(mut log_buf[..], lp, send_ms)
+            lp = wh_push_u64(mut log_buf[..], lp, slow_ms.to_u64())
             lp = wh_push_bytes(mut log_buf[..], lp, b"ms")
             Rt.log(RT_LOG_WARN, b"web", log_buf[0u64..lp])
         }
@@ -1311,7 +1377,7 @@ pub fn vws_sender_task_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps }
             let sb2 = vws_slot_addr(hdr, idx)
             mem_wr_i64(sb2 + VWS_S_SEND_T0, 0i64)
             let prev_avg = mem_rd_i64(sb2 + VWS_S_SEND_AVG)
-            let next_avg = kvm_core.vws_send_avg_update(prev_avg, send_ms * 1000i64)
+            let next_avg = kvm_core.vws_send_avg_update(prev_avg, send_dur_us)
             mem_wr_i64(sb2 + VWS_S_SEND_AVG, next_avg)
             if send_r != ESP_OK {
                 vws_drop_client_locked(hdr, idx)
@@ -1323,11 +1389,10 @@ pub fn vws_sender_task_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps }
             break
         }
 
-        let now_done = Rt.time_us()
-        timing_sent(f_seq, now_done)
+        timing_sent(f_seq, send_t1)
         if f_src_us > 0i64 {
-            let send_us = if now_done > f_at_us { (now_done - f_at_us).to_u32() } else { 0u32 }
-            let total_us = if now_done > f_src_us { (now_done - f_src_us).to_u32() } else { 0u32 }
+            let send_us = if send_t1 > f_at_us { (send_t1 - f_at_us).to_u32() } else { 0u32 }
+            let total_us = if send_t1 > f_src_us { (send_t1 - f_src_us).to_u32() } else { 0u32 }
             Rt.capture_status_add_sent(send_us, total_us)
         }
     }

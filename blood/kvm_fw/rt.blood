@@ -150,6 +150,7 @@ shareable extern service Rt {
     fn cstr_write(dst_addr: u64, dst_cap: u64, src: [u8]) = "kvm_rt_cstr_write";
 
     fn time_us() -> i64 = "kvm_rt_time_us";
+    fn time_ms() -> u32 = "kvm_rt_time_ms";
     fn unix_sec() -> i64 = "kvm_rt_unix_sec";
     fn set_unix_sec(sec: i64) = "kvm_rt_set_unix_sec";
     fn localtime(epoch: i64, mut out: [i32]) = "kvm_rt_localtime";
@@ -642,6 +643,14 @@ shareable extern service Rt {
         ws_type: u32,
         data: [u8],
     ) -> i32 = "kvm_rt_httpd_ws_send_frame_slice";
+    fn httpd_ws_send_video_raw(
+        hd: u64,
+        fd: i32,
+        hdr: [u8],
+        data_addr: u64,
+        data_len: u64,
+        use_headroom: bool,
+    ) -> i32 = "kvm_rt_httpd_ws_send_video_raw";
 
     fn usb_mouse_rel(btn: u8, dx: i16, dy: i16, wheel: i8, hwheel: i8) = "kvm_rt_usb_mouse_rel";
     fn usb_consumer(usage: u16) = "kvm_rt_usb_consumer";
