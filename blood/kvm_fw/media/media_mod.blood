@@ -516,7 +516,12 @@ pub fn media_init() -> i32 needs { Rt, TaskSyms } {
     Rt.slot_set(RT_SLOT_MEDIA, hdr)
 
     let fn_addr = TaskSyms.media_task().raw()
-    if !Rt.spawn_task(fn_addr, 0u64, b"media", MEDIA_TASK_STACK, MEDIA_TASK_PRIO, false) {
+    // Virtual media backends (URL HTTP, browser WS) never write SPI flash/NVS.
+    let spawned = Rt.spawn_task(fn_addr, 0u64, b"media", MEDIA_TASK_STACK, MEDIA_TASK_PRIO, true)
+    if !spawned {
+        spawned = Rt.spawn_task(fn_addr, 0u64, b"media", MEDIA_TASK_STACK, MEDIA_TASK_PRIO, false)
+    }
+    if !spawned {
         Rt.slot_set(RT_SLOT_MEDIA, 0u64)
         Rt.queue_delete(q)
         Rt.mutex_delete(lock)

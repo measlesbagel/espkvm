@@ -320,7 +320,10 @@ pub fn rtc_svc_init(capture_bus: u64) needs { Rt, SysDeps, TaskSyms } {
     }
 
     let fn_addr = TaskSyms.rtc_task().raw()
-    let _ = Rt.spawn_task(fn_addr, 0u64, b"rtc", RTC_TASK_STACK, RTC_TASK_PRIO, false)
+    // RTC sync only performs I2C transfers and system-clock reads; PSRAM stack frees DRAM.
+    if !Rt.spawn_task(fn_addr, 0u64, b"rtc", RTC_TASK_STACK, RTC_TASK_PRIO, true) {
+        let _ = Rt.spawn_task(fn_addr, 0u64, b"rtc", RTC_TASK_STACK, RTC_TASK_PRIO, false)
+    }
 }
 
 pub fn rtc_svc_chip_id() -> u8 needs { Rt } {

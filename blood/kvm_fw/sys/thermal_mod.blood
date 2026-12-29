@@ -194,14 +194,12 @@ pub fn thermal_svc_init() needs { Rt, TaskSyms } {
     }
     mem_wr_u64(hdr + THERM_OFF_SENSOR_H, h_arr[0])
     mem_wr_i32(hdr + THERM_OFF_STATE, THERM_STATE_NORMAL)
-    let ok = Rt.spawn_task(
-        TaskSyms.thermal_task().raw(),
-        0u64,
-        b"kvm_therm",
-        THERM_TASK_STACK,
-        THERM_TASK_PRIO,
-        false,
-    )
+    let fn_addr = TaskSyms.thermal_task().raw()
+    // Thermal polling only reads the on-chip sensor and RAM settings; PSRAM stack frees DRAM.
+    let ok = Rt.spawn_task(fn_addr, 0u64, b"kvm_therm", THERM_TASK_STACK, THERM_TASK_PRIO, true)
+    if !ok {
+        ok = Rt.spawn_task(fn_addr, 0u64, b"kvm_therm", THERM_TASK_STACK, THERM_TASK_PRIO, false)
+    }
     if !ok {
         Rt.log(RT_LOG_WARN, b"thermal", b"thermal task spawn failed")
         mem_wr_i32(hdr + THERM_OFF_STATE, THERM_STATE_UNKNOWN)

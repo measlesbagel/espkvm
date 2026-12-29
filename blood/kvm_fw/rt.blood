@@ -137,6 +137,7 @@ shareable extern service Rt {
     fn memcmp_raw(a: u64, b: u64, len: u64) -> bool = "kvm_rt_memcmp_raw";
     fn read_bytes(src: u64, mut dst: [u8]) = "kvm_rt_read_bytes";
     fn write_bytes(dst: u64, src: [u8]) = "kvm_rt_write_bytes";
+    fn write_bytes_z(dst: u64, src: [u8]) = "kvm_rt_write_bytes_z";
     fn rd_u8(addr: u64) -> u8 = "kvm_rt_rd_u8";
     fn wr_u8(addr: u64, val: u8) = "kvm_rt_wr_u8";
     fn rd_u16(addr: u64) -> u16 = "kvm_rt_rd_u16";

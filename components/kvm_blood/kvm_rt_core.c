@@ -365,15 +365,27 @@ void kvm_rt_write_bytes(uint64_t dst, const uint8_t *src, size_t len)
     }
 }
 
+void kvm_rt_write_bytes_z(uint64_t dst, const uint8_t *src, size_t len)
+{
+    if (!dst) {
+        return;
+    }
+    uint8_t *p = (uint8_t *)(uintptr_t)dst;
+    if (src && len) {
+        memcpy(p, src, len);
+    }
+    p[len] = 0u;
+}
+
 uint8_t kvm_rt_rd_u8(uint64_t addr)
 {
-    return addr ? *(const volatile uint8_t *)(uintptr_t)addr : 0u;
+    return addr ? *(const uint8_t *)(uintptr_t)addr : 0u;
 }
 
 void kvm_rt_wr_u8(uint64_t addr, uint8_t val)
 {
     if (addr) {
-        *(volatile uint8_t *)(uintptr_t)addr = val;
+        *(uint8_t *)(uintptr_t)addr = val;
     }
 }
 
