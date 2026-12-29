@@ -100,21 +100,6 @@ pub fn mem_push_hex2_z(mut dst: [u8], pos: u64, val: u8) -> u64 {
     pos
 }
 
-/// Append JSON-escaped `src` bytes (without quotes) to `out`.
-pub fn mem_bytes_push_json_escaped(mut out: std.bytes.Bytes, src: [u8]) {
-    if src.len == 0u64 {
-        return
-    }
-    let cap = src.len * 2u64 + 4u64
-    let esc = std.bytes.Bytes.zeroed(cap)
-    let n: u32 = 0u32
-    {
-        let dst: [u8] = esc.slice_mut(0u64, cap)
-        n = kvm_core.mqtt_json_escape(src, mut dst)
-    }
-    out.push_bytes(esc.view_range(0u64, n.to_u64()))
-}
-
 /// Append RFC 8259 JSON-escaped bytes (without quotes) into a PSRAM buffer at `base + pos`.
 pub fn mem_psram_push_json_escaped(
     base: u64,
