@@ -252,9 +252,10 @@ KVM_RT_HOST_WEAK uint64_t kvm_rt_dram_calloc(uint64_t bytes)
         return 0;
     }
 #ifdef ESP_PLATFORM
-    void *p = heap_caps_calloc(1, (size_t)bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    /* Guarantee 8-byte alignment for Blood RV32 `i64:64` (`std.ffi.Ptr<u64|i64>`). */
+    void *p = heap_caps_aligned_calloc(8, 1, (size_t)bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!p) {
-        p = heap_caps_calloc(1, (size_t)bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        p = heap_caps_aligned_calloc(8, 1, (size_t)bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     }
     return (uint64_t)(uintptr_t)p;
 #else
@@ -268,8 +269,8 @@ KVM_RT_HOST_WEAK uint64_t kvm_rt_psram_calloc(uint64_t bytes)
         return 0;
     }
 #ifdef ESP_PLATFORM
-    return (uint64_t)(uintptr_t)heap_caps_calloc(1, (size_t)bytes,
-                                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    return (uint64_t)(uintptr_t)heap_caps_aligned_calloc(8, 1, (size_t)bytes,
+                                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 #else
     return (uint64_t)(uintptr_t)calloc(1, (size_t)bytes);
 #endif

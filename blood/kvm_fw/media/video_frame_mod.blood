@@ -129,12 +129,12 @@ pub fn vf_payload_internal() -> i32 needs { Rt } {
     mem_rd_i32(st + VF_OFF_PAYLOAD)
 }
 
-pub fn vf_slot_count_internal() -> i32 needs { Rt } {
+pub fn vf_slot_count_internal() -> i32 needs { Rt, std.Unsafe } {
     let st = Rt.slot_get(RT_SLOT_VIDEO_FRAME)
     if st == 0u64 {
         return 0i32
     }
-    mem_rd_i32(st + VF_OFF_SLOTS)
+    ptr_rd<i32>(st, VF_OFF_SLOTS)
 }
 
 pub fn vf_viewer_count_internal() -> i32 needs { Rt } {
@@ -197,13 +197,13 @@ pub fn vf_upload_end_internal() needs { Rt } {
     Rt.crit_exit(RT_CRIT_VF_VIEWERS)
 }
 
-pub fn vf_upload_active_internal() -> bool needs { Rt } {
+pub fn vf_upload_active_internal() -> bool needs { Rt, std.Unsafe } {
     let st = Rt.slot_get(RT_SLOT_VIDEO_FRAME)
     if st == 0u64 {
         return false
     }
     Rt.crit_enter(RT_CRIT_VF_VIEWERS)
-    let active = mem_rd_i32(st + VF_OFF_UPLOADS) > 0i32
+    let active = ptr_rd<i32>(st, VF_OFF_UPLOADS) > 0i32
     Rt.crit_exit(RT_CRIT_VF_VIEWERS)
     active
 }
@@ -248,14 +248,14 @@ pub fn vf_set_demand_cb_internal(fn_addr: u64) needs { Rt } {
     Rt.crit_exit(RT_CRIT_VF_VIEWERS)
 }
 
-pub fn vf_wanted_internal(lead_us: i64) -> bool needs { Rt } {
+pub fn vf_wanted_internal(lead_us: i64) -> bool needs { Rt, std.Unsafe } {
     let st = Rt.slot_get(RT_SLOT_VIDEO_FRAME)
     if st == 0u64 {
         return true
     }
     Rt.crit_enter(RT_CRIT_VF_VIEWERS)
-    let cb = mem_rd_u64(st + VF_OFF_DEMAND_CB)
-    let viewers = mem_rd_i32(st + VF_OFF_VIEWERS)
+    let cb = ptr_rd<u64>(st, VF_OFF_DEMAND_CB)
+    let viewers = ptr_rd<i32>(st, VF_OFF_VIEWERS)
     Rt.crit_exit(RT_CRIT_VF_VIEWERS)
     if cb == 0u64 || viewers != 1i32 {
         return true
@@ -273,36 +273,36 @@ pub fn vf_req_keyframe_internal() needs { Rt } {
     Rt.crit_exit(RT_CRIT_VF_VIEWERS)
 }
 
-pub fn vf_req_repair_keyframe_internal() needs { Rt } {
+pub fn vf_req_repair_keyframe_internal() needs { Rt, std.Unsafe } {
     let st = vf_ensure_state()
     if st == 0u64 {
         return
     }
     let now_us = Rt.time_us()
     Rt.crit_enter(RT_CRIT_VF_VIEWERS)
-    let last_us = mem_rd_u64(st + VF_OFF_REPAIR_US).to_i64()
+    let last_us = ptr_rd<u64>(st, VF_OFF_REPAIR_US).to_i64()
     if now_us - last_us > 300000i64 {
-        mem_wr_u64(st + VF_OFF_REPAIR_US, now_us.to_u64())
-        mem_wr_u8(st + VF_OFF_KEY_WANTED, 1u8)
+        ptr_wr<u64>(st, VF_OFF_REPAIR_US, now_us.to_u64())
+        ptr_wr<u8>(st, VF_OFF_KEY_WANTED, 1u8)
     }
     Rt.crit_exit(RT_CRIT_VF_VIEWERS)
 }
 
-pub fn vf_take_keyframe_req_internal() -> bool needs { Rt } {
+pub fn vf_take_keyframe_req_internal() -> bool needs { Rt, std.Unsafe } {
     let st = Rt.slot_get(RT_SLOT_VIDEO_FRAME)
     if st == 0u64 {
         return false
     }
     Rt.crit_enter(RT_CRIT_VF_VIEWERS)
-    let wanted = mem_rd_u8(st + VF_OFF_KEY_WANTED) != 0u8
+    let wanted = ptr_rd<u8>(st, VF_OFF_KEY_WANTED) != 0u8
     if wanted {
-        mem_wr_u8(st + VF_OFF_KEY_WANTED, 0u8)
+        ptr_wr<u8>(st, VF_OFF_KEY_WANTED, 0u8)
     }
     Rt.crit_exit(RT_CRIT_VF_VIEWERS)
     wanted
 }
 
-pub fn vf_acquire_internal(mut out_u64: [u64], mut out_i64: [i64]) -> bool needs { Rt } {
+pub fn vf_acquire_internal(mut out_u64: [u64], mut out_i64: [i64]) -> bool needs { Rt, std.Unsafe } {
     if out_u64.len >= 6u64 {
         let i: u64 = 0u64
         while i < 6u64 {
@@ -318,31 +318,31 @@ pub fn vf_acquire_internal(mut out_u64: [u64], mut out_i64: [i64]) -> bool needs
     if st == 0u64 {
         return false
     }
-    let mu = mem_rd_u64(st + VF_OFF_MUTEX)
+    let mu = ptr_rd<u64>(st, VF_OFF_MUTEX)
     if mu == 0u64 || !Rt.mutex_lock_ms(mu, 500u32) {
         return false
     }
     let got = false
-    let f = mem_rd_i32(st + VF_OFF_FRONT)
+    let f = ptr_rd<i32>(st, VF_OFF_FRONT)
     if f >= 0i32 && f.to_u64() < VF_SLOT_COUNT {
         let fu = f.to_u64()
-        let buf = mem_rd_u64(st + VF_OFF_BUF + fu * 8u64)
-        let flen = mem_rd_u64(st + VF_OFF_LEN + fu * 8u64)
-        let cap = mem_rd_u64(st + VF_OFF_CAP)
+        let buf = ptr_rd<u64>(st, VF_OFF_BUF + fu * 8u64)
+        let flen = ptr_rd<u64>(st, VF_OFF_LEN + fu * 8u64)
+        let cap = ptr_rd<u64>(st, VF_OFF_CAP)
         if buf != 0u64 && flen > 0u64 && flen <= cap {
-            let r = mem_rd_u8(st + VF_OFF_REF + fu)
-            mem_wr_u8(st + VF_OFF_REF + fu, r + 1u8)
+            let r = ptr_rd<u8>(st, VF_OFF_REF + fu)
+            ptr_wr<u8>(st, VF_OFF_REF + fu, r + 1u8)
             if out_u64.len >= 6u64 {
                 out_u64[0] = f.to_u32().to_u64()
                 out_u64[1] = buf
                 out_u64[2] = flen
                 out_u64[3] = vf_seq_internal().to_u64()
-                out_u64[4] = mem_rd_i32(st + VF_OFF_PAYLOAD).to_u32().to_u64()
-                out_u64[5] = mem_rd_u8(st + VF_OFF_KEY + fu).to_u64()
+                out_u64[4] = ptr_rd<i32>(st, VF_OFF_PAYLOAD).to_u32().to_u64()
+                out_u64[5] = ptr_rd<u8>(st, VF_OFF_KEY + fu).to_u64()
             }
             if out_i64.len >= 2u64 {
-                out_i64[0] = mem_rd_u64(st + VF_OFF_AT_US + fu * 8u64).to_i64()
-                out_i64[1] = mem_rd_u64(st + VF_OFF_SRC_US + fu * 8u64).to_i64()
+                out_i64[0] = ptr_rd<u64>(st, VF_OFF_AT_US + fu * 8u64).to_i64()
+                out_i64[1] = ptr_rd<u64>(st, VF_OFF_SRC_US + fu * 8u64).to_i64()
             }
             got = true
         }
@@ -351,7 +351,7 @@ pub fn vf_acquire_internal(mut out_u64: [u64], mut out_i64: [i64]) -> bool needs
     got
 }
 
-pub fn vf_release_internal(slot: i32) needs { Rt } {
+pub fn vf_release_internal(slot: i32) needs { Rt, std.Unsafe } {
     if slot < 0i32 || slot.to_u64() >= VF_SLOT_COUNT {
         return
     }
@@ -359,38 +359,38 @@ pub fn vf_release_internal(slot: i32) needs { Rt } {
     if st == 0u64 {
         return
     }
-    let mu = mem_rd_u64(st + VF_OFF_MUTEX)
+    let mu = ptr_rd<u64>(st, VF_OFF_MUTEX)
     if mu == 0u64 {
         return
     }
     Rt.mutex_lock(mu)
     let su = slot.to_u64()
-    let r = mem_rd_u8(st + VF_OFF_REF + su)
+    let r = ptr_rd<u8>(st, VF_OFF_REF + su)
     if r > 0u8 {
-        mem_wr_u8(st + VF_OFF_REF + su, r - 1u8)
+        ptr_wr<u8>(st, VF_OFF_REF + su, r - 1u8)
     }
     Rt.mutex_unlock(mu)
 }
 
-pub fn vf_wait_new_internal(seen: u32, timeout_ms: u32) -> bool needs { Rt } {
+pub fn vf_wait_new_internal(seen: u32, timeout_ms: u32) -> bool needs { Rt, std.Unsafe } {
     if vf_seq_internal() != seen {
         return true
     }
     let st = Rt.slot_get(RT_SLOT_VIDEO_FRAME)
-    if st == 0u64 || mem_rd_u64(st + VF_OFF_READY) == 0u64 {
+    if st == 0u64 || ptr_rd<u64>(st, VF_OFF_READY) == 0u64 {
         let ms = if timeout_ms < 5u32 { 5u32 } else { timeout_ms }
         Rt.sleep_ms(ms)
         return vf_seq_internal() != seen
     }
     let slot: i32 = -1i32
     Rt.crit_enter(RT_CRIT_VF_WAITERS)
-    let mask = mem_rd_u16(st + VF_OFF_WMASK)
+    let mask = ptr_rd<u16>(st, VF_OFF_WMASK)
     if mask != 0xffffu16 {
         let b: u32 = 0u32
         while b < 16u32 {
             let bit = (1u32 << b).to_u16()
             if (mask & bit) == 0u16 {
-                mem_wr_u16(st + VF_OFF_WMASK, mask | bit)
+                ptr_wr<u16>(st, VF_OFF_WMASK, mask | bit)
                 slot = b.to_i32()
                 break
             }
@@ -408,15 +408,15 @@ pub fn vf_wait_new_internal(seen: u32, timeout_ms: u32) -> bool needs { Rt } {
     }
 
     let su = slot.to_u64()
-    let sem = mem_rd_u64(st + VF_OFF_WSEM + su * 8u64)
+    let sem = ptr_rd<u64>(st, VF_OFF_WSEM + su * 8u64)
     let _ = Rt.bsem_take_ms(sem, 0u32)
     if vf_seq_internal() == seen {
         let _ = Rt.bsem_take_ms(sem, timeout_ms)
     }
     let clear_bit = (1u32 << slot.to_u32()).to_u16()
     Rt.crit_enter(RT_CRIT_VF_WAITERS)
-    let cur_m = mem_rd_u16(st + VF_OFF_WMASK)
-    mem_wr_u16(st + VF_OFF_WMASK, cur_m & ~clear_bit)
+    let cur_m = ptr_rd<u16>(st, VF_OFF_WMASK)
+    ptr_wr<u16>(st, VF_OFF_WMASK, cur_m & ~clear_bit)
     Rt.crit_exit(RT_CRIT_VF_WAITERS)
     vf_seq_internal() != seen
 }
@@ -429,83 +429,87 @@ pub fn vf_store_init_ffi() needs { Rt } {
 }
 
 @export("kvm_blood_vf_install")
-pub fn vf_install_ffi(payload: i32, bufs: [u64], count: i32, cap: u64) needs { Rt } {
-    if count <= 0i32 || count.to_u64() > VF_SLOT_COUNT {
-        return
+pub fn vf_install_ffi(payload: i32, bufs: [u64], count: i32, cap: u64) {
+    provide { Rt, std.Unsafe } {
+        if count <= 0i32 || count.to_u64() > VF_SLOT_COUNT {
+            return
+        }
+        let st = Rt.slot_get(RT_SLOT_VIDEO_FRAME)
+        if st == 0u64 {
+            return
+        }
+        let mu = ptr_rd<u64>(st, VF_OFF_MUTEX)
+        if mu == 0u64 {
+            return
+        }
+        Rt.mutex_lock(mu)
+        let i: u64 = 0u64
+        while i < VF_SLOT_COUNT {
+            let ptr = if i < count.to_u64() && i < bufs.len { bufs[i] } else { 0u64 }
+            ptr_wr<u64>(st, VF_OFF_BUF + i * 8u64, ptr)
+            ptr_wr<u64>(st, VF_OFF_LEN + i * 8u64, 0u64)
+            ptr_wr<u8>(st, VF_OFF_REF + i, 0u8)
+            ptr_wr<u8>(st, VF_OFF_KEY + i, 0u8)
+            i += 1u64
+        }
+        ptr_wr<i32>(st, VF_OFF_SLOTS, count)
+        ptr_wr<u64>(st, VF_OFF_CAP, cap)
+        ptr_wr<i32>(st, VF_OFF_PAYLOAD, payload)
+        ptr_wr<i32>(st, VF_OFF_FRONT, -1i32)
+        let _ = vf_bump_seq()
+        Rt.mutex_unlock(mu)
     }
-    let st = Rt.slot_get(RT_SLOT_VIDEO_FRAME)
-    if st == 0u64 {
-        return
-    }
-    let mu = mem_rd_u64(st + VF_OFF_MUTEX)
-    if mu == 0u64 {
-        return
-    }
-    Rt.mutex_lock(mu)
-    let i: u64 = 0u64
-    while i < VF_SLOT_COUNT {
-        let ptr = if i < count.to_u64() && i < bufs.len { bufs[i] } else { 0u64 }
-        mem_wr_u64(st + VF_OFF_BUF + i * 8u64, ptr)
-        mem_wr_u64(st + VF_OFF_LEN + i * 8u64, 0u64)
-        mem_wr_u8(st + VF_OFF_REF + i, 0u8)
-        mem_wr_u8(st + VF_OFF_KEY + i, 0u8)
-        i += 1u64
-    }
-    mem_wr_i32(st + VF_OFF_SLOTS, count)
-    mem_wr_u64(st + VF_OFF_CAP, cap)
-    mem_wr_i32(st + VF_OFF_PAYLOAD, payload)
-    mem_wr_i32(st + VF_OFF_FRONT, -1i32)
-    let _ = vf_bump_seq()
-    Rt.mutex_unlock(mu)
 }
 
 @export("kvm_blood_vf_quiesce")
-pub fn vf_quiesce_ffi(timeout_ms: u32) -> bool needs { Rt } {
-    let st = Rt.slot_get(RT_SLOT_VIDEO_FRAME)
-    if st == 0u64 {
-        return true
-    }
-    let mu = mem_rd_u64(st + VF_OFF_MUTEX)
-    if mu == 0u64 {
-        return true
-    }
-    let deadline = Rt.time_us() + timeout_ms.to_i64() * 1000i64
-    while true {
-        let busy = false
-        if Rt.mutex_lock_ms(mu, 200u32) {
-            let i: u64 = 0u64
-            while i < VF_SLOT_COUNT {
-                if mem_rd_u8(st + VF_OFF_REF + i) != 0u8 {
-                    busy = true
-                }
-                i += 1u64
-            }
-            if !busy {
-                mem_wr_i32(st + VF_OFF_FRONT, -1i32)
-                mem_wr_i32(st + VF_OFF_PAYLOAD, 0i32)
-                let j: u64 = 0u64
-                while j < VF_SLOT_COUNT {
-                    mem_wr_u64(st + VF_OFF_BUF + j * 8u64, 0u64)
-                    mem_wr_u64(st + VF_OFF_LEN + j * 8u64, 0u64)
-                    j += 1u64
-                }
-                mem_wr_i32(st + VF_OFF_SLOTS, 0i32)
-                mem_wr_u64(st + VF_OFF_CAP, 0u64)
-            }
-            Rt.mutex_unlock(mu)
-        } else {
-            busy = true
-        }
-        if !busy {
+pub fn vf_quiesce_ffi(timeout_ms: u32) -> bool {
+    provide { Rt, std.Unsafe } {
+        let st = Rt.slot_get(RT_SLOT_VIDEO_FRAME)
+        if st == 0u64 {
             return true
         }
-        if Rt.time_us() >= deadline {
-            Rt.log(RT_LOG_WARN, b"video", b"frame store still in use, cannot release buffers")
-            return false
+        let mu = ptr_rd<u64>(st, VF_OFF_MUTEX)
+        if mu == 0u64 {
+            return true
         }
-        Rt.sleep_ms(10u32)
+        let deadline = Rt.time_us() + timeout_ms.to_i64() * 1000i64
+        while true {
+            let busy = false
+            if Rt.mutex_lock_ms(mu, 200u32) {
+                let i: u64 = 0u64
+                while i < VF_SLOT_COUNT {
+                    if ptr_rd<u8>(st, VF_OFF_REF + i) != 0u8 {
+                        busy = true
+                    }
+                    i += 1u64
+                }
+                if !busy {
+                    ptr_wr<i32>(st, VF_OFF_FRONT, -1i32)
+                    ptr_wr<i32>(st, VF_OFF_PAYLOAD, 0i32)
+                    let j: u64 = 0u64
+                    while j < VF_SLOT_COUNT {
+                        ptr_wr<u64>(st, VF_OFF_BUF + j * 8u64, 0u64)
+                        ptr_wr<u64>(st, VF_OFF_LEN + j * 8u64, 0u64)
+                        j += 1u64
+                    }
+                    ptr_wr<i32>(st, VF_OFF_SLOTS, 0i32)
+                    ptr_wr<u64>(st, VF_OFF_CAP, 0u64)
+                }
+                Rt.mutex_unlock(mu)
+            } else {
+                busy = true
+            }
+            if !busy {
+                return true
+            }
+            if Rt.time_us() >= deadline {
+                Rt.log(RT_LOG_WARN, b"video", b"frame store still in use, cannot release buffers")
+                return false
+            }
+            Rt.sleep_ms(10u32)
+        }
+        false
     }
-    false
 }
 
 @export("kvm_blood_vf_begin_write")
@@ -514,148 +518,160 @@ pub fn vf_begin_write_ffi(
     mut out_buf: [u64],
     mut out_cap: [u64],
     timeout_ms: u32,
-) -> i32 needs { Rt } {
-    if out_slot.len == 0u64 || out_buf.len == 0u64 {
-        return ESP_ERR_INVALID_ARG
-    }
-    let st = Rt.slot_get(RT_SLOT_VIDEO_FRAME)
-    if st == 0u64 {
-        return ESP_ERR_INVALID_ARG
-    }
-    let mu = mem_rd_u64(st + VF_OFF_MUTEX)
-    if mu == 0u64 {
-        return ESP_ERR_INVALID_ARG
-    }
-    let deadline = Rt.time_us() + timeout_ms.to_i64() * 1000i64
-    while true {
-        let found: i32 = -1i32
-        if Rt.mutex_lock_ms(mu, 200u32) {
-            let slots = mem_rd_i32(st + VF_OFF_SLOTS)
-            if slots == 0i32 {
-                Rt.mutex_unlock(mu)
-                return ESP_ERR_INVALID_STATE
-            }
-            let front = mem_rd_i32(st + VF_OFF_FRONT)
-            let i: i32 = 0i32
-            while i < slots && i.to_u64() < VF_SLOT_COUNT {
-                let iu = i.to_u64()
-                let buf = mem_rd_u64(st + VF_OFF_BUF + iu * 8u64)
-                let rf = mem_rd_u8(st + VF_OFF_REF + iu)
-                if buf != 0u64 && rf == 0u8 && i != front {
-                    found = i
-                    out_slot[0] = i
-                    out_buf[0] = buf
-                    if out_cap.len > 0u64 {
-                        out_cap[0] = mem_rd_u64(st + VF_OFF_CAP)
-                    }
-                    break
+) -> i32 {
+    provide { Rt, std.Unsafe } {
+        if out_slot.len == 0u64 || out_buf.len == 0u64 {
+            return ESP_ERR_INVALID_ARG
+        }
+        let st = Rt.slot_get(RT_SLOT_VIDEO_FRAME)
+        if st == 0u64 {
+            return ESP_ERR_INVALID_ARG
+        }
+        let mu = ptr_rd<u64>(st, VF_OFF_MUTEX)
+        if mu == 0u64 {
+            return ESP_ERR_INVALID_ARG
+        }
+        let deadline = Rt.time_us() + timeout_ms.to_i64() * 1000i64
+        while true {
+            let found: i32 = -1i32
+            if Rt.mutex_lock_ms(mu, 200u32) {
+                let slots = ptr_rd<i32>(st, VF_OFF_SLOTS)
+                if slots == 0i32 {
+                    Rt.mutex_unlock(mu)
+                    return ESP_ERR_INVALID_STATE
                 }
-                i += 1i32
+                let front = ptr_rd<i32>(st, VF_OFF_FRONT)
+                let i: i32 = 0i32
+                while i < slots && i.to_u64() < VF_SLOT_COUNT {
+                    let iu = i.to_u64()
+                    let buf = ptr_rd<u64>(st, VF_OFF_BUF + iu * 8u64)
+                    let rf = ptr_rd<u8>(st, VF_OFF_REF + iu)
+                    if buf != 0u64 && rf == 0u8 && i != front {
+                        found = i
+                        out_slot[0] = i
+                        out_buf[0] = buf
+                        if out_cap.len > 0u64 {
+                            out_cap[0] = ptr_rd<u64>(st, VF_OFF_CAP)
+                        }
+                        break
+                    }
+                    i += 1i32
+                }
+                Rt.mutex_unlock(mu)
             }
-            Rt.mutex_unlock(mu)
+            if found >= 0i32 {
+                return ESP_OK
+            }
+            if Rt.time_us() >= deadline {
+                return ESP_ERR_TIMEOUT
+            }
+            Rt.sleep_ticks(1u32)
         }
-        if found >= 0i32 {
-            return ESP_OK
-        }
-        if Rt.time_us() >= deadline {
-            return ESP_ERR_TIMEOUT
-        }
-        Rt.sleep_ticks(1u32)
+        ESP_ERR_TIMEOUT
     }
-    ESP_ERR_TIMEOUT
 }
 
 @export("kvm_blood_vf_set_source_time")
-pub fn vf_set_source_time_ffi(landed_us: i64) needs { Rt } {
-    let st = vf_ensure_state()
-    if st != 0u64 {
-        mem_wr_u64(st + VF_OFF_NEXT_SRC_US, landed_us.to_u64())
+pub fn vf_set_source_time_ffi(landed_us: i64) {
+    provide { Rt, std.Unsafe } {
+        let st = vf_ensure_state()
+        if st != 0u64 {
+            ptr_wr<u64>(st, VF_OFF_NEXT_SRC_US, landed_us.to_u64())
+        }
     }
 }
 
 @export("kvm_blood_vf_publish")
-pub fn vf_publish_ffi(slot: i32, len: u64, keyframe: bool) needs { Rt } {
-    if slot < 0i32 || slot.to_u64() >= VF_SLOT_COUNT {
-        return
-    }
-    let st = Rt.slot_get(RT_SLOT_VIDEO_FRAME)
-    if st == 0u64 {
-        return
-    }
-    let mu = mem_rd_u64(st + VF_OFF_MUTEX)
-    if mu == 0u64 {
-        return
-    }
-    Rt.mutex_lock(mu)
-    let su = slot.to_u64()
-    let at_us = Rt.time_us()
-    let src_us = mem_rd_u64(st + VF_OFF_NEXT_SRC_US).to_i64()
-    mem_wr_u64(st + VF_OFF_LEN + su * 8u64, len)
-    mem_wr_u8(st + VF_OFF_KEY + su, if keyframe { 1u8 } else { 0u8 })
-    mem_wr_u64(st + VF_OFF_AT_US + su * 8u64, at_us.to_u64())
-    mem_wr_u64(st + VF_OFF_SRC_US + su * 8u64, src_us.to_u64())
-    mem_wr_i32(st + VF_OFF_FRONT, slot)
-    let seq = vf_bump_seq()
-    let ready = mem_rd_u64(st + VF_OFF_READY)
-    Rt.mutex_unlock(mu)
-
-    timing_frame(seq, src_us, at_us)
-
-    if ready == 0u64 {
-        return
-    }
-    // Snapshot the 16-bit active-waiter mask in one critical section (replaces
-    // 16 separate spinlock enter/exit + mem_rd_u8 cycles = 48 -> 3 FFI calls).
-    Rt.crit_enter(RT_CRIT_VF_WAITERS)
-    let wmask = mem_rd_u16(st + VF_OFF_WMASK)
-    Rt.crit_exit(RT_CRIT_VF_WAITERS)
-    let rem = wmask
-    let b: u64 = 0u64
-    while rem != 0u16 {
-        if (rem & 1u16) != 0u16 {
-            Rt.bsem_give(mem_rd_u64(st + VF_OFF_WSEM + b * 8u64))
+pub fn vf_publish_ffi(slot: i32, len: u64, keyframe: bool) {
+    provide { Rt, std.Unsafe } {
+        if slot < 0i32 || slot.to_u64() >= VF_SLOT_COUNT {
+            return
         }
-        rem = rem >> 1u16
-        b += 1u64
+        let st = Rt.slot_get(RT_SLOT_VIDEO_FRAME)
+        if st == 0u64 {
+            return
+        }
+        let mu = ptr_rd<u64>(st, VF_OFF_MUTEX)
+        if mu == 0u64 {
+            return
+        }
+        Rt.mutex_lock(mu)
+        let su = slot.to_u64()
+        let at_us = Rt.time_us()
+        let src_us = ptr_rd<u64>(st, VF_OFF_NEXT_SRC_US).to_i64()
+        ptr_wr<u64>(st, VF_OFF_LEN + su * 8u64, len)
+        ptr_wr<u8>(st, VF_OFF_KEY + su, if keyframe { 1u8 } else { 0u8 })
+        ptr_wr<u64>(st, VF_OFF_AT_US + su * 8u64, at_us.to_u64())
+        ptr_wr<u64>(st, VF_OFF_SRC_US + su * 8u64, src_us.to_u64())
+        ptr_wr<i32>(st, VF_OFF_FRONT, slot)
+        let seq = vf_bump_seq()
+        let ready = ptr_rd<u64>(st, VF_OFF_READY)
+        Rt.mutex_unlock(mu)
+
+        timing_frame(seq, src_us, at_us)
+
+        if ready == 0u64 {
+            return
+        }
+        // Snapshot the 16-bit active-waiter mask in one critical section (replaces
+        // 16 separate spinlock enter/exit + mem_rd_u8 cycles = 48 -> 3 FFI calls).
+        Rt.crit_enter(RT_CRIT_VF_WAITERS)
+        let wmask = ptr_rd<u16>(st, VF_OFF_WMASK)
+        Rt.crit_exit(RT_CRIT_VF_WAITERS)
+        let rem = wmask
+        let b: u64 = 0u64
+        while rem != 0u16 {
+            if (rem & 1u16) != 0u16 {
+                Rt.bsem_give(ptr_rd<u64>(st, VF_OFF_WSEM + b * 8u64))
+            }
+            rem = rem >> 1u16
+            b += 1u64
+        }
     }
 }
 
 @export("kvm_blood_vf_front_matches")
-pub fn vf_front_matches_ffi(data_addr: u64, len: u64) -> bool needs { Rt } {
-    if data_addr == 0u64 || len == 0u64 {
-        return false
-    }
-    let st = Rt.slot_get(RT_SLOT_VIDEO_FRAME)
-    if st == 0u64 {
-        return false
-    }
-    let mu = mem_rd_u64(st + VF_OFF_MUTEX)
-    if mu == 0u64 {
-        return false
-    }
-    Rt.mutex_lock(mu)
-    let same = false
-    let f = mem_rd_i32(st + VF_OFF_FRONT)
-    if f >= 0i32 && f.to_u64() < VF_SLOT_COUNT {
-        let fu = f.to_u64()
-        let buf = mem_rd_u64(st + VF_OFF_BUF + fu * 8u64)
-        let flen = mem_rd_u64(st + VF_OFF_LEN + fu * 8u64)
-        if buf != 0u64 && flen == len {
-            same = Rt.memcmp_raw(buf, data_addr, len)
+pub fn vf_front_matches_ffi(data_addr: u64, len: u64) -> bool {
+    provide { Rt, std.Unsafe } {
+        if data_addr == 0u64 || len == 0u64 {
+            return false
         }
+        let st = Rt.slot_get(RT_SLOT_VIDEO_FRAME)
+        if st == 0u64 {
+            return false
+        }
+        let mu = ptr_rd<u64>(st, VF_OFF_MUTEX)
+        if mu == 0u64 {
+            return false
+        }
+        Rt.mutex_lock(mu)
+        let same = false
+        let f = ptr_rd<i32>(st, VF_OFF_FRONT)
+        if f >= 0i32 && f.to_u64() < VF_SLOT_COUNT {
+            let fu = f.to_u64()
+            let buf = ptr_rd<u64>(st, VF_OFF_BUF + fu * 8u64)
+            let flen = ptr_rd<u64>(st, VF_OFF_LEN + fu * 8u64)
+            if buf != 0u64 && flen == len {
+                same = Rt.memcmp_raw(buf, data_addr, len)
+            }
+        }
+        Rt.mutex_unlock(mu)
+        same
     }
-    Rt.mutex_unlock(mu)
-    same
 }
 
 @export("kvm_blood_vf_acquire")
-pub fn vf_acquire_ffi(mut out_u64: [u64], mut out_i64: [i64]) -> bool needs { Rt } {
-    vf_acquire_internal(mut out_u64, mut out_i64)
+pub fn vf_acquire_ffi(mut out_u64: [u64], mut out_i64: [i64]) -> bool {
+    provide { Rt, std.Unsafe } {
+        vf_acquire_internal(mut out_u64, mut out_i64)
+    }
 }
 
 @export("kvm_blood_vf_release")
-pub fn vf_release_ffi(slot: i32) needs { Rt } {
-    vf_release_internal(slot)
+pub fn vf_release_ffi(slot: i32) {
+    provide { Rt, std.Unsafe } {
+        vf_release_internal(slot)
+    }
 }
 
 @export("kvm_blood_vf_seq")
@@ -669,8 +685,10 @@ pub fn vf_payload_ffi() -> i32 needs { Rt } {
 }
 
 @export("kvm_blood_vf_wait_new")
-pub fn vf_wait_new_ffi(seen: u32, timeout_ms: u32) -> bool needs { Rt } {
-    vf_wait_new_internal(seen, timeout_ms)
+pub fn vf_wait_new_ffi(seen: u32, timeout_ms: u32) -> bool {
+    provide { Rt, std.Unsafe } {
+        vf_wait_new_internal(seen, timeout_ms)
+    }
 }
 
 @export("kvm_blood_vf_viewer_enter")
@@ -689,8 +707,10 @@ pub fn vf_viewer_count_ffi() -> i32 needs { Rt } {
 }
 
 @export("kvm_blood_vf_wanted")
-pub fn vf_wanted_ffi(lead_us: i64) -> bool needs { Rt } {
-    vf_wanted_internal(lead_us)
+pub fn vf_wanted_ffi(lead_us: i64) -> bool {
+    provide { Rt, std.Unsafe } {
+        vf_wanted_internal(lead_us)
+    }
 }
 
 @export("kvm_blood_vf_upload_begin")
@@ -699,8 +719,10 @@ pub fn vf_upload_begin_ffi() needs { Rt } {
 }
 
 @export("kvm_blood_vf_upload_active")
-pub fn vf_upload_active_ffi() -> bool needs { Rt } {
-    vf_upload_active_internal()
+pub fn vf_upload_active_ffi() -> bool {
+    provide { Rt, std.Unsafe } {
+        vf_upload_active_internal()
+    }
 }
 
 @export("kvm_blood_vf_req_keyframe")
@@ -709,8 +731,10 @@ pub fn vf_req_keyframe_ffi() needs { Rt } {
 }
 
 @export("kvm_blood_vf_take_keyframe_req")
-pub fn vf_take_keyframe_req_ffi() -> bool needs { Rt } {
-    vf_take_keyframe_req_internal()
+pub fn vf_take_keyframe_req_ffi() -> bool {
+    provide { Rt, std.Unsafe } {
+        vf_take_keyframe_req_internal()
+    }
 }
 
 // ---- Flat-screen duration tracker (`capture_flat.c`) ----------------------
@@ -726,86 +750,98 @@ pub fn vf_flat_tick_ffi(
     pixels: u64,
     bytes_per_px: u8,
     luma_off: u8,
-) needs { Rt } {
-    let st = vf_ensure_state()
-    if st == 0u64 {
-        return
-    }
-    let res = kvm_core.video_flat_is_flat(frame, pixels, bytes_per_px, luma_off)
-    if res == 0u8 {
+) {
+    provide { Rt, std.Unsafe } {
+        let st = vf_ensure_state()
+        if st == 0u64 {
+            return
+        }
+        let res = kvm_core.video_flat_is_flat(frame, pixels, bytes_per_px, luma_off)
+        if res == 0u8 {
+            Rt.crit_enter(RT_CRIT_VF_VIEWERS)
+            ptr_wr<u32>(st, VF_OFF_FLAT_SINCE, 0u32)
+            Rt.crit_exit(RT_CRIT_VF_VIEWERS)
+            return
+        }
+        let dark: u8 = if res == 2u8 { 1u8 } else { 0u8 }
+        let now = vf_flat_now_ms()
         Rt.crit_enter(RT_CRIT_VF_VIEWERS)
-        mem_wr_u32(st + VF_OFF_FLAT_SINCE, 0u32)
+        let since = ptr_rd<u32>(st, VF_OFF_FLAT_SINCE)
+        let prev_dark = ptr_rd<u8>(st, VF_OFF_FLAT_DARK)
+        if since == 0u32 || dark != prev_dark {
+            ptr_wr<u32>(st, VF_OFF_FLAT_SINCE, now)
+        }
+        ptr_wr<u8>(st, VF_OFF_FLAT_DARK, dark)
         Rt.crit_exit(RT_CRIT_VF_VIEWERS)
-        return
     }
-    let dark: u8 = if res == 2u8 { 1u8 } else { 0u8 }
-    let now = vf_flat_now_ms()
-    Rt.crit_enter(RT_CRIT_VF_VIEWERS)
-    let since = mem_rd_u32(st + VF_OFF_FLAT_SINCE)
-    let prev_dark = mem_rd_u8(st + VF_OFF_FLAT_DARK)
-    if since == 0u32 || dark != prev_dark {
-        mem_wr_u32(st + VF_OFF_FLAT_SINCE, now)
-    }
-    mem_wr_u8(st + VF_OFF_FLAT_DARK, dark)
-    Rt.crit_exit(RT_CRIT_VF_VIEWERS)
 }
 
 @export("kvm_blood_flat_forget")
-pub fn vf_flat_forget_ffi() needs { Rt } {
-    let st = Rt.slot_get(RT_SLOT_VIDEO_FRAME)
-    if st == 0u64 {
-        return
+pub fn vf_flat_forget_ffi() {
+    provide { Rt, std.Unsafe } {
+        let st = Rt.slot_get(RT_SLOT_VIDEO_FRAME)
+        if st == 0u64 {
+            return
+        }
+        Rt.crit_enter(RT_CRIT_VF_VIEWERS)
+        ptr_wr<u32>(st, VF_OFF_FLAT_SINCE, 0u32)
+        Rt.crit_exit(RT_CRIT_VF_VIEWERS)
     }
-    Rt.crit_enter(RT_CRIT_VF_VIEWERS)
-    mem_wr_u32(st + VF_OFF_FLAT_SINCE, 0u32)
-    Rt.crit_exit(RT_CRIT_VF_VIEWERS)
 }
 
 @export("kvm_blood_flat_dark")
-pub fn vf_flat_dark_ffi() -> bool needs { Rt } {
-    let st = Rt.slot_get(RT_SLOT_VIDEO_FRAME)
-    if st == 0u64 {
-        return false
+pub fn vf_flat_dark_ffi() -> bool {
+    provide { Rt, std.Unsafe } {
+        let st = Rt.slot_get(RT_SLOT_VIDEO_FRAME)
+        if st == 0u64 {
+            return false
+        }
+        Rt.crit_enter(RT_CRIT_VF_VIEWERS)
+        let dark = ptr_rd<u8>(st, VF_OFF_FLAT_DARK) != 0u8
+        Rt.crit_exit(RT_CRIT_VF_VIEWERS)
+        dark
     }
-    Rt.crit_enter(RT_CRIT_VF_VIEWERS)
-    let dark = mem_rd_u8(st + VF_OFF_FLAT_DARK) != 0u8
-    Rt.crit_exit(RT_CRIT_VF_VIEWERS)
-    dark
 }
 
 @export("kvm_blood_flat_ms")
-pub fn vf_flat_ms_ffi() -> u32 needs { Rt } {
-    let st = Rt.slot_get(RT_SLOT_VIDEO_FRAME)
-    if st == 0u64 {
-        return 0u32
+pub fn vf_flat_ms_ffi() -> u32 {
+    provide { Rt, std.Unsafe } {
+        let st = Rt.slot_get(RT_SLOT_VIDEO_FRAME)
+        if st == 0u64 {
+            return 0u32
+        }
+        Rt.crit_enter(RT_CRIT_VF_VIEWERS)
+        let since = ptr_rd<u32>(st, VF_OFF_FLAT_SINCE)
+        Rt.crit_exit(RT_CRIT_VF_VIEWERS)
+        if since == 0u32 {
+            return 0u32
+        }
+        let held = vf_sub_u32(vf_flat_now_ms(), since)
+        if held < VF_FLAT_SETTLE_MS { 0u32 } else { held }
     }
-    Rt.crit_enter(RT_CRIT_VF_VIEWERS)
-    let since = mem_rd_u32(st + VF_OFF_FLAT_SINCE)
-    Rt.crit_exit(RT_CRIT_VF_VIEWERS)
-    if since == 0u32 {
-        return 0u32
-    }
-    let held = vf_sub_u32(vf_flat_now_ms(), since)
-    if held < VF_FLAT_SETTLE_MS { 0u32 } else { held }
 }
 
 // ---- Capture pixel-format selector (`capture_pixfmt.c`) -------------------
 
 @export("kvm_blood_pixfmt_select")
-pub fn vf_pixfmt_select_ffi(use_uyvy: bool) needs { Rt } {
-    let st = vf_ensure_state()
-    if st != 0u64 {
-        mem_wr_u8(st + VF_OFF_PIX_UYVY, if use_uyvy { 1u8 } else { 0u8 })
+pub fn vf_pixfmt_select_ffi(use_uyvy: bool) {
+    provide { Rt, std.Unsafe } {
+        let st = vf_ensure_state()
+        if st != 0u64 {
+            ptr_wr<u8>(st, VF_OFF_PIX_UYVY, if use_uyvy { 1u8 } else { 0u8 })
+        }
     }
 }
 
 @export("kvm_blood_pixfmt_is_uyvy")
-pub fn vf_pixfmt_is_uyvy_ffi() -> bool needs { Rt } {
-    let st = Rt.slot_get(RT_SLOT_VIDEO_FRAME)
-    if st == 0u64 {
-        return false
+pub fn vf_pixfmt_is_uyvy_ffi() -> bool {
+    provide { Rt, std.Unsafe } {
+        let st = Rt.slot_get(RT_SLOT_VIDEO_FRAME)
+        if st == 0u64 {
+            return false
+        }
+        ptr_rd<u8>(st, VF_OFF_PIX_UYVY) != 0u8
     }
-    mem_rd_u8(st + VF_OFF_PIX_UYVY) != 0u8
 }
 
 // ---- H.264 probe cost model & reporting (`h264_probe.c`) ------------------

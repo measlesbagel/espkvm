@@ -54,6 +54,26 @@ pub fn mem_wr_i64(addr: u64, val: i64) needs { Rt } {
     Rt.wr_u64(addr, val.to_u64())
 }
 
+/// Direct raw-memory read at `base + off` for naturally aligned fields
+/// (8-byte aligned base guaranteed by `kvm_rt_{dram,psram}_calloc`).
+/// Uses `@overflow(wrap)` to avoid 64-bit checked-add traps and traps cleanly
+/// if `base == 0`. Inlines to single loads under `--opt=s`/`--opt=2`; `--opt=z`
+/// shares out-of-line helpers for minimum flash.
+@inline(always)
+@overflow(wrap)
+pub fn ptr_rd<T: std.Copy>(base: u64, off: u64) -> T needs { std.Unsafe } {
+    assert base != 0u64
+    std.ffi.Ptr.from_raw<T>(base + off).read()
+}
+
+/// Direct raw-memory write at `base + off` for naturally aligned fields.
+@inline(always)
+@overflow(wrap)
+pub fn ptr_wr<T: std.Copy>(base: u64, off: u64, move val: T) needs { std.Unsafe } {
+    assert base != 0u64
+    std.ffi.MutPtr.from_raw<T>(base + off).write(move val)
+}
+
 pub fn mem_cstr_len(s: [u8]) -> u64 {
     let i: u64 = 0u64
     while i < s.len {
