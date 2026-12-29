@@ -197,62 +197,15 @@ priv fn um_copy_cstr(mut dst: [u8], src: [u8]) {
 }
 
 priv fn um_buf_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
-    if dst.len == 0u64 {
-        return 0u64
-    }
-    let lim = dst.len - 1u64
-    let w = pos
-    let i: u64 = 0u64
-    while i < src.len && w < lim {
-        dst[w] = src[i]
-        w += 1u64
-        i += 1u64
-    }
-    if w < dst.len {
-        dst[w] = 0u8
-    }
-    w
+    wh_push_bytes(mut dst, pos, src)
 }
 
 priv fn um_buf_u64(mut dst: [u8], pos: u64, val: u64) -> u64 {
-    let tmp: [u8; 24] = [0u8; 24]
-    let n: u64 = 0u64
-    let v = val
-    if v == 0u64 {
-        tmp[0] = 48u8
-        n = 1u64
-    } else {
-        while v > 0u64 && n < 24u64 {
-            tmp[n] = (48u64 + (v % 10u64)).to_u8()
-            v = v / 10u64
-            n += 1u64
-        }
-    }
-    if dst.len == 0u64 {
-        return 0u64
-    }
-    let lim = dst.len - 1u64
-    let w = pos
-    while n > 0u64 && w < lim {
-        n -= 1u64
-        dst[w] = tmp[n]
-        w += 1u64
-    }
-    if w < dst.len {
-        dst[w] = 0u8
-    }
-    w
+    wh_push_u64(mut dst, pos, val)
 }
 
 priv fn um_buf_i64(mut dst: [u8], pos: u64, val: i64) -> u64 {
-    if val == -9223372036854775808i64 {
-        return um_buf_bytes(mut dst, pos, b"-9223372036854775808")
-    }
-    if val < 0i64 {
-        let p = um_buf_bytes(mut dst, pos, b"-")
-        return um_buf_u64(mut dst, p, (0i64 - val).to_u64())
-    }
-    um_buf_u64(mut dst, pos, val.to_u64())
+    wh_push_i64(mut dst, pos, val)
 }
 
 priv fn um_is_https(url: [u8]) -> bool {

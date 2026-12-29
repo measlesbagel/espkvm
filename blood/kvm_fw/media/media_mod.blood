@@ -118,52 +118,17 @@ priv fn med_unpack_u64(buf: [u8], off: u64) -> u64 {
 // ---- Zero-heap log formatting helpers -------------------------------------
 
 priv fn med_buf_put_str(mut dst: [u8], pos: u64, lit: str) -> u64 {
-    let w = pos
-    let i: u64 = 0u64
-    while i < lit.len && w < dst.len {
-        dst[w] = lit.byte(i)
-        w += 1u64
-        i += 1u64
-    }
-    w
+    wh_push_str(mut dst, pos, lit)
 }
 
 priv fn med_buf_put_bytes(mut dst: [u8], pos: u64, src: [u8], max_len: u64) -> u64 {
     let slen = mem_cstr_len(src)
     let limit = if slen < max_len { slen } else { max_len }
-    let w = pos
-    let i: u64 = 0u64
-    while i < limit && w < dst.len {
-        dst[w] = src[i]
-        w += 1u64
-        i += 1u64
-    }
-    w
+    wh_push_bytes(mut dst, pos, src[0u64..limit])
 }
 
 priv fn med_buf_put_u64(mut dst: [u8], pos: u64, val: u64) -> u64 {
-    let w = pos
-    if val == 0u64 {
-        if w < dst.len {
-            dst[w] = 48u8
-            w += 1u64
-        }
-        return w
-    }
-    let digits: [u8; 24] = [0u8; 24]
-    let n: u64 = 0u64
-    let v = val
-    while v > 0u64 && n < 24u64 {
-        digits[n] = (48u64 + (v % 10u64)).to_u8()
-        v = v / 10u64
-        n += 1u64
-    }
-    while n > 0u64 && w < dst.len {
-        n -= 1u64
-        dst[w] = digits[n]
-        w += 1u64
-    }
-    w
+    wh_push_u64(mut dst, pos, val)
 }
 
 priv fn med_log_insert(

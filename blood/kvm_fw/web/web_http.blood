@@ -11,7 +11,7 @@ pub fn wh_push_bytes(mut buf: [u8], pos: u64, src: [u8]) -> u64 {
         return 0u64
     }
     let lim = buf.len - 1u64
-    let w = pos
+    let w = if pos < lim { pos } else { lim }
     let i: u64 = 0u64
     while i < src.len && w < lim {
         buf[w] = src[i]
@@ -37,7 +37,7 @@ pub fn wh_push_str(mut buf: [u8], pos: u64, s: str) -> u64 {
         return 0u64
     }
     let lim = buf.len - 1u64
-    let w = pos
+    let w = if pos < lim { pos } else { lim }
     let i: u64 = 0u64
     while i < s.len && w < lim {
         buf[w] = s.byte(i)
@@ -81,8 +81,8 @@ pub fn wh_push_u64(mut buf: [u8], pos: u64, v: u64) -> u64 {
             x /= 10u64
         }
     }
-    let w = pos
     let lim = if buf.len > 0u64 { buf.len - 1u64 } else { 0u64 }
+    let w = if pos < lim { pos } else { lim }
     let r = n
     while r > 0u64 && w < lim {
         r -= 1u64
