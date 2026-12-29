@@ -7,7 +7,6 @@ idf_component_register(
         "capture_loop.c"
         "capture_mjpeg.c"
         "capture_h264.c"
-        "capture_screentext.c"
         "capture_snapshot.c"
         "h264_ref_pool.c"
     INCLUDE_DIRS "include"

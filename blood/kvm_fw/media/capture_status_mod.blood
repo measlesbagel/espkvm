@@ -1,0 +1,441 @@
+// SPDX-FileCopyrightText: 2026 ESP-KVM contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood capture telemetry accumulators, rolling 1-second window, and
+/// adaptive link-quality controller (migrated from `capture.c`).
+namespace kvm_fw;
+
+// Internal DRAM state block (`RT_SLOT_CAP_STATUS`, 256 bytes) so spinlock-
+// guarded updates never stall on PSRAM cache misses.
+priv const CST_STATE_BYTES: u64 = 256u64
+
+// 8-byte aligned window / timestamp fields (0..72).
+priv const CST_OFF_WIN_START_US: u64 = 0u64       // i64
+priv const CST_OFF_WIN_BYTES: u64 = 8u64          // u64
+priv const CST_OFF_WIN_ENCODE_US: u64 = 16u64     // u64
+priv const CST_OFF_WIN_PPA_US: u64 = 24u64        // u64
+priv const CST_OFF_WIN_WAIT_US: u64 = 32u64       // u64
+priv const CST_OFF_WIN_SEND_US: u64 = 40u64       // u64
+priv const CST_OFF_WIN_TOTAL_US: u64 = 48u64      // u64
+priv const CST_OFF_LINK_LAST_MISS_US: u64 = 56u64 // i64
+priv const CST_OFF_LINK_LAST_STEP_US: u64 = 64u64 // i64
+
+// 4-byte aligned window counters & status fields (72..164).
+priv const CST_OFF_WIN_FRAMES: u64 = 72u64          // u32
+priv const CST_OFF_WIN_SKIPPED: u64 = 76u64         // u32
+priv const CST_OFF_WIN_ENCODES: u64 = 80u64         // u32
+priv const CST_OFF_WIN_WAITS: u64 = 84u64           // u32
+priv const CST_OFF_WIN_SENDS: u64 = 88u64           // u32
+priv const CST_OFF_WIN_TOTAL_MAX_US: u64 = 92u64    // u32
+priv const CST_OFF_WIN_MISSES: u64 = 96u64          // u32
+priv const CST_OFF_LINK_PCT: u64 = 100u64           // u32 (starts at 100)
+
+priv const CST_OFF_ST_HRES: u64 = 104u64            // u32
+priv const CST_OFF_ST_VRES: u64 = 108u64            // u32
+priv const CST_OFF_ST_FPS_X100: u64 = 112u64        // u32
+priv const CST_OFF_ST_KBPS: u64 = 116u64            // u32
+priv const CST_OFF_ST_MODE_CHANGES: u64 = 120u64    // u32
+priv const CST_OFF_ST_SKIPPED_FPS_X100: u64 = 124u64 // u32
+priv const CST_OFF_ST_ENCODE_US: u64 = 128u64       // u32
+priv const CST_OFF_ST_PPA_US: u64 = 132u64          // u32
+priv const CST_OFF_ST_ENCODER_BUSY_PCT: u64 = 136u64 // u32
+priv const CST_OFF_ST_AUDIO_HZ: u64 = 140u64        // u32
+priv const CST_OFF_ST_LAG_WAIT_MS: u64 = 144u64     // u32
+priv const CST_OFF_ST_LAG_SEND_MS: u64 = 148u64     // u32
+priv const CST_OFF_ST_LAG_TOTAL_MS: u64 = 152u64    // u32
+priv const CST_OFF_ST_LAG_TOTAL_MAX_MS: u64 = 156u64 // u32
+priv const CST_OFF_STATUS_LINK_PCT: u64 = 160u64    // u32 (0 until first tick)
+
+// 1-byte status flags / bytes (164..169).
+priv const CST_OFF_ST_SIGNAL: u64 = 164u64          // u8
+priv const CST_OFF_ST_INTERLACED: u64 = 165u64      // u8
+priv const CST_OFF_ST_SYS_STATUS: u64 = 166u64      // u8
+priv const CST_OFF_ST_INPUT_HZ: u64 = 167u64        // u8
+priv const CST_OFF_ST_TOO_FAST: u64 = 168u64        // u8
+
+@overflow(wrap)
+priv fn cst_inc_u32(v: u32) -> u32 {
+    v + 1u32
+}
+
+@overflow(wrap)
+priv fn cst_add_u64(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+priv fn cst_ensure_state() -> u64 needs { Rt } {
+    let cur = Rt.slot_get(RT_SLOT_CAP_STATUS)
+    if cur != 0u64 {
+        return cur
+    }
+    let fresh = Rt.dram_calloc(CST_STATE_BYTES)
+    if fresh == 0u64 {
+        return 0u64
+    }
+    mem_wr_u32(fresh + CST_OFF_LINK_PCT, 100u32)
+    if Rt.slot_cas(RT_SLOT_CAP_STATUS, 0u64, fresh) {
+        return fresh
+    }
+    Rt.free_mem(fresh)
+    Rt.slot_get(RT_SLOT_CAP_STATUS)
+}
+
+@export("kvm_blood_cap_set_mode")
+pub fn cst_set_mode_ffi(hres: u32, vres: u32, interlaced: bool) needs { Rt } {
+    let st = cst_ensure_state()
+    if st == 0u64 {
+        return
+    }
+    Rt.crit_enter(RT_CRIT_CAP_STATUS)
+    if mem_rd_u32(st + CST_OFF_ST_HRES) != hres || mem_rd_u32(st + CST_OFF_ST_VRES) != vres {
+        let mc = mem_rd_u32(st + CST_OFF_ST_MODE_CHANGES)
+        mem_wr_u32(st + CST_OFF_ST_MODE_CHANGES, cst_inc_u32(mc))
+    }
+    mem_wr_u32(st + CST_OFF_ST_HRES, hres)
+    mem_wr_u32(st + CST_OFF_ST_VRES, vres)
+    mem_wr_u8(st + CST_OFF_ST_INTERLACED, if interlaced { 1u8 } else { 0u8 })
+    Rt.crit_exit(RT_CRIT_CAP_STATUS)
+}
+
+@export("kvm_blood_cap_set_input")
+pub fn cst_set_input_ffi(hz: u8, too_fast: bool, audio_hz: u32) needs { Rt } {
+    let st = cst_ensure_state()
+    if st == 0u64 {
+        return
+    }
+    Rt.crit_enter(RT_CRIT_CAP_STATUS)
+    mem_wr_u8(st + CST_OFF_ST_INPUT_HZ, hz)
+    mem_wr_u8(st + CST_OFF_ST_TOO_FAST, if too_fast { 1u8 } else { 0u8 })
+    mem_wr_u32(st + CST_OFF_ST_AUDIO_HZ, audio_hz)
+    Rt.crit_exit(RT_CRIT_CAP_STATUS)
+}
+
+@export("kvm_blood_cap_set_signal")
+pub fn cst_set_signal_ffi(present: bool, sys_status: u8) needs { Rt } {
+    let st = cst_ensure_state()
+    if st == 0u64 {
+        return
+    }
+    Rt.crit_enter(RT_CRIT_CAP_STATUS)
+    mem_wr_u8(st + CST_OFF_ST_SIGNAL, if present { 1u8 } else { 0u8 })
+    mem_wr_u8(st + CST_OFF_ST_SYS_STATUS, sys_status)
+    if !present {
+        mem_wr_u8(st + CST_OFF_ST_INPUT_HZ, 0u8)
+        mem_wr_u8(st + CST_OFF_ST_TOO_FAST, 0u8)
+        mem_wr_u32(st + CST_OFF_ST_AUDIO_HZ, 0u32)
+        mem_wr_u32(st + CST_OFF_ST_FPS_X100, 0u32)
+        mem_wr_u32(st + CST_OFF_ST_KBPS, 0u32)
+        mem_wr_u32(st + CST_OFF_ST_SKIPPED_FPS_X100, 0u32)
+    }
+    Rt.crit_exit(RT_CRIT_CAP_STATUS)
+}
+
+@export("kvm_blood_cap_add_frame")
+pub fn cst_add_frame_ffi(bytes: u64) needs { Rt } {
+    let st = cst_ensure_state()
+    if st == 0u64 {
+        return
+    }
+    Rt.crit_enter(RT_CRIT_CAP_STATUS)
+    let frames = mem_rd_u32(st + CST_OFF_WIN_FRAMES)
+    let total = mem_rd_u64(st + CST_OFF_WIN_BYTES)
+    mem_wr_u32(st + CST_OFF_WIN_FRAMES, cst_inc_u32(frames))
+    mem_wr_u64(st + CST_OFF_WIN_BYTES, cst_add_u64(total, bytes))
+    Rt.crit_exit(RT_CRIT_CAP_STATUS)
+}
+
+@export("kvm_blood_cap_add_encode_time")
+pub fn cst_add_encode_time_ffi(us: u32) needs { Rt } {
+    let st = cst_ensure_state()
+    if st == 0u64 {
+        return
+    }
+    Rt.crit_enter(RT_CRIT_CAP_STATUS)
+    let enc_us = mem_rd_u64(st + CST_OFF_WIN_ENCODE_US)
+    let encs = mem_rd_u32(st + CST_OFF_WIN_ENCODES)
+    mem_wr_u64(st + CST_OFF_WIN_ENCODE_US, cst_add_u64(enc_us, us.to_u64()))
+    mem_wr_u32(st + CST_OFF_WIN_ENCODES, cst_inc_u32(encs))
+    Rt.crit_exit(RT_CRIT_CAP_STATUS)
+}
+
+@export("kvm_blood_cap_add_ppa_time")
+pub fn cst_add_ppa_time_ffi(us: u32) needs { Rt } {
+    let st = cst_ensure_state()
+    if st == 0u64 {
+        return
+    }
+    Rt.crit_enter(RT_CRIT_CAP_STATUS)
+    let ppa_us = mem_rd_u64(st + CST_OFF_WIN_PPA_US)
+    mem_wr_u64(st + CST_OFF_WIN_PPA_US, cst_add_u64(ppa_us, us.to_u64()))
+    Rt.crit_exit(RT_CRIT_CAP_STATUS)
+}
+
+@export("kvm_blood_cap_add_wait")
+pub fn cst_add_wait_ffi(us: u32) needs { Rt } {
+    let st = cst_ensure_state()
+    if st == 0u64 {
+        return
+    }
+    Rt.crit_enter(RT_CRIT_CAP_STATUS)
+    let wait_us = mem_rd_u64(st + CST_OFF_WIN_WAIT_US)
+    let waits = mem_rd_u32(st + CST_OFF_WIN_WAITS)
+    mem_wr_u64(st + CST_OFF_WIN_WAIT_US, cst_add_u64(wait_us, us.to_u64()))
+    mem_wr_u32(st + CST_OFF_WIN_WAITS, cst_inc_u32(waits))
+    Rt.crit_exit(RT_CRIT_CAP_STATUS)
+}
+
+@export("kvm_blood_cap_add_sent")
+pub fn cst_add_sent_ffi(send_us: u32, total_us: u32) needs { Rt } {
+    // A new viewer is replayed the last frame at once regardless of age.
+    if send_us > 1_000_000u32 {
+        return
+    }
+    let st = cst_ensure_state()
+    if st == 0u64 {
+        return
+    }
+    Rt.crit_enter(RT_CRIT_CAP_STATUS)
+    let s_us = mem_rd_u64(st + CST_OFF_WIN_SEND_US)
+    let t_us = mem_rd_u64(st + CST_OFF_WIN_TOTAL_US)
+    let sends = mem_rd_u32(st + CST_OFF_WIN_SENDS)
+    let max_us = mem_rd_u32(st + CST_OFF_WIN_TOTAL_MAX_US)
+    mem_wr_u64(st + CST_OFF_WIN_SEND_US, cst_add_u64(s_us, send_us.to_u64()))
+    mem_wr_u64(st + CST_OFF_WIN_TOTAL_US, cst_add_u64(t_us, total_us.to_u64()))
+    mem_wr_u32(st + CST_OFF_WIN_SENDS, cst_inc_u32(sends))
+    if total_us > max_us {
+        mem_wr_u32(st + CST_OFF_WIN_TOTAL_MAX_US, total_us)
+    }
+    Rt.crit_exit(RT_CRIT_CAP_STATUS)
+}
+
+@export("kvm_blood_cap_add_skipped")
+pub fn cst_add_skipped_ffi() needs { Rt } {
+    let st = cst_ensure_state()
+    if st == 0u64 {
+        return
+    }
+    Rt.crit_enter(RT_CRIT_CAP_STATUS)
+    let skipped = mem_rd_u32(st + CST_OFF_WIN_SKIPPED)
+    mem_wr_u32(st + CST_OFF_WIN_SKIPPED, cst_inc_u32(skipped))
+    Rt.crit_exit(RT_CRIT_CAP_STATUS)
+}
+
+@export("kvm_blood_cap_link_miss")
+pub fn cst_link_miss_ffi() needs { Rt } {
+    let st = cst_ensure_state()
+    if st == 0u64 {
+        return
+    }
+    Rt.crit_enter(RT_CRIT_CAP_STATUS)
+    let misses = mem_rd_u32(st + CST_OFF_WIN_MISSES)
+    mem_wr_u32(st + CST_OFF_WIN_MISSES, cst_inc_u32(misses))
+    mem_wr_i64(st + CST_OFF_LINK_LAST_MISS_US, Rt.time_us())
+    Rt.crit_exit(RT_CRIT_CAP_STATUS)
+}
+
+@export("kvm_blood_cap_link_pct")
+pub fn cst_link_pct_ffi() -> u32 needs { Rt } {
+    let st = Rt.slot_get(RT_SLOT_CAP_STATUS)
+    if st == 0u64 {
+        return 100u32
+    }
+    mem_rd_u32(st + CST_OFF_LINK_PCT)
+}
+
+@export("kvm_blood_cap_status_tick")
+pub fn cst_status_tick_ffi() needs { Rt } {
+    let st = cst_ensure_state()
+    if st == 0u64 {
+        return
+    }
+    let now = Rt.time_us()
+
+    Rt.crit_enter(RT_CRIT_CAP_STATUS)
+    let start_us = mem_rd_i64(st + CST_OFF_WIN_START_US)
+    if start_us == 0i64 {
+        mem_wr_i64(st + CST_OFF_WIN_START_US, now)
+        Rt.crit_exit(RT_CRIT_CAP_STATUS)
+        return
+    }
+    let elapsed_us = now - start_us
+    if elapsed_us < 1_000_000i64 {
+        Rt.crit_exit(RT_CRIT_CAP_STATUS)
+        return
+    }
+
+    let counts: [u32; 6] = [
+        mem_rd_u32(st + CST_OFF_WIN_FRAMES),
+        mem_rd_u32(st + CST_OFF_WIN_SKIPPED),
+        mem_rd_u32(st + CST_OFF_WIN_ENCODES),
+        mem_rd_u32(st + CST_OFF_WIN_WAITS),
+        mem_rd_u32(st + CST_OFF_WIN_SENDS),
+        mem_rd_u32(st + CST_OFF_WIN_TOTAL_MAX_US),
+    ]
+    let sums: [u64; 6] = [
+        mem_rd_u64(st + CST_OFF_WIN_BYTES),
+        mem_rd_u64(st + CST_OFF_WIN_ENCODE_US),
+        mem_rd_u64(st + CST_OFF_WIN_PPA_US),
+        mem_rd_u64(st + CST_OFF_WIN_WAIT_US),
+        mem_rd_u64(st + CST_OFF_WIN_SEND_US),
+        mem_rd_u64(st + CST_OFF_WIN_TOTAL_US),
+    ]
+    let misses = mem_rd_u32(st + CST_OFF_WIN_MISSES)
+    let cur_pct = mem_rd_u32(st + CST_OFF_LINK_PCT)
+    let last_miss_us = mem_rd_i64(st + CST_OFF_LINK_LAST_MISS_US)
+    let last_step_us = mem_rd_i64(st + CST_OFF_LINK_LAST_STEP_US)
+
+    mem_wr_u32(st + CST_OFF_WIN_FRAMES, 0u32)
+    mem_wr_u32(st + CST_OFF_WIN_SKIPPED, 0u32)
+    mem_wr_u32(st + CST_OFF_WIN_ENCODES, 0u32)
+    mem_wr_u32(st + CST_OFF_WIN_WAITS, 0u32)
+    mem_wr_u32(st + CST_OFF_WIN_SENDS, 0u32)
+    mem_wr_u32(st + CST_OFF_WIN_TOTAL_MAX_US, 0u32)
+    mem_wr_u32(st + CST_OFF_WIN_MISSES, 0u32)
+    mem_wr_u64(st + CST_OFF_WIN_BYTES, 0u64)
+    mem_wr_u64(st + CST_OFF_WIN_ENCODE_US, 0u64)
+    mem_wr_u64(st + CST_OFF_WIN_PPA_US, 0u64)
+    mem_wr_u64(st + CST_OFF_WIN_WAIT_US, 0u64)
+    mem_wr_u64(st + CST_OFF_WIN_SEND_US, 0u64)
+    mem_wr_u64(st + CST_OFF_WIN_TOTAL_US, 0u64)
+    mem_wr_i64(st + CST_OFF_WIN_START_US, now)
+
+    let next_step: [i64; 1] = [last_step_us]
+    let next_pct = kvm_core.capture_link_step(
+        cur_pct,
+        misses,
+        now,
+        last_miss_us,
+        last_step_us,
+        mut next_step[..],
+    )
+    mem_wr_u32(st + CST_OFF_LINK_PCT, next_pct)
+    mem_wr_i64(st + CST_OFF_LINK_LAST_STEP_US, next_step[0])
+    mem_wr_u32(st + CST_OFF_STATUS_LINK_PCT, next_pct)
+
+    let metrics: [u32; 10] = [0u32; 10]
+    kvm_core.capture_window_compute(elapsed_us, counts[..], sums[..], mut metrics[..])
+
+    mem_wr_u32(st + CST_OFF_ST_FPS_X100, metrics[0])
+    mem_wr_u32(st + CST_OFF_ST_KBPS, metrics[1])
+    mem_wr_u32(st + CST_OFF_ST_SKIPPED_FPS_X100, metrics[2])
+    mem_wr_u32(st + CST_OFF_ST_ENCODE_US, metrics[3])
+    mem_wr_u32(st + CST_OFF_ST_PPA_US, metrics[4])
+    mem_wr_u32(st + CST_OFF_ST_ENCODER_BUSY_PCT, metrics[5])
+    mem_wr_u32(st + CST_OFF_ST_LAG_WAIT_MS, metrics[6])
+    mem_wr_u32(st + CST_OFF_ST_LAG_SEND_MS, metrics[7])
+    mem_wr_u32(st + CST_OFF_ST_LAG_TOTAL_MS, metrics[8])
+    mem_wr_u32(st + CST_OFF_ST_LAG_TOTAL_MAX_MS, metrics[9])
+    Rt.crit_exit(RT_CRIT_CAP_STATUS)
+}
+
+@export("kvm_blood_cap_status_flat")
+pub fn cst_status_flat_ffi(
+    frames: u32,
+    last_us: i64,
+    h264_cpu: bool,
+    mut out: [u32],
+) needs { Rt } {
+    if out.len < 7u64 {
+        return
+    }
+    let signal: u32 = 0u32
+    let hres: u32 = 0u32
+    let vres: u32 = 0u32
+    let fps_x100: u32 = 0u32
+    let kbps: u32 = 0u32
+    let skipped_fps_x100: u32 = 0u32
+    let interlaced: u32 = 0u32
+    let input_hz: u32 = 0u32
+    let too_fast: u32 = 0u32
+    let audio_hz: u32 = 0u32
+    let encode_us: u32 = 0u32
+    let ppa_us: u32 = 0u32
+    let encoder_busy_pct: u32 = 0u32
+    let mode_changes: u32 = 0u32
+    let sys_status: u32 = 0u32
+    let lag_wait_ms: u32 = 0u32
+    let lag_send_ms: u32 = 0u32
+    let lag_total_ms: u32 = 0u32
+    let lag_total_max_ms: u32 = 0u32
+    let link_pct: u32 = 0u32
+
+    let st = Rt.slot_get(RT_SLOT_CAP_STATUS)
+    if st != 0u64 {
+        Rt.crit_enter(RT_CRIT_CAP_STATUS)
+        signal = if mem_rd_u8(st + CST_OFF_ST_SIGNAL) != 0u8 { 1u32 } else { 0u32 }
+        hres = mem_rd_u32(st + CST_OFF_ST_HRES)
+        vres = mem_rd_u32(st + CST_OFF_ST_VRES)
+        fps_x100 = mem_rd_u32(st + CST_OFF_ST_FPS_X100)
+        kbps = mem_rd_u32(st + CST_OFF_ST_KBPS)
+        skipped_fps_x100 = mem_rd_u32(st + CST_OFF_ST_SKIPPED_FPS_X100)
+        interlaced = if mem_rd_u8(st + CST_OFF_ST_INTERLACED) != 0u8 { 1u32 } else { 0u32 }
+        input_hz = mem_rd_u8(st + CST_OFF_ST_INPUT_HZ).to_u32()
+        too_fast = if mem_rd_u8(st + CST_OFF_ST_TOO_FAST) != 0u8 { 1u32 } else { 0u32 }
+        audio_hz = mem_rd_u32(st + CST_OFF_ST_AUDIO_HZ)
+        encode_us = mem_rd_u32(st + CST_OFF_ST_ENCODE_US)
+        ppa_us = mem_rd_u32(st + CST_OFF_ST_PPA_US)
+        encoder_busy_pct = mem_rd_u32(st + CST_OFF_ST_ENCODER_BUSY_PCT)
+        mode_changes = mem_rd_u32(st + CST_OFF_ST_MODE_CHANGES)
+        sys_status = mem_rd_u8(st + CST_OFF_ST_SYS_STATUS).to_u32()
+        lag_wait_ms = mem_rd_u32(st + CST_OFF_ST_LAG_WAIT_MS)
+        lag_send_ms = mem_rd_u32(st + CST_OFF_ST_LAG_SEND_MS)
+        lag_total_ms = mem_rd_u32(st + CST_OFF_ST_LAG_TOTAL_MS)
+        lag_total_max_ms = mem_rd_u32(st + CST_OFF_ST_LAG_TOTAL_MAX_MS)
+        link_pct = mem_rd_u32(st + CST_OFF_STATUS_LINK_PCT)
+        Rt.crit_exit(RT_CRIT_CAP_STATUS)
+    }
+
+    // Read flat-screen status outside the capture-status spinlock.
+    let flat_ms = vf_flat_ms_ffi()
+    let flat_dark: u32 = if flat_ms != 0u32 && vf_flat_dark_ffi() { 1u32 } else { 0u32 }
+    let age: i64 = if last_us != 0i64 { (Rt.time_us() - last_us) / 1000i64 } else { -1i64 }
+    let frame_age_ms: u32 = if age < 0i64 {
+        0xffff_ffffu32
+    } else if age > 0xffff_fffeu64.to_i64() {
+        0xffff_fffeu32
+    } else {
+        age.to_u32()
+    }
+
+    out[0] = signal
+    out[1] = hres
+    out[2] = vres
+    out[3] = fps_x100
+    out[4] = kbps
+    out[5] = flat_ms
+    out[6] = skipped_fps_x100
+    if out.len >= 24u64 {
+        out[7] = interlaced
+        out[8] = input_hz
+        out[9] = too_fast
+        out[10] = audio_hz
+        out[11] = encode_us
+        out[12] = ppa_us
+        out[13] = encoder_busy_pct
+        out[14] = mode_changes
+        out[15] = sys_status
+        out[16] = frames
+        out[17] = frame_age_ms
+        out[18] = if h264_cpu { 1u32 } else { 0u32 }
+        out[19] = lag_wait_ms
+        out[20] = lag_send_ms
+        out[21] = lag_total_ms
+        out[22] = lag_total_max_ms
+        out[23] = link_pct
+    }
+    if out.len >= 25u64 {
+        out[24] = flat_dark
+    }
+}
+
+@export("kvm_blood_cap_is_flat_over")
+pub fn cst_is_flat_over_ffi(ms: u32) -> bool needs { Rt } {
+    let st = Rt.slot_get(RT_SLOT_CAP_STATUS)
+    if st == 0u64 {
+        return false
+    }
+    Rt.crit_enter(RT_CRIT_CAP_STATUS)
+    let signal = mem_rd_u8(st + CST_OFF_ST_SIGNAL) != 0u8
+    Rt.crit_exit(RT_CRIT_CAP_STATUS)
+    signal && vf_flat_ms_ffi() >= ms
+}

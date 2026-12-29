@@ -50,3 +50,86 @@ test "video flat detector and h264 sps patcher" {
     // Idempotent second pass
     assert(video_h264_sps_patch(mut au[..], out_len, true) == out_len)
 }
+
+test "capture link step hysteresis and floor" {
+    let step: [i64; 1] = [0i64]
+
+    // Single miss does not drop quality and does not move last_step_us.
+    assert(capture_link_step(100u32, 1u32, 5_000_000i64, 4_500_000i64, 1_000_000i64, mut step[..]) == 100u32)
+    assert(step[0] == 1_000_000i64)
+
+    // Two misses drop by 30% each step down to the 25% floor.
+    assert(capture_link_step(100u32, 2u32, 10_000_000i64, 9_900_000i64, 0i64, mut step[..]) == 70u32)
+    assert(step[0] == 10_000_000i64)
+    assert(capture_link_step(70u32, 2u32, 11_000_000i64, 10_900_000i64, 10_000_000i64, mut step[..]) == 49u32)
+    assert(capture_link_step(49u32, 3u32, 12_000_000i64, 11_900_000i64, 11_000_000i64, mut step[..]) == 34u32)
+    assert(capture_link_step(34u32, 2u32, 13_000_000i64, 12_900_000i64, 12_000_000i64, mut step[..]) == 25u32)
+    assert(capture_link_step(25u32, 5u32, 14_000_000i64, 13_900_000i64, 13_000_000i64, mut step[..]) == 25u32)
+    assert(step[0] == 14_000_000i64)
+
+    // Boundary check: exactly 3s clean does not recover; >3s recovers.
+    assert(capture_link_step(25u32, 0u32, 17_000_000i64, 13_900_000i64, 14_000_000i64, mut step[..]) == 25u32)
+    assert(step[0] == 14_000_000i64)
+    assert(capture_link_step(25u32, 0u32, 17_000_000i64, 14_000_000i64, 13_900_000i64, mut step[..]) == 25u32)
+    assert(step[0] == 13_900_000i64)
+
+    // Recovery climbs back to 100% and clamps cleanly.
+    assert(capture_link_step(25u32, 0u32, 17_000_001i64, 13_900_000i64, 14_000_000i64, mut step[..]) == 32u32)
+    assert(step[0] == 17_000_001i64)
+    assert(capture_link_step(32u32, 0u32, 20_000_002i64, 13_900_000i64, 17_000_001i64, mut step[..]) == 41u32)
+    assert(capture_link_step(41u32, 0u32, 23_000_003i64, 13_900_000i64, 20_000_002i64, mut step[..]) == 52u32)
+    assert(capture_link_step(52u32, 0u32, 26_000_004i64, 13_900_000i64, 23_000_003i64, mut step[..]) == 66u32)
+    assert(capture_link_step(66u32, 0u32, 29_000_005i64, 13_900_000i64, 26_000_004i64, mut step[..]) == 83u32)
+    assert(capture_link_step(83u32, 0u32, 32_000_006i64, 13_900_000i64, 29_000_005i64, mut step[..]) == 100u32)
+    assert(step[0] == 32_000_006i64)
+
+    // Already at 100% with zero misses stays put and preserves last_step_us.
+    assert(capture_link_step(100u32, 0u32, 40_000_000i64, 13_900_000i64, 32_000_006i64, mut step[..]) == 100u32)
+    assert(step[0] == 32_000_006i64)
+}
+
+test "capture window compute metrics and clamps" {
+    let out: [u32; 10] = [99u32; 10]
+
+    // Invalid elapsed_us leaves output untouched.
+    let zc: [u32; 6] = [0u32; 6]
+    let zs: [u64; 6] = [0u64; 6]
+    capture_window_compute(0i64, zc[..], zs[..], mut out[..])
+    assert(out[0] == 99u32)
+
+    // Zero counts produce zeroes without division by zero.
+    capture_window_compute(1_000_000i64, zc[..], zs[..], mut out[..])
+    for i in 0u64..10u64 {
+        assert(out[i] == 0u32)
+    }
+
+    // Normal 1080p30 1-second window with lag averages.
+    let counts: [u32; 6] = [30u32, 2u32, 30u32, 10u32, 20u32, 47_500u32]
+    let sums: [u64; 6] = [
+        500_000u64,     // bytes -> 4000 kbps
+        600_000u64,     // encode_us -> 20000 us avg
+        150_000u64,     // ppa_us -> 5000 us avg (busy = 75%)
+        45_000u64,      // wait_us -> 4 ms avg
+        180_000u64,     // send_us -> 9 ms avg
+        520_000u64,     // total_us -> 26 ms avg
+    ]
+    capture_window_compute(1_000_000i64, counts[..], sums[..], mut out[..])
+    assert(out[0] == 3000u32)   // fps_x100
+    assert(out[1] == 4000u32)   // kbps
+    assert(out[2] == 200u32)    // skipped_fps_x100
+    assert(out[3] == 20_000u32) // encode_us
+    assert(out[4] == 5_000u32)  // ppa_us
+    assert(out[5] == 75u32)     // encoder_busy_pct
+    assert(out[6] == 4u32)      // lag_wait_ms
+    assert(out[7] == 9u32)      // lag_send_ms
+    assert(out[8] == 26u32)     // lag_total_ms
+    assert(out[9] == 47u32)     // lag_total_max_ms
+
+    // Over-100% busy window clamps encoder_busy_pct to 100.
+    let oc: [u32; 6] = [20u32, 0u32, 20u32, 0u32, 0u32, 0u32]
+    let os: [u64; 6] = [250_000u64, 900_000u64, 300_000u64, 0u64, 0u64, 0u64]
+    capture_window_compute(1_000_000i64, oc[..], os[..], mut out[..])
+    assert(out[3] == 45_000u32)
+    assert(out[4] == 15_000u32)
+    assert(out[5] == 100u32)
+}

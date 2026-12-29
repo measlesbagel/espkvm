@@ -48,6 +48,7 @@ pub const RT_SLOT_HTTP_SERVER: u32 = 37u32
 pub const RT_SLOT_VIDEO_FRAME: u32 = 38u32
 pub const RT_SLOT_VF_SEQ: u32 = 39u32
 pub const RT_SLOT_ETHERNET: u32 = 40u32
+pub const RT_SLOT_CAP_STATUS: u32 = 41u32
 
 // Spinlock IDs in `kvm_rt_crit_enter/exit` (0..15).
 pub const RT_CRIT_TIMING: u32 = 0u32
@@ -65,6 +66,7 @@ pub const RT_CRIT_VIDEO_WS: u32 = 11u32
 pub const RT_CRIT_BOARD: u32 = 12u32
 pub const RT_CRIT_VF_WAITERS: u32 = 13u32
 pub const RT_CRIT_VF_VIEWERS: u32 = 14u32
+pub const RT_CRIT_CAP_STATUS: u32 = 15u32
 
 // Log levels matching `kvm_rt_log`.
 pub const RT_LOG_ERR: i32 = 1i32

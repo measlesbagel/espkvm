@@ -189,6 +189,7 @@ priv fn boot_on_setting_changed_internal(key: [u8]) needs { Rt, SysDeps, TaskSym
     if (mask & kvm_core.SETTING_ACT_MQTT_NOTIFY) != 0u32 {
         mqtt_svc_notify()
     }
+    cap_st_on_setting_internal(key)
 }
 
 @c_fn("kvm_blood_boot_on_setting")

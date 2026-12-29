@@ -18,7 +18,18 @@ const ST_OFF_ALERT_SEQ: u64 = 56u64
 const ST_OFF_ALERT_LEN: u64 = 60u64
 const ST_OFF_ALERT_BUF: u64 = 64u64
 const ST_ALERT_MAX: u64 = 384u64
-const ST_HDR_SIZE: u64 = 448u64
+const ST_OFF_CAP_SIG: u64 = 448u64
+const ST_OFF_CAP_GEN: u64 = 452u64
+const ST_OFF_CAP_DONE: u64 = 456u64
+const ST_OFF_CAP_CHANGED_US: u64 = 464u64
+const ST_OFF_CAP_LAST_US: u64 = 472u64
+const ST_HDR_SIZE: u64 = 512u64
+
+const ST_SETTLE_US: i64 = 300_000i64
+const ST_SETTLE_STREAM_US: i64 = 70_000i64
+const ST_IDLE_INTERVAL_US: i64 = 1_000_000i64
+const ST_ASKED_INTERVAL_US: i64 = 250_000i64
+const ST_STREAM_INTERVAL_US: i64 = 50_000i64
 
 // Offsets inside C `screentext_grid_t` (verified by _Static_assert in screentext_store.h).
 const ST_GRID_OFF_COLS: u64 = 0u64
@@ -390,5 +401,253 @@ pub fn st_alert_get_buf(mut out: [u8], mut out_seq: [u32]) -> bool needs { Rt } 
     let raised = cur_len > 0u32
     Rt.mutex_unlock(lock)
     raised
+}
+
+@overflow(wrap)
+priv fn st_inc_u32(v: u32) -> u32 {
+    v + 1u32
+}
+
+priv fn st_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn st_grid_has_lower(grid_addr: u64, lower: [u8]) -> bool needs { Rt } {
+    if grid_addr == 0u64 || lower.len == 0u64 || lower.len >= 64u64 {
+        return false
+    }
+    let cols = mem_rd_u16(grid_addr + ST_GRID_OFF_COLS)
+    let rows = mem_rd_u16(grid_addr + ST_GRID_OFF_ROWS)
+    if cols == 0u16 || rows == 0u16 || cols > 240u16 || rows > 68u16 {
+        return false
+    }
+    let cu = cols.to_u64()
+    let nbytes = cu * 2u64
+    let row_bytes: [u8; 480] = [0u8; 480]
+    let row_cells: [u16; 240] = [0u16; 240]
+    let r: u16 = 0u16
+    while r < rows {
+        Rt.read_bytes(
+            grid_addr + ST_GRID_OFF_CELLS + r.to_u64() * nbytes,
+            mut row_bytes[0u64..nbytes],
+        )
+        let c: u64 = 0u64
+        while c < cu {
+            let lo = row_bytes[c * 2u64].to_u32()
+            let hi = row_bytes[c * 2u64 + 1u64].to_u32()
+            row_cells[c] = (lo | (hi << 8u32)).to_u16()
+            c += 1u64
+        }
+        if kvm_core.screentext_row_contains(
+            row_cells[0u64..cu], cols, 0u16, lower,
+        ) {
+            return true
+        }
+        r += 1u16
+    }
+    false
+}
+
+priv fn st_check_watch_grid(grid_addr: u64) needs { Rt } {
+    if !cfg_bool_internal(b"scr_watch") {
+        return
+    }
+    let phrases: [u8; 256] = [0u8; 256]
+    let plen_total = cfg_str_read_internal(b"scr_match", mut phrases[..]).to_u64()
+    if plen_total > phrases.len {
+        plen_total = phrases.len
+    }
+    let found: [u8; 384] = [0u8; 384]
+    let used: u64 = 0u64
+    let phrase: [u8; 64] = [0u8; 64]
+    let lower: [u8; 64] = [0u8; 64]
+    let next_arr: [u64; 1] = [0u64; 1]
+    let pos: u64 = 0u64
+    while pos < plen_total {
+        let plen = kvm_core.screentext_watch_next_phrase(
+            phrases[0u64..plen_total],
+            pos,
+            mut phrase[..],
+            mut lower[..],
+            mut next_arr[..],
+        )
+        pos = next_arr[0]
+        if plen == 0u64 {
+            break
+        }
+        if st_grid_has_lower(grid_addr, lower[0u64..plen]) {
+            let sep: u64 = if used > 0u64 { 2u64 } else { 0u64 }
+            if used + sep + plen < ST_ALERT_MAX {
+                if sep > 0u64 {
+                    found[used] = 44u8
+                    found[used + 1u64] = 32u8
+                }
+                let i: u64 = 0u64
+                while i < plen {
+                    found[used + sep + i] = phrase[i]
+                    i += 1u64
+                }
+                used += sep + plen
+            }
+        }
+    }
+    st_alert_set(found[0u64..used], used > 0u64)
+}
+
+/// Reset settled-frame gating when watch settings change so a static screen
+/// is re-read immediately without waiting for motion.
+pub fn cap_st_on_setting_internal(key: [u8]) needs { Rt } {
+    if !st_bytes_eq(key, b"scr_watch") && !st_bytes_eq(key, b"scr_match") {
+        return
+    }
+    let hdr = st_store_ptr()
+    if !st_store_ready(hdr) {
+        return
+    }
+    let lock = mem_rd_u64(hdr + ST_OFF_LOCK)
+    Rt.mutex_lock(lock)
+    mem_wr_u8(hdr + ST_OFF_CAP_DONE, 0u8)
+    Rt.mutex_unlock(lock)
+}
+
+/// Drop the current reading and alert when the video signal disappears.
+/// Bumps generation so an in-flight scan cannot overwrite the clear.
+@export("kvm_blood_cap_st_forget")
+pub fn cap_st_forget() needs { Rt } {
+    let hdr = st_store_ptr()
+    if st_store_ready(hdr) {
+        let lock = mem_rd_u64(hdr + ST_OFF_LOCK)
+        Rt.mutex_lock(lock)
+        let gen = st_inc_u32(mem_rd_u32(hdr + ST_OFF_CAP_GEN))
+        mem_wr_u32(hdr + ST_OFF_CAP_GEN, gen)
+        mem_wr_u8(hdr + ST_OFF_CAP_DONE, 0u8)
+        Rt.mutex_unlock(lock)
+    }
+    st_publish(0u64)
+    st_alert_set(b"", false)
+}
+
+/// Decide whether an idle capture poll should inspect the newest frame.
+/// Checks mode and watch/request gates before touching any frame bytes.
+@export("kvm_blood_cap_st_idle_due")
+pub fn cap_st_idle_due(hres: u32, vres: u32) -> bool needs { Rt } {
+    let asked = st_requested()
+        && kvm_core.screentext_mode_ok(hres, vres, kvm_core.ST_MAX_COLS.to_u16())
+    let watched = cfg_bool_internal(b"scr_watch")
+        && kvm_core.screentext_mode_ok(hres, vres, kvm_core.ST_UNPROMPTED_MAX_COLS.to_u16())
+    if !asked && !watched {
+        return false
+    }
+    let hdr = st_store_ptr()
+    if !st_store_ready(hdr) {
+        return false
+    }
+    let now = Rt.time_us()
+    let interval = if st_streaming() {
+        ST_STREAM_INTERVAL_US
+    } else if asked {
+        ST_ASKED_INTERVAL_US
+    } else {
+        ST_IDLE_INTERVAL_US
+    }
+    let last = mem_rd_i64(hdr + ST_OFF_CAP_LAST_US)
+    if (now - last) < interval {
+        return false
+    }
+    mem_wr_i64(hdr + ST_OFF_CAP_LAST_US, now)
+    true
+}
+
+/// Pre-scan policy gate for capture_screentext_tick().
+/// Returns true when the frame has settled and should be scanned, storing the
+/// generation token in `out_gen[0]` for cap_st_commit().
+@export("kvm_blood_cap_st_should_scan")
+pub fn cap_st_should_scan(
+    pixels: [u8],
+    hres: u32,
+    vres: u32,
+    mut out_gen: [u32],
+) -> bool needs { Rt } {
+    let hdr = st_store_ptr()
+    if !st_store_ready(hdr) {
+        return false
+    }
+    let lock = mem_rd_u64(hdr + ST_OFF_LOCK)
+    let worth = kvm_core.screentext_mode_ok(hres, vres, kvm_core.ST_UNPROMPTED_MAX_COLS.to_u16())
+        || (st_requested()
+            && kvm_core.screentext_mode_ok(hres, vres, kvm_core.ST_MAX_COLS.to_u16()))
+    if !worth {
+        if mem_rd_u32(hdr + ST_OFF_CAP_SIG) != 0u32 {
+            st_publish(0u64)
+            mem_wr_u32(hdr + ST_OFF_CAP_SIG, 0u32)
+            Rt.mutex_lock(lock)
+            mem_wr_u8(hdr + ST_OFF_CAP_DONE, 0u8)
+            Rt.mutex_unlock(lock)
+        }
+        return false
+    }
+    let sig = kvm_core.screentext_frame_sig(pixels)
+    let now = Rt.time_us()
+    if sig != mem_rd_u32(hdr + ST_OFF_CAP_SIG) {
+        mem_wr_u32(hdr + ST_OFF_CAP_SIG, sig)
+        mem_wr_i64(hdr + ST_OFF_CAP_CHANGED_US, now)
+        Rt.mutex_lock(lock)
+        mem_wr_u8(hdr + ST_OFF_CAP_DONE, 0u8)
+        Rt.mutex_unlock(lock)
+        return false
+    }
+    let settle = if st_streaming() {
+        ST_SETTLE_STREAM_US
+    } else {
+        ST_SETTLE_US
+    }
+    Rt.mutex_lock(lock)
+    let done = mem_rd_u8(hdr + ST_OFF_CAP_DONE) != 0u8
+    let changed_us = mem_rd_i64(hdr + ST_OFF_CAP_CHANGED_US)
+    if done || (now - changed_us) < settle {
+        Rt.mutex_unlock(lock)
+        return false
+    }
+    mem_wr_u8(hdr + ST_OFF_CAP_DONE, 1u8)
+    let gen = mem_rd_u32(hdr + ST_OFF_CAP_GEN)
+    Rt.mutex_unlock(lock)
+    if out_gen.len > 0u64 {
+        out_gen[0] = gen
+    }
+    true
+}
+
+/// Commit the result of a scratch-buffer scan unless generation changed.
+@export("kvm_blood_cap_st_commit")
+pub fn cap_st_commit(got: bool, gen: u32) needs { Rt } {
+    let hdr = st_store_ptr()
+    if !st_store_ready(hdr) {
+        return
+    }
+    let lock = mem_rd_u64(hdr + ST_OFF_LOCK)
+    Rt.mutex_lock(lock)
+    let cur_gen = mem_rd_u32(hdr + ST_OFF_CAP_GEN)
+    Rt.mutex_unlock(lock)
+    if gen != cur_gen {
+        return
+    }
+    if !got {
+        st_publish(0u64)
+        st_alert_set(b"", false)
+        return
+    }
+    let scratch = mem_rd_u64(hdr + ST_OFF_SCRATCH_PTR)
+    st_publish(scratch)
+    st_check_watch_grid(scratch)
 }
 

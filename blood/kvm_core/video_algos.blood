@@ -377,3 +377,82 @@ pub fn video_h264_sps_patch(mut buf: [u8], len: u64, full_range: bool) -> u64 {
     for k in 0u64..n { buf[begin + k] = fixed[k] }
     len - old + n
 }
+
+// --- Capture link-quality controller & rolling 1s window math -------------
+
+pub const CAP_LINK_MIN_PCT: u32 = 25u32
+pub const CAP_LINK_CLEAN_US: i64 = 3_000_000i64
+
+/// Step the adaptive link-quality percentage for one rolling 1-second window.
+@budget(max_heap_allocs: 0)
+pub fn capture_link_step(
+    cur_pct: u32,
+    misses: u32,
+    now_us: i64,
+    last_miss_us: i64,
+    last_step_us: i64,
+    mut out_last_step_us: [i64],
+) -> u32 {
+    let pct = cur_pct
+    let next_step = last_step_us
+    if misses >= 2u32 {
+        let n = cur_pct * 7u32 / 10u32
+        pct = if n < CAP_LINK_MIN_PCT { CAP_LINK_MIN_PCT } else { n }
+        next_step = now_us
+    } else if cur_pct < 100u32
+        && (now_us - last_miss_us) > CAP_LINK_CLEAN_US
+        && (now_us - last_step_us) > CAP_LINK_CLEAN_US
+    {
+        let n = cur_pct * 125u32 / 100u32 + 1u32
+        pct = if n > 100u32 { 100u32 } else { n }
+        next_step = now_us
+    }
+    if out_last_step_us.len >= 1u64 {
+        out_last_step_us[0] = next_step
+    }
+    pct
+}
+
+/// Compute rolling 1-second capture telemetry metrics from window accumulators.
+/// `counts`: [frames, skipped, encodes, waits, sends, total_max_us]
+/// `sums`:   [bytes, encode_us, ppa_us, wait_us, send_us, total_us]
+/// `out`:    [fps_x100, kbps, skipped_fps_x100, encode_us, ppa_us,
+///            encoder_busy_pct, lag_wait_ms, lag_send_ms, lag_total_ms,
+///            lag_total_max_ms]
+@budget(max_heap_allocs: 0)
+pub fn capture_window_compute(
+    elapsed_us: i64,
+    counts: [u32],
+    sums: [u64],
+    mut out: [u32],
+) {
+    if elapsed_us <= 0i64 || counts.len < 6u64 || sums.len < 6u64 || out.len < 10u64 {
+        return
+    }
+    let el = elapsed_us.to_u64()
+    let frames = counts[0]
+    let skipped = counts[1]
+    let encodes = counts[2]
+    let waits = counts[3]
+    let sends = counts[4]
+    let total_max_us = counts[5]
+
+    let bytes = sums[0]
+    let encode_us = sums[1]
+    let ppa_us = sums[2]
+    let wait_us = sums[3]
+    let send_us = sums[4]
+    let total_us = sums[5]
+
+    out[0] = (frames.to_u64() * 100_000_000u64 / el).to_u32()
+    out[1] = (bytes * 8000u64 / el).to_u32()
+    out[2] = (skipped.to_u64() * 100_000_000u64 / el).to_u32()
+    out[3] = if encodes > 0u32 { (encode_us / encodes.to_u64()).to_u32() } else { 0u32 }
+    out[4] = if encodes > 0u32 { (ppa_us / encodes.to_u64()).to_u32() } else { 0u32 }
+    let busy = (encode_us + ppa_us) * 100u64 / el
+    out[5] = (if busy > 100u64 { 100u64 } else { busy }).to_u32()
+    out[6] = if waits > 0u32 { (wait_us / waits.to_u64() / 1000u64).to_u32() } else { 0u32 }
+    out[7] = if sends > 0u32 { (send_us / sends.to_u64() / 1000u64).to_u32() } else { 0u32 }
+    out[8] = if sends > 0u32 { (total_us / sends.to_u64() / 1000u64).to_u32() } else { 0u32 }
+    out[9] = total_max_us / 1000u32
+}

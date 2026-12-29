@@ -26,6 +26,24 @@ pub fn screentext_fnv1a(data: [u8]) -> u32 {
     h
 }
 
+/// Compute FNV-1a 32-bit signature sampled across a frame buffer.
+/// Matches capture_screentext.c frame_signature() stride `(len / 512) | 1`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn screentext_frame_sig(px: [u8]) -> u32 {
+    let h: u32 = 0x811c_9dc5u32
+    if px.len == 0u64 {
+        return h
+    }
+    let step = (px.len / ST_SIG_SAMPLES) | 1u64
+    let i: u64 = 0u64
+    while i < px.len {
+        h = (h ^ px[i].to_u32()) * 0x0100_0193u32
+        i += step
+    }
+    h
+}
+
 @budget(max_heap_allocs: 0)
 priv fn st_luma_at(pixels: [u8], row_off: u64, fmt: u8, x: u32) -> u8 {
     let xu = x.to_u64()
@@ -220,8 +238,80 @@ pub fn screentext_has(cells: [u16], cols: u16, rows: u16, phrase: [u8]) -> bool 
     false
 }
 
+/// Extract the next comma-separated watch phrase starting at `start`.
+/// Matches capture_screentext.c check_watch() trimming and 63-byte cap:
+/// skips empty segments, strips leading ' ' and trailing ' ' or '\t'.
+/// Writes the next scan offset to `out_next[0]` and returns copied length
+/// (0 when no more phrases exist).
+@budget(max_heap_allocs: 0)
+pub fn screentext_watch_next_phrase(
+    list: [u8],
+    start: u64,
+    mut out_phrase: [u8],
+    mut out_lower: [u8],
+    mut out_next: [u64],
+) -> u64 {
+    let end: u64 = 0u64
+    while end < list.len && list[end] != 0u8 {
+        end += 1u64
+    }
+    let cap: u64 = 63u64
+    if out_phrase.len < cap { cap = out_phrase.len }
+    if out_lower.len < cap { cap = out_lower.len }
+    if start >= end || cap == 0u64 {
+        if out_next.len > 0u64 {
+            out_next[0] = end
+        }
+        return 0u64
+    }
+    let pos = start
+    while pos < end {
+        while pos < end && list[pos] == 44u8 {
+            pos += 1u64
+        }
+        let seg_start = pos
+        while pos < end && list[pos] != 44u8 {
+            pos += 1u64
+        }
+        let seg_end = pos
+        let next_pos = if pos < end && list[pos] == 44u8 { pos + 1u64 } else { pos }
+        let s = seg_start
+        while s < seg_end && list[s] == 32u8 {
+            s += 1u64
+        }
+        let e = seg_end
+        while e > s && (list[e - 1u64] == 32u8 || list[e - 1u64] == 9u8) {
+            e -= 1u64
+        }
+        if e > s {
+            let plen = e - s
+            if plen > cap {
+                plen = cap
+            }
+            let i: u64 = 0u64
+            while i < plen {
+                let b = list[s + i]
+                out_phrase[i] = b
+                out_lower[i] = st_lower(b)
+                i += 1u64
+            }
+            if out_next.len > 0u64 {
+                out_next[0] = next_pos
+            }
+            return plen
+        }
+        pos = next_pos
+    }
+    if out_next.len > 0u64 {
+        out_next[0] = end
+    }
+    0u64
+}
+
 pub const ST_MIN_COLS: u32 = 80u32
 pub const ST_MAX_COLS: u32 = 240u32
+pub const ST_UNPROMPTED_MAX_COLS: u32 = 128u32
+pub const ST_SIG_SAMPLES: u64 = 512u64
 pub const ST_MIN_ROWS: u32 = 20u32
 pub const ST_MAX_ROWS: u32 = 68u32
 pub const ST_MIN_INK_CELLS: u32 = 20u32

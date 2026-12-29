@@ -6,6 +6,9 @@
 
 #include "capture.h"
 #include "capture_pixfmt.h"
+#include "kvm_blood.h"
+#include "screentext.h"
+#include "screentext_store.h"
 #include "driver/isp_core.h"
 #include "esp_cam_ctlr.h"
 #include "esp_cam_ctlr_csi.h"
@@ -141,13 +144,41 @@ esp_err_t capture_hw_apply_mode(capture_ctx_t *c, uint32_t hres, uint32_t vres);
 
 /*
  * Offer the frame about to be encoded to the text-screen reader. Cheap and
- * silent unless the mode is a character grid and the picture has settled; see
- * capture_screentext.c. Capture task only.
+ * silent unless the mode is a character grid and the picture has settled; policy
+ * and watch matching live in Blood (screentext_mod.blood). Capture task only.
  */
-void capture_screentext_tick(capture_ctx_t *c, const void *frame);
+static inline void capture_screentext_tick(capture_ctx_t *c, const void *frame)
+{
+    if (!c || !frame) {
+        return;
+    }
+    uint32_t gen = 0;
+    if (!kvm_blood_cap_st_should_scan((const uint8_t *)frame, c->frame_bytes, c->hres, c->vres,
+                                      &gen, 1)) {
+        return;
+    }
+    screentext_grid_t *grid = screentext_scratch();
+    if (!grid) {
+        return;
+    }
+    const screentext_frame_t f = {
+        .pixels = (const uint8_t *)frame,
+        .fmt = (capture_pixfmt_bytes() == 3) ? SCREENTEXT_FMT_RGB888
+               : capture_pixfmt()->luma_first ? SCREENTEXT_FMT_YUYV
+                                              : SCREENTEXT_FMT_UYVY,
+        .width = c->hres,
+        .height = c->vres,
+        .stride = c->hres * capture_pixfmt_bytes(),
+    };
+    const bool got = screentext_scan(&f, grid);
+    kvm_blood_cap_st_commit(got, gen);
+}
 
 /* Drop what was read: the picture it came from is gone (signal lost). */
-void capture_screentext_forget(void);
+static inline void capture_screentext_forget(void)
+{
+    kvm_blood_cap_st_forget();
+}
 
 /*
  * Watching for a screen that has become one flat colour - a Windows stop
@@ -213,10 +244,19 @@ static inline bool capture_flat_dark(void)
  * unless the operator asked for a watch and the target is showing text.
  * Capture task only.
  */
-void capture_screentext_idle(capture_ctx_t *c);
+static inline void capture_screentext_idle(capture_ctx_t *c)
+{
+    if (!c || !c->signal_present) {
+        return;
+    }
+    if (!kvm_blood_cap_st_idle_due(c->hres, c->vres)) {
+        return;
+    }
+    (void)capture_read_newest(c, capture_screentext_tick);
+}
 
-/* Subscribe to the settings the watch depends on. Call once, before capture. */
-void capture_screentext_init(void);
+/* Watch setting changes are routed directly in Blood (boot.blood). */
+static inline void capture_screentext_init(void) {}
 
 /**
  * After HDMI loss (host sleep): stop CSI, HDMI HPD cycle, re-kick TC358743 MIPI, P4 bridge regs, esp_cam start.
