@@ -147,6 +147,12 @@ esp_err_t capture_hw_apply_mode(capture_ctx_t *c, uint32_t hres, uint32_t vres);
  * silent unless the mode is a character grid and the picture has settled; policy
  * and watch matching live in Blood (screentext_mod.blood). Capture task only.
  */
+/** True when capture_screentext_tick() will read pixels from this frame. */
+static inline bool capture_screentext_needs_frame(const capture_ctx_t *c)
+{
+    return c && kvm_blood_cap_st_needs_frame(c->hres, c->vres);
+}
+
 static inline void capture_screentext_tick(capture_ctx_t *c, const void *frame)
 {
     if (!c || !frame) {

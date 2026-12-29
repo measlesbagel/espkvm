@@ -34,7 +34,7 @@ const VWS_ST_OFF_MARKS: u64 = 32656u64
 const VWS_ST_GRID_BYTES: u64 = 34696u64
 const VWS_HIGHLIGHT_MAX: u64 = 128u64
 
-// PSRAM state block anchored at `RT_SLOT_VIDEO_WS` (2432 bytes total).
+// PSRAM state block anchored at `RT_SLOT_VIDEO_WS` (2464 bytes total).
 // 0..8:      httpd: u64
 // 8..16:     xmit_mu: u64
 // 16..24:    video_mu: u64
@@ -42,6 +42,7 @@ const VWS_HIGHLIGHT_MAX: u64 = 128u64
 // 32..36:    stream_workers: i32 (guarded by `RT_CRIT_VIDEO_WS`)
 // 36..37:    video_client_count: u8 (guarded by `video_mu`)
 // 37..38:    text_client_count: u8 (guarded by `video_mu`)
+// 38..39:    headroom_mask: u8 (bit i = slot i headroom in use, guarded by `video_mu`)
 // 40..48:    refusal_last_us: i64 (guarded by `RT_CRIT_VIDEO_WS`)
 // 48..56:    refusal_skipped: i64 (guarded by `RT_CRIT_VIDEO_WS`)
 // 64..256:   slots[4], stride 48 bytes
@@ -57,7 +58,12 @@ const VWS_HIGHLIGHT_MAX: u64 = 128u64
 // 1096..1864: new_runs[384]: u16 LE (768 bytes)
 // 1864..2140: prev_row_off[69]: u32 LE (276 bytes)
 // 2140..2416: cur_row_off[69]: u32 LE (276 bytes)
-const VWS_HDR_SIZE: u64 = 2432u64
+// 2416..2424: push_sent_cap: u64
+// 2424..2432: push_cur_ptr: u64 (reused ping-pong UTF-8 text buffer)
+// 2432..2440: push_cur_cap: u64
+// 2440..2448: push_json_ptr: u64 (reused text delta/full JSON scratch)
+// 2448..2456: push_json_cap: u64
+const VWS_HDR_SIZE: u64 = 2464u64
 const VWS_OFF_HTTPD: u64 = 0u64
 const VWS_OFF_XMIT_MU: u64 = 8u64
 const VWS_OFF_VIDEO_MU: u64 = 16u64
@@ -65,6 +71,7 @@ const VWS_OFF_SENDER_FN: u64 = 24u64
 const VWS_OFF_STREAM_WORKERS: u64 = 32u64
 const VWS_OFF_VIDEO_COUNT: u64 = 36u64
 const VWS_OFF_TEXT_COUNT: u64 = 37u64
+const VWS_OFF_HEADROOM_MASK: u64 = 38u64
 const VWS_OFF_REFUSAL_LAST_US: u64 = 40u64
 const VWS_OFF_REFUSAL_SKIPPED: u64 = 48u64
 
@@ -94,6 +101,11 @@ const VWS_OFF_PUSH_RUNS: u64 = 328u64
 const VWS_OFF_NEW_RUNS: u64 = 1096u64
 const VWS_OFF_PREV_ROW_OFF: u64 = 1864u64
 const VWS_OFF_CUR_ROW_OFF: u64 = 2140u64
+const VWS_OFF_PUSH_SENT_CAP: u64 = 2416u64
+const VWS_OFF_PUSH_CUR_PTR: u64 = 2424u64
+const VWS_OFF_PUSH_CUR_CAP: u64 = 2432u64
+const VWS_OFF_PUSH_JSON_PTR: u64 = 2440u64
+const VWS_OFF_PUSH_JSON_CAP: u64 = 2448u64
 
 // Per-viewer sender task arg struct in PSRAM (32 bytes).
 const VWS_ARG_SIZE: u64 = 32u64
@@ -118,151 +130,170 @@ priv fn vws_u16_le(buf: [u8], off: u64) -> u16 {
     (buf[off].to_u32() | (buf[off + 1u64].to_u32() << 8u32)).to_u16()
 }
 
+priv fn vws_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn vws_put_u32_le(mut buf: [u8], off: u64, v: u32) {
+    buf[off] = (v & 0xffu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
 priv fn vws_hdr() -> u64 needs { Rt } {
     Rt.slot_get(RT_SLOT_VIDEO_WS)
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn vws_slot_addr(hdr: u64, idx: u64) -> u64 {
+    assert hdr != 0u64
     hdr + VWS_OFF_SLOTS + idx * VWS_SLOT_STRIDE
 }
 
-priv fn vws_stream_workers_add(hdr: u64, delta: i32) needs { Rt } {
+priv fn vws_stream_workers_add(hdr: u64, delta: i32) needs { Rt, std.Unsafe } {
     Rt.crit_enter(RT_CRIT_VIDEO_WS)
-    let cur = mem_rd_i32(hdr + VWS_OFF_STREAM_WORKERS)
-    mem_wr_i32(hdr + VWS_OFF_STREAM_WORKERS, cur + delta)
+    let cur = ptr_rd<i32>(hdr, VWS_OFF_STREAM_WORKERS)
+    ptr_wr<i32>(hdr, VWS_OFF_STREAM_WORKERS, cur + delta)
     Rt.crit_exit(RT_CRIT_VIDEO_WS)
 }
 
 // ---- Multipart /stream worker ---------------------------------------------
 
 @c_fn("kvm_blood_vws_stream_worker")
-pub fn vws_stream_worker_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
-    let req = match arg {
-        Option.Some(p) => p.raw(),
-        Option.None => 0u64,
-    }
-    if req == 0u64 {
-        return
-    }
-    let hdr = vws_hdr()
-    let xmit_mu = if hdr != 0u64 { mem_rd_u64(hdr + VWS_OFF_XMIT_MU) } else { 0u64 }
+pub fn vws_stream_worker_entry(arg: Option<std.ffi.Ptr<u8>>) {
+    provide { Rt, std.Unsafe } {
+        let req = match arg {
+            Option.Some(p) => p.raw(),
+            Option.None => 0u64,
+        }
+        if req == 0u64 {
+            return
+        }
+        let hdr = vws_hdr()
+        let xmit_mu = if hdr != 0u64 { ptr_rd<u64>(hdr, VWS_OFF_XMIT_MU) } else { 0u64 }
 
-    let sess: [u8; 32] = [0u8; 32]
-    let by_session = auth_session_of_internal(req, mut sess[..])
-    let by_token = !by_session && auth_token_ok_internal(req)
+        let sess: [u8; 32] = [0u8; 32]
+        let by_session = auth_session_of_internal(req, mut sess[..])
+        let by_token = !by_session && auth_token_ok_internal(req)
 
-    Rt.ws_set_stream_sender(true)
-    vf_viewer_enter_internal()
-    vf_watch_internal(VWS_WATCH_BROWSER, 1i32)
-    if hdr != 0u64 {
-        vws_stream_workers_add(hdr, 1i32)
-    }
+        Rt.ws_set_stream_sender(true)
+        vf_viewer_enter_internal()
+        vf_watch_internal(VWS_WATCH_BROWSER, 1i32)
+        if hdr != 0u64 {
+            vws_stream_workers_add(hdr, 1i32)
+        }
 
-    let last_seq = vws_wrap_sub_u32(vf_seq_internal(), 1u32)
-    let opened = false
+        let last_seq = vws_wrap_sub_u32(vf_seq_internal(), 1u32)
+        let opened = false
 
-    let part_hdr: [u8; 96] = [0u8; 96]
-    let f_u64: [u64; 6] = [0u64; 6]
-    let f_i64: [i64; 2] = [0i64; 2]
+        let part_hdr: [u8; 96] = [0u8; 96]
+        let f_u64: [u64; 6] = [0u64; 6]
+        let f_i64: [i64; 2] = [0i64; 2]
 
-    while by_token || (by_session && auth_session_alive_internal(sess[..])) {
-        if !vf_wait_new_internal(last_seq, 500u32) {
-            if Rt.sock_peek_disconnected(Rt.http_sockfd(req)) {
+        while by_token || (by_session && auth_session_alive_internal(sess[..])) {
+            if !vf_wait_new_internal(last_seq, 500u32) {
+                if Rt.sock_peek_disconnected(Rt.http_sockfd(req)) {
+                    break
+                }
+                continue
+            }
+
+            if !vf_acquire_internal(mut f_u64[..], mut f_i64[..]) {
+                last_seq = vf_seq_internal()
+                if Rt.sock_peek_disconnected(Rt.http_sockfd(req)) {
+                    break
+                }
+                Rt.sleep_ms(10u32)
+                continue
+            }
+
+            let slot = f_u64[0].to_i32()
+            let data_addr = f_u64[1]
+            let data_len = f_u64[2]
+            let seq = f_u64[3].to_u32()
+            let payload = f_u64[4].to_i32()
+            let at_us = f_i64[0]
+            let src_us = f_i64[1]
+            last_seq = seq
+
+            if payload != VWS_PAYLOAD_JPEG {
+                vf_release_internal(slot)
+                Rt.log(RT_LOG_INFO, b"web", b"stream ended: codec is no longer MJPEG")
                 break
             }
-            continue
-        }
 
-        if !vf_acquire_internal(mut f_u64[..], mut f_i64[..]) {
-            last_seq = vf_seq_internal()
-            if Rt.sock_peek_disconnected(Rt.http_sockfd(req)) {
-                break
+            if xmit_mu == 0u64 || !Rt.mutex_lock_ms(xmit_mu, 2000u32) {
+                vf_release_internal(slot)
+                if Rt.sock_peek_disconnected(Rt.http_sockfd(req)) {
+                    break
+                }
+                Rt.sleep_ticks(1u32)
+                continue
             }
-            Rt.sleep_ms(10u32)
-            continue
-        }
 
-        let slot = f_u64[0].to_i32()
-        let data_addr = f_u64[1]
-        let data_len = f_u64[2]
-        let seq = f_u64[3].to_u32()
-        let payload = f_u64[4].to_i32()
-        let at_us = f_i64[0]
-        let src_us = f_i64[1]
-        last_seq = seq
-
-        if payload != VWS_PAYLOAD_JPEG {
-            vf_release_internal(slot)
-            Rt.log(RT_LOG_INFO, b"web", b"stream ended: codec is no longer MJPEG")
-            break
-        }
-
-        if xmit_mu == 0u64 || !Rt.mutex_lock_ms(xmit_mu, 2000u32) {
-            vf_release_internal(slot)
-            if Rt.sock_peek_disconnected(Rt.http_sockfd(req)) {
-                break
+            let hl: u64 = 0u64
+            if !opened {
+                hl = wh_push_bytes(mut part_hdr[..], hl, b"--frame\r\n")
             }
-            Rt.sleep_ticks(1u32)
-            continue
-        }
+            hl = wh_push_bytes(
+                mut part_hdr[..],
+                hl,
+                b"Content-Type: image/jpeg\r\nContent-Length: ",
+            )
+            hl = wh_push_u64(mut part_hdr[..], hl, data_len)
+            hl = wh_push_bytes(mut part_hdr[..], hl, b"\r\n\r\n")
 
-        let hl: u64 = 0u64
-        if !opened {
-            hl = wh_push_bytes(mut part_hdr[..], hl, b"--frame\r\n")
-        }
-        hl = wh_push_bytes(
-            mut part_hdr[..],
-            hl,
-            b"Content-Type: image/jpeg\r\nContent-Length: ",
-        )
-        hl = wh_push_u64(mut part_hdr[..], hl, data_len)
-        hl = wh_push_bytes(mut part_hdr[..], hl, b"\r\n\r\n")
-
-        let se: i32 = ESP_FAIL
-        if hl > 0u64 {
-            se = Rt.http_send_chunk_next(req, part_hdr[0u64..hl])
+            let se: i32 = ESP_FAIL
+            if hl > 0u64 {
+                se = Rt.http_send_chunk_next(req, part_hdr[0u64..hl])
+                if se == ESP_OK {
+                    opened = true
+                    se = Rt.http_send_chunk_raw(req, data_addr, data_len)
+                }
+                if se == ESP_OK {
+                    se = Rt.http_send_chunk_next(req, b"\r\n--frame\r\n")
+                }
+            }
             if se == ESP_OK {
-                opened = true
-                se = Rt.http_send_chunk_raw(req, data_addr, data_len)
+                let now = Rt.time_us()
+                timing_sent(seq, now)
+                if src_us > 0i64 {
+                    let send_us = if now > at_us { (now - at_us).to_u32() } else { 0u32 }
+                    let total_us = if now > src_us { (now - src_us).to_u32() } else { 0u32 }
+                    Rt.capture_status_add_sent(send_us, total_us)
+                }
             }
-            if se == ESP_OK {
-                se = Rt.http_send_chunk_next(req, b"\r\n--frame\r\n")
+            vf_release_internal(slot)
+            Rt.mutex_unlock(xmit_mu)
+
+            if se != ESP_OK {
+                break
             }
         }
-        if se == ESP_OK {
-            let now = Rt.time_us()
-            timing_sent(seq, now)
-            if src_us > 0i64 {
-                let send_us = if now > at_us { (now - at_us).to_u32() } else { 0u32 }
-                let total_us = if now > src_us { (now - src_us).to_u32() } else { 0u32 }
-                Rt.capture_status_add_sent(send_us, total_us)
-            }
+
+        if hdr != 0u64 {
+            vws_stream_workers_add(hdr, -1i32)
         }
-        vf_release_internal(slot)
-        Rt.mutex_unlock(xmit_mu)
+        vf_watch_internal(VWS_WATCH_BROWSER, -1i32)
+        vf_viewer_leave_internal()
 
-        if se != ESP_OK {
-            break
+        let fd = Rt.http_sockfd(req)
+        let srv = Rt.http_req_handle(req)
+        let _ = Rt.http_send_chunk_end(req)
+        if Rt.http_async_complete(req) != ESP_OK {
+            let lbuf: [u8; 64] = [0u8; 64]
+            let lp = wh_push_bytes(mut lbuf[..], 0u64, b"stream async complete failed on fd ")
+            lp = wh_push_i64(mut lbuf[..], lp, fd.to_i64())
+            Rt.log(RT_LOG_WARN, b"web", lbuf[0u64..lp])
         }
-    }
-
-    if hdr != 0u64 {
-        vws_stream_workers_add(hdr, -1i32)
-    }
-    vf_watch_internal(VWS_WATCH_BROWSER, -1i32)
-    vf_viewer_leave_internal()
-
-    let fd = Rt.http_sockfd(req)
-    let srv = Rt.http_req_handle(req)
-    let _ = Rt.http_send_chunk_end(req)
-    if Rt.http_async_complete(req) != ESP_OK {
-        let lbuf: [u8; 64] = [0u8; 64]
-        let lp = wh_push_bytes(mut lbuf[..], 0u64, b"stream async complete failed on fd ")
-        lp = wh_push_i64(mut lbuf[..], lp, fd.to_i64())
-        Rt.log(RT_LOG_WARN, b"web", lbuf[0u64..lp])
-    }
-    if srv != 0u64 && fd >= 0i32 {
-        let _ = Rt.httpd_close_fd(srv, fd)
+        if srv != 0u64 && fd >= 0i32 {
+            let _ = Rt.httpd_close_fd(srv, fd)
+        }
     }
 }
 
@@ -483,7 +514,7 @@ priv fn vws_add_client(hdr: u64, fd: i32, text: bool) needs { Rt } {
 
 // ---- Zero-cJSON screen text push ------------------------------------------
 
-/// Chunked byte-exact comparison of two PSRAM byte ranges (256 B stack).
+/// Byte-exact comparison of two PSRAM byte ranges via native C `memcmp`.
 priv fn vws_psram_bytes_equal(
     a_addr: u64,
     a_len: u64,
@@ -493,24 +524,26 @@ priv fn vws_psram_bytes_equal(
     if a_len != b_len {
         return false
     }
-    let a_buf: [u8; 128] = [0u8; 128]
-    let b_buf: [u8; 128] = [0u8; 128]
-    let off: u64 = 0u64
-    while off < a_len {
-        let rem = a_len - off
-        let take = if rem < 128u64 { rem } else { 128u64 }
-        Rt.read_bytes(a_addr + off, mut a_buf[0u64..take])
-        Rt.read_bytes(b_addr + off, mut b_buf[0u64..take])
-        let k: u64 = 0u64
-        while k < take {
-            if a_buf[k] != b_buf[k] {
-                return false
-            }
-            k += 1u64
-        }
-        off += take
+    if a_len == 0u64 {
+        return true
     }
-    true
+    Rt.memcmp_raw(a_addr, b_addr, a_len)
+}
+
+/// Ensure a persistent PSRAM scratch buffer in `hdr` has at least `need` bytes.
+priv fn vws_ensure_psram(hdr: u64, ptr_off: u64, cap_off: u64, need: u64) -> u64 needs { Rt, std.Unsafe } {
+    let cur = ptr_rd<u64>(hdr, ptr_off)
+    let cap = ptr_rd<u64>(hdr, cap_off)
+    if cur != 0u64 && cap >= need {
+        return cur
+    }
+    let grown = if cur == 0u64 { Rt.psram_calloc(need) } else { Rt.psram_realloc(cur, need) }
+    if grown == 0u64 {
+        return 0u64
+    }
+    ptr_wr<u64>(hdr, ptr_off, grown)
+    ptr_wr<u64>(hdr, cap_off, need)
+    grown
 }
 
 /// Render `screentext_grid_t` cells into PSRAM `dst_ptr` as UTF-8 (trimming trailing
@@ -523,24 +556,23 @@ priv fn vws_render_grid_text(
     rows_u: u64,
     dst_ptr: u64,
     dst_cap: u64,
-) -> u64 needs { Rt } {
-    let raw: [u8; 64] = [0u8; 64]
-    let out: [u8; 104] = [0u8; 104]
-    let nl: [u8; 1] = [10u8]
-    let nul: [u8; 1] = [0u8]
+) -> u64 needs { Rt, std.Unsafe } {
+    let raw: [u8; 128] = [0u8; 128]
+    let out: [u8; 200] = [0u8; 200]
+    let row_offs: [u8; 276] = [0u8; 276]
 
     let pos: u64 = 0u64
     let lim = if dst_cap > 0u64 { dst_cap - 1u64 } else { 0u64 }
-    mem_wr_u32(hdr + VWS_OFF_CUR_ROW_OFF, 0u32)
+    vws_put_u32_le(mut row_offs[..], 0u64, 0u32)
 
     let r: u64 = 0u64
     while r < rows_u {
         let row_base = grid_ptr + VWS_ST_OFF_CELLS + r * cols_u * 2u64
-        // Trim trailing space (0x0020) cells scanning right-to-left in 32-cell chunks.
+        // Trim trailing space (0x0020) cells scanning right-to-left in 64-cell chunks.
         let end_c = cols_u
         let found_ink = false
         while end_c > 0u64 && !found_ink {
-            let chunk_n = if end_c < 32u64 { end_c } else { 32u64 }
+            let chunk_n = if end_c < 64u64 { end_c } else { 64u64 }
             let start_c = end_c - chunk_n
             Rt.read_bytes(row_base + start_c * 2u64, mut raw[0u64..(chunk_n * 2u64)])
             let k = chunk_n
@@ -557,11 +589,13 @@ priv fn vws_render_grid_text(
             }
         }
 
-        // Encode cells `0..end_c` to UTF-8 in 32-cell chunks.
+        // Encode cells `0..end_c` to UTF-8 in 64-cell chunks, appending `\n` inline
+        // on the final chunk so empty and non-empty rows avoid a separate 1-byte FFI write.
         let c: u64 = 0u64
+        let wrote_nl = false
         while c < end_c {
             let rem = end_c - c
-            let chunk_n = if rem < 32u64 { rem } else { 32u64 }
+            let chunk_n = if rem < 64u64 { rem } else { 64u64 }
             Rt.read_bytes(row_base + c * 2u64, mut raw[0u64..(chunk_n * 2u64)])
             let ow: u64 = 0u64
             let k: u64 = 0u64
@@ -582,25 +616,31 @@ priv fn vws_render_grid_text(
                 }
                 k += 1u64
             }
+            c += chunk_n
+            if c == end_c {
+                out[ow] = 10u8
+                ow += 1u64
+                wrote_nl = true
+            }
             if ow > 0u64 && pos < lim {
                 let avail = lim - pos
                 let take = if ow < avail { ow } else { avail }
                 Rt.write_bytes(dst_ptr + pos, out[0u64..take])
                 pos += take
             }
-            c += chunk_n
         }
 
-        if pos < lim {
-            Rt.write_bytes(dst_ptr + pos, nl[..])
+        if !wrote_nl && pos < lim {
+            ptr_wr<u8>(dst_ptr, pos, 10u8)
             pos += 1u64
         }
-        mem_wr_u32(hdr + VWS_OFF_CUR_ROW_OFF + (r + 1u64) * 4u64, pos.to_u32())
+        vws_put_u32_le(mut row_offs[..], (r + 1u64) * 4u64, pos.to_u32())
         r += 1u64
     }
 
+    Rt.write_bytes(hdr + VWS_OFF_CUR_ROW_OFF, row_offs[0u64..((rows_u + 1u64) * 4u64)])
     if dst_cap > 0u64 {
-        Rt.write_bytes(dst_ptr + pos, nul[..])
+        ptr_wr<u8>(dst_ptr, pos, 0u8)
     }
     pos
 }
@@ -666,8 +706,8 @@ priv fn vws_extract_runs(hdr: u64, grid_ptr: u64) -> i32 needs { Rt } {
     made.to_i32()
 }
 
-priv fn vws_runs_changed(hdr: u64, runs_n: i32) -> bool needs { Rt } {
-    let prev_n = mem_rd_i32(hdr + VWS_OFF_PUSH_RUNS_N)
+priv fn vws_runs_changed(hdr: u64, runs_n: i32) -> bool needs { Rt, std.Unsafe } {
+    let prev_n = ptr_rd<i32>(hdr, VWS_OFF_PUSH_RUNS_N)
     if runs_n != prev_n {
         return true
     }
@@ -694,28 +734,40 @@ priv fn vws_append_highlights(
         return pos
     }
     let w = wh_psram_push_bytes(json_ptr, json_cap, pos, b",\"highlight\":[")
-    let raw: [u8; 6] = [0u8; 6]
-    let item: [u8; 32] = [0u8; 32]
+    let raw: [u8; 96] = [0u8; 96]
+    let chunk: [u8; 256] = [0u8; 256]
+    let cp: u64 = 0u64
     let count = runs_n.to_u64()
     let i: u64 = 0u64
     while i < count {
-        Rt.read_bytes(hdr + VWS_OFF_NEW_RUNS + i * 6u64, mut raw[..])
-        let r0 = vws_u16_le(raw[..], 0u64).to_u64()
-        let r1 = vws_u16_le(raw[..], 2u64).to_u64()
-        let r2 = vws_u16_le(raw[..], 4u64).to_u64()
-        let ip: u64 = 0u64
-        if i > 0u64 {
-            ip = wh_push_bytes(mut item[..], ip, b",")
+        let rem = count - i
+        let batch = if rem < 16u64 { rem } else { 16u64 }
+        Rt.read_bytes(hdr + VWS_OFF_NEW_RUNS + i * 6u64, mut raw[0u64..(batch * 6u64)])
+        let j: u64 = 0u64
+        while j < batch {
+            if cp + 32u64 > 256u64 {
+                w = wh_psram_push_bytes(json_ptr, json_cap, w, chunk[0u64..cp])
+                cp = 0u64
+            }
+            let r0 = vws_u16_le(raw[..], j * 6u64).to_u64()
+            let r1 = vws_u16_le(raw[..], j * 6u64 + 2u64).to_u64()
+            let r2 = vws_u16_le(raw[..], j * 6u64 + 4u64).to_u64()
+            if i + j > 0u64 {
+                cp = wh_push_bytes(mut chunk[..], cp, b",")
+            }
+            cp = wh_push_bytes(mut chunk[..], cp, b"[")
+            cp = wh_push_u64(mut chunk[..], cp, r0)
+            cp = wh_push_bytes(mut chunk[..], cp, b",")
+            cp = wh_push_u64(mut chunk[..], cp, r1)
+            cp = wh_push_bytes(mut chunk[..], cp, b",")
+            cp = wh_push_u64(mut chunk[..], cp, r2)
+            cp = wh_push_bytes(mut chunk[..], cp, b"]")
+            j += 1u64
         }
-        ip = wh_push_bytes(mut item[..], ip, b"[")
-        ip = wh_push_u64(mut item[..], ip, r0)
-        ip = wh_push_bytes(mut item[..], ip, b",")
-        ip = wh_push_u64(mut item[..], ip, r1)
-        ip = wh_push_bytes(mut item[..], ip, b",")
-        ip = wh_push_u64(mut item[..], ip, r2)
-        ip = wh_push_bytes(mut item[..], ip, b"]")
-        w = wh_psram_push_bytes(json_ptr, json_cap, w, item[0u64..ip])
-        i += 1u64
+        i += batch
+    }
+    if cp > 0u64 {
+        w = wh_psram_push_bytes(json_ptr, json_cap, w, chunk[0u64..cp])
     }
     wh_psram_push_bytes(json_ptr, json_cap, w, b"]")
 }
@@ -776,7 +828,7 @@ priv fn vws_text_send(
     count: u64,
     json_addr: u64,
     json_len: u64,
-) needs { Rt } {
+) needs { Rt, std.Unsafe } {
     if json_addr == 0u64 || json_len == 0u64 || count == 0u64 {
         return
     }
@@ -807,12 +859,18 @@ priv fn vws_text_send_delta(
     age_ms: u32,
     runs_n: i32,
     highlight_moved: bool,
-) needs { Rt } {
+) needs { Rt, std.Unsafe } {
     let json_cap = cur_len * 6u64 + rows_u * 16u64 + 6144u64
-    let json_ptr = Rt.psram_calloc(json_cap)
+    let json_ptr = vws_ensure_psram(hdr, VWS_OFF_PUSH_JSON_PTR, VWS_OFF_PUSH_JSON_CAP, json_cap)
     if json_ptr == 0u64 {
         return
     }
+
+    let cur_offs: [u8; 276] = [0u8; 276]
+    let prev_offs: [u8; 276] = [0u8; 276]
+    let off_bytes = (rows_u + 1u64) * 4u64
+    Rt.read_bytes(hdr + VWS_OFF_CUR_ROW_OFF, mut cur_offs[0u64..off_bytes])
+    Rt.read_bytes(hdr + VWS_OFF_PREV_ROW_OFF, mut prev_offs[0u64..off_bytes])
 
     let pfx: [u8; 96] = [0u8; 96]
     let pp = wh_push_bytes(mut pfx[..], 0u64, b"{\"kind\":\"text\",\"full\":false,\"ageMs\":")
@@ -824,12 +882,12 @@ priv fn vws_text_send_delta(
     let changed_count: u64 = 0u64
     let r: u64 = 0u64
     while r < rows_u {
-        let c_start = mem_rd_u32(hdr + VWS_OFF_CUR_ROW_OFF + r * 4u64).to_u64()
-        let c_end = mem_rd_u32(hdr + VWS_OFF_CUR_ROW_OFF + (r + 1u64) * 4u64).to_u64()
+        let c_start = vws_u32_le(cur_offs[..], r * 4u64).to_u64()
+        let c_end = vws_u32_le(cur_offs[..], (r + 1u64) * 4u64).to_u64()
         let c_len = if c_end > c_start { c_end - c_start - 1u64 } else { 0u64 }
 
-        let p_start = mem_rd_u32(hdr + VWS_OFF_PREV_ROW_OFF + r * 4u64).to_u64()
-        let p_end = mem_rd_u32(hdr + VWS_OFF_PREV_ROW_OFF + (r + 1u64) * 4u64).to_u64()
+        let p_start = vws_u32_le(prev_offs[..], r * 4u64).to_u64()
+        let p_end = vws_u32_le(prev_offs[..], (r + 1u64) * 4u64).to_u64()
         let p_len = if p_end > p_start { p_end - p_start - 1u64 } else { 0u64 }
 
         if !vws_psram_bytes_equal(cur_ptr + c_start, c_len, prev_ptr + p_start, p_len) {
@@ -861,7 +919,6 @@ priv fn vws_text_send_delta(
         pos = wh_psram_push_bytes(json_ptr, json_cap, pos, b"}")
         vws_text_send(server, fds, count, json_ptr, pos)
     }
-    Rt.free_mem(json_ptr)
 }
 
 priv fn vws_text_send_full(
@@ -874,9 +931,9 @@ priv fn vws_text_send_full(
     cur_len: u64,
     age_ms: u32,
     runs_n: i32,
-) needs { Rt } {
+) needs { Rt, std.Unsafe } {
     let json_cap = cur_len * 6u64 + 6144u64
-    let json_ptr = Rt.psram_calloc(json_cap)
+    let json_ptr = vws_ensure_psram(hdr, VWS_OFF_PUSH_JSON_PTR, VWS_OFF_PUSH_JSON_CAP, json_cap)
     if json_ptr == 0u64 {
         return
     }
@@ -888,26 +945,38 @@ priv fn vws_text_send_full(
     pos = vws_append_alert(json_ptr, json_cap, pos)
     pos = wh_psram_push_bytes(json_ptr, json_cap, pos, b"}")
     vws_text_send(server, fds, count, json_ptr, pos)
-    Rt.free_mem(json_ptr)
 }
 
-priv fn vws_text_clear_sent(hdr: u64) needs { Rt } {
-    let sent = mem_rd_u64(hdr + VWS_OFF_PUSH_SENT_PTR)
+priv fn vws_text_clear_sent(hdr: u64) needs { Rt, std.Unsafe } {
+    let sent = ptr_rd<u64>(hdr, VWS_OFF_PUSH_SENT_PTR)
     if sent != 0u64 {
         Rt.free_mem(sent)
-        mem_wr_u64(hdr + VWS_OFF_PUSH_SENT_PTR, 0u64)
+        ptr_wr<u64>(hdr, VWS_OFF_PUSH_SENT_PTR, 0u64)
     }
-    mem_wr_u64(hdr + VWS_OFF_PUSH_SENT_LEN, 0u64)
-    mem_wr_i32(hdr + VWS_OFF_PUSH_RUNS_N, 0i32)
+    ptr_wr<u64>(hdr, VWS_OFF_PUSH_SENT_CAP, 0u64)
+    ptr_wr<u64>(hdr, VWS_OFF_PUSH_SENT_LEN, 0u64)
+    let cur = ptr_rd<u64>(hdr, VWS_OFF_PUSH_CUR_PTR)
+    if cur != 0u64 {
+        Rt.free_mem(cur)
+        ptr_wr<u64>(hdr, VWS_OFF_PUSH_CUR_PTR, 0u64)
+    }
+    ptr_wr<u64>(hdr, VWS_OFF_PUSH_CUR_CAP, 0u64)
+    let jbuf = ptr_rd<u64>(hdr, VWS_OFF_PUSH_JSON_PTR)
+    if jbuf != 0u64 {
+        Rt.free_mem(jbuf)
+        ptr_wr<u64>(hdr, VWS_OFF_PUSH_JSON_PTR, 0u64)
+    }
+    ptr_wr<u64>(hdr, VWS_OFF_PUSH_JSON_CAP, 0u64)
+    ptr_wr<i32>(hdr, VWS_OFF_PUSH_RUNS_N, 0i32)
 }
 
-priv fn vws_text_push(hdr: u64, server: u64) needs { Rt } {
-    if mem_rd_u8(hdr + VWS_OFF_TEXT_COUNT) == 0u8 {
+priv fn vws_text_push(hdr: u64, server: u64) needs { Rt, std.Unsafe } {
+    if ptr_rd<u8>(hdr, VWS_OFF_TEXT_COUNT) == 0u8 {
         vws_text_clear_sent(hdr)
         return
     }
 
-    let mu = mem_rd_u64(hdr + VWS_OFF_VIDEO_MU)
+    let mu = ptr_rd<u64>(hdr, VWS_OFF_VIDEO_MU)
     if mu == 0u64 {
         return
     }
@@ -921,13 +990,13 @@ priv fn vws_text_push(hdr: u64, server: u64) needs { Rt } {
     let i: u64 = 0u64
     while i < VWS_MAX_CLIENTS {
         let sb = vws_slot_addr(hdr, i)
-        let fd = mem_rd_i32(sb + VWS_S_FD)
-        let is_text = mem_rd_u8(sb + VWS_S_TEXT_MODE) != 0u8
+        let fd = ptr_rd<i32>(sb, VWS_S_FD)
+        let is_text = ptr_rd<u8>(sb, VWS_S_TEXT_MODE) != 0u8
         if fd >= 0i32 && is_text {
-            if mem_rd_u8(sb + VWS_S_TEXT_NEED_FULL) != 0u8 {
+            if ptr_rd<u8>(sb, VWS_S_TEXT_NEED_FULL) != 0u8 {
                 fresh[fresh_n] = fd
                 fresh_n += 1u64
-                mem_wr_u8(sb + VWS_S_TEXT_NEED_FULL, 0u8)
+                ptr_wr<u8>(sb, VWS_S_TEXT_NEED_FULL, 0u8)
             } else {
                 caught_up[caught_up_n] = fd
                 caught_up_n += 1u64
@@ -938,17 +1007,17 @@ priv fn vws_text_push(hdr: u64, server: u64) needs { Rt } {
     Rt.mutex_unlock(mu)
 
     let seq = st_seq()
-    if seq == mem_rd_u32(hdr + VWS_OFF_PUSH_SEQ) && fresh_n == 0u64 {
+    if seq == ptr_rd<u32>(hdr, VWS_OFF_PUSH_SEQ) && fresh_n == 0u64 {
         return
     }
 
-    let grid_ptr = mem_rd_u64(hdr + VWS_OFF_PUSH_GRID)
+    let grid_ptr = ptr_rd<u64>(hdr, VWS_OFF_PUSH_GRID)
     if grid_ptr == 0u64 {
         grid_ptr = Rt.psram_calloc(VWS_ST_GRID_BYTES)
         if grid_ptr == 0u64 {
             return
         }
-        mem_wr_u64(hdr + VWS_OFF_PUSH_GRID, grid_ptr)
+        ptr_wr<u64>(hdr, VWS_OFF_PUSH_GRID, grid_ptr)
     }
 
     let age_arr: [u32; 1] = [0u32; 1]
@@ -971,7 +1040,7 @@ priv fn vws_text_push(hdr: u64, server: u64) needs { Rt } {
         Rt.write_bytes(hdr + VWS_OFF_GONE_JSON, gone_lit)
         vws_text_send(server, all[..], all_n, hdr + VWS_OFF_GONE_JSON, gone_lit.len)
         vws_text_clear_sent(hdr)
-        mem_wr_u32(hdr + VWS_OFF_PUSH_SEQ, seq)
+        ptr_wr<u32>(hdr, VWS_OFF_PUSH_SEQ, seq)
         return
     }
 
@@ -983,16 +1052,18 @@ priv fn vws_text_push(hdr: u64, server: u64) needs { Rt } {
     let rows_u = if rows > VWS_ST_MAX_ROWS { VWS_ST_MAX_ROWS.to_u64() } else { rows.to_u64() }
 
     let cur_cap = cols_u * rows_u * 3u64 + rows_u + 16u64
-    let cur_ptr = Rt.psram_calloc(cur_cap)
+    let cur_ptr = vws_ensure_psram(hdr, VWS_OFF_PUSH_CUR_PTR, VWS_OFF_PUSH_CUR_CAP, cur_cap)
     if cur_ptr == 0u64 {
         return
     }
-    let cur_len = vws_render_grid_text(hdr, grid_ptr, cols_u, rows_u, cur_ptr, cur_cap)
+    let cur_alloc_cap = ptr_rd<u64>(hdr, VWS_OFF_PUSH_CUR_CAP)
+    let cur_len = vws_render_grid_text(hdr, grid_ptr, cols_u, rows_u, cur_ptr, cur_alloc_cap)
 
-    let prev_ptr = mem_rd_u64(hdr + VWS_OFF_PUSH_SENT_PTR)
+    let prev_ptr = ptr_rd<u64>(hdr, VWS_OFF_PUSH_SENT_PTR)
+    let prev_cap = ptr_rd<u64>(hdr, VWS_OFF_PUSH_SENT_CAP)
     let same_shape = prev_ptr != 0u64
-        && mem_rd_u16(hdr + VWS_OFF_PUSH_COLS) == cols
-        && mem_rd_u16(hdr + VWS_OFF_PUSH_ROWS) == rows
+        && ptr_rd<u16>(hdr, VWS_OFF_PUSH_COLS) == cols
+        && ptr_rd<u16>(hdr, VWS_OFF_PUSH_ROWS) == rows
 
     let runs_n = vws_extract_runs(hdr, grid_ptr)
     let highlight_moved = vws_runs_changed(hdr, runs_n)
@@ -1034,14 +1105,15 @@ priv fn vws_text_push(hdr: u64, server: u64) needs { Rt } {
         )
     }
 
-    if prev_ptr != 0u64 {
-        Rt.free_mem(prev_ptr)
-    }
-    mem_wr_u64(hdr + VWS_OFF_PUSH_SENT_PTR, cur_ptr)
-    mem_wr_u64(hdr + VWS_OFF_PUSH_SENT_LEN, cur_len)
-    mem_wr_u16(hdr + VWS_OFF_PUSH_COLS, cols)
-    mem_wr_u16(hdr + VWS_OFF_PUSH_ROWS, rows)
-    mem_wr_u32(hdr + VWS_OFF_PUSH_SEQ, seq)
+    // Swap cur/sent PSRAM text buffers so the next push reuses prev_ptr with zero calloc/free.
+    ptr_wr<u64>(hdr, VWS_OFF_PUSH_SENT_PTR, cur_ptr)
+    ptr_wr<u64>(hdr, VWS_OFF_PUSH_SENT_CAP, cur_alloc_cap)
+    ptr_wr<u64>(hdr, VWS_OFF_PUSH_CUR_PTR, prev_ptr)
+    ptr_wr<u64>(hdr, VWS_OFF_PUSH_CUR_CAP, prev_cap)
+    ptr_wr<u64>(hdr, VWS_OFF_PUSH_SENT_LEN, cur_len)
+    ptr_wr<u16>(hdr, VWS_OFF_PUSH_COLS, cols)
+    ptr_wr<u16>(hdr, VWS_OFF_PUSH_ROWS, rows)
+    ptr_wr<u32>(hdr, VWS_OFF_PUSH_SEQ, seq)
     if runs_n > 0i32 {
         Rt.memcpy_raw(
             hdr + VWS_OFF_PUSH_RUNS,
@@ -1049,7 +1121,7 @@ priv fn vws_text_push(hdr: u64, server: u64) needs { Rt } {
             runs_n.to_u64() * 6u64,
         )
     }
-    mem_wr_i32(hdr + VWS_OFF_PUSH_RUNS_N, runs_n)
+    ptr_wr<i32>(hdr, VWS_OFF_PUSH_RUNS_N, runs_n)
     Rt.memcpy_raw(
         hdr + VWS_OFF_PREV_ROW_OFF,
         hdr + VWS_OFF_CUR_ROW_OFF,
@@ -1058,31 +1130,33 @@ priv fn vws_text_push(hdr: u64, server: u64) needs { Rt } {
 }
 
 @c_fn("kvm_blood_vws_text_pump")
-pub fn vws_text_pump_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
-    let server = match arg {
-        Option.Some(p) => p.raw(),
-        Option.None => 0u64,
-    }
-    let hdr = vws_hdr()
-    if hdr == 0u64 {
-        return
-    }
-    while true {
-        vws_text_push(hdr, server)
-        let tc = mem_rd_u8(hdr + VWS_OFF_TEXT_COUNT)
-        Rt.sleep_ms(if tc > 0u8 { 20u32 } else { 100u32 })
+pub fn vws_text_pump_entry(arg: Option<std.ffi.Ptr<u8>>) {
+    provide { Rt, std.Unsafe } {
+        let server = match arg {
+            Option.Some(p) => p.raw(),
+            Option.None => 0u64,
+        }
+        let hdr = vws_hdr()
+        if hdr == 0u64 {
+            return
+        }
+        while true {
+            vws_text_push(hdr, server)
+            let tc = ptr_rd<u8>(hdr, VWS_OFF_TEXT_COUNT)
+            Rt.sleep_ms(if tc > 0u8 { 20u32 } else { 100u32 })
+        }
     }
 }
 
 // ---- Per-viewer picture sender & encoder demand ---------------------------
 
-priv fn vws_sender_owns_locked(hdr: u64, idx: u64, fd: i32, gen: u32) -> bool needs { Rt } {
+priv fn vws_sender_owns_locked(hdr: u64, idx: u64, fd: i32, gen: u32) -> bool needs { std.Unsafe } {
     let sb = vws_slot_addr(hdr, idx)
-    mem_rd_i32(sb + VWS_S_FD) == fd && mem_rd_u32(sb + VWS_S_GEN) == gen
+    ptr_rd<i32>(sb, VWS_S_FD) == fd && ptr_rd<u32>(sb, VWS_S_GEN) == gen
 }
 
-priv fn vws_sender_owns(hdr: u64, idx: u64, fd: i32, gen: u32) -> bool needs { Rt } {
-    let mu = mem_rd_u64(hdr + VWS_OFF_VIDEO_MU)
+priv fn vws_sender_owns(hdr: u64, idx: u64, fd: i32, gen: u32) -> bool needs { Rt, std.Unsafe } {
+    let mu = ptr_rd<u64>(hdr, VWS_OFF_VIDEO_MU)
     if mu == 0u64 {
         return false
     }
@@ -1092,8 +1166,8 @@ priv fn vws_sender_owns(hdr: u64, idx: u64, fd: i32, gen: u32) -> bool needs { R
     owns
 }
 
-priv fn vws_sender_wait_room(hdr: u64, idx: u64, fd: i32, gen: u32) -> bool needs { Rt } {
-    let mu = mem_rd_u64(hdr + VWS_OFF_VIDEO_MU)
+priv fn vws_sender_wait_room(hdr: u64, idx: u64, fd: i32, gen: u32) -> bool needs { Rt, std.Unsafe } {
+    let mu = ptr_rd<u64>(hdr, VWS_OFF_VIDEO_MU)
     if mu == 0u64 {
         return false
     }
@@ -1103,7 +1177,7 @@ priv fn vws_sender_wait_room(hdr: u64, idx: u64, fd: i32, gen: u32) -> bool need
         return false
     }
     let sb = vws_slot_addr(hdr, idx)
-    let paced = mem_rd_u8(sb + VWS_S_ACKS) == 0u8 || mem_rd_u8(sb + VWS_S_ACK_LOST) != 0u8
+    let paced = ptr_rd<u8>(sb, VWS_S_ACKS) == 0u8 || ptr_rd<u8>(sb, VWS_S_ACK_LOST) != 0u8
     Rt.mutex_unlock(mu)
 
     if !paced {
@@ -1133,240 +1207,302 @@ priv fn vws_sender_wait_room(hdr: u64, idx: u64, fd: i32, gen: u32) -> bool need
 }
 
 @c_fn("kvm_blood_vws_sender_task")
-pub fn vws_sender_task_entry(arg: Option<std.ffi.Ptr<u8>>) needs { Rt, SysDeps } {
-    let arg_addr = match arg {
-        Option.Some(p) => p.raw(),
-        Option.None => 0u64,
-    }
-    if arg_addr == 0u64 {
-        return
-    }
-    let server = mem_rd_u64(arg_addr + VWS_ARG_SERVER)
-    let index = mem_rd_i32(arg_addr + VWS_ARG_INDEX)
-    let fd = mem_rd_i32(arg_addr + VWS_ARG_FD)
-    let gen = mem_rd_u32(arg_addr + VWS_ARG_GEN)
-    Rt.free_mem(arg_addr)
-
-    let hdr = vws_hdr()
-    if hdr == 0u64 || index < 0i32 || index.to_u64() >= VWS_MAX_CLIENTS {
-        return
-    }
-    let idx = index.to_u64()
-    let mu = mem_rd_u64(hdr + VWS_OFF_VIDEO_MU)
-    if mu == 0u64 {
-        return
-    }
-
-    let packet: u64 = 0u64
-    let packet_cap: u64 = 0u64
-    let last_seq: u32 = 0u32
-
-    let f_u64: [u64; 6] = [0u64; 6]
-    let f_i64: [i64; 2] = [0i64; 2]
-    let vflat: [u32; 7] = [0u32; 7]
-    let hdr_bytes: [u8; 12] = [0u8; 12]
-    let dec_st: [i64; 4] = [0i64; 4]
-    let log_buf: [u8; 96] = [0u8; 96]
-
-    Rt.ws_set_stream_sender(true)
-    while true {
-        if !vws_sender_wait_room(hdr, idx, fd, gen) {
-            break
+pub fn vws_sender_task_entry(arg: Option<std.ffi.Ptr<u8>>) {
+    provide { Rt, SysDeps, std.Unsafe } {
+        let arg_addr = match arg {
+            Option.Some(p) => p.raw(),
+            Option.None => 0u64,
         }
-        if !vf_wait_new_internal(last_seq, 500u32) {
-            if !vws_sender_owns(hdr, idx, fd, gen) {
+        if arg_addr == 0u64 {
+            return
+        }
+        let server = ptr_rd<u64>(arg_addr, VWS_ARG_SERVER)
+        let index = ptr_rd<i32>(arg_addr, VWS_ARG_INDEX)
+        let fd = ptr_rd<i32>(arg_addr, VWS_ARG_FD)
+        let gen = ptr_rd<u32>(arg_addr, VWS_ARG_GEN)
+        Rt.free_mem(arg_addr)
+
+        let hdr = vws_hdr()
+        if hdr == 0u64 || index < 0i32 || index.to_u64() >= VWS_MAX_CLIENTS {
+            return
+        }
+        let idx = index.to_u64()
+        let mu = ptr_rd<u64>(hdr, VWS_OFF_VIDEO_MU)
+        if mu == 0u64 {
+            return
+        }
+
+        let packet: u64 = 0u64
+        let packet_cap: u64 = 0u64
+        let last_seq: u32 = 0u32
+        let cached_w: u16 = 0u16
+        let cached_h: u16 = 0u16
+
+        let f_u64: [u64; 6] = [0u64; 6]
+        let f_i64: [i64; 2] = [0i64; 2]
+        let vflat: [u32; 7] = [0u32; 7]
+        let hdr_bytes: [u8; 12] = [0u8; 12]
+        let dec_st: [i64; 4] = [0i64; 4]
+        let log_buf: [u8; 96] = [0u8; 96]
+
+        Rt.ws_set_stream_sender(true)
+        while true {
+            if !vws_sender_wait_room(hdr, idx, fd, gen) {
                 break
             }
-            continue
-        }
-        if !vf_acquire_internal(mut f_u64[..], mut f_i64[..]) {
-            Rt.sleep_ticks(1u32)
-            last_seq = vf_seq_internal()
-            continue
-        }
-
-        let slot = f_u64[0].to_i32()
-        let data_addr = f_u64[1]
-        let data_len = f_u64[2]
-        let f_seq = f_u64[3].to_u32()
-        let f_payload = f_u64[4].to_i32()
-        let keyframe = f_u64[5] != 0u64
-        let f_at_us = f_i64[0]
-        let f_src_us = f_i64[1]
-
-        let missed = last_seq != 0u32 && vws_wrap_sub_u32(f_seq, last_seq) > 1u32
-        last_seq = f_seq
-
-        let packet_len = kvm_shared.VIDEO_HDR_LEN + data_len
-        if packet_cap < packet_len {
-            let grown = Rt.psram_realloc(packet, packet_len)
-            if grown == 0u64 {
-                vf_release_internal(slot)
-                Rt.sleep_ms(50u32)
+            if !vf_wait_new_internal(last_seq, 500u32) {
+                if !vws_sender_owns(hdr, idx, fd, gen) {
+                    break
+                }
                 continue
             }
-            packet = grown
-            packet_cap = packet_len
-        }
+            if !vf_acquire_internal(mut f_u64[..], mut f_i64[..]) {
+                Rt.sleep_ticks(1u32)
+                last_seq = vf_seq_internal()
+                continue
+            }
 
-        SysDeps.capture_status_flat(mut vflat[..])
-        let width = (vflat[1] & 0xffffu32).to_u16()
-        let height = (vflat[2] & 0xffffu32).to_u16()
-        let pts_ms = ((Rt.time_us() / 1000i64).to_u64() & 0xffffu64).to_u16()
+            let slot = f_u64[0].to_i32()
+            let data_addr = f_u64[1]
+            let data_len = f_u64[2]
+            let f_seq = f_u64[3].to_u32()
+            let f_payload = f_u64[4].to_i32()
+            let keyframe = f_u64[5] != 0u64
+            let f_at_us = f_i64[0]
+            let f_src_us = f_i64[1]
 
-        // Exact 12-byte kvm_video_hdr_t layout (components/kvm_proto/include/kvm_proto.h):
-        //   0: magic (0x4b), 1: payload type, 2..3: width LE, 4..5: height LE,
-        //   6..9: seq LE, 10..11: pts_ms LE.
-        hdr_bytes[0] = kvm_shared.VIDEO_MAGIC
-        hdr_bytes[1] = f_payload.to_u8()
-        hdr_bytes[2] = (width & 0xffu16).to_u8()
-        hdr_bytes[3] = (width >> 8u16).to_u8()
-        hdr_bytes[4] = (height & 0xffu16).to_u8()
-        hdr_bytes[5] = (height >> 8u16).to_u8()
-        hdr_bytes[6] = (f_seq & 0xffu32).to_u8()
-        hdr_bytes[7] = ((f_seq >> 8u32) & 0xffu32).to_u8()
-        hdr_bytes[8] = ((f_seq >> 16u32) & 0xffu32).to_u8()
-        hdr_bytes[9] = ((f_seq >> 24u32) & 0xffu32).to_u8()
-        hdr_bytes[10] = (pts_ms & 0xffu16).to_u8()
-        hdr_bytes[11] = (pts_ms >> 8u16).to_u8()
-        Rt.write_bytes(packet, hdr_bytes[..])
-        if data_len > 0u64 {
-            Rt.memcpy_raw(packet + kvm_shared.VIDEO_HDR_LEN, data_addr, data_len)
-        }
-        vf_release_internal(slot)
+            let missed = last_seq != 0u32 && vws_wrap_sub_u32(f_seq, last_seq) > 1u32
+            last_seq = f_seq
 
-        Rt.mutex_lock(mu)
-        if !vws_sender_owns_locked(hdr, idx, fd, gen) {
+            // Run flow-control decision BEFORE any frame copy so skipped frames
+            // never copy payload bytes or allocate PSRAM. Direct inline Ptr loads/
+            // stores avoid both scalar FFI overhead and the 48 B stack bounce.
+            let send_t0 = Rt.time_us()
+            Rt.mutex_lock(mu)
+            let sb = vws_slot_addr(hdr, idx)
+            if !vws_sender_owns_locked(hdr, idx, fd, gen) {
+                Rt.mutex_unlock(mu)
+                vf_release_internal(slot)
+                break
+            }
+            let is_h264 = f_payload == VWS_PAYLOAD_H264
+            let window: i64 = if is_h264 {
+                kvm_core.VWS_ACK_WINDOW_H264
+            } else {
+                kvm_shared.VIDEO_ACK_WINDOW.to_i64()
+            }
+            let acks_on = ptr_rd<u8>(sb, VWS_S_ACKS) != 0u8
+            let flags: u32 = (if missed { kvm_core.VWS_FLAG_MISSED } else { 0u32 })
+                | (if is_h264 { kvm_core.VWS_FLAG_H264 } else { 0u32 })
+                | (if keyframe { kvm_core.VWS_FLAG_KEYFRAME } else { 0u32 })
+                | (if acks_on { kvm_core.VWS_FLAG_ACKS } else { 0u32 })
+
+            let need_key_b = ptr_rd<u8>(sb, VWS_S_NEED_KEY) != 0u8
+            let ack_lost_b = ptr_rd<u8>(sb, VWS_S_ACK_LOST) != 0u8
+            dec_st[0] = ptr_rd<i32>(sb, VWS_S_UNACKED).to_i64()
+            dec_st[1] = ptr_rd<i64>(sb, VWS_S_SENT_AT)
+            dec_st[2] = (if need_key_b { kvm_core.VWS_ST_NEED_KEY } else { 0i64 })
+                | (if ack_lost_b { kvm_core.VWS_ST_ACK_LOST } else { 0i64 })
+            dec_st[3] = ptr_rd<i64>(sb, VWS_S_SEND_T0)
+
+            let act = kvm_core.vws_send_decide(flags, send_t0, window, mut dec_st[..])
+            ptr_wr<i32>(sb, VWS_S_UNACKED, dec_st[0].to_i32())
+            ptr_wr<i64>(sb, VWS_S_SENT_AT, dec_st[1])
+            ptr_wr<u8>(
+                sb,
+                VWS_S_NEED_KEY,
+                if (dec_st[2] & kvm_core.VWS_ST_NEED_KEY) != 0i64 { 1u8 } else { 0u8 },
+            )
+            ptr_wr<u8>(
+                sb,
+                VWS_S_ACK_LOST,
+                if (dec_st[2] & kvm_core.VWS_ST_ACK_LOST) != 0i64 { 1u8 } else { 0u8 },
+            )
+            ptr_wr<i64>(sb, VWS_S_SEND_T0, dec_st[3])
+            let do_send = (act & kvm_core.VWS_ACT_SEND) != 0u32
+            let do_repair = (act & kvm_core.VWS_ACT_REPAIR) != 0u32
+            let hbit: u8 = if slot >= 0i32 && slot < 8i32 { (1u32 << slot.to_u32()).to_u8() } else { 0u8 }
+            // Claim per-slot headroom exclusively under video_mu only when this WS
+            // client is the sole active frame viewer (no other /video or /stream)
+            // and the ring has >= 3 slots so the encoder never stalls.
+            let can_zerocopy = do_send
+                && hbit != 0u8
+                && ptr_rd<u8>(hdr, VWS_OFF_VIDEO_COUNT) == 1u8
+                && vf_viewer_count_internal() <= 1i32
+                && vf_slot_count_internal() >= 3i32
+                && (ptr_rd<u8>(hdr, VWS_OFF_HEADROOM_MASK) & hbit) == 0u8
+            if can_zerocopy {
+                ptr_wr<u8>(hdr, VWS_OFF_HEADROOM_MASK, ptr_rd<u8>(hdr, VWS_OFF_HEADROOM_MASK) | hbit)
+            }
             Rt.mutex_unlock(mu)
-            break
-        }
-        let sb = vws_slot_addr(hdr, idx)
-        let is_h264 = f_payload == VWS_PAYLOAD_H264
-        let window: i64 = if is_h264 {
-            kvm_core.VWS_ACK_WINDOW_H264
-        } else {
-            kvm_shared.VIDEO_ACK_WINDOW.to_i64()
-        }
-        let acks_on = mem_rd_u8(sb + VWS_S_ACKS) != 0u8
-        let flags: u32 = (if missed { kvm_core.VWS_FLAG_MISSED } else { 0u32 })
-            | (if is_h264 { kvm_core.VWS_FLAG_H264 } else { 0u32 })
-            | (if keyframe { kvm_core.VWS_FLAG_KEYFRAME } else { 0u32 })
-            | (if acks_on { kvm_core.VWS_FLAG_ACKS } else { 0u32 })
 
-        let need_key_b = mem_rd_u8(sb + VWS_S_NEED_KEY) != 0u8
-        let ack_lost_b = mem_rd_u8(sb + VWS_S_ACK_LOST) != 0u8
-        dec_st[0] = mem_rd_i32(sb + VWS_S_UNACKED).to_i64()
-        dec_st[1] = mem_rd_i64(sb + VWS_S_SENT_AT)
-        dec_st[2] = (if need_key_b { kvm_core.VWS_ST_NEED_KEY } else { 0i64 })
-            | (if ack_lost_b { kvm_core.VWS_ST_ACK_LOST } else { 0i64 })
-        dec_st[3] = mem_rd_i64(sb + VWS_S_SEND_T0)
+            if do_repair {
+                vf_req_repair_keyframe_internal()
+            }
+            if !do_send {
+                vf_release_internal(slot)
+                continue
+            }
 
-        let act = kvm_core.vws_send_decide(flags, Rt.time_us(), window, mut dec_st[..])
-        mem_wr_i32(sb + VWS_S_UNACKED, dec_st[0].to_i32())
-        mem_wr_i64(sb + VWS_S_SENT_AT, dec_st[1])
-        mem_wr_u8(
-            sb + VWS_S_NEED_KEY,
-            if (dec_st[2] & kvm_core.VWS_ST_NEED_KEY) != 0i64 { 1u8 } else { 0u8 },
-        )
-        mem_wr_u8(
-            sb + VWS_S_ACK_LOST,
-            if (dec_st[2] & kvm_core.VWS_ST_ACK_LOST) != 0i64 { 1u8 } else { 0u8 },
-        )
-        mem_wr_i64(sb + VWS_S_SEND_T0, dec_st[3])
-        let do_send = (act & kvm_core.VWS_ACT_SEND) != 0u32
-        let do_repair = (act & kvm_core.VWS_ACT_REPAIR) != 0u32
-        Rt.mutex_unlock(mu)
+            // Refresh cached resolution on keyframes (mode changes always force a
+            // keyframe) or before the first frame, avoiding a spinlock every P-frame.
+            if keyframe || cached_w == 0u16 {
+                SysDeps.capture_status_flat(mut vflat[..])
+                cached_w = (vflat[1] & 0xffffu32).to_u16()
+                cached_h = (vflat[2] & 0xffffu32).to_u16()
+            }
+            let pts_ms = (Rt.time_ms() & 0xffffu32).to_u16()
 
-        if do_repair {
-            vf_req_repair_keyframe_internal()
-        }
-        if !do_send {
-            continue
-        }
+            // Exact 12-byte kvm_video_hdr_t layout (components/kvm_proto/include/kvm_proto.h):
+            //   0: magic (0x4b), 1: payload type, 2..3: width LE, 4..5: height LE,
+            //   6..9: seq LE, 10..11: pts_ms LE.
+            hdr_bytes[0] = kvm_shared.VIDEO_MAGIC
+            hdr_bytes[1] = f_payload.to_u8()
+            hdr_bytes[2] = (cached_w & 0xffu16).to_u8()
+            hdr_bytes[3] = (cached_w >> 8u16).to_u8()
+            hdr_bytes[4] = (cached_h & 0xffu16).to_u8()
+            hdr_bytes[5] = (cached_h >> 8u16).to_u8()
+            hdr_bytes[6] = (f_seq & 0xffu32).to_u8()
+            hdr_bytes[7] = ((f_seq >> 8u32) & 0xffu32).to_u8()
+            hdr_bytes[8] = ((f_seq >> 16u32) & 0xffu32).to_u8()
+            hdr_bytes[9] = ((f_seq >> 24u32) & 0xffu32).to_u8()
+            hdr_bytes[10] = (pts_ms & 0xffu16).to_u8()
+            hdr_bytes[11] = (pts_ms >> 8u16).to_u8()
 
-        let send_t0 = Rt.time_us()
-        let send_r = ws_send_frame_raw_internal(
-            server,
-            fd,
-            VWS_WS_TYPE_BINARY,
-            packet,
-            packet_len,
-        )
-        let send_ms = (Rt.time_us() - send_t0) / 1000i64
-        if send_ms > 500i64 {
-            let lp = wh_push_bytes(mut log_buf[..], 0u64, b"slow video send fd=")
-            lp = wh_push_i64(mut log_buf[..], lp, fd.to_i64())
-            lp = wh_push_bytes(mut log_buf[..], lp, b" len=")
-            lp = wh_push_u64(mut log_buf[..], lp, packet_len)
-            lp = wh_push_bytes(mut log_buf[..], lp, b" key=")
-            lp = wh_push_u64(mut log_buf[..], lp, if keyframe { 1u64 } else { 0u64 })
-            lp = wh_push_bytes(mut log_buf[..], lp, b" took ")
-            lp = wh_push_i64(mut log_buf[..], lp, send_ms)
-            lp = wh_push_bytes(mut log_buf[..], lp, b"ms")
-            Rt.log(RT_LOG_WARN, b"web", log_buf[0u64..lp])
-        }
+            // Zero-copy path: headroom bit is held exclusively under video_mu for
+            // this slot, using the 128 B cache-line-disjoint headroom ahead of
+            // data_addr. Multi-viewer or 2-slot fallback copies into a private
+            // PSRAM buffer with 32 B headroom so both paths emit one WS write.
+            let send_r: i32 = ESP_FAIL
+            if can_zerocopy {
+                send_r = ws_send_video_raw_internal(
+                    server,
+                    fd,
+                    hdr_bytes[..],
+                    data_addr,
+                    data_len,
+                    128u32,
+                )
+                Rt.mutex_lock(mu)
+                ptr_wr<u8>(
+                    hdr,
+                    VWS_OFF_HEADROOM_MASK,
+                    ptr_rd<u8>(hdr, VWS_OFF_HEADROOM_MASK) & (0xffu8 ^ hbit),
+                )
+                Rt.mutex_unlock(mu)
+                vf_release_internal(slot)
+            } else {
+                let need_cap = 32u64 + data_len
+                if packet_cap < need_cap {
+                    let grown = Rt.psram_realloc(packet, need_cap)
+                    if grown == 0u64 {
+                        vf_release_internal(slot)
+                        Rt.sleep_ms(50u32)
+                        continue
+                    }
+                    packet = grown
+                    packet_cap = need_cap
+                }
+                let payload_dst = packet + 32u64
+                if data_len > 0u64 {
+                    Rt.memcpy_raw(payload_dst, data_addr, data_len)
+                }
+                vf_release_internal(slot)
+                send_r = ws_send_video_raw_internal(
+                    server,
+                    fd,
+                    hdr_bytes[..],
+                    payload_dst,
+                    data_len,
+                    32u32,
+                )
+            }
 
-        Rt.mutex_lock(mu)
-        if vws_sender_owns_locked(hdr, idx, fd, gen) {
-            let sb2 = vws_slot_addr(hdr, idx)
-            mem_wr_i64(sb2 + VWS_S_SEND_T0, 0i64)
-            let prev_avg = mem_rd_i64(sb2 + VWS_S_SEND_AVG)
-            let next_avg = kvm_core.vws_send_avg_update(prev_avg, send_ms * 1000i64)
-            mem_wr_i64(sb2 + VWS_S_SEND_AVG, next_avg)
+            let send_t1 = Rt.time_us()
+            let send_dur_us = if send_t1 > send_t0 { send_t1 - send_t0 } else { 0i64 }
+            if send_dur_us > 500000i64 {
+                let clamped_us: u32 = if send_dur_us < 4000000000i64 {
+                    send_dur_us.to_u32()
+                } else {
+                    4000000000u32
+                }
+                let slow_ms = clamped_us / 1000u32
+                let packet_len = kvm_shared.VIDEO_HDR_LEN + data_len
+                let lp = wh_push_bytes(mut log_buf[..], 0u64, b"slow video send fd=")
+                lp = wh_push_i64(mut log_buf[..], lp, fd.to_i64())
+                lp = wh_push_bytes(mut log_buf[..], lp, b" len=")
+                lp = wh_push_u64(mut log_buf[..], lp, packet_len)
+                lp = wh_push_bytes(mut log_buf[..], lp, b" key=")
+                lp = wh_push_u64(mut log_buf[..], lp, if keyframe { 1u64 } else { 0u64 })
+                lp = wh_push_bytes(mut log_buf[..], lp, b" took ")
+                lp = wh_push_u64(mut log_buf[..], lp, slow_ms.to_u64())
+                lp = wh_push_bytes(mut log_buf[..], lp, b"ms")
+                Rt.log(RT_LOG_WARN, b"web", log_buf[0u64..lp])
+            }
+
+            Rt.mutex_lock(mu)
+            if vws_sender_owns_locked(hdr, idx, fd, gen) {
+                let sb2 = vws_slot_addr(hdr, idx)
+                ptr_wr<i64>(sb2, VWS_S_SEND_T0, 0i64)
+                let prev_avg = ptr_rd<i64>(sb2, VWS_S_SEND_AVG)
+                let next_avg = kvm_core.vws_send_avg_update(prev_avg, send_dur_us)
+                ptr_wr<i64>(sb2, VWS_S_SEND_AVG, next_avg)
+                if send_r != ESP_OK {
+                    vws_drop_client_locked(hdr, idx)
+                }
+            }
+            Rt.mutex_unlock(mu)
+
             if send_r != ESP_OK {
-                vws_drop_client_locked(hdr, idx)
+                break
+            }
+
+            timing_sent(f_seq, send_t1)
+            if f_src_us > 0i64 {
+                let send_us = if send_t1 > f_at_us { (send_t1 - f_at_us).to_u32() } else { 0u32 }
+                let total_us = if send_t1 > f_src_us { (send_t1 - f_src_us).to_u32() } else { 0u32 }
+                Rt.capture_status_add_sent(send_us, total_us)
             }
         }
-        Rt.mutex_unlock(mu)
 
-        if send_r != ESP_OK {
-            break
+        if packet != 0u64 {
+            Rt.free_mem(packet)
         }
-
-        let now_done = Rt.time_us()
-        timing_sent(f_seq, now_done)
-        if f_src_us > 0i64 {
-            let send_us = if now_done > f_at_us { (now_done - f_at_us).to_u32() } else { 0u32 }
-            let total_us = if now_done > f_src_us { (now_done - f_src_us).to_u32() } else { 0u32 }
-            Rt.capture_status_add_sent(send_us, total_us)
-        }
-    }
-
-    if packet != 0u64 {
-        Rt.free_mem(packet)
     }
 }
 
 @c_fn("kvm_blood_vws_demand_cb")
-pub fn vws_demand_cb_entry(lead_us: i64) -> bool needs { Rt } {
-    let hdr = vws_hdr()
-    if hdr == 0u64 {
-        return true
-    }
-    let mu = mem_rd_u64(hdr + VWS_OFF_VIDEO_MU)
-    if mu == 0u64 || !Rt.mutex_lock_ms(mu, 0u32) {
-        return true
-    }
-    let now = Rt.time_us()
-    let want = true
-    let i: u64 = 0u64
-    while i < VWS_MAX_CLIENTS {
-        let sb = vws_slot_addr(hdr, i)
-        let fd = mem_rd_i32(sb + VWS_S_FD)
-        let is_text = mem_rd_u8(sb + VWS_S_TEXT_MODE) != 0u8
-        if fd >= 0i32 && !is_text {
-            let need_key = mem_rd_u8(sb + VWS_S_NEED_KEY) != 0u8
-            let send_t0 = mem_rd_i64(sb + VWS_S_SEND_T0)
-            let send_avg = mem_rd_i64(sb + VWS_S_SEND_AVG)
-            want = kvm_core.vws_demand_slot_ready(need_key, send_t0, send_avg, now, lead_us)
-            if want {
-                break
-            }
+pub fn vws_demand_cb_entry(lead_us: i64) -> bool {
+    provide { Rt, std.Unsafe } {
+        let hdr = vws_hdr()
+        if hdr == 0u64 {
+            return true
         }
-        i += 1u64
+        let mu = ptr_rd<u64>(hdr, VWS_OFF_VIDEO_MU)
+        if mu == 0u64 || !Rt.mutex_lock_ms(mu, 0u32) {
+            return true
+        }
+        let now = Rt.time_us()
+        let want = true
+        let i: u64 = 0u64
+        while i < VWS_MAX_CLIENTS {
+            let sb = vws_slot_addr(hdr, i)
+            let fd = ptr_rd<i32>(sb, VWS_S_FD)
+            let is_text = ptr_rd<u8>(sb, VWS_S_TEXT_MODE) != 0u8
+            if fd >= 0i32 && !is_text {
+                let need_key = ptr_rd<u8>(sb, VWS_S_NEED_KEY) != 0u8
+                let send_t0 = ptr_rd<i64>(sb, VWS_S_SEND_T0)
+                let send_avg = ptr_rd<i64>(sb, VWS_S_SEND_AVG)
+                want = kvm_core.vws_demand_slot_ready(need_key, send_t0, send_avg, now, lead_us)
+                if want {
+                    break
+                }
+            }
+            i += 1u64
+        }
+        Rt.mutex_unlock(mu)
+        want
     }
-    Rt.mutex_unlock(mu)
-    want
 }
 
 // ---- Handshake auth, /video WS handler, /stream GET, and init -------------

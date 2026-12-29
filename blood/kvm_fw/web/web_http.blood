@@ -11,7 +11,7 @@ pub fn wh_push_bytes(mut buf: [u8], pos: u64, src: [u8]) -> u64 {
         return 0u64
     }
     let lim = buf.len - 1u64
-    let w = pos
+    let w = if pos < lim { pos } else { lim }
     let i: u64 = 0u64
     while i < src.len && w < lim {
         buf[w] = src[i]
@@ -37,7 +37,7 @@ pub fn wh_push_str(mut buf: [u8], pos: u64, s: str) -> u64 {
         return 0u64
     }
     let lim = buf.len - 1u64
-    let w = pos
+    let w = if pos < lim { pos } else { lim }
     let i: u64 = 0u64
     while i < s.len && w < lim {
         buf[w] = s.byte(i)
@@ -57,23 +57,32 @@ pub fn wh_push_bool(mut buf: [u8], pos: u64, v: bool) -> u64 {
     }
 }
 
-/// Append unsigned decimal `u64`.
+/// Append unsigned decimal `u64` (fast-pathing values <= u32::MAX on RV32).
 pub fn wh_push_u64(mut buf: [u8], pos: u64, v: u64) -> u64 {
     let tmp: [u8; 24] = [0u8; 24]
     let n: u64 = 0u64
-    let x = v
-    if x == 0u64 {
-        tmp[0] = 48u8
-        n = 1u64
+    if v <= 4294967295u64 {
+        let x: u32 = v.to_u32()
+        if x == 0u32 {
+            tmp[0] = 48u8
+            n = 1u64
+        } else {
+            while x > 0u32 {
+                tmp[n] = (48u32 + (x % 10u32)).to_u8()
+                n += 1u64
+                x /= 10u32
+            }
+        }
     } else {
+        let x = v
         while x > 0u64 {
             tmp[n] = (48u64 + (x % 10u64)).to_u8()
             n += 1u64
             x /= 10u64
         }
     }
-    let w = pos
     let lim = if buf.len > 0u64 { buf.len - 1u64 } else { 0u64 }
+    let w = if pos < lim { pos } else { lim }
     let r = n
     while r > 0u64 && w < lim {
         r -= 1u64
@@ -120,9 +129,7 @@ pub fn wh_psram_push_bytes(base: u64, cap: u64, pos: u64, src: [u8]) -> u64 need
     }
     let avail = (cap - 1u64) - pos
     let take = if src.len < avail { src.len } else { avail }
-    Rt.write_bytes(base + pos, src[0u64..take])
-    let nul: [u8; 1] = [0u8; 1]
-    Rt.write_bytes(base + pos + take, nul[..])
+    Rt.write_bytes_z(base + pos, src[0u64..take])
     pos + take
 }
 

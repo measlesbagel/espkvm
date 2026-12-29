@@ -102,83 +102,43 @@ priv fn mq_hdr() -> u64 needs { Rt } {
 priv fn mq_buf_byte(mut dst: [u8], pos: u64, b: u8) -> u64 {
     if pos + 1u64 < dst.len {
         dst[pos] = b
+        dst[pos + 1u64] = 0u8
         return pos + 1u64
     }
     pos
 }
 
 priv fn mq_buf_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
-    let w = pos
-    if dst.len == 0u64 {
-        return w
-    }
-    let lim = dst.len - 1u64
-    let i: u64 = 0u64
-    while i < src.len && w < lim {
-        dst[w] = src[i]
-        w += 1u64
-        i += 1u64
-    }
-    dst[w] = 0u8
-    w
+    wh_push_bytes(mut dst, pos, src)
 }
 
 priv fn mq_buf_str(mut dst: [u8], pos: u64, lit: str) -> u64 {
-    let w = pos
-    if dst.len == 0u64 {
-        return w
-    }
-    let lim = dst.len - 1u64
-    let i: u64 = 0u64
-    while i < lit.len && w < lim {
-        dst[w] = lit.byte(i)
-        w += 1u64
-        i += 1u64
-    }
-    dst[w] = 0u8
-    w
+    wh_push_str(mut dst, pos, lit)
 }
 
 priv fn mq_buf_u64(mut dst: [u8], pos: u64, val: u64) -> u64 {
-    let tmp: [u8; 20] = [0u8; 20]
-    let d: u64 = 0u64
-    if val == 0u64 {
-        tmp[0] = 48u8
-        d = 1u64
-    } else {
-        let cur = val
-        while cur > 0u64 && d < 20u64 {
-            tmp[d] = (48u64 + (cur % 10u64)).to_u8()
-            cur = cur / 10u64
-            d += 1u64
-        }
-    }
-    let w = pos
-    let k = d
-    while k > 0u64 {
-        k -= 1u64
-        w = mq_buf_byte(mut dst, w, tmp[k])
-    }
-    if w < dst.len {
-        dst[w] = 0u8
-    }
-    w
+    wh_push_u64(mut dst, pos, val)
 }
 
 priv fn mq_buf_i32(mut dst: [u8], pos: u64, val: i32) -> u64 {
-    let w = pos
-    if val < 0i32 {
-        w = mq_buf_byte(mut dst, w, 45u8)
-        let mag: u64 = (0i64 - val.to_i64()).to_u64()
-        return mq_buf_u64(mut dst, w, mag)
-    }
-    mq_buf_u64(mut dst, w, val.to_u64())
+    wh_push_i64(mut dst, pos, val.to_i64())
 }
 
-priv fn mq_push_2d_u32(mut out: std.bytes.Bytes, v: u32) {
+priv fn mq_push_2d(mut dst: [u8], pos: u64, v: u32) -> u64 {
     let c = if v > 99u32 { 99u32 } else { v }
-    out.push_byte((48u32 + (c / 10u32)).to_u8())
-    out.push_byte((48u32 + (c % 10u32)).to_u8())
+    let w = mq_buf_byte(mut dst, pos, (48u32 + (c / 10u32)).to_u8())
+    mq_buf_byte(mut dst, w, (48u32 + (c % 10u32)).to_u8())
+}
+
+priv fn mq_push_json_esc(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
+    if src.len == 0u64 || pos + 1u64 >= dst.len {
+        return pos
+    }
+    let lim = dst.len - 1u64
+    let n = kvm_core.mqtt_json_escape(src, mut dst[pos..lim]).to_u64()
+    let w = pos + n
+    dst[w] = 0u8
+    w
 }
 
 priv fn mq_read_state_cstr(hdr: u64, off: u64, mut dst: [u8]) -> u64 needs { Rt } {
@@ -269,7 +229,7 @@ priv fn mq_codec_name(pl: i32) -> str {
 
 // ---- State JSON builder & publisher ---------------------------------------
 
-priv fn mq_build_state_json() -> std.bytes.Bytes needs { Rt, SysDeps } {
+priv fn mq_build_state_json(mut out: [u8]) -> u64 needs { Rt, SysDeps } {
     let jiggle_s = SysDeps.setting_int(c"jiggle_s")
     let vflat: [u32; 7] = [0u32; 7]
     SysDeps.capture_status_flat(mut vflat[..])
@@ -282,7 +242,7 @@ priv fn mq_build_state_json() -> std.bytes.Bytes needs { Rt, SysDeps } {
     let skipped_x100 = vflat[6]
 
     let t10 = thermal_celsius_dc_internal()
-    let t_abs: u64 = if t10 < 0i32 { (0i64 - t10.to_i64()).to_u64() } else { t10.to_u64() }
+    let t_abs: u32 = if t10 < 0i32 { (0i64 - t10.to_i64()).to_u32() } else { t10.to_u32() }
     let th_name = mq_thermal_name(thermal_state_internal())
     let viewers = vf_viewer_count_internal()
     let codec = mq_codec_name(vf_payload_internal())
@@ -290,9 +250,9 @@ priv fn mq_build_state_json() -> std.bytes.Bytes needs { Rt, SysDeps } {
         let us = Rt.time_us()
         if us > 0i64 { (us / 1_000_000i64).to_u64() } else { 0u64 }
     }
-    let psram_kb = Rt.psram_free_bytes() / 1024u64
-    let internal_kb = Rt.internal_free_bytes() / 1024u64
-    let internal_big_kb = Rt.internal_largest_bytes() / 1024u64
+    let psram_kb = Rt.psram_free_bytes() >> 10u64
+    let internal_kb = Rt.internal_free_bytes() >> 10u64
+    let internal_big_kb = Rt.internal_largest_bytes() >> 10u64
 
     let slot_buf: [u8; 24] = [0u8; 24]
     let slot_len = Rt.running_slot(mut slot_buf[..]).to_u64()
@@ -316,110 +276,109 @@ priv fn mq_build_state_json() -> std.bytes.Bytes needs { Rt, SysDeps } {
     if rb_state != 0u32 {
         let rn_len = mem_cstr_len(rb_name[..])
         let rm_len = mem_cstr_len(rb_msg[..])
-        rb_tlen = mq_buf_bytes(mut rb_text[..], rb_tlen, rb_name[0u64..rn_len])
-        rb_tlen = mq_buf_str(mut rb_text[..], rb_tlen, ": step ")
-        rb_tlen = mq_buf_u64(mut rb_text[..], rb_tlen, rb_u32[1].to_u64())
+        rb_tlen = wh_push_bytes(mut rb_text[..], rb_tlen, rb_name[0u64..rn_len])
+        rb_tlen = wh_push_bytes(mut rb_text[..], rb_tlen, b": step ")
+        rb_tlen = wh_push_u64(mut rb_text[..], rb_tlen, rb_u32[1].to_u64())
         rb_tlen = mq_buf_byte(mut rb_text[..], rb_tlen, 47u8)
-        rb_tlen = mq_buf_u64(mut rb_text[..], rb_tlen, rb_u32[2].to_u64())
-        rb_tlen = mq_buf_str(mut rb_text[..], rb_tlen, ", ")
-        rb_tlen = mq_buf_bytes(mut rb_text[..], rb_tlen, rb_msg[0u64..rm_len])
+        rb_tlen = wh_push_u64(mut rb_text[..], rb_tlen, rb_u32[2].to_u64())
+        rb_tlen = wh_push_bytes(mut rb_text[..], rb_tlen, b", ")
+        rb_tlen = wh_push_bytes(mut rb_text[..], rb_tlen, rb_msg[0u64..rm_len])
     }
 
     let bt_q: [i32; 1] = [0i32; 1]
     let has_bt = rtc_temp_q_internal(mut bt_q[..])
 
-    let j = std.bytes.Bytes.with_capacity(1024u64)
-    j.push_str("{\"tempC\":")
-    if t10 < 0i32 { j.push_byte(45u8) }
-    j.push_u64(t_abs / 10u64)
-    j.push_byte(46u8)
-    j.push_u64(t_abs % 10u64)
-    j.push_str(",\"thermal\":\"")
-    j.push_str(th_name)
-    j.push_str("\",\"viewers\":")
-    j.push_i64(viewers.to_i64())
-    j.push_str(",\"signal\":\"")
-    j.push_str(if sig { "ON" } else { "OFF" })
-    j.push_str("\",\"resolution\":\"")
+    let p = wh_push_bytes(mut out, 0u64, b"{\"tempC\":")
+    if t10 < 0i32 { p = mq_buf_byte(mut out, p, 45u8) }
+    p = wh_push_u64(mut out, p, (t_abs / 10u32).to_u64())
+    p = mq_buf_byte(mut out, p, 46u8)
+    p = wh_push_u64(mut out, p, (t_abs % 10u32).to_u64())
+    p = wh_push_bytes(mut out, p, b",\"thermal\":\"")
+    p = wh_push_str(mut out, p, th_name)
+    p = wh_push_bytes(mut out, p, b"\",\"viewers\":")
+    p = wh_push_i64(mut out, p, viewers.to_i64())
+    p = wh_push_bytes(mut out, p, b",\"signal\":\"")
+    p = wh_push_bytes(mut out, p, if sig { b"ON"[..] } else { b"OFF"[..] })
+    p = wh_push_bytes(mut out, p, b"\",\"resolution\":\"")
     if sig && hres != 0u32 {
-        j.push_u64(hres.to_u64())
-        j.push_byte(120u8)
-        j.push_u64(vres.to_u64())
+        p = wh_push_u64(mut out, p, hres.to_u64())
+        p = mq_buf_byte(mut out, p, 120u8)
+        p = wh_push_u64(mut out, p, vres.to_u64())
     } else {
-        j.push_str("no signal")
+        p = wh_push_bytes(mut out, p, b"no signal")
     }
-    j.push_str("\",\"fps\":")
-    j.push_u64((fps_x100 / 100u32).to_u64())
-    j.push_byte(46u8)
-    mq_push_2d_u32(mut j, fps_x100 % 100u32)
-    j.push_str(",\"codec\":\"")
-    j.push_str(codec)
-    j.push_str("\",\"kbps\":")
-    j.push_u64(kbps.to_u64())
-    j.push_str(",\"usb\":\"")
-    j.push_str(if SysDeps.hid_ready() { "ON" } else { "OFF" })
-    j.push_str("\",\"usbBus\":\"")
-    j.push_str(if SysDeps.hid_bus_alive() { "ON" } else { "OFF" })
-    j.push_str("\",\"uptime\":")
-    j.push_u64(uptime_s)
-    j.push_str(",\"psramKb\":")
-    j.push_u64(psram_kb)
-    j.push_str(",\"screenAlert\":\"")
-    j.push_str(if alerting { "ON" } else { "OFF" })
-    j.push_str("\",\"screenText\":\"")
-    mem_bytes_push_json_escaped(mut j, alert_buf[0u64..alert_len])
-    j.push_str("\",\"screenFlat\":\"")
-    j.push_str(if flat_ms >= 30000u32 { "ON" } else { "OFF" })
-    j.push_str("\",\"screenFlatSec\":")
-    j.push_u64((flat_ms / 1000u32).to_u64())
-    j.push_str(",\"internalKb\":")
-    j.push_u64(internal_kb)
-    j.push_str(",\"internalLargestKb\":")
-    j.push_u64(internal_big_kb)
-    j.push_str(",\"skippedFps\":")
-    j.push_u64((skipped_x100 / 100u32).to_u64())
-    j.push_byte(46u8)
-    mq_push_2d_u32(mut j, skipped_x100 % 100u32)
-    j.push_str(",\"slot\":\"")
-    j.push_bytes(slot_buf[0u64..slot_len])
-    j.push_str("\",\"bootReason\":\"")
-    j.push_str(reason_str)
-    j.push_str("\",\"version\":\"")
-    j.push_bytes(ver_buf[0u64..ver_len])
-    j.push_str("\",\"jiggler\":\"")
-    j.push_str(if jiggle_s > 0i32 { "ON" } else { "OFF" })
-    j.push_str("\",\"jigglerSec\":")
-    j.push_i64(jiggle_s.to_i64())
-    j.push_str(",\"jigglerNudges\":")
-    j.push_u64(jiggler_nudges_internal().to_u64())
-    j.push_str(",\"runbook\":\"")
-    j.push_str(mq_rb_state_name(rb_state))
-    j.push_str("\",\"runbookText\":\"")
-    mem_bytes_push_json_escaped(mut j, rb_text[0u64..rb_tlen])
-    j.push_str("\",\"boardTempC\":")
+    p = wh_push_bytes(mut out, p, b"\",\"fps\":")
+    p = wh_push_u64(mut out, p, (fps_x100 / 100u32).to_u64())
+    p = mq_buf_byte(mut out, p, 46u8)
+    p = mq_push_2d(mut out, p, fps_x100 % 100u32)
+    p = wh_push_bytes(mut out, p, b",\"codec\":\"")
+    p = wh_push_str(mut out, p, codec)
+    p = wh_push_bytes(mut out, p, b"\",\"kbps\":")
+    p = wh_push_u64(mut out, p, kbps.to_u64())
+    p = wh_push_bytes(mut out, p, b",\"usb\":\"")
+    p = wh_push_bytes(mut out, p, if SysDeps.hid_ready() { b"ON"[..] } else { b"OFF"[..] })
+    p = wh_push_bytes(mut out, p, b"\",\"usbBus\":\"")
+    p = wh_push_bytes(mut out, p, if SysDeps.hid_bus_alive() { b"ON"[..] } else { b"OFF"[..] })
+    p = wh_push_bytes(mut out, p, b"\",\"uptime\":")
+    p = wh_push_u64(mut out, p, uptime_s)
+    p = wh_push_bytes(mut out, p, b",\"psramKb\":")
+    p = wh_push_u64(mut out, p, psram_kb)
+    p = wh_push_bytes(mut out, p, b",\"screenAlert\":\"")
+    p = wh_push_bytes(mut out, p, if alerting { b"ON"[..] } else { b"OFF"[..] })
+    p = wh_push_bytes(mut out, p, b"\",\"screenText\":\"")
+    p = mq_push_json_esc(mut out, p, alert_buf[0u64..alert_len])
+    p = wh_push_bytes(mut out, p, b"\",\"screenFlat\":\"")
+    p = wh_push_bytes(mut out, p, if flat_ms >= 30000u32 { b"ON"[..] } else { b"OFF"[..] })
+    p = wh_push_bytes(mut out, p, b"\",\"screenFlatSec\":")
+    p = wh_push_u64(mut out, p, (flat_ms / 1000u32).to_u64())
+    p = wh_push_bytes(mut out, p, b",\"internalKb\":")
+    p = wh_push_u64(mut out, p, internal_kb)
+    p = wh_push_bytes(mut out, p, b",\"internalLargestKb\":")
+    p = wh_push_u64(mut out, p, internal_big_kb)
+    p = wh_push_bytes(mut out, p, b",\"skippedFps\":")
+    p = wh_push_u64(mut out, p, (skipped_x100 / 100u32).to_u64())
+    p = mq_buf_byte(mut out, p, 46u8)
+    p = mq_push_2d(mut out, p, skipped_x100 % 100u32)
+    p = wh_push_bytes(mut out, p, b",\"slot\":\"")
+    p = wh_push_bytes(mut out, p, slot_buf[0u64..slot_len])
+    p = wh_push_bytes(mut out, p, b"\",\"bootReason\":\"")
+    p = wh_push_str(mut out, p, reason_str)
+    p = wh_push_bytes(mut out, p, b"\",\"version\":\"")
+    p = wh_push_bytes(mut out, p, ver_buf[0u64..ver_len])
+    p = wh_push_bytes(mut out, p, b"\",\"jiggler\":\"")
+    p = wh_push_bytes(mut out, p, if jiggle_s > 0i32 { b"ON"[..] } else { b"OFF"[..] })
+    p = wh_push_bytes(mut out, p, b"\",\"jigglerSec\":")
+    p = wh_push_i64(mut out, p, jiggle_s.to_i64())
+    p = wh_push_bytes(mut out, p, b",\"jigglerNudges\":")
+    p = wh_push_u64(mut out, p, jiggler_nudges_internal().to_u64())
+    p = wh_push_bytes(mut out, p, b",\"runbook\":\"")
+    p = wh_push_str(mut out, p, mq_rb_state_name(rb_state))
+    p = wh_push_bytes(mut out, p, b"\",\"runbookText\":\"")
+    p = mq_push_json_esc(mut out, p, rb_text[0u64..rb_tlen])
+    p = wh_push_bytes(mut out, p, b"\",\"boardTempC\":")
     if has_bt {
         let q = bt_q[0]
-        if q < 0i32 { j.push_byte(45u8) }
-        let aq: u64 = if q < 0i32 { (0i64 - q.to_i64()).to_u64() } else { q.to_u64() }
-        j.push_u64(aq / 4u64)
-        j.push_byte(46u8)
-        mq_push_2d_u32(mut j, ((aq % 4u64) * 25u64).to_u32())
+        if q < 0i32 { p = mq_buf_byte(mut out, p, 45u8) }
+        let aq: u32 = if q < 0i32 { (0i64 - q.to_i64()).to_u32() } else { q.to_u32() }
+        p = wh_push_u64(mut out, p, (aq >> 2u32).to_u64())
+        p = mq_buf_byte(mut out, p, 46u8)
+        p = mq_push_2d(mut out, p, (aq & 3u32) * 25u32)
     } else {
-        j.push_str("null")
+        p = wh_push_bytes(mut out, p, b"null")
     }
-    j.push_byte(125u8) // '}'
-    j
+    mq_buf_byte(mut out, p, 125u8)
 }
 
 priv fn mq_publish_state(hdr: u64) needs { Rt, SysDeps } {
     if !mq_is_connected(hdr) {
         return
     }
-    let body = mq_build_state_json()
+    let body: [u8; 1792] = [0u8; 1792]
+    let blen = mq_build_state_json(mut body[..])
     let topic: [u8; 96] = [0u8; 96]
     let tlen = mq_read_state_cstr(hdr, MQ_OFF_STATE_TOPIC, mut topic[..])
     if tlen > 0u64 {
-        mq_pub(hdr, topic[0u64..tlen], body.view_of())
+        mq_pub(hdr, topic[0u64..tlen], body[0u64..blen])
     }
 }
 
@@ -458,23 +417,26 @@ priv fn mq_publish_snapshot(hdr: u64) needs { Rt, SysDeps } {
     Rt.log(RT_LOG_INFO, b"mqtt", lmsg[0u64..lp])
 }
 
-// ---- Home Assistant MQTT Discovery (compact low-stack helpers) ------------
+// ---- Home Assistant MQTT Discovery (compact table-driven, zero Bytes) -----
 
-priv struct MqDiscoCfg {
-    comp: str,
-    obj: str,
-    name: str,
-    cmd: str,
-    val_tpl: str,
-    dev_cla: str,
-    icon: str,
-    ent_cat: str,
+// Pipe-delimited discovery rows:
+//   kind|obj|name|cmd|val_field|dev_cla|icon|ent_cat|unit
+// kind: 0=sensor, 1=binary_sensor, 2=button, 3=switch, 4=number(0..3600), 5=camera
+const MQ_DISCO_CORE: [u8; 1602] = b"0|temp|Temperature||tempC|temperature|||degC\n0|viewers|Viewers||viewers||mdi:account-eye||\n0|fps|Frame rate||fps||mdi:video||fps\n0|res|Resolution||resolution||mdi:monitor||\n0|codec|Codec||codec||mdi:video-input-hdmi|diagnostic|\n0|kbps|Bitrate||kbps|||diagnostic|kbit/s\n0|uptime|Uptime||uptime|duration||diagnostic|s\n0|psram|Free PSRAM||psramKb|||diagnostic|kB\n1|alert|Screen alert||screenAlert|problem|mdi:message-alert||\n0|alerttext|Screen alert text||screenText[:255]||mdi:text-recognition|diagnostic|\n1|flat|Screen one colour||screenFlat|problem|mdi:square-rounded||\n0|flatsec|Screen one colour for||screenFlatSec|duration|mdi:timer-outline|diagnostic|s\n1|signal|HDMI signal||signal||mdi:hdmi-port||\n1|usb|Target USB||usb|connectivity|||\n1|usbbus|Target USB port power||usbBus|connectivity|mdi:usb-port|diagnostic|\n2|btn_usb_wake|Power on over USB|usbwake|||mdi:usb||\n2|btn_restart|Restart ESP-KVM|restart|||mdi:restart|diagnostic|\n3|jiggler|Mouse jiggler|jiggler|jiggler||mdi:mouse-move-vertical||\n4|jiggler_s|Jiggle every|jiggler_s|jigglerSec||mdi:timer-outline|config|s\n0|nudges|Jiggler nudges||jigglerNudges||mdi:counter|diagnostic|\n0|internal|Free internal RAM||internalKb|||diagnostic|kB\n0|internal_big|Largest internal block||internalLargestKb|||diagnostic|kB\n0|skipped|Skipped frames||skippedFps|||diagnostic|fps\n0|slot|Firmware slot||slot||mdi:chip|diagnostic|\n0|version|Firmware version||version||mdi:tag-outline|diagnostic|\n0|bootreason|Last boot||bootReason||mdi:restart|diagnostic|\n5|screen|Target screen||||mdi:monitor-screenshot||\n2|btn_snap|Take a screenshot|snapshot|||mdi:camera||\n"
+
+priv fn mq_disco_comp(kind: u8) -> str {
+    if kind == 1u8 { return "binary_sensor" }
+    if kind == 2u8 { return "button" }
+    if kind == 3u8 { return "switch" }
+    if kind == 4u8 { return "number" }
+    if kind == 5u8 { return "camera" }
+    "sensor"
 }
 
 priv fn mq_disco_build_topic(
     hdr: u64,
     comp: str,
-    obj: str,
+    obj: [u8],
     mut out: [u8],
 ) -> u64 needs { Rt } {
     let disco: [u8; 32] = [0u8; 32]
@@ -485,43 +447,81 @@ priv fn mq_disco_build_topic(
     let idlen = Rt.cstr_read(hdr + MQ_OFF_DEVID, mut devid[..]).to_u64()
     Rt.mutex_unlock(smtx)
 
-    let p = mq_buf_bytes(mut out, 0u64, disco[0u64..dlen])
+    let p = wh_push_bytes(mut out, 0u64, disco[0u64..dlen])
     p = mq_buf_byte(mut out, p, 47u8)
-    p = mq_buf_str(mut out, p, comp)
+    p = wh_push_str(mut out, p, comp)
     p = mq_buf_byte(mut out, p, 47u8)
-    p = mq_buf_bytes(mut out, p, devid[0u64..idlen])
+    p = wh_push_bytes(mut out, p, devid[0u64..idlen])
     p = mq_buf_byte(mut out, p, 47u8)
-    p = mq_buf_str(mut out, p, obj)
-    mq_buf_str(mut out, p, "/config")
+    p = wh_push_bytes(mut out, p, obj)
+    wh_push_bytes(mut out, p, b"/config")
 }
 
-priv fn mq_disco_pub(hdr: u64, topic: [u8], payload: [u8], obj: str) needs { Rt } {
+priv fn mq_disco_pub(hdr: u64, topic: [u8], payload: [u8], obj: [u8]) needs { Rt } {
     if payload.len >= MQ_DISCO_JSON_MAX {
         let lmsg: [u8; 96] = [0u8; 96]
-        let lp = mq_buf_str(mut lmsg[..], 0u64, "discovery config for ")
-        lp = mq_buf_str(mut lmsg[..], lp, obj)
-        lp = mq_buf_str(mut lmsg[..], lp, " did not fit; not published")
+        let lp = wh_push_bytes(mut lmsg[..], 0u64, b"discovery config for ")
+        lp = wh_push_bytes(mut lmsg[..], lp, obj)
+        lp = wh_push_bytes(mut lmsg[..], lp, b" did not fit; not published")
         Rt.log(RT_LOG_WARN, b"mqtt", lmsg[0u64..lp])
         return
     }
     mq_pub(hdr, topic, payload)
 }
 
-priv fn mq_disco_clear(hdr: u64, comp: str, obj: str) needs { Rt } {
+priv fn mq_disco_clear(hdr: u64, comp: str, obj: [u8]) needs { Rt } {
     let topic: [u8; 128] = [0u8; 128]
     let tlen = mq_disco_build_topic(hdr, comp, obj, mut topic[..])
     mq_pub(hdr, topic[0u64..tlen], b"")
 }
 
-// Kind codes: 0=sensor, 1=binary_sensor, 2=button, 3=switch, 4=number, 5=camera
-priv fn mq_disco_emit(
-    hdr: u64,
-    kind: u8,
-    cfg: MqDiscoCfg,
-    unit: [u8],
-    min_v: i32,
-    max_v: i32,
-) needs { Rt } {
+priv fn mq_disco_field_end(line: [u8], start: u64) -> u64 {
+    let i = start
+    while i < line.len && line[i] != 124u8 {
+        i += 1u64
+    }
+    i
+}
+
+priv fn mq_disco_emit_line(hdr: u64, line: [u8]) needs { Rt } {
+    if line.len < 2u64 {
+        return
+    }
+    let kind: u8 = if line[0] >= 48u8 { line[0] - 48u8 } else { 0u8 }
+    let e0 = mq_disco_field_end(line, 0u64)
+    let s1 = if e0 < line.len { e0 + 1u64 } else { line.len }
+    let e1 = mq_disco_field_end(line, s1)
+    let obj = line[s1..e1]
+
+    let s2 = if e1 < line.len { e1 + 1u64 } else { line.len }
+    let e2 = mq_disco_field_end(line, s2)
+    let name = line[s2..e2]
+
+    let s3 = if e2 < line.len { e2 + 1u64 } else { line.len }
+    let e3 = mq_disco_field_end(line, s3)
+    let cmd = line[s3..e3]
+
+    let s4 = if e3 < line.len { e3 + 1u64 } else { line.len }
+    let e4 = mq_disco_field_end(line, s4)
+    let val_field = line[s4..e4]
+
+    let s5 = if e4 < line.len { e4 + 1u64 } else { line.len }
+    let e5 = mq_disco_field_end(line, s5)
+    let dev_cla = line[s5..e5]
+
+    let s6 = if e5 < line.len { e5 + 1u64 } else { line.len }
+    let e6 = mq_disco_field_end(line, s6)
+    let icon = line[s6..e6]
+
+    let s7 = if e6 < line.len { e6 + 1u64 } else { line.len }
+    let e7 = mq_disco_field_end(line, s7)
+    let ent_cat = line[s7..e7]
+
+    let s8 = if e7 < line.len { e7 + 1u64 } else { line.len }
+    let e8 = mq_disco_field_end(line, s8)
+    let unit_raw = line[s8..e8]
+    let unit = if mem_bytes_eq(unit_raw, b"degC") { MQ_UNIT_DEG_C[..] } else { unit_raw }
+
     let base: [u8; 80] = [0u8; 80]
     let devid: [u8; 24] = [0u8; 24]
     let dev_json: [u8; 256] = [0u8; 256]
@@ -532,69 +532,67 @@ priv fn mq_disco_emit(
     let djlen = Rt.cstr_read(hdr + MQ_OFF_DEV_JSON, mut dev_json[..]).to_u64()
     Rt.mutex_unlock(smtx)
 
-    let j = std.bytes.Bytes.with_capacity(640u64)
-    j.push_str("{\"~\":\"")
-    j.push_bytes(base[0u64..blen])
-    j.push_str("\",\"name\":\"")
-    j.push_str(cfg.name)
+    let j: [u8; 1025] = [0u8; 1025]
+    let p = wh_push_bytes(mut j[..], 0u64, b"{\"~\":\"")
+    p = wh_push_bytes(mut j[..], p, base[0u64..blen])
+    p = wh_push_bytes(mut j[..], p, b"\",\"name\":\"")
+    p = wh_push_bytes(mut j[..], p, name)
     if kind == 0u8 || kind == 1u8 {
-        j.push_str("\",\"stat_t\":\"~/state\",\"avty_t\":\"~/availability\",\"val_tpl\":\"")
-        j.push_str(cfg.val_tpl)
+        p = wh_push_bytes(mut j[..], p, b"\",\"stat_t\":\"~/state\",\"avty_t\":\"~/availability\",\"val_tpl\":\"{{ value_json.")
+        p = wh_push_bytes(mut j[..], p, val_field)
+        p = wh_push_bytes(mut j[..], p, b" }}")
     } else if kind == 2u8 {
-        j.push_str("\",\"cmd_t\":\"~/cmd/")
-        j.push_str(cfg.cmd)
-        j.push_str("\",\"avty_t\":\"~/availability")
+        p = wh_push_bytes(mut j[..], p, b"\",\"cmd_t\":\"~/cmd/")
+        p = wh_push_bytes(mut j[..], p, cmd)
+        p = wh_push_bytes(mut j[..], p, b"\",\"avty_t\":\"~/availability")
     } else if kind == 3u8 || kind == 4u8 {
-        j.push_str("\",\"stat_t\":\"~/state\",\"cmd_t\":\"~/cmd/")
-        j.push_str(cfg.cmd)
-        j.push_str("\",\"avty_t\":\"~/availability\",\"val_tpl\":\"")
-        j.push_str(cfg.val_tpl)
+        p = wh_push_bytes(mut j[..], p, b"\",\"stat_t\":\"~/state\",\"cmd_t\":\"~/cmd/")
+        p = wh_push_bytes(mut j[..], p, cmd)
+        p = wh_push_bytes(mut j[..], p, b"\",\"avty_t\":\"~/availability\",\"val_tpl\":\"{{ value_json.")
+        p = wh_push_bytes(mut j[..], p, val_field)
+        p = wh_push_bytes(mut j[..], p, b" }}")
     } else {
-        j.push_str("\",\"t\":\"~/snapshot\",\"avty_t\":\"~/availability")
+        p = wh_push_bytes(mut j[..], p, b"\",\"t\":\"~/snapshot\",\"avty_t\":\"~/availability")
     }
     if kind == 4u8 {
-        j.push_str("\",\"min\":")
-        j.push_i64(min_v.to_i64())
-        j.push_str(",\"max\":")
-        j.push_i64(max_v.to_i64())
-        j.push_str(",\"mode\":\"box\",\"uniq_id\":\"")
+        p = wh_push_bytes(mut j[..], p, b"\",\"min\":0,\"max\":3600,\"mode\":\"box\",\"uniq_id\":\"")
     } else {
-        j.push_str("\",\"uniq_id\":\"")
+        p = wh_push_bytes(mut j[..], p, b"\",\"uniq_id\":\"")
     }
-    j.push_bytes(devid[0u64..idlen])
-    j.push_byte(95u8) // '_'
-    j.push_str(cfg.obj)
-    j.push_byte(34u8)
-    if cfg.dev_cla.len > 0u64 {
-        j.push_str(",\"dev_cla\":\"")
-        j.push_str(cfg.dev_cla)
-        j.push_byte(34u8)
+    p = wh_push_bytes(mut j[..], p, devid[0u64..idlen])
+    p = mq_buf_byte(mut j[..], p, 95u8)
+    p = wh_push_bytes(mut j[..], p, obj)
+    p = mq_buf_byte(mut j[..], p, 34u8)
+    if dev_cla.len > 0u64 {
+        p = wh_push_bytes(mut j[..], p, b",\"dev_cla\":\"")
+        p = wh_push_bytes(mut j[..], p, dev_cla)
+        p = mq_buf_byte(mut j[..], p, 34u8)
     }
     if unit.len > 0u64 {
-        j.push_str(",\"unit_of_meas\":\"")
-        j.push_bytes(unit)
-        j.push_byte(34u8)
+        p = wh_push_bytes(mut j[..], p, b",\"unit_of_meas\":\"")
+        p = wh_push_bytes(mut j[..], p, unit)
+        p = mq_buf_byte(mut j[..], p, 34u8)
         if kind == 0u8 {
-            j.push_str(",\"stat_cla\":\"measurement\"")
+            p = wh_push_bytes(mut j[..], p, b",\"stat_cla\":\"measurement\"")
         }
     }
-    if cfg.icon.len > 0u64 {
-        j.push_str(",\"ic\":\"")
-        j.push_str(cfg.icon)
-        j.push_byte(34u8)
+    if icon.len > 0u64 {
+        p = wh_push_bytes(mut j[..], p, b",\"ic\":\"")
+        p = wh_push_bytes(mut j[..], p, icon)
+        p = mq_buf_byte(mut j[..], p, 34u8)
     }
-    if cfg.ent_cat.len > 0u64 {
-        j.push_str(",\"ent_cat\":\"")
-        j.push_str(cfg.ent_cat)
-        j.push_byte(34u8)
+    if ent_cat.len > 0u64 {
+        p = wh_push_bytes(mut j[..], p, b",\"ent_cat\":\"")
+        p = wh_push_bytes(mut j[..], p, ent_cat)
+        p = mq_buf_byte(mut j[..], p, 34u8)
     }
-    j.push_str(",\"dev\":")
-    j.push_bytes(dev_json[0u64..djlen])
-    j.push_byte(125u8)
+    p = wh_push_bytes(mut j[..], p, b",\"dev\":")
+    p = wh_push_bytes(mut j[..], p, dev_json[0u64..djlen])
+    p = mq_buf_byte(mut j[..], p, 125u8)
 
     let topic: [u8; 128] = [0u8; 128]
-    let tlen = mq_disco_build_topic(hdr, cfg.comp, cfg.obj, mut topic[..])
-    mq_disco_pub(hdr, topic[0u64..tlen], j.view_of(), cfg.obj)
+    let tlen = mq_disco_build_topic(hdr, mq_disco_comp(kind), obj, mut topic[..])
+    mq_disco_pub(hdr, topic[0u64..tlen], j[0u64..p], obj)
 }
 
 priv fn mq_disco_rb_topic(
@@ -603,12 +601,12 @@ priv fn mq_disco_rb_topic(
     idx: u32,
     mut out: [u8],
 ) -> u64 {
-    let p = mq_buf_bytes(mut out, 0u64, disco)
-    p = mq_buf_str(mut out, p, "/button/")
-    p = mq_buf_bytes(mut out, p, devid)
-    p = mq_buf_str(mut out, p, "/rb")
-    p = mq_buf_u64(mut out, p, idx.to_u64())
-    mq_buf_str(mut out, p, "/config")
+    let p = wh_push_bytes(mut out, 0u64, disco)
+    p = wh_push_bytes(mut out, p, b"/button/")
+    p = wh_push_bytes(mut out, p, devid)
+    p = wh_push_bytes(mut out, p, b"/rb")
+    p = wh_push_u64(mut out, p, idx.to_u64())
+    wh_push_bytes(mut out, p, b"/config")
 }
 
 priv fn mq_disco_runbooks(hdr: u64) needs { Rt, SysDeps } {
@@ -638,6 +636,7 @@ priv fn mq_disco_runbooks(hdr: u64) needs { Rt, SysDeps } {
             let span: [u32; 2] = [0u32; 2]
             let pos: u64 = 0u64
             let raw_name: [u8; 64] = [0u8; 64]
+            let j: [u8; 1025] = [0u8; 1025]
             while kvm_core.json_arr_next_obj(jview, pos, mut span[..]) {
                 let os = span[0].to_u64()
                 let oe = span[1].to_u64()
@@ -653,23 +652,22 @@ priv fn mq_disco_runbooks(hdr: u64) needs { Rt, SysDeps } {
                 if nlen <= 0i32 {
                     continue
                 }
-                let j = std.bytes.Bytes.with_capacity(640u64)
-                j.push_str("{\"~\":\"")
-                j.push_bytes(base[0u64..blen])
-                j.push_str("\",\"name\":\"Runbook: ")
-                mem_bytes_push_json_escaped(mut j, raw_name[0u64..nlen.to_u64()])
-                j.push_str("\",\"cmd_t\":\"~/cmd/runbook\",\"pl_prs\":\"")
-                mem_bytes_push_json_escaped(mut j, raw_name[0u64..nlen.to_u64()])
-                j.push_str("\",\"avty_t\":\"~/availability\",\"ic\":\"mdi:script-text-play\",\"uniq_id\":\"")
-                j.push_bytes(devid[0u64..idlen])
-                j.push_str("_rb")
-                j.push_u64(idx.to_u64())
-                j.push_str("\",\"dev\":")
-                j.push_bytes(dev_json[0u64..djlen])
-                j.push_byte(125u8)
+                let jp = wh_push_bytes(mut j[..], 0u64, b"{\"~\":\"")
+                jp = wh_push_bytes(mut j[..], jp, base[0u64..blen])
+                jp = wh_push_bytes(mut j[..], jp, b"\",\"name\":\"Runbook: ")
+                jp = mq_push_json_esc(mut j[..], jp, raw_name[0u64..nlen.to_u64()])
+                jp = wh_push_bytes(mut j[..], jp, b"\",\"cmd_t\":\"~/cmd/runbook\",\"pl_prs\":\"")
+                jp = mq_push_json_esc(mut j[..], jp, raw_name[0u64..nlen.to_u64()])
+                jp = wh_push_bytes(mut j[..], jp, b"\",\"avty_t\":\"~/availability\",\"ic\":\"mdi:script-text-play\",\"uniq_id\":\"")
+                jp = wh_push_bytes(mut j[..], jp, devid[0u64..idlen])
+                jp = wh_push_bytes(mut j[..], jp, b"_rb")
+                jp = wh_push_u64(mut j[..], jp, idx.to_u64())
+                jp = wh_push_bytes(mut j[..], jp, b"\",\"dev\":")
+                jp = wh_push_bytes(mut j[..], jp, dev_json[0u64..djlen])
+                jp = mq_buf_byte(mut j[..], jp, 125u8)
 
                 let tlen = mq_disco_rb_topic(disco[0u64..dlen], devid[0u64..idlen], idx, mut topic[..])
-                mq_disco_pub(hdr, topic[0u64..tlen], j.view_of(), "runbook")
+                mq_disco_pub(hdr, topic[0u64..tlen], j[0u64..jp], b"runbook")
                 idx += 1u32
             }
         }
@@ -682,69 +680,9 @@ priv fn mq_disco_runbooks(hdr: u64) needs { Rt, SysDeps } {
     }
 }
 
-priv fn mq_disco_publish_entry(hdr: u64, idx: u32) needs { Rt } {
-    if idx == 0u32 {
-        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "temp", name: "Temperature", cmd: "", val_tpl: "{{ value_json.tempC }}", dev_cla: "temperature", icon: "", ent_cat: "" }, MQ_UNIT_DEG_C[..], 0i32, 0i32)
-    } else if idx == 1u32 {
-        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "viewers", name: "Viewers", cmd: "", val_tpl: "{{ value_json.viewers }}", dev_cla: "", icon: "mdi:account-eye", ent_cat: "" }, b"", 0i32, 0i32)
-    } else if idx == 2u32 {
-        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "fps", name: "Frame rate", cmd: "", val_tpl: "{{ value_json.fps }}", dev_cla: "", icon: "mdi:video", ent_cat: "" }, b"fps", 0i32, 0i32)
-    } else if idx == 3u32 {
-        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "res", name: "Resolution", cmd: "", val_tpl: "{{ value_json.resolution }}", dev_cla: "", icon: "mdi:monitor", ent_cat: "" }, b"", 0i32, 0i32)
-    } else if idx == 4u32 {
-        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "codec", name: "Codec", cmd: "", val_tpl: "{{ value_json.codec }}", dev_cla: "", icon: "mdi:video-input-hdmi", ent_cat: "diagnostic" }, b"", 0i32, 0i32)
-    } else if idx == 5u32 {
-        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "kbps", name: "Bitrate", cmd: "", val_tpl: "{{ value_json.kbps }}", dev_cla: "", icon: "", ent_cat: "diagnostic" }, b"kbit/s", 0i32, 0i32)
-    } else if idx == 6u32 {
-        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "uptime", name: "Uptime", cmd: "", val_tpl: "{{ value_json.uptime }}", dev_cla: "duration", icon: "", ent_cat: "diagnostic" }, b"s", 0i32, 0i32)
-    } else if idx == 7u32 {
-        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "psram", name: "Free PSRAM", cmd: "", val_tpl: "{{ value_json.psramKb }}", dev_cla: "", icon: "", ent_cat: "diagnostic" }, b"kB", 0i32, 0i32)
-    } else if idx == 8u32 {
-        mq_disco_emit(hdr, 1u8, MqDiscoCfg { comp: "binary_sensor", obj: "alert", name: "Screen alert", cmd: "", val_tpl: "{{ value_json.screenAlert }}", dev_cla: "problem", icon: "mdi:message-alert", ent_cat: "" }, b"", 0i32, 0i32)
-    } else if idx == 9u32 {
-        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "alerttext", name: "Screen alert text", cmd: "", val_tpl: "{{ value_json.screenText[:255] }}", dev_cla: "", icon: "mdi:text-recognition", ent_cat: "diagnostic" }, b"", 0i32, 0i32)
-    } else if idx == 10u32 {
-        mq_disco_emit(hdr, 1u8, MqDiscoCfg { comp: "binary_sensor", obj: "flat", name: "Screen one colour", cmd: "", val_tpl: "{{ value_json.screenFlat }}", dev_cla: "problem", icon: "mdi:square-rounded", ent_cat: "" }, b"", 0i32, 0i32)
-    } else if idx == 11u32 {
-        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "flatsec", name: "Screen one colour for", cmd: "", val_tpl: "{{ value_json.screenFlatSec }}", dev_cla: "duration", icon: "mdi:timer-outline", ent_cat: "diagnostic" }, b"s", 0i32, 0i32)
-    } else if idx == 12u32 {
-        mq_disco_emit(hdr, 1u8, MqDiscoCfg { comp: "binary_sensor", obj: "signal", name: "HDMI signal", cmd: "", val_tpl: "{{ value_json.signal }}", dev_cla: "", icon: "mdi:hdmi-port", ent_cat: "" }, b"", 0i32, 0i32)
-    } else if idx == 13u32 {
-        mq_disco_emit(hdr, 1u8, MqDiscoCfg { comp: "binary_sensor", obj: "usb", name: "Target USB", cmd: "", val_tpl: "{{ value_json.usb }}", dev_cla: "connectivity", icon: "", ent_cat: "" }, b"", 0i32, 0i32)
-    } else if idx == 14u32 {
-        mq_disco_emit(hdr, 1u8, MqDiscoCfg { comp: "binary_sensor", obj: "usbbus", name: "Target USB port power", cmd: "", val_tpl: "{{ value_json.usbBus }}", dev_cla: "connectivity", icon: "mdi:usb-port", ent_cat: "diagnostic" }, b"", 0i32, 0i32)
-    } else if idx == 15u32 {
-        mq_disco_emit(hdr, 2u8, MqDiscoCfg { comp: "button", obj: "btn_usb_wake", name: "Power on over USB", cmd: "usbwake", val_tpl: "", dev_cla: "", icon: "mdi:usb", ent_cat: "" }, b"", 0i32, 0i32)
-    } else if idx == 16u32 {
-        mq_disco_emit(hdr, 2u8, MqDiscoCfg { comp: "button", obj: "btn_restart", name: "Restart ESP-KVM", cmd: "restart", val_tpl: "", dev_cla: "", icon: "mdi:restart", ent_cat: "diagnostic" }, b"", 0i32, 0i32)
-    } else if idx == 17u32 {
-        mq_disco_emit(hdr, 3u8, MqDiscoCfg { comp: "switch", obj: "jiggler", name: "Mouse jiggler", cmd: "jiggler", val_tpl: "{{ value_json.jiggler }}", dev_cla: "", icon: "mdi:mouse-move-vertical", ent_cat: "" }, b"", 0i32, 0i32)
-    } else if idx == 18u32 {
-        mq_disco_emit(hdr, 4u8, MqDiscoCfg { comp: "number", obj: "jiggler_s", name: "Jiggle every", cmd: "jiggler_s", val_tpl: "{{ value_json.jigglerSec }}", dev_cla: "", icon: "mdi:timer-outline", ent_cat: "config" }, b"s", 0i32, 3600i32)
-    } else if idx == 19u32 {
-        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "nudges", name: "Jiggler nudges", cmd: "", val_tpl: "{{ value_json.jigglerNudges }}", dev_cla: "", icon: "mdi:counter", ent_cat: "diagnostic" }, b"", 0i32, 0i32)
-    } else if idx == 20u32 {
-        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "internal", name: "Free internal RAM", cmd: "", val_tpl: "{{ value_json.internalKb }}", dev_cla: "", icon: "", ent_cat: "diagnostic" }, b"kB", 0i32, 0i32)
-    } else if idx == 21u32 {
-        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "internal_big", name: "Largest internal block", cmd: "", val_tpl: "{{ value_json.internalLargestKb }}", dev_cla: "", icon: "", ent_cat: "diagnostic" }, b"kB", 0i32, 0i32)
-    } else if idx == 22u32 {
-        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "skipped", name: "Skipped frames", cmd: "", val_tpl: "{{ value_json.skippedFps }}", dev_cla: "", icon: "", ent_cat: "diagnostic" }, b"fps", 0i32, 0i32)
-    } else if idx == 23u32 {
-        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "slot", name: "Firmware slot", cmd: "", val_tpl: "{{ value_json.slot }}", dev_cla: "", icon: "mdi:chip", ent_cat: "diagnostic" }, b"", 0i32, 0i32)
-    } else if idx == 24u32 {
-        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "version", name: "Firmware version", cmd: "", val_tpl: "{{ value_json.version }}", dev_cla: "", icon: "mdi:tag-outline", ent_cat: "diagnostic" }, b"", 0i32, 0i32)
-    } else if idx == 25u32 {
-        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "bootreason", name: "Last boot", cmd: "", val_tpl: "{{ value_json.bootReason }}", dev_cla: "", icon: "mdi:restart", ent_cat: "diagnostic" }, b"", 0i32, 0i32)
-    } else if idx == 26u32 {
-        mq_disco_emit(hdr, 5u8, MqDiscoCfg { comp: "camera", obj: "screen", name: "Target screen", cmd: "", val_tpl: "", dev_cla: "", icon: "mdi:monitor-screenshot", ent_cat: "" }, b"", 0i32, 0i32)
-    } else if idx == 27u32 {
-        mq_disco_emit(hdr, 2u8, MqDiscoCfg { comp: "button", obj: "btn_snap", name: "Take a screenshot", cmd: "snapshot", val_tpl: "", dev_cla: "", icon: "mdi:camera", ent_cat: "" }, b"", 0i32, 0i32)
-    }
-}
-
 priv fn mq_disco_publish_fw(hdr: u64) needs { Rt, SysDeps } {
     if !SysDeps.setting_bool(c"fw_fetch") {
-        mq_disco_clear(hdr, "update", "fw")
+        mq_disco_clear(hdr, "update", b"fw")
         return
     }
     let base: [u8; 80] = [0u8; 80]
@@ -757,37 +695,44 @@ priv fn mq_disco_publish_fw(hdr: u64) needs { Rt, SysDeps } {
     let djlen = Rt.cstr_read(hdr + MQ_OFF_DEV_JSON, mut dev_json[..]).to_u64()
     Rt.mutex_unlock(smtx)
 
-    let j = std.bytes.Bytes.with_capacity(640u64)
-    j.push_str("{\"~\":\"")
-    j.push_bytes(base[0u64..blen])
-    j.push_str("\",\"name\":\"Firmware\",\"stat_t\":\"~/update\",\"cmd_t\":\"~/cmd/install\",\"pl_inst\":\"install\",\"avty_t\":\"~/availability\",\"dev_cla\":\"firmware\",\"ent_cat\":\"config\",\"tit\":\"ESP-KVM firmware\",\"uniq_id\":\"")
-    j.push_bytes(devid[0u64..idlen])
-    j.push_str("_fw\",\"dev\":")
-    j.push_bytes(dev_json[0u64..djlen])
-    j.push_byte(125u8)
+    let j: [u8; 1025] = [0u8; 1025]
+    let p = wh_push_bytes(mut j[..], 0u64, b"{\"~\":\"")
+    p = wh_push_bytes(mut j[..], p, base[0u64..blen])
+    p = wh_push_bytes(mut j[..], p, b"\",\"name\":\"Firmware\",\"stat_t\":\"~/update\",\"cmd_t\":\"~/cmd/install\",\"pl_inst\":\"install\",\"avty_t\":\"~/availability\",\"dev_cla\":\"firmware\",\"ent_cat\":\"config\",\"tit\":\"ESP-KVM firmware\",\"uniq_id\":\"")
+    p = wh_push_bytes(mut j[..], p, devid[0u64..idlen])
+    p = wh_push_bytes(mut j[..], p, b"_fw\",\"dev\":")
+    p = wh_push_bytes(mut j[..], p, dev_json[0u64..djlen])
+    p = mq_buf_byte(mut j[..], p, 125u8)
     let topic: [u8; 128] = [0u8; 128]
-    let tlen = mq_disco_build_topic(hdr, "update", "fw", mut topic[..])
-    mq_disco_pub(hdr, topic[0u64..tlen], j.view_of(), "fw")
+    let tlen = mq_disco_build_topic(hdr, "update", b"fw", mut topic[..])
+    mq_disco_pub(hdr, topic[0u64..tlen], j[0u64..p], b"fw")
 }
 
 priv fn mq_publish_discovery(hdr: u64) needs { Rt, SysDeps } {
-    let idx: u32 = 0u32
-    while idx < 28u32 {
-        mq_disco_publish_entry(hdr, idx)
-        idx += 1u32
+    let tab = MQ_DISCO_CORE[..]
+    let pos: u64 = 0u64
+    while pos < tab.len {
+        let end = pos
+        while end < tab.len && tab[end] != 10u8 {
+            end += 1u64
+        }
+        if end > pos {
+            mq_disco_emit_line(hdr, tab[pos..end])
+        }
+        pos = end + 1u64
     }
     if rtc_present() {
-        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "boardtemp", name: "Board temperature", cmd: "", val_tpl: "{{ value_json.boardTempC }}", dev_cla: "temperature", icon: "", ent_cat: "" }, MQ_UNIT_DEG_C[..], 0i32, 0i32)
+        mq_disco_emit_line(hdr, b"0|boardtemp|Board temperature||boardTempC|temperature|||degC")
     }
     if cap_is_available_internal(CAP_WOL) && mq_setting_nonempty(c"pwr_wol_mac") {
-        mq_disco_emit(hdr, 2u8, MqDiscoCfg { comp: "button", obj: "btn_wol", name: "Wake on LAN", cmd: "wol", val_tpl: "", dev_cla: "", icon: "mdi:lan-connect", ent_cat: "" }, b"", 0i32, 0i32)
+        mq_disco_emit_line(hdr, b"2|btn_wol|Wake on LAN|wol|||mdi:lan-connect||")
     } else {
-        mq_disco_clear(hdr, "button", "btn_wol")
+        mq_disco_clear(hdr, "button", b"btn_wol")
     }
     if cap_is_available_internal(CAP_RUNBOOK) {
         mq_disco_runbooks(hdr)
-        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "runbook", name: "Runbook", cmd: "", val_tpl: "{{ value_json.runbook }}", dev_cla: "", icon: "mdi:script-text-play", ent_cat: "" }, b"", 0i32, 0i32)
-        mq_disco_emit(hdr, 0u8, MqDiscoCfg { comp: "sensor", obj: "runbooktext", name: "Runbook progress", cmd: "", val_tpl: "{{ value_json.runbookText[:255] }}", dev_cla: "", icon: "mdi:script-text", ent_cat: "" }, b"", 0i32, 0i32)
+        mq_disco_emit_line(hdr, b"0|runbook|Runbook||runbook||mdi:script-text-play||")
+        mq_disco_emit_line(hdr, b"0|runbooktext|Runbook progress||runbookText[:255]||mdi:script-text||")
     } else {
         let disco: [u8; 32] = [0u8; 32]
         let devid: [u8; 24] = [0u8; 24]
@@ -803,8 +748,8 @@ priv fn mq_publish_discovery(hdr: u64) needs { Rt, SysDeps } {
             mq_pub(hdr, topic[0u64..tlen], b"")
             rbi += 1u32
         }
-        mq_disco_clear(hdr, "sensor", "runbook")
-        mq_disco_clear(hdr, "sensor", "runbooktext")
+        mq_disco_clear(hdr, "sensor", b"runbook")
+        mq_disco_clear(hdr, "sensor", b"runbooktext")
     }
     mq_disco_publish_fw(hdr)
 }
@@ -832,27 +777,27 @@ priv fn mq_publish_update_json(hdr: u64) needs { Rt, SysDeps } {
     fw_install_get_status_internal(mut st_pct[..], mut ver_tmp[0u64..0u64], mut msg_tmp[0u64..0u64])
     let busy = st_pct[0] == 1i32 || st_pct[0] == 2i32
 
-    let j = std.bytes.Bytes.with_capacity(384u64)
-    j.push_str("{\"installed_version\":\"")
-    j.push_bytes(inst_slice[inst_off..inst_len])
-    j.push_str("\",\"latest_version\":\"")
-    j.push_bytes(lat_slice[lat_off..lat_slice.len])
-    j.push_str("\",\"release_url\":\"https://github.com/espkvm/espkvm/releases/tag/")
-    j.push_bytes(lat_slice)
-    j.push_str("\",\"in_progress\":")
-    j.push_str(if busy { "true" } else { "false" })
-    j.push_str(",\"update_percentage\":")
+    let j: [u8; 512] = [0u8; 512]
+    let p = wh_push_bytes(mut j[..], 0u64, b"{\"installed_version\":\"")
+    p = wh_push_bytes(mut j[..], p, inst_slice[inst_off..inst_len])
+    p = wh_push_bytes(mut j[..], p, b"\",\"latest_version\":\"")
+    p = wh_push_bytes(mut j[..], p, lat_slice[lat_off..lat_slice.len])
+    p = wh_push_bytes(mut j[..], p, b"\",\"release_url\":\"https://github.com/espkvm/espkvm/releases/tag/")
+    p = wh_push_bytes(mut j[..], p, lat_slice)
+    p = wh_push_bytes(mut j[..], p, b"\",\"in_progress\":")
+    p = wh_push_bool(mut j[..], p, busy)
+    p = wh_push_bytes(mut j[..], p, b",\"update_percentage\":")
     if busy && st_pct[1] >= 0i32 {
-        j.push_i64(st_pct[1].to_i64())
+        p = wh_push_i64(mut j[..], p, st_pct[1].to_i64())
     } else {
-        j.push_str("null")
+        p = wh_push_bytes(mut j[..], p, b"null")
     }
-    j.push_byte(125u8)
+    p = mq_buf_byte(mut j[..], p, 125u8)
 
     let topic: [u8; 112] = [0u8; 112]
     let tlen = mq_read_state_cstr(hdr, MQ_OFF_BASE_TOPIC, mut topic[..])
-    tlen = mq_buf_str(mut topic[..], tlen, "/update")
-    mq_pub(hdr, topic[0u64..tlen], j.view_of())
+    tlen = wh_push_bytes(mut topic[..], tlen, b"/update")
+    mq_pub(hdr, topic[0u64..tlen], j[0u64..p])
 }
 
 priv fn mq_fw_task_ensure(hdr: u64) needs { Rt, TaskSyms } {

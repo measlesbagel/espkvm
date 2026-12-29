@@ -343,8 +343,8 @@ int32_t kvm_rt_http_send_resp_ex_raw(uint64_t req, const uint8_t *status, size_t
     }
     httpd_req_t *r = (httpd_req_t *)(uintptr_t)req;
     char stbuf[48], ctbuf[64], k1[48], k2[48];
-    char *v1 = NULL;
-    char *v2 = NULL;
+    char v1[384], v2[384];
+    size_t n1 = 0, n2 = 0;
     if (status && st_len > 0) {
         rt_copy_key(stbuf, sizeof(stbuf), status, st_len);
         httpd_resp_set_status(r, stbuf);
@@ -363,36 +363,25 @@ int32_t kvm_rt_http_send_resp_ex_raw(uint64_t req, const uint8_t *status, size_t
     }
     if (h1k && h1k_len > 0 && h1v) {
         rt_copy_key(k1, sizeof(k1), h1k, h1k_len);
-        const size_t n1 = h1v_len < 383 ? h1v_len : 383;
-        v1 = (char *)malloc(n1 + 1);
-        if (!v1) {
-            return (int32_t)ESP_ERR_NO_MEM;
-        }
+        n1 = h1v_len < sizeof(v1) - 1u ? h1v_len : sizeof(v1) - 1u;
         memcpy(v1, h1v, n1);
         v1[n1] = '\0';
         httpd_resp_set_hdr(r, k1, v1);
     }
     if (h2k && h2k_len > 0 && h2v) {
         rt_copy_key(k2, sizeof(k2), h2k, h2k_len);
-        const size_t n2 = h2v_len < 383 ? h2v_len : 383;
-        v2 = (char *)malloc(n2 + 1);
-        if (!v2) {
-            free(v1);
-            return (int32_t)ESP_ERR_NO_MEM;
-        }
+        n2 = h2v_len < sizeof(v2) - 1u ? h2v_len : sizeof(v2) - 1u;
         memcpy(v2, h2v, n2);
         v2[n2] = '\0';
         httpd_resp_set_hdr(r, k2, v2);
     }
     const char *p = (body_addr && body_len > 0) ? (const char *)(uintptr_t)body_addr : NULL;
     const esp_err_t rc = httpd_resp_send(r, p, p ? (ssize_t)body_len : 0);
-    if (v1) {
-        mbedtls_platform_zeroize(v1, strlen(v1));
-        free(v1);
+    if (n1 > 0) {
+        mbedtls_platform_zeroize(v1, n1);
     }
-    if (v2) {
-        mbedtls_platform_zeroize(v2, strlen(v2));
-        free(v2);
+    if (n2 > 0) {
+        mbedtls_platform_zeroize(v2, n2);
     }
     return (int32_t)rc;
 #else

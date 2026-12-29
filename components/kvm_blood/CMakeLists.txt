@@ -59,6 +59,12 @@ else()
     find_program(blood_exe blood REQUIRED)
 endif()
 
+if(DEFINED ENV{BLOOD_OPT} AND NOT "$ENV{BLOOD_OPT}" STREQUAL "")
+    set(blood_opt "$ENV{BLOOD_OPT}")
+else()
+    set(blood_opt "z")
+endif()
+
 file(GLOB_RECURSE blood_sources CONFIGURE_DEPENDS
     "${blood_dir}/workspace.blood"
     "${blood_dir}/kvm_shared/*.blood"
@@ -71,10 +77,11 @@ file(MAKE_DIRECTORY "${blood_out}")
 add_custom_command(
     OUTPUT "${blood_out}/libkvm_blood.a" "${blood_out}/kvm_blood.h"
     COMMAND "${blood_exe}" build kvm_fw --emit staticlib --target ${IDF_TARGET}
+            --release --opt=${blood_opt}
             -o "${blood_out}/libkvm_blood.a" --emit-header "${blood_out}/kvm_blood.h"
     WORKING_DIRECTORY "${blood_dir}"
     DEPENDS ${blood_sources} "${blood_exe}"
-    COMMENT "Building Blood staticlib (kvm_fw) for ${IDF_TARGET}"
+    COMMENT "Building Blood staticlib (kvm_fw) for ${IDF_TARGET} (--opt=${blood_opt})"
     VERBATIM
 )
 

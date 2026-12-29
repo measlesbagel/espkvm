@@ -181,7 +181,13 @@ pub fn st_latest(out_addr: u64, mut out_age_ms: [u32]) -> bool needs { Rt } {
         Rt.memcpy_raw(out_addr, latest, gbytes)
         if out_age_ms.len > 0u64 {
             let dt_us = Rt.time_us() - mem_rd_i64(hdr + ST_OFF_LATEST_US)
-            out_age_ms[0] = (dt_us / 1000i64).to_u32()
+            out_age_ms[0] = if dt_us <= 0i64 {
+                0u32
+            } else if dt_us < 4000000000i64 {
+                dt_us.to_u32() / 1000u32
+            } else {
+                4000000u32
+            }
         }
     }
     Rt.mutex_unlock(lock)
@@ -568,6 +574,32 @@ pub fn cap_st_idle_due(hres: u32, vres: u32) -> bool needs { Rt } {
     true
 }
 
+/// Return true when the current video mode is worth reading as text.
+/// Clears stale text state if the display transitioned out of a text mode.
+/// Capture task checks this before invalidating the PSRAM frame buffer.
+@export("kvm_blood_cap_st_needs_frame")
+pub fn cap_st_needs_frame(hres: u32, vres: u32) -> bool needs { Rt } {
+    let hdr = st_store_ptr()
+    if !st_store_ready(hdr) {
+        return false
+    }
+    let worth = kvm_core.screentext_mode_ok(hres, vres, kvm_core.ST_UNPROMPTED_MAX_COLS.to_u16())
+        || (st_requested()
+            && kvm_core.screentext_mode_ok(hres, vres, kvm_core.ST_MAX_COLS.to_u16()))
+    if !worth {
+        if mem_rd_u32(hdr + ST_OFF_CAP_SIG) != 0u32 {
+            st_publish(0u64)
+            mem_wr_u32(hdr + ST_OFF_CAP_SIG, 0u32)
+            let lock = mem_rd_u64(hdr + ST_OFF_LOCK)
+            Rt.mutex_lock(lock)
+            mem_wr_u8(hdr + ST_OFF_CAP_DONE, 0u8)
+            Rt.mutex_unlock(lock)
+        }
+        return false
+    }
+    true
+}
+
 /// Pre-scan policy gate for capture_screentext_tick().
 /// Returns true when the frame has settled and should be scanned, storing the
 /// generation token in `out_gen[0]` for cap_st_commit().
@@ -578,24 +610,11 @@ pub fn cap_st_should_scan(
     vres: u32,
     mut out_gen: [u32],
 ) -> bool needs { Rt } {
+    if !cap_st_needs_frame(hres, vres) {
+        return false
+    }
     let hdr = st_store_ptr()
-    if !st_store_ready(hdr) {
-        return false
-    }
     let lock = mem_rd_u64(hdr + ST_OFF_LOCK)
-    let worth = kvm_core.screentext_mode_ok(hres, vres, kvm_core.ST_UNPROMPTED_MAX_COLS.to_u16())
-        || (st_requested()
-            && kvm_core.screentext_mode_ok(hres, vres, kvm_core.ST_MAX_COLS.to_u16()))
-    if !worth {
-        if mem_rd_u32(hdr + ST_OFF_CAP_SIG) != 0u32 {
-            st_publish(0u64)
-            mem_wr_u32(hdr + ST_OFF_CAP_SIG, 0u32)
-            Rt.mutex_lock(lock)
-            mem_wr_u8(hdr + ST_OFF_CAP_DONE, 0u8)
-            Rt.mutex_unlock(lock)
-        }
-        return false
-    }
     let sig = kvm_core.screentext_frame_sig(pixels)
     let now = Rt.time_us()
     if sig != mem_rd_u32(hdr + ST_OFF_CAP_SIG) {

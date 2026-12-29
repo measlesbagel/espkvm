@@ -260,9 +260,10 @@ KVM_RT_HOST_WEAK uint64_t kvm_rt_dram_calloc(uint64_t bytes)
         return 0;
     }
 #ifdef ESP_PLATFORM
-    void *p = heap_caps_calloc(1, (size_t)bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    /* Guarantee 8-byte alignment for Blood RV32 `i64:64` (`std.ffi.Ptr<u64|i64>`). */
+    void *p = heap_caps_aligned_calloc(8, 1, (size_t)bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!p) {
-        p = heap_caps_calloc(1, (size_t)bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        p = heap_caps_aligned_calloc(8, 1, (size_t)bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     }
     return (uint64_t)(uintptr_t)p;
 #else
@@ -276,8 +277,8 @@ KVM_RT_HOST_WEAK uint64_t kvm_rt_psram_calloc(uint64_t bytes)
         return 0;
     }
 #ifdef ESP_PLATFORM
-    return (uint64_t)(uintptr_t)heap_caps_calloc(1, (size_t)bytes,
-                                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    return (uint64_t)(uintptr_t)heap_caps_aligned_calloc(8, 1, (size_t)bytes,
+                                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 #else
     return (uint64_t)(uintptr_t)calloc(1, (size_t)bytes);
 #endif
@@ -373,15 +374,27 @@ void kvm_rt_write_bytes(uint64_t dst, const uint8_t *src, size_t len)
     }
 }
 
+void kvm_rt_write_bytes_z(uint64_t dst, const uint8_t *src, size_t len)
+{
+    if (!dst) {
+        return;
+    }
+    uint8_t *p = (uint8_t *)(uintptr_t)dst;
+    if (src && len) {
+        memcpy(p, src, len);
+    }
+    p[len] = 0u;
+}
+
 uint8_t kvm_rt_rd_u8(uint64_t addr)
 {
-    return addr ? *(const volatile uint8_t *)(uintptr_t)addr : 0u;
+    return addr ? *(const uint8_t *)(uintptr_t)addr : 0u;
 }
 
 void kvm_rt_wr_u8(uint64_t addr, uint8_t val)
 {
     if (addr) {
-        *(volatile uint8_t *)(uintptr_t)addr = val;
+        *(uint8_t *)(uintptr_t)addr = val;
     }
 }
 
@@ -486,6 +499,11 @@ int64_t kvm_rt_time_us(void)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000000LL + (int64_t)(ts.tv_nsec / 1000);
 #endif
+}
+
+uint32_t kvm_rt_time_ms(void)
+{
+    return (uint32_t)((uint64_t)kvm_rt_time_us() / 1000ULL);
 }
 
 int64_t kvm_rt_unix_sec(void)

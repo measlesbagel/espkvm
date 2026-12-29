@@ -17,16 +17,25 @@ priv fn bytes_eq(a: [u8], b: str) -> bool {
 }
 
 /// Map a pixel coordinate `pos` within `[0, size]` onto the USB HID range `0..=32767`.
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn abs_coord_from_px(pos: i32, size: i32) -> u16 {
     if size <= 1i32 || pos <= 0i32 { return 0u16 }
-    let max_i: i64 = kvm_shared.KVM_ABS_MAX.to_i64()
-    let clamped: i64 = if pos >= size { size.to_i64() } else { pos.to_i64() }
-    let denom: i64 = size.to_i64()
-    let scaled: i64 = (clamped * max_i + denom / 2i64) / denom
-    if scaled < 0i64 { return 0u16 }
-    if scaled > max_i { return kvm_shared.KVM_ABS_MAX }
-    scaled.to_u16()
+    if pos >= size { return kvm_shared.KVM_ABS_MAX }
+    // Fast-path all normal screen sizes (<= 65535 px) in 32-bit math so RV32
+    // uses hardware divu instead of libgcc __divdi3.
+    if size <= 65535i32 {
+        let clamped = pos.to_u32()
+        let denom = size.to_u32()
+        let scaled = (clamped * kvm_shared.KVM_ABS_MAX.to_u32() + (denom >> 1u32)) / denom
+        if scaled > kvm_shared.KVM_ABS_MAX.to_u32() { return kvm_shared.KVM_ABS_MAX }
+        return scaled.to_u16()
+    }
+    let max_u: u64 = kvm_shared.KVM_ABS_MAX.to_u64()
+    let denom_u: u64 = size.to_u64()
+    let scaled_u: u64 = (pos.to_u64() * max_u + (denom_u >> 1u64)) / denom_u
+    if scaled_u > max_u { return kvm_shared.KVM_ABS_MAX }
+    scaled_u.to_u16()
 }
 
 /// Apply a key press/release to a 7-byte boot-keyboard state `[modifier, k0..k5]`.

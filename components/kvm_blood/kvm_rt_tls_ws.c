@@ -144,6 +144,50 @@ extern void kvm_blood_ws_tx_unlock(int32_t slot);
 
 static SemaphoreHandle_t s_rt_tls_write_turn;
 static __thread bool t_rt_stream_sender;
+/* Set around httpd_socket_send() when Blood's ws_send_*_internal already holds
+ * the exclusive per-socket binary semaphore for this fd, avoiding redundant
+ * recursive C -> Blood -> C wss_tx_lock/unlock round-trips. Stored as (fd + 1)
+ * so 0 = unlocked lives in zero-initialized .tbss instead of .tdata. */
+static __thread int32_t t_rt_ws_locked_fd_p1;
+
+/* Debounce C -> Blood mem_guard io_note calls to <= 4 Hz per socket (mem_guard
+ * only sheds sockets idle for many seconds). Cuts ~3,850 FFI calls/s to ~4/s. */
+static uint32_t s_rt_io_note_tick[64];
+
+static inline void rt_io_note_debounced(int sockfd)
+{
+    const uint32_t now_tick = (uint32_t)xTaskGetTickCount();
+    const int idx = sockfd - LWIP_SOCKET_OFFSET;
+    if (idx >= 0 && idx < 64) {
+        const uint32_t prev = s_rt_io_note_tick[idx];
+        if (prev != 0u && (uint32_t)(now_tick - prev) < (uint32_t)pdMS_TO_TICKS(250)) {
+            return;
+        }
+        s_rt_io_note_tick[idx] = now_tick ? now_tick : 1u;
+    }
+    kvm_blood_mem_svc_io_note((int32_t)sockfd);
+}
+
+static size_t rt_ws_encode_hdr(uint8_t out[10], uint32_t ws_type, size_t payload_len)
+{
+    out[0] = (uint8_t)(0x80u | ((ws_type == 1u) ? HTTPD_WS_TYPE_TEXT : HTTPD_WS_TYPE_BINARY));
+    if (payload_len <= 125u) {
+        out[1] = (uint8_t)payload_len;
+        return 2u;
+    }
+    if (payload_len <= 65535u) {
+        out[1] = 126u;
+        out[2] = (uint8_t)(payload_len >> 8);
+        out[3] = (uint8_t)(payload_len & 0xffu);
+        return 4u;
+    }
+    out[1] = 127u;
+    const uint64_t len64 = (uint64_t)payload_len;
+    for (int i = 0; i < 8; i++) {
+        out[2 + i] = (uint8_t)(len64 >> ((7 - i) * 8));
+    }
+    return 10u;
+}
 
 typedef struct {
     esp_tls_t *tls;
@@ -173,7 +217,8 @@ static int rt_locked_ssl_send(httpd_handle_t hd, int sockfd, const char *buf, si
     if (!ctx || !ctx->tls) {
         return HTTPD_SOCK_ERR_FAIL;
     }
-    const int32_t slot = kvm_blood_ws_tx_lock((int32_t)sockfd);
+    const bool already_locked = (t_rt_ws_locked_fd_p1 == (int32_t)sockfd + 1);
+    const int32_t slot = already_locked ? -1 : kvm_blood_ws_tx_lock((int32_t)sockfd);
     int64_t deadline = esp_timer_get_time() + RT_SEND_STALL_US;
     size_t done = 0;
     const bool turn = s_rt_tls_write_turn && (t_rt_stream_sender || buf_len > 16u * 1024u);
@@ -193,13 +238,19 @@ static int rt_locked_ssl_send(httpd_handle_t hd, int sockfd, const char *buf, si
         want_read = (ret == ESP_TLS_ERR_SSL_WANT_READ);
         if (ret > 0) {
             done += (size_t)ret;
-            deadline = esp_timer_get_time() + RT_SEND_STALL_US;
-            kvm_blood_mem_svc_io_note((int32_t)sockfd);
+            if (done < buf_len) {
+                deadline = esp_timer_get_time() + RT_SEND_STALL_US;
+            }
         } else if (ret != 0 && ret != ESP_TLS_ERR_SSL_WANT_WRITE && !want_read) {
             break;
         }
     }
-    kvm_blood_ws_tx_unlock(slot);
+    if (done > 0) {
+        rt_io_note_debounced(sockfd);
+    }
+    if (!already_locked) {
+        kvm_blood_ws_tx_unlock(slot);
+    }
     return done == buf_len ? (int)done : HTTPD_SOCK_ERR_FAIL;
 }
 
@@ -212,7 +263,7 @@ static int rt_noted_ssl_recv(httpd_handle_t hd, int sockfd, char *buf, size_t bu
     }
     const int ret = (int)esp_tls_conn_read(ctx->tls, buf, buf_len);
     if (ret > 0) {
-        kvm_blood_mem_svc_io_note((int32_t)sockfd);
+        rt_io_note_debounced(sockfd);
     }
     return ret;
 }
@@ -225,7 +276,7 @@ static int rt_noted_http_recv(httpd_handle_t hd, int sockfd, char *buf, size_t b
     }
     const int ret = (int)recv(sockfd, buf, buf_len, flags);
     if (ret > 0) {
-        kvm_blood_mem_svc_io_note((int32_t)sockfd);
+        rt_io_note_debounced(sockfd);
         return ret;
     }
     if (ret == 0) {
@@ -249,21 +300,31 @@ static int rt_locked_http_send(httpd_handle_t hd, int sockfd, const char *buf, s
                                int flags)
 {
     (void)hd;
-    const int32_t slot = kvm_blood_ws_tx_lock((int32_t)sockfd);
-    const int64_t deadline = esp_timer_get_time() + RT_SEND_STALL_US;
+    const bool already_locked = (t_rt_ws_locked_fd_p1 == (int32_t)sockfd + 1);
+    const int32_t slot = already_locked ? -1 : kvm_blood_ws_tx_lock((int32_t)sockfd);
+    int64_t deadline = 0;
     size_t done = 0;
-    while (done < buf_len && esp_timer_get_time() < deadline) {
+    while (done < buf_len) {
         const ssize_t ret = send(sockfd, buf + done, buf_len - done, flags);
         if (ret > 0) {
             done += (size_t)ret;
-            kvm_blood_mem_svc_io_note((int32_t)sockfd);
         } else if (ret < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
             break;
         } else {
-            (void)rt_wait_sendable(sockfd, false, deadline);
+            if (deadline == 0) {
+                deadline = esp_timer_get_time() + RT_SEND_STALL_US;
+            }
+            if (!rt_wait_sendable(sockfd, false, deadline)) {
+                break;
+            }
         }
     }
-    kvm_blood_ws_tx_unlock(slot);
+    if (done > 0) {
+        rt_io_note_debounced(sockfd);
+    }
+    if (!already_locked) {
+        kvm_blood_ws_tx_unlock(slot);
+    }
     return done == buf_len ? (int)done : HTTPD_SOCK_ERR_FAIL;
 }
 #endif
@@ -335,6 +396,10 @@ void kvm_rt_sock_close(int32_t fd)
 {
 #ifdef ESP_PLATFORM
     if (fd >= 0) {
+        const int idx = (int)fd - LWIP_SOCKET_OFFSET;
+        if (idx >= 0 && idx < 64) {
+            s_rt_io_note_tick[idx] = 0u;
+        }
         close((int)fd);
     }
 #else
@@ -348,7 +413,8 @@ uint32_t kvm_rt_sock_peer_ip(int32_t fd, uint8_t *out, size_t cap)
         return 0;
     }
     char buf[48];
-    snprintf(buf, sizeof(buf), "?");
+    buf[0] = '?';
+    buf[1] = '\0';
 #ifdef ESP_PLATFORM
     if (fd >= 0) {
         struct sockaddr_storage ss;
@@ -361,7 +427,7 @@ uint32_t kvm_rt_sock_peer_ip(int32_t fd, uint8_t *out, size_t cap)
                 const uint8_t *b = (const uint8_t *)&a6->sin6_addr;
                 static const uint8_t v4map[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
                 if (memcmp(b, v4map, sizeof(v4map)) == 0) {
-                    snprintf(buf, sizeof(buf), "%u.%u.%u.%u", b[12], b[13], b[14], b[15]);
+                    inet_ntop(AF_INET, b + 12, buf, sizeof(buf));
                 } else {
                     inet_ntop(AF_INET6, &a6->sin6_addr, buf, sizeof(buf));
                 }
@@ -381,19 +447,120 @@ int32_t kvm_rt_httpd_ws_send_frame_raw(uint64_t hd, int32_t fd, uint32_t ws_type
     if (!hd || fd < 0) {
         return (int32_t)ESP_FAIL;
     }
-    httpd_ws_frame_t frame = {
-        .final = true,
-        .type = (ws_type == 1u) ? HTTPD_WS_TYPE_TEXT : HTTPD_WS_TYPE_BINARY,
-        .payload = (uint8_t *)(uintptr_t)data_addr,
-        .len = (size_t)data_len,
-    };
-    return (int32_t)httpd_ws_send_frame_async((httpd_handle_t)(uintptr_t)hd, (int)fd, &frame);
+    if (data_len > 0u && data_addr == 0u) {
+        return (int32_t)ESP_ERR_INVALID_ARG;
+    }
+    httpd_handle_t h = (httpd_handle_t)(uintptr_t)hd;
+    const size_t plen = (size_t)data_len;
+    const uint8_t *payload = (const uint8_t *)(uintptr_t)data_addr;
+    uint8_t ws_hdr[10];
+    const size_t hlen = rt_ws_encode_hdr(ws_hdr, ws_type, plen);
+
+    const int32_t prev_p1 = t_rt_ws_locked_fd_p1;
+    t_rt_ws_locked_fd_p1 = fd + 1;
+    esp_err_t res = ESP_OK;
+
+    if (plen <= 240u) {
+        uint8_t flat[256];
+        memcpy(flat, ws_hdr, hlen);
+        if (plen > 0u) {
+            memcpy(flat + hlen, payload, plen);
+        }
+        const size_t total = hlen + plen;
+        if (httpd_socket_send(h, (int)fd, (const char *)flat, total, 0) != (int)total) {
+            res = ESP_FAIL;
+        }
+    } else {
+        if (httpd_socket_send(h, (int)fd, (const char *)ws_hdr, hlen, 0) != (int)hlen) {
+            res = ESP_FAIL;
+        } else if (plen > 0u &&
+                   httpd_socket_send(h, (int)fd, (const char *)payload, plen, 0) != (int)plen) {
+            res = ESP_FAIL;
+        }
+    }
+
+    t_rt_ws_locked_fd_p1 = prev_p1;
+    return (int32_t)res;
 #else
     (void)hd;
     (void)fd;
     (void)ws_type;
     (void)data_addr;
     (void)data_len;
+    return -1;
+#endif
+}
+
+int32_t kvm_rt_httpd_ws_send_video_raw(uint64_t hd, int32_t fd, const uint8_t *hdr,
+                                       size_t hdr_len, uint64_t data_addr, uint64_t data_len,
+                                       uint32_t headroom_bytes)
+{
+#ifdef ESP_PLATFORM
+    if (!hd || fd < 0 || !hdr || hdr_len == 0u) {
+        return (int32_t)ESP_FAIL;
+    }
+    if (data_len > 0u && data_addr == 0u) {
+        return (int32_t)ESP_ERR_INVALID_ARG;
+    }
+    httpd_handle_t h = (httpd_handle_t)(uintptr_t)hd;
+    const size_t plen = (size_t)data_len;
+    const size_t body_len = hdr_len + plen;
+    uint8_t ws_hdr[10];
+    const size_t ws_len = rt_ws_encode_hdr(ws_hdr, 2u, body_len);
+
+    const int32_t prev_p1 = t_rt_ws_locked_fd_p1;
+    t_rt_ws_locked_fd_p1 = fd + 1;
+    esp_err_t res = ESP_OK;
+
+    if (data_addr != 0u && (ws_len + hdr_len) <= (size_t)headroom_bytes) {
+        /* Zero-copy single-write: prepend [ws_hdr | kvm_video_hdr_t] directly
+         * into the caller-guaranteed headroom ahead of data_addr. */
+        uint8_t *base = (uint8_t *)(uintptr_t)data_addr - (ws_len + hdr_len);
+        memcpy(base, ws_hdr, ws_len);
+        memcpy(base + ws_len, hdr, hdr_len);
+        const size_t total = ws_len + body_len;
+        if (httpd_socket_send(h, (int)fd, (const char *)base, total, 0) != (int)total) {
+            res = ESP_FAIL;
+        }
+    } else if ((ws_len + body_len) <= 256u) {
+        uint8_t flat[256];
+        memcpy(flat, ws_hdr, ws_len);
+        memcpy(flat + ws_len, hdr, hdr_len);
+        if (plen > 0u) {
+            memcpy(flat + ws_len + hdr_len, (const void *)(uintptr_t)data_addr, plen);
+        }
+        const size_t total = ws_len + body_len;
+        if (httpd_socket_send(h, (int)fd, (const char *)flat, total, 0) != (int)total) {
+            res = ESP_FAIL;
+        }
+    } else {
+        uint8_t prefix[32];
+        const size_t pfx_len = ws_len + hdr_len;
+        if (pfx_len > sizeof(prefix)) {
+            res = ESP_ERR_INVALID_SIZE;
+        } else {
+            memcpy(prefix, ws_hdr, ws_len);
+            memcpy(prefix + ws_len, hdr, hdr_len);
+            if (httpd_socket_send(h, (int)fd, (const char *)prefix, pfx_len, 0) != (int)pfx_len) {
+                res = ESP_FAIL;
+            } else if (plen > 0u &&
+                       httpd_socket_send(h, (int)fd, (const char *)(uintptr_t)data_addr, plen, 0) !=
+                           (int)plen) {
+                res = ESP_FAIL;
+            }
+        }
+    }
+
+    t_rt_ws_locked_fd_p1 = prev_p1;
+    return (int32_t)res;
+#else
+    (void)hd;
+    (void)fd;
+    (void)hdr;
+    (void)hdr_len;
+    (void)data_addr;
+    (void)data_len;
+    (void)headroom_bytes;
     return -1;
 #endif
 }

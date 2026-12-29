@@ -51,45 +51,15 @@ priv fn therm_push_byte(mut dst: [u8], pos: u64, b: u8) -> u64 {
 }
 
 priv fn therm_push_str(mut dst: [u8], pos: u64, s: str) -> u64 {
-    let w = pos
-    let i: u64 = 0u64
-    while i < s.len && w < dst.len {
-        dst[w] = s.byte(i)
-        w += 1u64
-        i += 1u64
-    }
-    w
+    wh_push_str(mut dst, pos, s)
 }
 
 priv fn therm_push_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
-    let w = pos
-    let i: u64 = 0u64
-    while i < src.len && w < dst.len {
-        dst[w] = src[i]
-        w += 1u64
-        i += 1u64
-    }
-    w
+    wh_push_bytes(mut dst, pos, src)
 }
 
 priv fn therm_push_u32(mut dst: [u8], pos: u64, val: u32) -> u64 {
-    if val == 0u32 {
-        return therm_push_byte(mut dst, pos, 48u8)
-    }
-    let tmp: [u8; 10] = [0u8; 10]
-    let n: u64 = 0u64
-    let v = val
-    while v > 0u32 && n < 10u64 {
-        tmp[n] = (48u32 + (v % 10u32)).to_u8()
-        v = v / 10u32
-        n += 1u64
-    }
-    let w = pos
-    while n > 0u64 {
-        n -= 1u64
-        w = therm_push_byte(mut dst, w, tmp[n])
-    }
-    w
+    wh_push_u64(mut dst, pos, val.to_u64())
 }
 
 priv fn therm_push_dc(mut dst: [u8], pos: u64, temp_dc: i32) -> u64 {
@@ -194,14 +164,12 @@ pub fn thermal_svc_init() needs { Rt, TaskSyms } {
     }
     mem_wr_u64(hdr + THERM_OFF_SENSOR_H, h_arr[0])
     mem_wr_i32(hdr + THERM_OFF_STATE, THERM_STATE_NORMAL)
-    let ok = Rt.spawn_task(
-        TaskSyms.thermal_task().raw(),
-        0u64,
-        b"kvm_therm",
-        THERM_TASK_STACK,
-        THERM_TASK_PRIO,
-        false,
-    )
+    let fn_addr = TaskSyms.thermal_task().raw()
+    // Thermal polling only reads the on-chip sensor and RAM settings; PSRAM stack frees DRAM.
+    let ok = Rt.spawn_task(fn_addr, 0u64, b"kvm_therm", THERM_TASK_STACK, THERM_TASK_PRIO, true)
+    if !ok {
+        ok = Rt.spawn_task(fn_addr, 0u64, b"kvm_therm", THERM_TASK_STACK, THERM_TASK_PRIO, false)
+    }
     if !ok {
         Rt.log(RT_LOG_WARN, b"thermal", b"thermal task spawn failed")
         mem_wr_i32(hdr + THERM_OFF_STATE, THERM_STATE_UNKNOWN)

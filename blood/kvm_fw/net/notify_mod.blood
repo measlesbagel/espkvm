@@ -123,18 +123,27 @@ priv fn nt_copy_cstr(mut dst: [u8], dst_off: u64, dst_cap: u64, src: [u8]) {
     dst[dst_off + n] = 0u8
 }
 
-priv fn nt_push_2d(mut out: std.bytes.Bytes, v: i32) {
-    let c = if v < 0i32 { 0i32 } else if v > 99i32 { 99i32 } else { v }
-    out.push_byte((48i32 + (c / 10i32)).to_u8())
-    out.push_byte((48i32 + (c % 10i32)).to_u8())
+priv fn nt_push_byte(mut dst: [u8], pos: u64, b: u8) -> u64 {
+    if pos + 1u64 < dst.len {
+        dst[pos] = b
+        dst[pos + 1u64] = 0u8
+        return pos + 1u64
+    }
+    pos
 }
 
-priv fn nt_push_4d(mut out: std.bytes.Bytes, v: i32) {
+priv fn nt_push_2d(mut dst: [u8], pos: u64, v: i32) -> u64 {
+    let c = if v < 0i32 { 0i32 } else if v > 99i32 { 99i32 } else { v }
+    let w = nt_push_byte(mut dst, pos, (48i32 + (c / 10i32)).to_u8())
+    nt_push_byte(mut dst, w, (48i32 + (c % 10i32)).to_u8())
+}
+
+priv fn nt_push_4d(mut dst: [u8], pos: u64, v: i32) -> u64 {
     let c = if v < 0i32 { 0i32 } else if v > 9999i32 { 9999i32 } else { v }
-    out.push_byte((48i32 + ((c / 1000i32) % 10i32)).to_u8())
-    out.push_byte((48i32 + ((c / 100i32) % 10i32)).to_u8())
-    out.push_byte((48i32 + ((c / 10i32) % 10i32)).to_u8())
-    out.push_byte((48i32 + (c % 10i32)).to_u8())
+    let w = nt_push_byte(mut dst, pos, (48i32 + ((c / 1000i32) % 10i32)).to_u8())
+    w = nt_push_byte(mut dst, w, (48i32 + ((c / 100i32) % 10i32)).to_u8())
+    w = nt_push_byte(mut dst, w, (48i32 + ((c / 10i32) % 10i32)).to_u8())
+    nt_push_byte(mut dst, w, (48i32 + (c % 10i32)).to_u8())
 }
 
 priv fn nt_pack_ev(
@@ -158,27 +167,12 @@ priv fn nt_pack_ev(
     nt_copy_cstr(mut ev, NT_EV_OFF_BODY, NT_BODY_MAX, body)
 }
 
-priv fn nt_read_setting_str(key: std.ffi.CStr, cap: u64) -> std.bytes.Bytes needs { Rt, SysDeps } {
-    let ptr = SysDeps.setting_str(key)
-    let buf = std.bytes.Bytes.zeroed(cap)
-    let n: u32 = 0u32
-    {
-        let dst: [u8] = buf.slice_mut(0u64, cap)
-        n = Rt.cstr_read(ptr.raw(), mut dst)
-    }
-    buf.truncate(n.to_u64())
-    buf
+priv fn nt_read_setting_into(key: std.ffi.CStr, mut dst: [u8]) -> u64 needs { Rt, SysDeps } {
+    Rt.cstr_read(SysDeps.setting_str(key).raw(), mut dst).to_u64()
 }
 
-priv fn nt_read_psram_str(addr: u64, cap: u64) -> std.bytes.Bytes needs { Rt } {
-    let buf = std.bytes.Bytes.zeroed(cap)
-    let n: u32 = 0u32
-    {
-        let dst: [u8] = buf.slice_mut(0u64, cap)
-        n = Rt.cstr_read(addr, mut dst)
-    }
-    buf.truncate(n.to_u64())
-    buf
+priv fn nt_read_psram_into(addr: u64, mut dst: [u8]) -> u64 needs { Rt } {
+    Rt.cstr_read(addr, mut dst).to_u64()
 }
 
 // ---- State slot helpers ---------------------------------------------------
@@ -209,27 +203,28 @@ priv fn nt_ntfy_targets() -> bool needs { Rt, SysDeps } {
 
 priv fn nt_set_result(hdr: u64, msg: [u8]) needs { Rt } {
     let now = Rt.unix_sec()
-    let at_buf = std.bytes.Bytes.with_capacity(24u64)
+    let at_buf: [u8; 24] = [0u8; 24]
+    let at_len: u64 = 0u64
     if now > NT_UNIX_VALID_MIN {
         let tm: [i32; 7] = [0i32; 7]
         Rt.localtime(now, mut tm[..])
-        nt_push_4d(mut at_buf, tm[0])
-        at_buf.push_byte(45u8) // '-'
-        nt_push_2d(mut at_buf, tm[1])
-        at_buf.push_byte(45u8) // '-'
-        nt_push_2d(mut at_buf, tm[2])
-        at_buf.push_byte(32u8) // ' '
-        nt_push_2d(mut at_buf, tm[3])
-        at_buf.push_byte(58u8) // ':'
-        nt_push_2d(mut at_buf, tm[4])
-        at_buf.push_byte(58u8) // ':'
-        nt_push_2d(mut at_buf, tm[5])
+        at_len = nt_push_4d(mut at_buf[..], at_len, tm[0])
+        at_len = nt_push_byte(mut at_buf[..], at_len, 45u8)
+        at_len = nt_push_2d(mut at_buf[..], at_len, tm[1])
+        at_len = nt_push_byte(mut at_buf[..], at_len, 45u8)
+        at_len = nt_push_2d(mut at_buf[..], at_len, tm[2])
+        at_len = nt_push_byte(mut at_buf[..], at_len, 32u8)
+        at_len = nt_push_2d(mut at_buf[..], at_len, tm[3])
+        at_len = nt_push_byte(mut at_buf[..], at_len, 58u8)
+        at_len = nt_push_2d(mut at_buf[..], at_len, tm[4])
+        at_len = nt_push_byte(mut at_buf[..], at_len, 58u8)
+        at_len = nt_push_2d(mut at_buf[..], at_len, tm[5])
     }
     let lock = mem_rd_u64(hdr + NT_OFF_LOCK)
     Rt.mutex_lock(lock)
     Rt.cstr_write(hdr + NT_OFF_STATUS_RESULT, NT_STATUS_RESULT_CAP, msg)
     if now > NT_UNIX_VALID_MIN {
-        Rt.cstr_write(hdr + NT_OFF_STATUS_AT, NT_STATUS_AT_CAP, at_buf.view_of())
+        Rt.cstr_write(hdr + NT_OFF_STATUS_AT, NT_STATUS_AT_CAP, at_buf[0u64..at_len])
     }
     Rt.mutex_unlock(lock)
 }
@@ -449,57 +444,67 @@ priv fn nt_pending_add(hdr: u64, ev: [u8]) needs { Rt, SysDeps } {
 // ---- Webhook delivery channel ---------------------------------------------
 
 priv fn nt_send_hook(slot: u64) -> u8 needs { Rt, SysDeps } {
-    let url = nt_read_setting_str(c"notify_url", 512u64)
-    if url.len() == 0u64 {
+    let url_buf = std.bytes.Bytes.zeroed(512u64)
+    let url_len: u64 = 0u64
+    {
+        let dst = url_buf.slice_mut(0u64, 512u64)
+        url_len = nt_read_setting_into(c"notify_url", mut dst)
+    }
+    if url_len == 0u64 {
         return kvm_core.NOTIFY_SEND_OK
     }
-    let title = nt_read_psram_str(slot + NT_EV_OFF_TITLE, NT_TITLE_MAX)
-    let body = nt_read_psram_str(slot + NT_EV_OFF_BODY, NT_BODY_MAX)
-    let host = nt_read_setting_str(c"net_hostname", 64u64)
+    let title: [u8; 80] = [0u8; 80]
+    let tlen = nt_read_psram_into(slot + NT_EV_OFF_TITLE, mut title[..])
+    let body: [u8; 256] = [0u8; 256]
+    let blen = nt_read_psram_into(slot + NT_EV_OFF_BODY, mut body[..])
+    let host: [u8; 64] = [0u8; 64]
+    let hlen = nt_read_setting_into(c"net_hostname", mut host[..])
     let at_sec = mem_rd_i64(slot + NT_P_OFF_AT_SEC)
     let log_ptr = mem_rd_u64(slot + NT_P_OFF_LOGTAIL_PTR)
     let log_len = mem_rd_u32(slot + NT_P_OFF_LOGTAIL_LEN).to_u64()
 
-    let json = std.bytes.Bytes.with_capacity(1024u64)
-    json.push_str("{\"title\":\"")
-    mem_bytes_push_json_escaped(mut json, title.view_of())
-    json.push_str("\",\"message\":\"")
-    mem_bytes_push_json_escaped(mut json, body.view_of())
-    json.push_str("\",\"device\":\"")
-    if host.len() > 0u64 {
-        mem_bytes_push_json_escaped(mut json, host.view_of())
-    } else {
-        json.push_str("espkvm")
+    let json_cap: u64 = (tlen + blen + hlen + log_len) * 6u64 + 256u64
+    let json_ptr = Rt.psram_calloc(json_cap)
+    if json_ptr == 0u64 {
+        return kvm_core.NOTIFY_SEND_RETRY
     }
-    json.push_byte(34u8) // '"'
+    let p = wh_psram_push_bytes(json_ptr, json_cap, 0u64, b"{\"title\":\"")
+    p = mem_psram_push_json_escaped(json_ptr, json_cap, p, title[0u64..tlen])
+    p = wh_psram_push_bytes(json_ptr, json_cap, p, b"\",\"message\":\"")
+    p = mem_psram_push_json_escaped(json_ptr, json_cap, p, body[0u64..blen])
+    p = wh_psram_push_bytes(json_ptr, json_cap, p, b"\",\"device\":\"")
+    if hlen > 0u64 {
+        p = mem_psram_push_json_escaped(json_ptr, json_cap, p, host[0u64..hlen])
+    } else {
+        p = wh_psram_push_bytes(json_ptr, json_cap, p, b"espkvm")
+    }
+    p = wh_psram_push_bytes(json_ptr, json_cap, p, b"\"")
     if at_sec > NT_UNIX_VALID_MIN {
-        json.push_str(",\"at\":")
-        json.push_i64(at_sec)
+        p = wh_psram_push_bytes(json_ptr, json_cap, p, b",\"at\":")
+        p = wh_psram_push_i64(json_ptr, json_cap, p, at_sec)
     }
     if log_ptr != 0u64 && log_len > 0u64 {
-        let raw_log = std.bytes.Bytes.zeroed(log_len)
-        {
-            let dst: [u8] = raw_log.slice_mut(0u64, log_len)
-            Rt.read_bytes(log_ptr, mut dst)
-        }
-        let eff_len = mem_cstr_len(raw_log.view_of())
-        if eff_len > 0u64 {
-            json.push_str(",\"log\":\"")
-            mem_bytes_push_json_escaped(mut json, raw_log.view_range(0u64, eff_len))
-            json.push_byte(34u8) // '"'
+        let eff_len = Rt.cstr_len(log_ptr)
+        let take = if eff_len < log_len { eff_len } else { log_len }
+        if take > 0u64 {
+            p = wh_psram_push_bytes(json_ptr, json_cap, p, b",\"log\":\"")
+            p = mem_psram_push_psram_json_escaped(json_ptr, json_cap, p, log_ptr, take)
+            p = wh_psram_push_bytes(json_ptr, json_cap, p, b"\"")
         }
     }
-    json.push_byte(125u8) // '}'
+    p = wh_psram_push_bytes(json_ptr, json_cap, p, b"}")
 
-    let status = Rt.http_request(
-        url.view_of(),
+    let status = Rt.http_request_raw_body(
+        url_buf.view_range(0u64, url_len),
         0i32,
         b"application/json",
         b"",
-        json.view_of(),
+        json_ptr,
+        p,
         NT_WEBHOOK_TIMEOUT_MS,
         512i32,
     )
+    Rt.free_mem(json_ptr)
     let res = kvm_core.notify_http_classify(status)
     if res == kvm_core.NOTIFY_SEND_OK {
         Rt.log(RT_LOG_INFO, b"notify", b"webhook: sent")
@@ -513,51 +518,57 @@ priv fn nt_send_hook(slot: u64) -> u8 needs { Rt, SysDeps } {
 
 // ---- ntfy delivery channel ------------------------------------------------
 
-priv fn nt_build_ntfy_auth() -> std.bytes.Bytes needs { Rt, SysDeps } {
-    let key = nt_read_setting_str(c"notify_ntfy_key", 192u64)
-    let auth = std.bytes.Bytes.with_capacity(256u64)
-    if key.len() == 0u64 {
-        return auth
+priv fn nt_build_ntfy_auth(mut out: [u8]) -> u64 needs { Rt, SysDeps } {
+    let key: [u8; 192] = [0u8; 192]
+    let klen = nt_read_setting_into(c"notify_ntfy_key", mut key[..])
+    if klen == 0u64 {
+        return 0u64
     }
-    let ks = key.view_of()
+    let ks = key[0u64..klen]
     if nt_bytes_has_byte(ks, 58u8) { // ':'
         let b64: [u8; 260] = [0u8; 260]
         let n = kvm_core.b64_std_encode(ks, mut b64[..])
         if n > 0u32 {
-            auth.push_str("Basic ")
-            auth.push_bytes(b64[0u64..n.to_u64()])
+            let p = wh_push_bytes(mut out, 0u64, b"Basic ")
+            return wh_push_bytes(mut out, p, b64[0u64..n.to_u64()])
         }
-    } else {
-        auth.push_str("Bearer ")
-        auth.push_bytes(ks)
+        return 0u64
     }
-    auth
+    let p = wh_push_bytes(mut out, 0u64, b"Bearer ")
+    wh_push_bytes(mut out, p, ks)
 }
 
-priv fn nt_build_ntfy_url(title: [u8], extra: [u8], mut out_url: std.bytes.Bytes) -> bool needs { Rt, SysDeps } {
-    out_url.clear()
-    let topic = nt_read_setting_str(c"notify_ntfy_url", 512u64)
-    if topic.len() == 0u64 {
-        return false
-    }
-    let enc_cap = NT_TITLE_MAX * 3u64 + 4u64
-    let enc_title = std.bytes.Bytes.zeroed(enc_cap)
-    let et_len: u32 = 0u32
+priv fn nt_build_ntfy_url(title: [u8], extra: [u8], mut out_url: [u8]) -> u64 needs { Rt, SysDeps } {
+    let topic_buf = std.bytes.Bytes.zeroed(512u64)
+    let tlen: u64 = 0u64
     {
-        let dst: [u8] = enc_title.slice_mut(0u64, enc_cap)
-        et_len = kvm_core.dav_enc_segment(title, mut dst)
+        let dst = topic_buf.slice_mut(0u64, 512u64)
+        tlen = nt_read_setting_into(c"notify_ntfy_url", mut dst)
     }
-    let ts = topic.view_of()
-    out_url.push_bytes(ts)
-    if nt_bytes_has_byte(ts, 63u8) { // '?'
-        out_url.push_byte(38u8) // '&'
-    } else {
-        out_url.push_byte(63u8) // '?'
+    if tlen == 0u64 {
+        return 0u64
     }
-    out_url.push_str("title=")
-    out_url.push_bytes(enc_title.view_range(0u64, et_len.to_u64()))
-    out_url.push_bytes(extra)
-    out_url.len() > 0u64 && out_url.len() < NT_NTFY_URL_MAX
+    let enc_title: [u8; 244] = [0u8; 244]
+    let et_len = kvm_core.dav_enc_segment(title, mut enc_title[..]).to_u64()
+    let need = tlen + 1u64 + 6u64 + et_len + extra.len
+    if need >= NT_NTFY_URL_MAX || need >= out_url.len {
+        return 0u64
+    }
+    let ts = topic_buf.view_range(0u64, tlen)
+    let p = wh_push_bytes(mut out_url, 0u64, ts)
+    p = nt_push_byte(mut out_url, p, if nt_bytes_has_byte(ts, 63u8) { 38u8 } else { 63u8 })
+    p = wh_push_bytes(mut out_url, p, b"title=")
+    p = wh_push_bytes(mut out_url, p, enc_title[0u64..et_len])
+    wh_push_bytes(mut out_url, p, extra)
+}
+
+priv fn nt_log_ntfy_status(status: i32) needs { Rt } {
+    if status / 100i32 != 2i32 {
+        let lm: [u8; 32] = [0u8; 32]
+        let p = wh_push_bytes(mut lm[..], 0u64, b"ntfy: HTTP ")
+        p = wh_push_i64(mut lm[..], p, status.to_i64())
+        Rt.log(RT_LOG_WARN, b"notify", lm[0u64..p])
+    }
 }
 
 priv fn nt_ntfy_http(
@@ -576,12 +587,7 @@ priv fn nt_ntfy_http(
         NT_NTFY_TIMEOUT_MS,
         NT_NTFY_TX_BUF_SZ,
     )
-    if status / 100i32 != 2i32 {
-        let lm = std.bytes.Bytes.with_capacity(32u64)
-        lm.push_str("ntfy: HTTP ")
-        lm.push_i64(status.to_i64())
-        Rt.log(RT_LOG_WARN, b"notify", lm.view_of())
-    }
+    nt_log_ntfy_status(status)
     kvm_core.notify_http_classify(status)
 }
 
@@ -603,58 +609,62 @@ priv fn nt_ntfy_http_raw_body(
         NT_NTFY_TIMEOUT_MS,
         NT_NTFY_TX_BUF_SZ,
     )
-    if status / 100i32 != 2i32 {
-        let lm = std.bytes.Bytes.with_capacity(32u64)
-        lm.push_str("ntfy: HTTP ")
-        lm.push_i64(status.to_i64())
-        Rt.log(RT_LOG_WARN, b"notify", lm.view_of())
-    }
+    nt_log_ntfy_status(status)
     kvm_core.notify_http_classify(status)
 }
 
-priv fn nt_compose_ntfy_msg(slot: u64, title: [u8], body: [u8]) -> std.bytes.Bytes needs { Rt } {
-    let msg = std.bytes.Bytes.with_capacity(512u64)
+priv fn nt_compose_ntfy_msg(slot: u64, title: [u8], body: [u8], mut out: [u8]) -> u64 needs { Rt } {
+    let p: u64 = 0u64
     if body.len > 0u64 {
-        msg.push_bytes(body)
+        p = wh_push_bytes(mut out, p, body)
     }
     let at_us = mem_rd_i64(slot + NT_P_OFF_AT_US)
     let late_us = Rt.time_us() - at_us
     if late_us >= NT_LATE_NOTE_US {
         let mins = (late_us / 60_000_000i64).to_u64()
         let at_sec = mem_rd_i64(slot + NT_P_OFF_AT_SEC)
-        if msg.len() > 0u64 {
-            msg.push_str("\n\n")
+        if p > 0u64 {
+            p = wh_push_bytes(mut out, p, b"\n\n")
         }
         if at_sec > 0i64 {
             let tm: [i32; 7] = [0i32; 7]
             Rt.localtime(at_sec, mut tm[..])
-            msg.push_str("(Happened at ")
-            nt_push_2d(mut msg, tm[3])
-            msg.push_byte(58u8) // ':'
-            nt_push_2d(mut msg, tm[4])
-            msg.push_byte(58u8) // ':'
-            nt_push_2d(mut msg, tm[5])
-            msg.push_str(", ")
-            msg.push_u64(mins)
-            msg.push_str(" min ago - the device could not send it then.)")
+            p = wh_push_bytes(mut out, p, b"(Happened at ")
+            p = nt_push_2d(mut out, p, tm[3])
+            p = nt_push_byte(mut out, p, 58u8)
+            p = nt_push_2d(mut out, p, tm[4])
+            p = nt_push_byte(mut out, p, 58u8)
+            p = nt_push_2d(mut out, p, tm[5])
+            p = wh_push_bytes(mut out, p, b", ")
+            p = wh_push_u64(mut out, p, mins)
+            p = wh_push_bytes(mut out, p, b" min ago - the device could not send it then.)")
         } else {
-            msg.push_str("(Happened ")
-            msg.push_u64(mins)
-            msg.push_str(" min ago - the device could not send it then.)")
+            p = wh_push_bytes(mut out, p, b"(Happened ")
+            p = wh_push_u64(mut out, p, mins)
+            p = wh_push_bytes(mut out, p, b" min ago - the device could not send it then.)")
         }
     }
-    if msg.len() == 0u64 {
-        msg.push_bytes(title)
+    if p == 0u64 {
+        p = wh_push_bytes(mut out, p, title)
     }
-    msg
+    p
 }
 
 priv fn nt_send_ntfy(slot: u64) -> u8 needs { Rt, SysDeps } {
-    let title = nt_read_psram_str(slot + NT_EV_OFF_TITLE, NT_TITLE_MAX)
-    let body = nt_read_psram_str(slot + NT_EV_OFF_BODY, NT_BODY_MAX)
-    let auth = nt_build_ntfy_auth()
-    let msg = nt_compose_ntfy_msg(slot, title.view_of(), body.view_of())
-    let url = std.bytes.Bytes.with_capacity(NT_NTFY_URL_MAX)
+    let title: [u8; 80] = [0u8; 80]
+    let tlen = nt_read_psram_into(slot + NT_EV_OFF_TITLE, mut title[..])
+    let body: [u8; 256] = [0u8; 256]
+    let blen = nt_read_psram_into(slot + NT_EV_OFF_BODY, mut body[..])
+    let auth: [u8; 280] = [0u8; 280]
+    let alen = nt_build_ntfy_auth(mut auth[..])
+
+    let msg_buf = std.bytes.Bytes.zeroed(NT_NTFY_TEXT_MAX)
+    let msg_len: u64 = 0u64
+    {
+        let mdst = msg_buf.slice_mut(0u64, NT_NTFY_TEXT_MAX)
+        msg_len = nt_compose_ntfy_msg(slot, title[0u64..tlen], body[0u64..blen], mut mdst)
+    }
+    let url_buf = std.bytes.Bytes.zeroed(NT_NTFY_URL_MAX)
 
     let res: u8 = kvm_core.NOTIFY_SEND_RETRY
     let sent = false
@@ -662,27 +672,37 @@ priv fn nt_send_ntfy(slot: u64) -> u8 needs { Rt, SysDeps } {
     let photo_ptr = mem_rd_u64(slot + NT_P_OFF_PHOTO_PTR)
     let photo_len = mem_rd_u32(slot + NT_P_OFF_PHOTO_LEN).to_u64()
     if photo_ptr != 0u64 && photo_len > 0u64 {
-        let short_len = if msg.len() > NT_NTFY_TEXT_IN_URL {
+        let short_len = if msg_len > NT_NTFY_TEXT_IN_URL {
             NT_NTFY_TEXT_IN_URL
         } else {
-            msg.len()
+            msg_len
         }
         let enc_cap = NT_NTFY_TEXT_IN_URL * 3u64 + 4u64
         let enc_msg = std.bytes.Bytes.zeroed(enc_cap)
-        let em_len: u32 = 0u32
+        let em_len: u64 = 0u64
         {
             let dst: [u8] = enc_msg.slice_mut(0u64, enc_cap)
-            em_len = kvm_core.dav_enc_segment(msg.view_range(0u64, short_len), mut dst)
+            em_len = kvm_core.dav_enc_segment(msg_buf.view_range(0u64, short_len), mut dst).to_u64()
         }
-        let extra = std.bytes.Bytes.with_capacity(em_len.to_u64() + 32u64)
-        extra.push_str("&filename=screen.jpg&message=")
-        extra.push_bytes(enc_msg.view_range(0u64, em_len.to_u64()))
-        if nt_build_ntfy_url(title.view_of(), extra.view_of(), mut url) {
+        let extra_cap = em_len + 36u64
+        let extra = std.bytes.Bytes.zeroed(extra_cap)
+        let extra_len: u64 = 0u64
+        {
+            let edst = extra.slice_mut(0u64, extra_cap)
+            extra_len = wh_push_bytes(mut edst, 0u64, b"&filename=screen.jpg&message=")
+            extra_len = wh_push_bytes(mut edst, extra_len, enc_msg.view_range(0u64, em_len))
+        }
+        let ulen: u64 = 0u64
+        {
+            let udst = url_buf.slice_mut(0u64, NT_NTFY_URL_MAX)
+            ulen = nt_build_ntfy_url(title[0u64..tlen], extra.view_range(0u64, extra_len), mut udst)
+        }
+        if ulen > 0u64 {
             res = nt_ntfy_http_raw_body(
-                url.view_of(),
+                url_buf.view_range(0u64, ulen),
                 1i32,
                 b"image/jpeg",
-                auth.view_of(),
+                auth[0u64..alen],
                 photo_ptr,
                 photo_len,
             )
@@ -693,27 +713,31 @@ priv fn nt_send_ntfy(slot: u64) -> u8 needs { Rt, SysDeps } {
     if !sent {
         let log_ptr = mem_rd_u64(slot + NT_P_OFF_LOGTAIL_PTR)
         let log_len = mem_rd_u32(slot + NT_P_OFF_LOGTAIL_LEN).to_u64()
-        if log_ptr != 0u64 && log_len > 0u64 && msg.len() + 3u64 < NT_NTFY_TEXT_MAX {
-            let raw_log = std.bytes.Bytes.zeroed(log_len)
-            {
-                let dst: [u8] = raw_log.slice_mut(0u64, log_len)
-                Rt.read_bytes(log_ptr, mut dst)
-            }
-            let eff_len = mem_cstr_len(raw_log.view_of())
-            if eff_len > 0u64 {
-                msg.push_str("\n\n")
-                let avail = (NT_NTFY_TEXT_MAX - 1u64) - msg.len()
-                let take = if eff_len < avail { eff_len } else { avail }
-                msg.push_bytes(raw_log.view_range(0u64, take))
+        if log_ptr != 0u64 && log_len > 0u64 && msg_len + 3u64 < NT_NTFY_TEXT_MAX {
+            let eff_len = Rt.cstr_len(log_ptr)
+            let take = if eff_len < log_len { eff_len } else { log_len }
+            let avail = (NT_NTFY_TEXT_MAX - 1u64) - (msg_len + 2u64)
+            let copy_n = if take < avail { take } else { avail }
+            if copy_n > 0u64 {
+                let mdst = msg_buf.slice_mut(0u64, NT_NTFY_TEXT_MAX)
+                msg_len = wh_push_bytes(mut mdst, msg_len, b"\n\n")
+                Rt.read_bytes(log_ptr, mut mdst[msg_len..(msg_len + copy_n)])
+                msg_len += copy_n
+                mdst[msg_len] = 0u8
             }
         }
-        if nt_build_ntfy_url(title.view_of(), b"", mut url) {
+        let ulen: u64 = 0u64
+        {
+            let udst = url_buf.slice_mut(0u64, NT_NTFY_URL_MAX)
+            ulen = nt_build_ntfy_url(title[0u64..tlen], b"", mut udst)
+        }
+        if ulen > 0u64 {
             res = nt_ntfy_http(
-                url.view_of(),
+                url_buf.view_range(0u64, ulen),
                 0i32,
                 b"text/plain; charset=utf-8",
-                auth.view_of(),
-                msg.view_of(),
+                auth[0u64..alen],
+                msg_buf.view_range(0u64, msg_len),
             )
         } else {
             res = kvm_core.NOTIFY_SEND_REFUSED
@@ -776,11 +800,11 @@ priv fn nt_try_front(hdr: u64) -> bool needs { Rt, SysDeps } {
 
     if waiting {
         let np = mem_rd_i32(hdr + NT_OFF_PENDING_COUNT)
-        let msg = std.bytes.Bytes.with_capacity(80u64)
-        msg.push_str("no network to send on - ")
-        msg.push_i64(np.to_i64())
-        msg.push_str(" waiting, retrying")
-        nt_set_result(hdr, msg.view_of())
+        let msg: [u8; 80] = [0u8; 80]
+        let p = wh_push_bytes(mut msg[..], 0u64, b"no network to send on - ")
+        p = wh_push_i64(mut msg[..], p, np.to_i64())
+        p = wh_push_bytes(mut msg[..], p, b" waiting, retrying")
+        nt_set_result(hdr, msg[0u64..p])
         return false
     }
     if refused {
@@ -814,15 +838,19 @@ priv fn nt_flush_pending(hdr: u64) needs { Rt, SysDeps } {
     let dropped = mem_rd_u32(hdr + NT_OFF_DROPPED)
     if dropped > 0u32 {
         mem_wr_u32(hdr + NT_OFF_DROPPED, 0u32)
-        let body = std.bytes.Bytes.with_capacity(96u64)
-        body.push_u64(dropped.to_u64())
-        if dropped == 1u32 {
-            body.push_str(" older alert did not fit while the device was offline.")
-        } else {
-            body.push_str(" older alerts did not fit while the device was offline.")
-        }
+        let body: [u8; 96] = [0u8; 96]
+        let p = wh_push_u64(mut body[..], 0u64, dropped.to_u64())
+        p = wh_push_bytes(
+            mut body[..],
+            p,
+            if dropped == 1u32 {
+                b" older alert did not fit while the device was offline."[..]
+            } else {
+                b" older alerts did not fit while the device was offline."[..]
+            },
+        )
         let ev: [u8; 368] = [0u8; 368]
-        nt_pack_ev(mut ev[..], NT_EV_ALL.to_u8(), 0u8, b"", b"Alerts dropped", body.view_of())
+        nt_pack_ev(mut ev[..], NT_EV_ALL.to_u8(), 0u8, b"", b"Alerts dropped", body[0u64..p])
         nt_pending_add(hdr, ev[..])
     }
 }
@@ -885,23 +913,19 @@ priv fn nt_send_test_impl(route_key: [u8]) -> i32 needs { Rt } {
 }
 
 priv fn nt_poll_events(hdr: u64) needs { Rt, SysDeps } {
-    let phrase = std.bytes.Bytes.zeroed(NT_SCREENTEXT_ALERT_MAX)
+    let phrase: [u8; 384] = [0u8; 384]
     let seq_arr: [u32; 1] = [0u32]
-    let alerting = false
-    {
-        let dst: [u8] = phrase.slice_mut(0u64, NT_SCREENTEXT_ALERT_MAX)
-        alerting = st_alert_get_buf(mut dst, mut seq_arr[..])
-    }
+    let alerting = st_alert_get_buf(mut phrase[..], mut seq_arr[..])
     let seen = mem_rd_u32(hdr + NT_OFF_ALERT_SEEN_SEQ)
     if seq_arr[0] != seen {
         mem_wr_u32(hdr + NT_OFF_ALERT_SEEN_SEQ, seq_arr[0])
         if alerting {
-            let plen = mem_cstr_len(phrase.view_of())
+            let plen = mem_cstr_len(phrase[..])
             let take = if plen > 180u64 { 180u64 } else { plen }
-            let body = std.bytes.Bytes.with_capacity(200u64)
-            body.push_str("On the screen: ")
-            body.push_bytes(phrase.view_range(0u64, take))
-            nt_send_impl(NT_EV_WATCH, b"Screen alert", body.view_of(), true)
+            let body: [u8; 200] = [0u8; 200]
+            let p = wh_push_bytes(mut body[..], 0u64, b"On the screen: ")
+            p = wh_push_bytes(mut body[..], p, phrase[0u64..take])
+            nt_send_impl(NT_EV_WATCH, b"Screen alert", body[0u64..p], true)
         }
     }
 
@@ -992,22 +1016,20 @@ priv fn nt_ready_json_impl(mut out: [u8]) -> u32 needs { Rt, SysDeps } {
     }
     let hook_up = nt_hook_targets()
     let ntfy_up = nt_ntfy_targets()
-    let js = std.bytes.Bytes.with_capacity(64u64)
-    js.push_str("{\"notify_hook_ev\":")
-    js.push_str(if hook_up { "true" } else { "false" })
-    js.push_str(",\"notify_ntfy_ev\":")
-    js.push_str(if ntfy_up { "true" } else { "false" })
-    js.push_byte(125u8) // '}'
-    let n = js.len()
-    if n + 1u64 > out.len {
+    let js: [u8; 64] = [0u8; 64]
+    let p = wh_push_bytes(mut js[..], 0u64, b"{\"notify_hook_ev\":")
+    p = wh_push_bool(mut js[..], p, hook_up)
+    p = wh_push_bytes(mut js[..], p, b",\"notify_ntfy_ev\":")
+    p = wh_push_bool(mut js[..], p, ntfy_up)
+    p = nt_push_byte(mut js[..], p, 125u8)
+    if p + 1u64 > out.len {
         return 0u32
     }
-    let v = js.view_of()
-    for i in 0u64..n {
-        out[i] = v[i]
+    for i in 0u64..p {
+        out[i] = js[i]
     }
-    out[n] = 0u8
-    n.to_u32()
+    out[p] = 0u8
+    p.to_u32()
 }
 
 priv fn nt_routes_impl(kind: u32) -> bool needs { Rt, SysDeps } {

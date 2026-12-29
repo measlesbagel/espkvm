@@ -60,14 +60,53 @@
  * itself comes from the active pixel profile. */
 
 /**
- * Two output slots, not three: unlike MJPEG these are small, and a second slot
- * is already enough for an encode to proceed while a viewer sends the previous
- * frame.
+ * Output slot count. On rev 3.x direct encode (`CAPTURE_DIRECT_ENCODE`) there
+ * are no intermediate 3 MB YUV buffers, so 3 output slots fit free inside the
+ * existing 7.4 MB codec arena and match VIDEO_SLOT_COUNT: a single viewer can
+ * send directly from a pinned slot zero-copy while the other two ping-pong
+ * cleanly for the encoder, even if that viewer stalls on a slow link.
  */
+#if CAPTURE_DIRECT_ENCODE
+#define H264_SLOTS 3
+#else
 #define H264_SLOTS 2
+#endif
 
 /** Room for the largest frame worth sending; an IDR at 1080p is far below it. */
 #define H264_SLOT_CAP ((size_t)CAPTURE_MAX_H_RES * CAPTURE_MAX_V_RES / 2u)
+
+void __real_esp_h264_cache_check_and_writeback(uint8_t *addr, uint32_t length);
+void __real_esp_h264_cache_check_and_invalidate(uint8_t *addr, uint32_t length);
+
+/* Guarded by the single active esp_h264_enc_process() call. */
+static const void *s_h264_direct_in;
+static uint8_t *s_h264_active_out;
+static uint32_t s_h264_active_out_cap;
+static bool s_h264_out_invalidated_partial;
+
+void __wrap_esp_h264_cache_check_and_writeback(uint8_t *addr, uint32_t length)
+{
+    /* On rev 3.x direct encode, CSI DMA writes c->fb[] and CPU only reads it
+     * after the initial boot flush in capture_hw.c. Skip the 4.18 MB C2M sync. */
+    if (addr && addr == s_h264_direct_in) {
+        return;
+    }
+    __real_esp_h264_cache_check_and_writeback(addr, length);
+}
+
+void __wrap_esp_h264_cache_check_and_invalidate(uint8_t *addr, uint32_t length)
+{
+    /* esp_h264_enc_single_hw invalidates the entire 1 MB out_frame_size even
+     * for a 400 B P-frame. Invalidate only the first 256 B here (covering
+     * SPS/PPS and slice_start_code patched inside enc_process); h264_encode()
+     * invalidates [256 .. out.length] immediately after enc_process returns. */
+    if (addr && addr == s_h264_active_out && length == s_h264_active_out_cap && length > 256u) {
+        s_h264_out_invalidated_partial = true;
+        __real_esp_h264_cache_check_and_invalidate(addr, 256u);
+        return;
+    }
+    __real_esp_h264_cache_check_and_invalidate(addr, length);
+}
 
 static esp_h264_enc_handle_t s_enc;
 static esp_h264_enc_param_hw_handle_t s_param;
@@ -641,7 +680,7 @@ static bool wedge_rebuild_if_needed(uint32_t w, uint32_t h)
 
 static size_t h264_slot_bytes(void)
 {
-    return capture_arena_round(H264_SLOT_CAP);
+    return capture_arena_round(H264_SLOT_CAP + VIDEO_SLOT_HEADROOM);
 }
 
 #if !CAPTURE_DIRECT_ENCODE
@@ -750,22 +789,29 @@ static esp_err_t h264_open(void)
 
 static esp_err_t h264_open_once(void)
 {
-    size_t align = 64;
+    size_t align = VIDEO_SLOT_HEADROOM;
     (void)esp_cache_get_alignment(MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA, &align);
+    if (align < VIDEO_SLOT_HEADROOM) {
+        align = VIDEO_SLOT_HEADROOM;
+    }
 
     const bool arena = capture_arena_active();
     if (arena && !h264_take_arena()) {
         return ESP_ERR_NO_MEM;
     }
     /* The encoded Annex-B output slots are needed on both paths. */
+    const size_t slot_want = h264_slot_bytes();
     for (int i = 0; !arena && i < H264_SLOTS; i++) {
-        s_buf[i] = esp_h264_aligned_calloc(align, 1, H264_SLOT_CAP, &s_buf_alloc[i],
+        s_buf[i] = esp_h264_aligned_calloc(align, 1, slot_want, &s_buf_alloc[i],
                                            ESP_H264_MEM_SPIRAM);
         if (!s_buf[i]) {
             ESP_LOGW(CAPTURE_LOG_TAG, "not enough PSRAM for the H.264 output buffers");
             h264_free_buffers();
             return ESP_ERR_NO_MEM;
         }
+        /* Flush initial calloc zeroes once so stale dirty lines cannot land on DMA output. */
+        (void)esp_cache_msync(s_buf[i], s_buf_alloc[i],
+                              ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_INVALIDATE);
     }
 
 #if !CAPTURE_DIRECT_ENCODE
@@ -820,12 +866,17 @@ static esp_err_t h264_open_once(void)
 #endif
 
     size_t cap = H264_SLOT_CAP;
+    uint8_t *payload_bufs[H264_SLOTS];
     for (int i = 0; i < H264_SLOTS; i++) {
-        if (s_buf_alloc[i] < cap) {
-            cap = s_buf_alloc[i];
+        payload_bufs[i] = s_buf[i] + VIDEO_SLOT_HEADROOM;
+        const size_t avail = s_buf_alloc[i] > VIDEO_SLOT_HEADROOM
+                                 ? (size_t)s_buf_alloc[i] - VIDEO_SLOT_HEADROOM
+                                 : 0u;
+        if (avail < cap) {
+            cap = avail;
         }
     }
-    video_frame_install(VIDEO_PAYLOAD_H264, s_buf, H264_SLOTS, cap);
+    video_frame_install(VIDEO_PAYLOAD_H264, payload_bufs, H264_SLOTS, cap);
     return ESP_OK;
 
 #if !CAPTURE_DIRECT_ENCODE
@@ -1001,7 +1052,16 @@ static void h264_encode_job(const h264_job_t *job)
         .pts = (uint32_t)(esp_timer_get_time() / 1000),
     };
     esp_h264_enc_out_frame_t out = {.raw_data = {.buffer = dst, .len = (uint32_t)cap}};
+    s_h264_active_out = dst;
+    s_h264_active_out_cap = (uint32_t)cap;
+    s_h264_out_invalidated_partial = false;
     esp_h264_err_t herr = esp_h264_enc_process(s_enc, &in, &out);
+    s_h264_active_out = NULL;
+    s_h264_active_out_cap = 0;
+    if (herr == ESP_H264_ERR_OK && s_h264_out_invalidated_partial && out.length > 256u) {
+        const uint32_t inv_end = out.length < (uint32_t)cap ? out.length : (uint32_t)cap;
+        __real_esp_h264_cache_check_and_invalidate(dst + 256u, inv_end - 256u);
+    }
     capture_status_add_encode_time((uint32_t)(esp_timer_get_time() - enc_started_us));
     if (herr != ESP_H264_ERR_OK) {
         ESP_LOGW(CAPTURE_LOG_TAG, "h264 encode: %s", h264_err_name(herr));
@@ -1111,7 +1171,18 @@ static esp_err_t h264_encode(capture_ctx_t *c, const void *src, bool force_publi
         .pts = (uint32_t)(esp_timer_get_time() / 1000),
     };
     esp_h264_enc_out_frame_t out = {.raw_data = {.buffer = dst, .len = (uint32_t)cap}};
+    s_h264_direct_in = src;
+    s_h264_active_out = dst;
+    s_h264_active_out_cap = (uint32_t)cap;
+    s_h264_out_invalidated_partial = false;
     esp_h264_err_t herr = esp_h264_enc_process(s_enc, &in, &out);
+    s_h264_direct_in = NULL;
+    s_h264_active_out = NULL;
+    s_h264_active_out_cap = 0;
+    if (herr == ESP_H264_ERR_OK && s_h264_out_invalidated_partial && out.length > 256u) {
+        const uint32_t inv_end = out.length < (uint32_t)cap ? out.length : (uint32_t)cap;
+        __real_esp_h264_cache_check_and_invalidate(dst + 256u, inv_end - 256u);
+    }
     capture_status_add_encode_time((uint32_t)(esp_timer_get_time() - enc_started_us));
     if (herr != ESP_H264_ERR_OK) {
         ESP_LOGW(CAPTURE_LOG_TAG, "h264 encode: %s", h264_err_name(herr));

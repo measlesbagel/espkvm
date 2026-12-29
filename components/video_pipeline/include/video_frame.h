@@ -29,6 +29,14 @@ extern "C" {
 #define VIDEO_SLOT_COUNT 3
 
 /**
+ * Cache-line-aligned headroom reserved before every published frame buffer
+ * pointer (`s_buf[i] + VIDEO_SLOT_HEADROOM`). Keeps DMA output 128 B aligned
+ * on ESP32-P4 PSRAM while letting zero-copy WebSocket framing prepend its
+ * RFC6455 header (<= 10 B) + 12 B `kvm_video_hdr_t` on a disjoint cache line.
+ */
+#define VIDEO_SLOT_HEADROOM 128u
+
+/**
  * What the buffers hold. These values travel in the video WebSocket header, so
  * they are part of the protocol and must not be renumbered.
  */

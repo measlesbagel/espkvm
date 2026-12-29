@@ -142,6 +142,7 @@ shareable extern service Rt {
     fn memcmp_raw(a: u64, b: u64, len: u64) -> bool = "kvm_rt_memcmp_raw";
     fn read_bytes(src: u64, mut dst: [u8]) = "kvm_rt_read_bytes";
     fn write_bytes(dst: u64, src: [u8]) = "kvm_rt_write_bytes";
+    fn write_bytes_z(dst: u64, src: [u8]) = "kvm_rt_write_bytes_z";
     fn rd_u8(addr: u64) -> u8 = "kvm_rt_rd_u8";
     fn wr_u8(addr: u64, val: u8) = "kvm_rt_wr_u8";
     fn rd_u16(addr: u64) -> u16 = "kvm_rt_rd_u16";
@@ -155,6 +156,7 @@ shareable extern service Rt {
     fn cstr_write(dst_addr: u64, dst_cap: u64, src: [u8]) = "kvm_rt_cstr_write";
 
     fn time_us() -> i64 = "kvm_rt_time_us";
+    fn time_ms() -> u32 = "kvm_rt_time_ms";
     fn unix_sec() -> i64 = "kvm_rt_unix_sec";
     fn set_unix_sec(sec: i64) = "kvm_rt_set_unix_sec";
     fn localtime(epoch: i64, mut out: [i32]) = "kvm_rt_localtime";
@@ -647,6 +649,14 @@ shareable extern service Rt {
         ws_type: u32,
         data: [u8],
     ) -> i32 = "kvm_rt_httpd_ws_send_frame_slice";
+    fn httpd_ws_send_video_raw(
+        hd: u64,
+        fd: i32,
+        hdr: [u8],
+        data_addr: u64,
+        data_len: u64,
+        headroom_bytes: u32,
+    ) -> i32 = "kvm_rt_httpd_ws_send_video_raw";
 
     fn usb_mouse_rel(btn: u8, dx: i16, dy: i16, wheel: i8, hwheel: i8) = "kvm_rt_usb_mouse_rel";
     fn usb_consumer(usage: u16) = "kvm_rt_usb_consumer";

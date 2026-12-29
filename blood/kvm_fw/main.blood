@@ -200,10 +200,10 @@ pub fn video_fps_plan_div(div_in: i32, input_hz: i32, made: i32) -> i32 {
     kvm_core.video_fps_plan_div(div_in, input_hz, made)
 }
 
-@export("kvm_blood_video_h264_sps_patch")
+@export("kvm_blood_video_h264_sps_patch_nal")
 @budget(max_heap_allocs: 0)
-pub fn video_h264_sps_patch(mut buf: [u8], len: u64, full_range: bool) -> u64 {
-    kvm_core.video_h264_sps_patch(mut buf, len, full_range)
+pub fn video_h264_sps_patch_nal(nal: [u8], mut out: [u8], full_range: bool) -> u64 {
+    kvm_core.video_h264_sps_patch_nal(nal, mut out, full_range)
 }
 
 // --- USB Video H.264/JSON, Media LRU Cache, VPN Wake & Net Health ----------

@@ -48,16 +48,17 @@ pub const FLAT_TOLERANCE: i32 = 12i32
 pub const FLAT_MIN_PERCENT: u32 = 92u32
 pub const FLAT_DARK_MAX: u8 = 40u8
 
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
-priv fn flat_sample_at(px: [u8], idx: u64, bpp: u8, luma_off: u8, mut out: [u8]) {
+priv fn flat_sample_at(px: [u8], idx: u32, bpp: u8, luma_off: u8, mut out: [u8]) {
     if bpp == 3u8 {
-        let base = idx * 3u64
+        let base = (idx * 3u32).to_u64()
         out[0] = px[base]
         out[1] = px[base + 1u64]
         out[2] = px[base + 2u64]
         return
     }
-    let pair = (idx / 2u64) * 4u64
+    let pair = ((idx & ~1u32) << 1u32).to_u64()
     let lo = luma_off.to_u64()
     out[0] = px[pair + lo]
     out[1] = px[pair + (if luma_off != 0u8 { 0u64 } else { 1u64 })]
@@ -71,34 +72,39 @@ priv fn i32_abs_diff(a: u8, b: u8) -> i32 {
 }
 
 /// Returns 0 = not flat, 1 = flat (non-dark, e.g. BSOD), 2 = flat and dark (blanked).
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn video_flat_is_flat(px: [u8], pixels_in: u64, bpp: u8, luma_off: u8) -> u8 {
-    let pixels = if bpp == 2u8 { pixels_in & (0u64 ^ 1u64 ^ 0xffff_ffff_ffff_ffffu64) } else { pixels_in }
-    if pixels < FLAT_SAMPLES { return 0u8 }
+    let pixels64 = if bpp == 2u8 { pixels_in & ~1u64 } else { pixels_in }
+    if pixels64 < FLAT_SAMPLES || pixels64 > 0x1000_0000u64 { return 0u8 }
     if bpp != 2u8 && bpp != 3u8 { return 0u8 }
-    if px.len < pixels * bpp.to_u64() { return 0u8 }
+    if px.len < pixels64 * bpp.to_u64() { return 0u8 }
 
-    let step = (pixels / FLAT_SAMPLES) | 1u64
+    let pixels = pixels64.to_u32()
+    let step = (pixels >> 9u32) | 1u32
     let sum0: u32 = 0u32
     let sum1: u32 = 0u32
     let sum2: u32 = 0u32
     let c: [u8; 3] = [0u8; 3]
-    let pos: u64 = 0u64
-    for _n in 0u64..FLAT_SAMPLES {
+    let pos: u32 = 0u32
+    let n: u32 = 0u32
+    while n < 512u32 {
         flat_sample_at(px, pos, bpp, luma_off, mut c[..])
         pos += step
         if pos >= pixels { pos -= pixels }
         sum0 += c[0].to_u32()
         sum1 += c[1].to_u32()
         sum2 += c[2].to_u32()
+        n += 1u32
     }
-    let m0 = (sum0 / FLAT_SAMPLES.to_u32()).to_u8()
-    let m1 = (sum1 / FLAT_SAMPLES.to_u32()).to_u8()
-    let m2 = (sum2 / FLAT_SAMPLES.to_u32()).to_u8()
+    let m0 = (sum0 >> 9u32).to_u8()
+    let m1 = (sum1 >> 9u32).to_u8()
+    let m2 = (sum2 >> 9u32).to_u8()
 
     let near: u32 = 0u32
-    pos = 0u64
-    for _n in 0u64..FLAT_SAMPLES {
+    pos = 0u32
+    n = 0u32
+    while n < 512u32 {
         flat_sample_at(px, pos, bpp, luma_off, mut c[..])
         pos += step
         if pos >= pixels { pos -= pixels }
@@ -108,6 +114,7 @@ pub fn video_flat_is_flat(px: [u8], pixels_in: u64, bpp: u8, luma_off: u8) -> u8
         {
             near += 1u32
         }
+        n += 1u32
     }
     if near * 100u32 < FLAT_SAMPLES.to_u32() * FLAT_MIN_PERCENT {
         return 0u8
@@ -124,35 +131,38 @@ pub fn video_flat_is_flat(px: [u8], pixels_in: u64, bpp: u8, luma_off: u8) -> u8
 
 // --- H.264 Annex-B SPS VUI + bitstream-restriction patcher -----------------
 
-const VSPS_MAX: u64 = 96u64
+const VSPS_MAX: u32 = 96u32
 
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
-priv fn vsps_rd(b: [u8], blen: u64, mut st: [u64], n: u32) -> u32 {
+priv fn vsps_rd(b: [u8], blen: u32, mut st: [u32], n: u32) -> u32 {
     // st[0] = bit pos, st[1] = bad (0 or 1)
     let v: u32 = 0u32
     let i: u32 = 0u32
     while i < n {
         let pos = st[0]
-        if (pos >> 3u64) >= blen {
-            st[1] = 1u64
+        let byte_idx = pos >> 3u32
+        if byte_idx >= blen {
+            st[1] = 1u32
             return 0u32
         }
-        let bit_shift = (7u64 - (pos & 7u64)).to_u8()
-        let bit = ((b[pos >> 3u64] >> bit_shift) & 1u8).to_u32()
+        let bit_shift = (7u32 - (pos & 7u32)).to_u8()
+        let bit = ((b[byte_idx.to_u64()] >> bit_shift) & 1u8).to_u32()
         v = (v << 1u32) | bit
-        st[0] = pos + 1u64
+        st[0] = pos + 1u32
         i += 1u32
     }
     v
 }
 
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
-priv fn vsps_rd_ue(b: [u8], blen: u64, mut st: [u64]) -> u32 {
+priv fn vsps_rd_ue(b: [u8], blen: u32, mut st: [u32]) -> u32 {
     let zeros: u32 = 0u32
-    while st[1] == 0u64 && vsps_rd(b, blen, mut st, 1u32) == 0u32 {
+    while st[1] == 0u32 && vsps_rd(b, blen, mut st, 1u32) == 0u32 {
         zeros += 1u32
         if zeros > 31u32 {
-            st[1] = 1u64
+            st[1] = 1u32
             return 0u32
         }
     }
@@ -163,23 +173,25 @@ priv fn vsps_rd_ue(b: [u8], blen: u64, mut st: [u64]) -> u32 {
     }
 }
 
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
-priv fn vsps_wr(mut b: [u8], mut pos_arr: [u64], n: u32, v: u32) {
+priv fn vsps_wr(mut b: [u8], mut pos_arr: [u32], n: u32, v: u32) {
     let i: i32 = n.to_i32() - 1i32
     while i >= 0i32 {
         let pos = pos_arr[0]
-        let byte_idx = pos >> 3u64
+        let byte_idx = (pos >> 3u32).to_u64()
         if byte_idx < b.len && (((v >> i.to_u32()) & 1u32) != 0u32) {
-            let mask = 0x80u8 >> (pos & 7u64).to_u8()
+            let mask = 0x80u8 >> (pos & 7u32).to_u8()
             b[byte_idx] = b[byte_idx] | mask
         }
-        pos_arr[0] = pos + 1u64
+        pos_arr[0] = pos + 1u32
         i -= 1i32
     }
 }
 
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
-priv fn vsps_wr_ue(mut b: [u8], mut pos_arr: [u64], v: u32) {
+priv fn vsps_wr_ue(mut b: [u8], mut pos_arr: [u32], v: u32) {
     let v1 = v + 1u32
     let len: u32 = 0u32
     while (v1 >> (len + 1u32)) != 0u32 {
@@ -190,7 +202,7 @@ priv fn vsps_wr_ue(mut b: [u8], mut pos_arr: [u64], v: u32) {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn vsps_unescape(src: [u8], mut out: [u8]) -> u64 {
+priv fn vsps_unescape(src: [u8], mut out: [u8]) -> u32 {
     let o: u64 = 0u64
     let zeros: u32 = 0u32
     for i in 0u64..src.len {
@@ -203,7 +215,7 @@ priv fn vsps_unescape(src: [u8], mut out: [u8]) -> u64 {
         o += 1u64
         zeros = if src[i] == 0u8 { zeros + 1u32 } else { 0u32 }
     }
-    o
+    o.to_u32()
 }
 
 @budget(max_heap_allocs: 0)
@@ -225,11 +237,13 @@ priv fn vsps_escape(src: [u8], mut out: [u8]) -> u64 {
     o
 }
 
+/// Patch a single raw SPS NAL payload (excluding start code and NAL header byte).
+/// Returns patched byte length in `out`, or 0 if unchanged / unsupported.
 @budget(max_heap_allocs: 0)
-priv fn vsps_patch_nal(nal: [u8], mut out: [u8], full_range: bool) -> u64 {
+pub fn video_h264_sps_patch_nal(nal: [u8], mut out: [u8], full_range: bool) -> u64 {
     let rbsp: [u8; 96] = [0u8; 96]
     let rlen = vsps_unescape(nal, mut rbsp[..])
-    let r: [u64; 2] = [0u64, 0u64]
+    let r: [u32; 2] = [0u32, 0u32]
     let profile = vsps_rd(rbsp[..], rlen, mut r[..], 8u32)
     let _ = vsps_rd(rbsp[..], rlen, mut r[..], 16u32)
     let _ = vsps_rd_ue(rbsp[..], rlen, mut r[..])
@@ -288,15 +302,17 @@ priv fn vsps_patch_nal(nal: [u8], mut out: [u8], full_range: bool) -> u64 {
     }
     let _ = vsps_rd(rbsp[..], rlen, mut r[..], 1u32)
     let flag_at = r[0]
-    if vsps_rd(rbsp[..], rlen, mut r[..], 1u32) != 0u32 || r[1] != 0u64 {
+    if vsps_rd(rbsp[..], rlen, mut r[..], 1u32) != 0u32 || r[1] != 0u32 {
         return 0u64
     }
 
     let wb: [u8; 96] = [0u8; 96]
-    let wpos: [u64; 1] = [0u64]
-    let c: [u64; 2] = [0u64, 0u64]
-    for _ in 0u64..signal_at {
+    let wpos: [u32; 1] = [0u32]
+    let c: [u32; 2] = [0u32, 0u32]
+    let bi: u32 = 0u32
+    while bi < signal_at {
         vsps_wr(mut wb[..], mut wpos[..], 1u32, vsps_rd(rbsp[..], rlen, mut c[..], 1u32))
+        bi += 1u32
     }
     vsps_wr(mut wb[..], mut wpos[..], 1u32, 1u32)
     vsps_wr(mut wb[..], mut wpos[..], 3u32, 5u32)
@@ -305,11 +321,15 @@ priv fn vsps_patch_nal(nal: [u8], mut out: [u8], full_range: bool) -> u64 {
     vsps_wr(mut wb[..], mut wpos[..], 8u32, 1u32)
     vsps_wr(mut wb[..], mut wpos[..], 8u32, 13u32)
     vsps_wr(mut wb[..], mut wpos[..], 8u32, 6u32)
-    for _ in signal_at..signal_end {
+    bi = signal_at
+    while bi < signal_end {
         let _ = vsps_rd(rbsp[..], rlen, mut c[..], 1u32)
+        bi += 1u32
     }
-    for _ in signal_end..flag_at {
+    bi = signal_end
+    while bi < flag_at {
         vsps_wr(mut wb[..], mut wpos[..], 1u32, vsps_rd(rbsp[..], rlen, mut c[..], 1u32))
+        bi += 1u32
     }
     vsps_wr(mut wb[..], mut wpos[..], 1u32, 1u32)
     vsps_wr(mut wb[..], mut wpos[..], 1u32, 1u32)
@@ -320,9 +340,9 @@ priv fn vsps_patch_nal(nal: [u8], mut out: [u8], full_range: bool) -> u64 {
     vsps_wr_ue(mut wb[..], mut wpos[..], 0u32)
     vsps_wr_ue(mut wb[..], mut wpos[..], 1u32)
     vsps_wr(mut wb[..], mut wpos[..], 1u32, 1u32)
-    let wbytes = (wpos[0] + 7u64) / 8u64
+    let wbytes = (wpos[0] + 7u32) >> 3u32
     if wbytes > VSPS_MAX { return 0u64 }
-    vsps_escape(wb[0u64..wbytes], mut out)
+    vsps_escape(wb[0u64..wbytes.to_u64()], mut out)
 }
 
 /// Patch the SPS NAL inside an Annex-B access unit in place.
@@ -356,7 +376,7 @@ pub fn video_h264_sps_patch(mut buf: [u8], len: u64, full_range: bool) -> u64 {
         j += 1u64
     }
     let fixed: [u8; 96] = [0u8; 96]
-    let n = vsps_patch_nal(buf[begin..end], mut fixed[..], full_range)
+    let n = video_h264_sps_patch_nal(buf[begin..end], mut fixed[..], full_range)
     if n == 0u64 { return len }
     let old = end - begin
     if len - old + n > cap { return len }

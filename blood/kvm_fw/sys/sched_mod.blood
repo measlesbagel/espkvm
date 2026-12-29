@@ -83,49 +83,18 @@ priv fn sched_buf_put_byte(mut dst: [u8], pos: u64, b: u8) -> u64 {
 }
 
 priv fn sched_buf_put_str(mut dst: [u8], pos: u64, lit: str) -> u64 {
-    if dst.len == 0u64 { return 0u64 }
-    let w = if pos < dst.len { pos } else { dst.len - 1u64 }
-    let max_w = dst.len - 1u64
-    let i: u64 = 0u64
-    while i < lit.len && w < max_w {
-        dst[w] = lit.byte(i)
-        w += 1u64
-        i += 1u64
-    }
-    dst[w] = 0u8
-    w
+    wh_push_str(mut dst, pos, lit)
 }
 
 priv fn sched_buf_put_bytes(mut dst: [u8], pos: u64, src: [u8], max_n: u64) -> u64 {
-    if dst.len == 0u64 { return 0u64 }
-    let w = if pos < dst.len { pos } else { dst.len - 1u64 }
-    let max_w = dst.len - 1u64
     let slen = mem_cstr_len(src)
     let lim = if slen < max_n { slen } else { max_n }
-    let i: u64 = 0u64
-    while i < lim && w < max_w {
-        dst[w] = src[i]
-        w += 1u64
-        i += 1u64
-    }
-    dst[w] = 0u8
-    w
+    wh_push_bytes(mut dst, pos, src[0u64..lim])
 }
 
 priv fn sched_buf_put_u64_digits(mut dst: [u8], pos: u64, val: u64, width: u64) -> u64 {
-    let tmp: [u8; 20] = [0u8; 20]
-    let d: u64 = 0u64
-    if val == 0u64 {
-        tmp[0] = 48u8
-        d = 1u64
-    } else {
-        let cur = val
-        while cur > 0u64 && d < 20u64 {
-            tmp[d] = (48u64 + (cur % 10u64)).to_u8()
-            cur = cur / 10u64
-            d += 1u64
-        }
-    }
+    let tmp: [u8; 24] = [0u8; 24]
+    let d = wh_push_u64(mut tmp[..], 0u64, val)
     let w = pos
     let pad = if width > d { width - d } else { 0u64 }
     let p: u64 = 0u64
@@ -133,12 +102,7 @@ priv fn sched_buf_put_u64_digits(mut dst: [u8], pos: u64, val: u64, width: u64) 
         w = sched_buf_put_byte(mut dst, w, 48u8)
         p += 1u64
     }
-    let k = d
-    while k > 0u64 {
-        k -= 1u64
-        w = sched_buf_put_byte(mut dst, w, tmp[k])
-    }
-    w
+    wh_push_bytes(mut dst, w, tmp[0u64..d])
 }
 
 priv fn sched_buf_put_digits(mut dst: [u8], pos: u64, val: i32, width: u64) -> u64 {

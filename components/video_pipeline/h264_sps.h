@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "kvm_blood.h"
 
@@ -25,12 +26,45 @@
  * Works in place: @p buf holds @p len bytes and has room for @p cap. Returns
  * the new length - @p len unchanged when there is no SPS, it already has the
  * restriction, it is a layout not handled (High profiles, HRD), or there is
- * no room.
+ * no room. Uses word-copying C memmove() for the 100-150 KB IDR slice tail
+ * while delegating the SPS bitstream rewrite to pure Blood.
  */
 static inline size_t h264_sps_patch(uint8_t *buf, size_t len, size_t cap, bool full_range)
 {
-    if (!buf) {
+    if (!buf || len > cap || len < 4u) {
         return len;
     }
-    return (size_t)kvm_blood_video_h264_sps_patch(buf, cap, (uint64_t)len, full_range);
+    size_t begin = 0u;
+    for (size_t i = 0u; i + 3u < len; i++) {
+        if (buf[i] == 0u && buf[i + 1u] == 0u && buf[i + 2u] == 1u && (buf[i + 3u] & 0x1fu) == 7u) {
+            begin = i + 4u;
+            break;
+        }
+    }
+    if (begin == 0u) {
+        return len;
+    }
+    size_t end = len;
+    for (size_t j = begin; j + 2u < len; j++) {
+        if (buf[j] == 0u && buf[j + 1u] == 0u &&
+            (buf[j + 2u] == 1u || (buf[j + 2u] == 0u && j + 3u < len && buf[j + 3u] == 1u))) {
+            end = j;
+            break;
+        }
+    }
+    uint8_t fixed[96];
+    const size_t n = (size_t)kvm_blood_video_h264_sps_patch_nal(buf + begin, end - begin, fixed,
+                                                                sizeof(fixed), full_range);
+    if (n == 0u) {
+        return len;
+    }
+    const size_t old = end - begin;
+    if (len - old + n > cap) {
+        return len;
+    }
+    if (n != old) {
+        memmove(buf + begin + n, buf + end, len - end);
+    }
+    memcpy(buf + begin, fixed, n);
+    return len - old + n;
 }
