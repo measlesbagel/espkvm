@@ -789,36 +789,40 @@ pub fn vf_flat_forget_ffi() {
     }
 }
 
-@export("kvm_blood_flat_dark")
-pub fn vf_flat_dark_ffi() -> bool {
-    provide { Rt, std.Unsafe } {
-        let st = Rt.slot_get(RT_SLOT_VIDEO_FRAME)
-        if st == 0u64 {
-            return false
-        }
-        Rt.crit_enter(RT_CRIT_VF_VIEWERS)
-        let dark = ptr_rd<u8>(st, VF_OFF_FLAT_DARK) != 0u8
-        Rt.crit_exit(RT_CRIT_VF_VIEWERS)
-        dark
+pub fn vf_flat_dark_internal() -> bool needs { Rt } {
+    let st = Rt.slot_get(RT_SLOT_VIDEO_FRAME)
+    if st == 0u64 {
+        return false
     }
+    Rt.crit_enter(RT_CRIT_VF_VIEWERS)
+    let dark = mem_rd_u8(st + VF_OFF_FLAT_DARK) != 0u8
+    Rt.crit_exit(RT_CRIT_VF_VIEWERS)
+    dark
+}
+
+pub fn vf_flat_ms_internal() -> u32 needs { Rt } {
+    let st = Rt.slot_get(RT_SLOT_VIDEO_FRAME)
+    if st == 0u64 {
+        return 0u32
+    }
+    Rt.crit_enter(RT_CRIT_VF_VIEWERS)
+    let since = mem_rd_u32(st + VF_OFF_FLAT_SINCE)
+    Rt.crit_exit(RT_CRIT_VF_VIEWERS)
+    if since == 0u32 {
+        return 0u32
+    }
+    let held = vf_sub_u32(vf_flat_now_ms(), since)
+    if held < VF_FLAT_SETTLE_MS { 0u32 } else { held }
+}
+
+@export("kvm_blood_flat_dark")
+pub fn vf_flat_dark_ffi() -> bool needs { Rt } {
+    vf_flat_dark_internal()
 }
 
 @export("kvm_blood_flat_ms")
-pub fn vf_flat_ms_ffi() -> u32 {
-    provide { Rt, std.Unsafe } {
-        let st = Rt.slot_get(RT_SLOT_VIDEO_FRAME)
-        if st == 0u64 {
-            return 0u32
-        }
-        Rt.crit_enter(RT_CRIT_VF_VIEWERS)
-        let since = ptr_rd<u32>(st, VF_OFF_FLAT_SINCE)
-        Rt.crit_exit(RT_CRIT_VF_VIEWERS)
-        if since == 0u32 {
-            return 0u32
-        }
-        let held = vf_sub_u32(vf_flat_now_ms(), since)
-        if held < VF_FLAT_SETTLE_MS { 0u32 } else { held }
-    }
+pub fn vf_flat_ms_ffi() -> u32 needs { Rt } {
+    vf_flat_ms_internal()
 }
 
 // ---- Capture pixel-format selector (`capture_pixfmt.c`) -------------------

@@ -386,8 +386,8 @@ pub fn cst_status_flat_ffi(
     }
 
     // Read flat-screen status outside the capture-status spinlock.
-    let flat_ms = vf_flat_ms_ffi()
-    let flat_dark: u32 = if flat_ms != 0u32 && vf_flat_dark_ffi() { 1u32 } else { 0u32 }
+    let flat_ms = vf_flat_ms_internal()
+    let flat_dark: u32 = if flat_ms != 0u32 && vf_flat_dark_internal() { 1u32 } else { 0u32 }
     let age: i64 = if last_us != 0i64 { (Rt.time_us() - last_us) / 1000i64 } else { -1i64 }
     let frame_age_ms: u32 = if age < 0i64 {
         0xffff_ffffu32
@@ -437,5 +437,5 @@ pub fn cst_is_flat_over_ffi(ms: u32) -> bool needs { Rt } {
     Rt.crit_enter(RT_CRIT_CAP_STATUS)
     let signal = mem_rd_u8(st + CST_OFF_ST_SIGNAL) != 0u8
     Rt.crit_exit(RT_CRIT_CAP_STATUS)
-    signal && vf_flat_ms_ffi() >= ms
+    signal && vf_flat_ms_internal() >= ms
 }
