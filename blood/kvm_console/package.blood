@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ESP-KVM contributors
 // SPDX-License-Identifier: Apache-2.0
 
-/// Standalone Blood 0.0.25 browser WebAssembly console package sharing
+/// Standalone Blood 0.0.26 browser WebAssembly console package sharing
 /// `kvm_shared` and `kvm_core` with ESP32-P4 firmware, plus upstream `pkg/vt`.
 Package {
     name: "kvm_console"

@@ -4,7 +4,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     blood-esp = {
-      url = "github:measlesbagel/blood-esp/esp-v0.0.25";
+      url = "github:measlesbagel/blood-esp/esp-v0.0.26";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     esp-idf = {
@@ -58,21 +58,21 @@
           '';
 
           # Offline Blood package cache seeded verbatim from blood-esp's pkg/{vt,ui/tokens}
-          # matching blood/package.lock (anomalyco/blood v0.0.25).
+          # matching blood/package.lock (anomalyco/blood v0.0.26).
           bloodPkgCache = pkgs.runCommand "espkvm-blood-pkg-cache" { } ''
             mkdir -p "$out"
-            cp -r "${blood-esp}/pkg/vt" "$out/f3c0e16f75f96653b6a421ce145252570cd48ab735dbdc2043a8fa19fb6660ec"
-            cp -r "${blood-esp}/pkg/ui/tokens" "$out/11e3b5231103b3a22b7a79e06893b488c899e4028f193fd193d4a3942bc6c4a6"
-            printf '%s' '8560b8d624f78462d279b37e038d27abf81b3d73e37ce29ce210676f7b0abd3c' \
-              > "$out/.git-8560b8d624f78462d279b37e038d27abf81b3d73e37ce29ce210676f7b0abd3c"
-            printf '%s' 'dcf8f867d023892997ed5d4eb1f78d71e37c4e8abe971575df44b57e7b883e39' \
-              > "$out/.git-dcf8f867d023892997ed5d4eb1f78d71e37c4e8abe971575df44b57e7b883e39"
-            printf '%s' 'd08081635eaa9e800df76e4e123f2554cd7fba869c90592e55aeb1e3b10fa555' \
-              > "$out/.tag-d08081635eaa9e800df76e4e123f2554cd7fba869c90592e55aeb1e3b10fa555"
-            printf '99d2cb93252484b2b1acdd19848df411ddd1edebe8322cf28095ca99850c3af5\npkg/vt\n' \
-              > "$out/.ws-99d2cb93252484b2b1acdd19848df411ddd1edebe8322cf28095ca99850c3af5"
-            printf '9d33e78a755227726ac6ae1db2af1f757a0a66ddde912a5ad3c41a0ff6be7858\npkg/ui/tokens\n' \
-              > "$out/.ws-9d33e78a755227726ac6ae1db2af1f757a0a66ddde912a5ad3c41a0ff6be7858"
+            cp -r "${blood-esp}/pkg/vt" "$out/e9d2a69e0693f740c56d8cdd0920dd2300732abc508193347255320717b51624"
+            cp -r "${blood-esp}/pkg/ui/tokens" "$out/639667957deda428cb8f0944907858b626546482ad79fdde497d5796e2c96299"
+            printf '%s' '2bc30d5c9c377b9c0663f4dfb7cb35123467a915a0b225c4d9e4d43c30b28b24' \
+              > "$out/.git-2bc30d5c9c377b9c0663f4dfb7cb35123467a915a0b225c4d9e4d43c30b28b24"
+            printf '%s' 'f126efcf01aa2c145c9d757e7186e6f5251e4f39bcc7180880837708ceb96b1e' \
+              > "$out/.git-f126efcf01aa2c145c9d757e7186e6f5251e4f39bcc7180880837708ceb96b1e"
+            printf '%s' 'b626059db06cc72718f4d38b4834e68c821dea62585fa4cea943190d3cb5f660' \
+              > "$out/.tag-b626059db06cc72718f4d38b4834e68c821dea62585fa4cea943190d3cb5f660"
+            printf '4453479ceae47f464ac9a24fec4547b9a235ef8d3e6fc4fe357e19f3082fad9d\npkg/vt\n' \
+              > "$out/.ws-4453479ceae47f464ac9a24fec4547b9a235ef8d3e6fc4fe357e19f3082fad9d"
+            printf '1bc212bd3c38bdcf68da8390b89d3b49dcb3c56542cb177ad9ef24397451e09e\npkg/ui/tokens\n' \
+              > "$out/.ws-1bc212bd3c38bdcf68da8390b89d3b49dcb3c56542cb177ad9ef24397451e09e"
           '';
 
           # Pure Blood WASM console (/next) built with wasm32-unknown-unknown + Node ABI & web tests.

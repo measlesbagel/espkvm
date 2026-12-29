@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ESP-KVM contributors
 // SPDX-License-Identifier: Apache-2.0
 
-/// Unified Blood v0.0.25 workspace for ESP-KVM (built by a single `blood-esp` compiler
+/// Unified Blood v0.0.26 workspace for ESP-KVM (built by a single `blood-esp` compiler
 /// across host tests, ESP32-P4 firmware, and browser WebAssembly):
 /// - `kvm_shared`:  pure types, constants, and schemas shared by firmware and WASM console
 /// - `kvm_core`:    zero-heap device logic, validators, and state machines (host-testable)
