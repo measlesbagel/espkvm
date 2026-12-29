@@ -71,6 +71,7 @@ file(MAKE_DIRECTORY "${blood_out}")
 add_custom_command(
     OUTPUT "${blood_out}/libkvm_blood.a" "${blood_out}/kvm_blood.h"
     COMMAND "${blood_exe}" build kvm_fw --emit staticlib --target ${IDF_TARGET}
+            --release --opt=z
             -o "${blood_out}/libkvm_blood.a" --emit-header "${blood_out}/kvm_blood.h"
     WORKING_DIRECTORY "${blood_dir}"
     DEPENDS ${blood_sources} "${blood_exe}"
