@@ -58,7 +58,12 @@ const VWS_HIGHLIGHT_MAX: u64 = 128u64
 // 1096..1864: new_runs[384]: u16 LE (768 bytes)
 // 1864..2140: prev_row_off[69]: u32 LE (276 bytes)
 // 2140..2416: cur_row_off[69]: u32 LE (276 bytes)
-const VWS_HDR_SIZE: u64 = 2432u64
+// 2416..2424: push_sent_cap: u64
+// 2424..2432: push_cur_ptr: u64 (reused ping-pong UTF-8 text buffer)
+// 2432..2440: push_cur_cap: u64
+// 2440..2448: push_json_ptr: u64 (reused text delta/full JSON scratch)
+// 2448..2456: push_json_cap: u64
+const VWS_HDR_SIZE: u64 = 2464u64
 const VWS_OFF_HTTPD: u64 = 0u64
 const VWS_OFF_XMIT_MU: u64 = 8u64
 const VWS_OFF_VIDEO_MU: u64 = 16u64
@@ -96,6 +101,11 @@ const VWS_OFF_PUSH_RUNS: u64 = 328u64
 const VWS_OFF_NEW_RUNS: u64 = 1096u64
 const VWS_OFF_PREV_ROW_OFF: u64 = 1864u64
 const VWS_OFF_CUR_ROW_OFF: u64 = 2140u64
+const VWS_OFF_PUSH_SENT_CAP: u64 = 2416u64
+const VWS_OFF_PUSH_CUR_PTR: u64 = 2424u64
+const VWS_OFF_PUSH_CUR_CAP: u64 = 2432u64
+const VWS_OFF_PUSH_JSON_PTR: u64 = 2440u64
+const VWS_OFF_PUSH_JSON_CAP: u64 = 2448u64
 
 // Per-viewer sender task arg struct in PSRAM (32 bytes).
 const VWS_ARG_SIZE: u64 = 32u64
@@ -511,7 +521,7 @@ priv fn vws_add_client(hdr: u64, fd: i32, text: bool) needs { Rt } {
 
 // ---- Zero-cJSON screen text push ------------------------------------------
 
-/// Chunked byte-exact comparison of two PSRAM byte ranges (256 B stack).
+/// Byte-exact comparison of two PSRAM byte ranges via native C `memcmp`.
 priv fn vws_psram_bytes_equal(
     a_addr: u64,
     a_len: u64,
@@ -521,24 +531,26 @@ priv fn vws_psram_bytes_equal(
     if a_len != b_len {
         return false
     }
-    let a_buf: [u8; 128] = [0u8; 128]
-    let b_buf: [u8; 128] = [0u8; 128]
-    let off: u64 = 0u64
-    while off < a_len {
-        let rem = a_len - off
-        let take = if rem < 128u64 { rem } else { 128u64 }
-        Rt.read_bytes(a_addr + off, mut a_buf[0u64..take])
-        Rt.read_bytes(b_addr + off, mut b_buf[0u64..take])
-        let k: u64 = 0u64
-        while k < take {
-            if a_buf[k] != b_buf[k] {
-                return false
-            }
-            k += 1u64
-        }
-        off += take
+    if a_len == 0u64 {
+        return true
     }
-    true
+    Rt.memcmp_raw(a_addr, b_addr, a_len)
+}
+
+/// Ensure a persistent PSRAM scratch buffer in `hdr` has at least `need` bytes.
+priv fn vws_ensure_psram(hdr: u64, ptr_off: u64, cap_off: u64, need: u64) -> u64 needs { Rt } {
+    let cur = mem_rd_u64(hdr + ptr_off)
+    let cap = mem_rd_u64(hdr + cap_off)
+    if cur != 0u64 && cap >= need {
+        return cur
+    }
+    let grown = if cur == 0u64 { Rt.psram_calloc(need) } else { Rt.psram_realloc(cur, need) }
+    if grown == 0u64 {
+        return 0u64
+    }
+    mem_wr_u64(hdr + ptr_off, grown)
+    mem_wr_u64(hdr + cap_off, need)
+    grown
 }
 
 /// Render `screentext_grid_t` cells into PSRAM `dst_ptr` as UTF-8 (trimming trailing
@@ -552,23 +564,22 @@ priv fn vws_render_grid_text(
     dst_ptr: u64,
     dst_cap: u64,
 ) -> u64 needs { Rt } {
-    let raw: [u8; 64] = [0u8; 64]
-    let out: [u8; 104] = [0u8; 104]
-    let nl: [u8; 1] = [10u8]
-    let nul: [u8; 1] = [0u8]
+    let raw: [u8; 128] = [0u8; 128]
+    let out: [u8; 200] = [0u8; 200]
+    let row_offs: [u8; 276] = [0u8; 276]
 
     let pos: u64 = 0u64
     let lim = if dst_cap > 0u64 { dst_cap - 1u64 } else { 0u64 }
-    mem_wr_u32(hdr + VWS_OFF_CUR_ROW_OFF, 0u32)
+    vws_put_u32_le(mut row_offs[..], 0u64, 0u32)
 
     let r: u64 = 0u64
     while r < rows_u {
         let row_base = grid_ptr + VWS_ST_OFF_CELLS + r * cols_u * 2u64
-        // Trim trailing space (0x0020) cells scanning right-to-left in 32-cell chunks.
+        // Trim trailing space (0x0020) cells scanning right-to-left in 64-cell chunks.
         let end_c = cols_u
         let found_ink = false
         while end_c > 0u64 && !found_ink {
-            let chunk_n = if end_c < 32u64 { end_c } else { 32u64 }
+            let chunk_n = if end_c < 64u64 { end_c } else { 64u64 }
             let start_c = end_c - chunk_n
             Rt.read_bytes(row_base + start_c * 2u64, mut raw[0u64..(chunk_n * 2u64)])
             let k = chunk_n
@@ -585,11 +596,13 @@ priv fn vws_render_grid_text(
             }
         }
 
-        // Encode cells `0..end_c` to UTF-8 in 32-cell chunks.
+        // Encode cells `0..end_c` to UTF-8 in 64-cell chunks, appending `\n` inline
+        // on the final chunk so empty and non-empty rows avoid a separate 1-byte FFI write.
         let c: u64 = 0u64
+        let wrote_nl = false
         while c < end_c {
             let rem = end_c - c
-            let chunk_n = if rem < 32u64 { rem } else { 32u64 }
+            let chunk_n = if rem < 64u64 { rem } else { 64u64 }
             Rt.read_bytes(row_base + c * 2u64, mut raw[0u64..(chunk_n * 2u64)])
             let ow: u64 = 0u64
             let k: u64 = 0u64
@@ -610,25 +623,31 @@ priv fn vws_render_grid_text(
                 }
                 k += 1u64
             }
+            c += chunk_n
+            if c == end_c {
+                out[ow] = 10u8
+                ow += 1u64
+                wrote_nl = true
+            }
             if ow > 0u64 && pos < lim {
                 let avail = lim - pos
                 let take = if ow < avail { ow } else { avail }
                 Rt.write_bytes(dst_ptr + pos, out[0u64..take])
                 pos += take
             }
-            c += chunk_n
         }
 
-        if pos < lim {
-            Rt.write_bytes(dst_ptr + pos, nl[..])
+        if !wrote_nl && pos < lim {
+            Rt.wr_u8(dst_ptr + pos, 10u8)
             pos += 1u64
         }
-        mem_wr_u32(hdr + VWS_OFF_CUR_ROW_OFF + (r + 1u64) * 4u64, pos.to_u32())
+        vws_put_u32_le(mut row_offs[..], (r + 1u64) * 4u64, pos.to_u32())
         r += 1u64
     }
 
+    Rt.write_bytes(hdr + VWS_OFF_CUR_ROW_OFF, row_offs[0u64..((rows_u + 1u64) * 4u64)])
     if dst_cap > 0u64 {
-        Rt.write_bytes(dst_ptr + pos, nul[..])
+        Rt.wr_u8(dst_ptr + pos, 0u8)
     }
     pos
 }
@@ -722,28 +741,40 @@ priv fn vws_append_highlights(
         return pos
     }
     let w = wh_psram_push_bytes(json_ptr, json_cap, pos, b",\"highlight\":[")
-    let raw: [u8; 6] = [0u8; 6]
-    let item: [u8; 32] = [0u8; 32]
+    let raw: [u8; 96] = [0u8; 96]
+    let chunk: [u8; 256] = [0u8; 256]
+    let cp: u64 = 0u64
     let count = runs_n.to_u64()
     let i: u64 = 0u64
     while i < count {
-        Rt.read_bytes(hdr + VWS_OFF_NEW_RUNS + i * 6u64, mut raw[..])
-        let r0 = vws_u16_le(raw[..], 0u64).to_u64()
-        let r1 = vws_u16_le(raw[..], 2u64).to_u64()
-        let r2 = vws_u16_le(raw[..], 4u64).to_u64()
-        let ip: u64 = 0u64
-        if i > 0u64 {
-            ip = wh_push_bytes(mut item[..], ip, b",")
+        let rem = count - i
+        let batch = if rem < 16u64 { rem } else { 16u64 }
+        Rt.read_bytes(hdr + VWS_OFF_NEW_RUNS + i * 6u64, mut raw[0u64..(batch * 6u64)])
+        let j: u64 = 0u64
+        while j < batch {
+            if cp + 32u64 > 256u64 {
+                w = wh_psram_push_bytes(json_ptr, json_cap, w, chunk[0u64..cp])
+                cp = 0u64
+            }
+            let r0 = vws_u16_le(raw[..], j * 6u64).to_u64()
+            let r1 = vws_u16_le(raw[..], j * 6u64 + 2u64).to_u64()
+            let r2 = vws_u16_le(raw[..], j * 6u64 + 4u64).to_u64()
+            if i + j > 0u64 {
+                cp = wh_push_bytes(mut chunk[..], cp, b",")
+            }
+            cp = wh_push_bytes(mut chunk[..], cp, b"[")
+            cp = wh_push_u64(mut chunk[..], cp, r0)
+            cp = wh_push_bytes(mut chunk[..], cp, b",")
+            cp = wh_push_u64(mut chunk[..], cp, r1)
+            cp = wh_push_bytes(mut chunk[..], cp, b",")
+            cp = wh_push_u64(mut chunk[..], cp, r2)
+            cp = wh_push_bytes(mut chunk[..], cp, b"]")
+            j += 1u64
         }
-        ip = wh_push_bytes(mut item[..], ip, b"[")
-        ip = wh_push_u64(mut item[..], ip, r0)
-        ip = wh_push_bytes(mut item[..], ip, b",")
-        ip = wh_push_u64(mut item[..], ip, r1)
-        ip = wh_push_bytes(mut item[..], ip, b",")
-        ip = wh_push_u64(mut item[..], ip, r2)
-        ip = wh_push_bytes(mut item[..], ip, b"]")
-        w = wh_psram_push_bytes(json_ptr, json_cap, w, item[0u64..ip])
-        i += 1u64
+        i += batch
+    }
+    if cp > 0u64 {
+        w = wh_psram_push_bytes(json_ptr, json_cap, w, chunk[0u64..cp])
     }
     wh_psram_push_bytes(json_ptr, json_cap, w, b"]")
 }
@@ -837,10 +868,16 @@ priv fn vws_text_send_delta(
     highlight_moved: bool,
 ) needs { Rt } {
     let json_cap = cur_len * 6u64 + rows_u * 16u64 + 6144u64
-    let json_ptr = Rt.psram_calloc(json_cap)
+    let json_ptr = vws_ensure_psram(hdr, VWS_OFF_PUSH_JSON_PTR, VWS_OFF_PUSH_JSON_CAP, json_cap)
     if json_ptr == 0u64 {
         return
     }
+
+    let cur_offs: [u8; 276] = [0u8; 276]
+    let prev_offs: [u8; 276] = [0u8; 276]
+    let off_bytes = (rows_u + 1u64) * 4u64
+    Rt.read_bytes(hdr + VWS_OFF_CUR_ROW_OFF, mut cur_offs[0u64..off_bytes])
+    Rt.read_bytes(hdr + VWS_OFF_PREV_ROW_OFF, mut prev_offs[0u64..off_bytes])
 
     let pfx: [u8; 96] = [0u8; 96]
     let pp = wh_push_bytes(mut pfx[..], 0u64, b"{\"kind\":\"text\",\"full\":false,\"ageMs\":")
@@ -852,12 +889,12 @@ priv fn vws_text_send_delta(
     let changed_count: u64 = 0u64
     let r: u64 = 0u64
     while r < rows_u {
-        let c_start = mem_rd_u32(hdr + VWS_OFF_CUR_ROW_OFF + r * 4u64).to_u64()
-        let c_end = mem_rd_u32(hdr + VWS_OFF_CUR_ROW_OFF + (r + 1u64) * 4u64).to_u64()
+        let c_start = vws_u32_le(cur_offs[..], r * 4u64).to_u64()
+        let c_end = vws_u32_le(cur_offs[..], (r + 1u64) * 4u64).to_u64()
         let c_len = if c_end > c_start { c_end - c_start - 1u64 } else { 0u64 }
 
-        let p_start = mem_rd_u32(hdr + VWS_OFF_PREV_ROW_OFF + r * 4u64).to_u64()
-        let p_end = mem_rd_u32(hdr + VWS_OFF_PREV_ROW_OFF + (r + 1u64) * 4u64).to_u64()
+        let p_start = vws_u32_le(prev_offs[..], r * 4u64).to_u64()
+        let p_end = vws_u32_le(prev_offs[..], (r + 1u64) * 4u64).to_u64()
         let p_len = if p_end > p_start { p_end - p_start - 1u64 } else { 0u64 }
 
         if !vws_psram_bytes_equal(cur_ptr + c_start, c_len, prev_ptr + p_start, p_len) {
@@ -889,7 +926,6 @@ priv fn vws_text_send_delta(
         pos = wh_psram_push_bytes(json_ptr, json_cap, pos, b"}")
         vws_text_send(server, fds, count, json_ptr, pos)
     }
-    Rt.free_mem(json_ptr)
 }
 
 priv fn vws_text_send_full(
@@ -904,7 +940,7 @@ priv fn vws_text_send_full(
     runs_n: i32,
 ) needs { Rt } {
     let json_cap = cur_len * 6u64 + 6144u64
-    let json_ptr = Rt.psram_calloc(json_cap)
+    let json_ptr = vws_ensure_psram(hdr, VWS_OFF_PUSH_JSON_PTR, VWS_OFF_PUSH_JSON_CAP, json_cap)
     if json_ptr == 0u64 {
         return
     }
@@ -916,7 +952,6 @@ priv fn vws_text_send_full(
     pos = vws_append_alert(json_ptr, json_cap, pos)
     pos = wh_psram_push_bytes(json_ptr, json_cap, pos, b"}")
     vws_text_send(server, fds, count, json_ptr, pos)
-    Rt.free_mem(json_ptr)
 }
 
 priv fn vws_text_clear_sent(hdr: u64) needs { Rt } {
@@ -925,7 +960,20 @@ priv fn vws_text_clear_sent(hdr: u64) needs { Rt } {
         Rt.free_mem(sent)
         mem_wr_u64(hdr + VWS_OFF_PUSH_SENT_PTR, 0u64)
     }
+    mem_wr_u64(hdr + VWS_OFF_PUSH_SENT_CAP, 0u64)
     mem_wr_u64(hdr + VWS_OFF_PUSH_SENT_LEN, 0u64)
+    let cur = mem_rd_u64(hdr + VWS_OFF_PUSH_CUR_PTR)
+    if cur != 0u64 {
+        Rt.free_mem(cur)
+        mem_wr_u64(hdr + VWS_OFF_PUSH_CUR_PTR, 0u64)
+    }
+    mem_wr_u64(hdr + VWS_OFF_PUSH_CUR_CAP, 0u64)
+    let jbuf = mem_rd_u64(hdr + VWS_OFF_PUSH_JSON_PTR)
+    if jbuf != 0u64 {
+        Rt.free_mem(jbuf)
+        mem_wr_u64(hdr + VWS_OFF_PUSH_JSON_PTR, 0u64)
+    }
+    mem_wr_u64(hdr + VWS_OFF_PUSH_JSON_CAP, 0u64)
     mem_wr_i32(hdr + VWS_OFF_PUSH_RUNS_N, 0i32)
 }
 
@@ -1011,13 +1059,15 @@ priv fn vws_text_push(hdr: u64, server: u64) needs { Rt } {
     let rows_u = if rows > VWS_ST_MAX_ROWS { VWS_ST_MAX_ROWS.to_u64() } else { rows.to_u64() }
 
     let cur_cap = cols_u * rows_u * 3u64 + rows_u + 16u64
-    let cur_ptr = Rt.psram_calloc(cur_cap)
+    let cur_ptr = vws_ensure_psram(hdr, VWS_OFF_PUSH_CUR_PTR, VWS_OFF_PUSH_CUR_CAP, cur_cap)
     if cur_ptr == 0u64 {
         return
     }
-    let cur_len = vws_render_grid_text(hdr, grid_ptr, cols_u, rows_u, cur_ptr, cur_cap)
+    let cur_alloc_cap = mem_rd_u64(hdr + VWS_OFF_PUSH_CUR_CAP)
+    let cur_len = vws_render_grid_text(hdr, grid_ptr, cols_u, rows_u, cur_ptr, cur_alloc_cap)
 
     let prev_ptr = mem_rd_u64(hdr + VWS_OFF_PUSH_SENT_PTR)
+    let prev_cap = mem_rd_u64(hdr + VWS_OFF_PUSH_SENT_CAP)
     let same_shape = prev_ptr != 0u64
         && mem_rd_u16(hdr + VWS_OFF_PUSH_COLS) == cols
         && mem_rd_u16(hdr + VWS_OFF_PUSH_ROWS) == rows
@@ -1062,10 +1112,11 @@ priv fn vws_text_push(hdr: u64, server: u64) needs { Rt } {
         )
     }
 
-    if prev_ptr != 0u64 {
-        Rt.free_mem(prev_ptr)
-    }
+    // Swap cur/sent PSRAM text buffers so the next push reuses prev_ptr with zero calloc/free.
     mem_wr_u64(hdr + VWS_OFF_PUSH_SENT_PTR, cur_ptr)
+    mem_wr_u64(hdr + VWS_OFF_PUSH_SENT_CAP, cur_alloc_cap)
+    mem_wr_u64(hdr + VWS_OFF_PUSH_CUR_PTR, prev_ptr)
+    mem_wr_u64(hdr + VWS_OFF_PUSH_CUR_CAP, prev_cap)
     mem_wr_u64(hdr + VWS_OFF_PUSH_SENT_LEN, cur_len)
     mem_wr_u16(hdr + VWS_OFF_PUSH_COLS, cols)
     mem_wr_u16(hdr + VWS_OFF_PUSH_ROWS, rows)
