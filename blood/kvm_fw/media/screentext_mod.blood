@@ -170,7 +170,13 @@ pub fn st_latest(out_addr: u64, mut out_age_ms: [u32]) -> bool needs { Rt } {
         Rt.memcpy_raw(out_addr, latest, gbytes)
         if out_age_ms.len > 0u64 {
             let dt_us = Rt.time_us() - mem_rd_i64(hdr + ST_OFF_LATEST_US)
-            out_age_ms[0] = (dt_us / 1000i64).to_u32()
+            out_age_ms[0] = if dt_us <= 0i64 {
+                0u32
+            } else if dt_us < 4000000000i64 {
+                dt_us.to_u32() / 1000u32
+            } else {
+                4000000u32
+            }
         }
     }
     Rt.mutex_unlock(lock)

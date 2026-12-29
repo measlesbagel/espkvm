@@ -39,7 +39,7 @@ priv const VF_OFF_PIX_UYVY: u64 = 188u64    // u8
 priv const VF_OFF_PROBE_PPA: u64 = 192u64   // u32
 priv const VF_OFF_PROBE_ENC: u64 = 196u64   // u32
 priv const VF_OFF_WSEM: u64 = 208u64        // 16 * u64 = 128 B (208..336)
-priv const VF_OFF_WUSED: u64 = 336u64       // 16 * u8 = 16 B (336..352)
+priv const VF_OFF_WMASK: u64 = 336u64       // u16 active waiter bitmask (336..338)
 
 @overflow(wrap)
 priv fn vf_inc_u32(v: u32) -> u32 {
@@ -56,7 +56,8 @@ priv fn vf_ensure_state() -> u64 needs { Rt } {
     if cur != 0u64 {
         return cur
     }
-    let fresh = Rt.psram_calloc(VF_STATE_BYTES)
+    // Keep hot 384 B published-frame metadata in internal DRAM (zero PSRAM miss on publish/acquire).
+    let fresh = Rt.dram_calloc(VF_STATE_BYTES)
     if fresh == 0u64 {
         return 0u64
     }
@@ -383,14 +384,18 @@ pub fn vf_wait_new_internal(seen: u32, timeout_ms: u32) -> bool needs { Rt } {
     }
     let slot: i32 = -1i32
     Rt.crit_enter(RT_CRIT_VF_WAITERS)
-    let i: u64 = 0u64
-    while i < VF_WAITER_SLOTS {
-        if mem_rd_u8(st + VF_OFF_WUSED + i) == 0u8 {
-            mem_wr_u8(st + VF_OFF_WUSED + i, 1u8)
-            slot = i.to_i32()
-            break
+    let mask = mem_rd_u16(st + VF_OFF_WMASK)
+    if mask != 0xffffu16 {
+        let b: u32 = 0u32
+        while b < 16u32 {
+            let bit = (1u32 << b).to_u16()
+            if (mask & bit) == 0u16 {
+                mem_wr_u16(st + VF_OFF_WMASK, mask | bit)
+                slot = b.to_i32()
+                break
+            }
+            b += 1u32
         }
-        i += 1u64
     }
     Rt.crit_exit(RT_CRIT_VF_WAITERS)
 
@@ -408,8 +413,10 @@ pub fn vf_wait_new_internal(seen: u32, timeout_ms: u32) -> bool needs { Rt } {
     if vf_seq_internal() == seen {
         let _ = Rt.bsem_take_ms(sem, timeout_ms)
     }
+    let clear_bit = (1u32 << slot.to_u32()).to_u16()
     Rt.crit_enter(RT_CRIT_VF_WAITERS)
-    mem_wr_u8(st + VF_OFF_WUSED + su, 0u8)
+    let cur_m = mem_rd_u16(st + VF_OFF_WMASK)
+    mem_wr_u16(st + VF_OFF_WMASK, cur_m & ~clear_bit)
     Rt.crit_exit(RT_CRIT_VF_WAITERS)
     vf_seq_internal() != seen
 }
@@ -597,15 +604,19 @@ pub fn vf_publish_ffi(slot: i32, len: u64, keyframe: bool) needs { Rt } {
     if ready == 0u64 {
         return
     }
-    let i: u64 = 0u64
-    while i < VF_WAITER_SLOTS {
-        Rt.crit_enter(RT_CRIT_VF_WAITERS)
-        let used = mem_rd_u8(st + VF_OFF_WUSED + i) != 0u8
-        Rt.crit_exit(RT_CRIT_VF_WAITERS)
-        if used {
-            Rt.bsem_give(mem_rd_u64(st + VF_OFF_WSEM + i * 8u64))
+    // Snapshot the 16-bit active-waiter mask in one critical section (replaces
+    // 16 separate spinlock enter/exit + mem_rd_u8 cycles = 48 -> 3 FFI calls).
+    Rt.crit_enter(RT_CRIT_VF_WAITERS)
+    let wmask = mem_rd_u16(st + VF_OFF_WMASK)
+    Rt.crit_exit(RT_CRIT_VF_WAITERS)
+    let rem = wmask
+    let b: u64 = 0u64
+    while rem != 0u16 {
+        if (rem & 1u16) != 0u16 {
+            Rt.bsem_give(mem_rd_u64(st + VF_OFF_WSEM + b * 8u64))
         }
-        i += 1u64
+        rem = rem >> 1u16
+        b += 1u64
     }
 }
 
@@ -705,7 +716,7 @@ pub fn vf_take_keyframe_req_ffi() -> bool needs { Rt } {
 // ---- Flat-screen duration tracker (`capture_flat.c`) ----------------------
 
 priv fn vf_flat_now_ms() -> u32 needs { Rt } {
-    let ms = (Rt.time_us() / 1000i64).to_u32()
+    let ms = Rt.time_ms()
     if ms == 0u32 { 1u32 } else { ms }
 }
 
@@ -809,11 +820,12 @@ pub fn vf_h264_est_fps_internal(w: u32, h: u32) -> u32 needs { Rt } {
         return 0u32
     }
     let enc_mpx = mem_rd_u32(st + VF_OFF_PROBE_ENC)
-    let mpx_x1000 = (w.to_u64() * h.to_u64() * 1000u64) / 1000000u64
-    let ppa_us = (ppa_mpx.to_u64() * mpx_x1000) / 1000u64
-    let enc_us = (enc_mpx.to_u64() * mpx_x1000) / 1000u64
+    // w * h fits in u32 up to 4K+ (~8.3M); avoids u64 __udivdi3 on RV32.
+    let mpx_x1000 = (w * h) / 1000u32
+    let ppa_us = (ppa_mpx / 1000u32) * mpx_x1000 + ((ppa_mpx % 1000u32) * mpx_x1000) / 1000u32
+    let enc_us = (enc_mpx / 1000u32) * mpx_x1000 + ((enc_mpx % 1000u32) * mpx_x1000) / 1000u32
     let total = ppa_us + enc_us
-    if total == 0u64 { 0u32 } else { (1000000u64 / total).to_u32() }
+    if total == 0u32 { 0u32 } else { 1000000u32 / total }
 }
 
 @export("kvm_blood_h264_probe_record")
@@ -827,14 +839,22 @@ pub fn vf_h264_probe_record_ffi(
     if st == 0u64 || w == 0u32 || h == 0u32 {
         return
     }
-    let mpx_x1000 = (w.to_u64() * h.to_u64() * 1000u64) / 1000000u64
-    if mpx_x1000 == 0u64 {
+    let mpx_x1000 = (w * h) / 1000u32
+    if mpx_x1000 == 0u32 {
         return
     }
-    let ppa_pos: u64 = if ppa_avg_us > 0i64 { ppa_avg_us.to_u64() } else { 0u64 }
-    let enc_pos: u64 = if enc_avg_us > 0i64 { enc_avg_us.to_u64() } else { 0u64 }
-    mem_wr_u32(st + VF_OFF_PROBE_PPA, ((ppa_pos * 1000u64) / mpx_x1000).to_u32())
-    mem_wr_u32(st + VF_OFF_PROBE_ENC, ((enc_pos * 1000u64) / mpx_x1000).to_u32())
+    let ppa_pos: u32 = if ppa_avg_us > 0i64 && ppa_avg_us < 4000000i64 {
+        ppa_avg_us.to_u32()
+    } else {
+        0u32
+    }
+    let enc_pos: u32 = if enc_avg_us > 0i64 && enc_avg_us < 4000000i64 {
+        enc_avg_us.to_u32()
+    } else {
+        0u32
+    }
+    mem_wr_u32(st + VF_OFF_PROBE_PPA, (ppa_pos * 1000u32) / mpx_x1000)
+    mem_wr_u32(st + VF_OFF_PROBE_ENC, (enc_pos * 1000u32) / mpx_x1000)
     cap_report_ok_internal(CAP_H264)
 
     let fps1080 = vf_h264_est_fps_internal(1920u32, 1080u32)

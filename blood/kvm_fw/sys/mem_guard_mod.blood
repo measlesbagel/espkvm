@@ -221,7 +221,7 @@ priv fn mg_shed(hdr: u64) -> u32 needs { Rt } {
     let fds: [i32; 64] = [0i32; 64]
     let n = Rt.httpd_list_http_fds(hd, mut fds[..]).to_u64()
     let closed: u32 = 0u32
-    let now_ms = (Rt.time_us() / 1000i64).to_u32()
+    let now_ms = Rt.time_ms()
     let i: u64 = 0u64
     while i < n && i < 64u64 {
         let fd = fds[i]
@@ -364,7 +364,14 @@ pub fn mem_guard_task_entry(_arg: Option<std.ffi.Ptr<u8>>) needs { Rt } {
             last_shed_log = now
         }
         if (act & kvm_core.MEM_ACT_RECOVERED) != 0u32 {
-            let elapsed_s = (now - mg[0]) / 1000000i64
+            let dt = now - mg[0]
+            let elapsed_s: i64 = if dt > 0i64 && dt < 4000000000i64 {
+                (dt.to_u32() / 1000000u32).to_i64()
+            } else if dt > 0i64 {
+                (dt >> 20i64)
+            } else {
+                0i64
+            }
             let lowest_kb: u64 = if mg[3] > 0i64 { mg[3].to_u64() / 1024u64 } else { 0u64 }
             let start_f = mg[4].to_u32()
             let failed_delta: u32 = if any >= start_f { any - start_f } else { 0u32 }
@@ -388,7 +395,7 @@ pub fn mem_io_note_ffi(fd: i32) needs { Rt } {
     if idx < 0i32 || idx >= max_s {
         return
     }
-    let raw_ms = (Rt.time_us() / 1000i64).to_u32()
+    let raw_ms = Rt.time_ms()
     let ms = if raw_ms == 0u32 { 1u32 } else { raw_ms }
     let off = MG_OFF_IO_MS + idx.to_u64() * 4u64
     Rt.crit_enter(RT_CRIT_MEM)
