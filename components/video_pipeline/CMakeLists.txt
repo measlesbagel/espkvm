@@ -42,3 +42,7 @@ target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_restart")
 # h264_ref_pool.c keeps the encoder's reference block across rebuilds; see there.
 target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_h264_aligned_malloc"
                                                  "-Wl,--wrap=heap_caps_free")
+# capture_h264.c skips redundant 4.18 MB direct-input C2M writeback and trims
+# the 1 MB output M2C invalidate to the actual coded frame length.
+target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_h264_cache_check_and_writeback"
+                                                 "-Wl,--wrap=esp_h264_cache_check_and_invalidate")

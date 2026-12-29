@@ -262,9 +262,11 @@ void capture_screentext_idle(capture_ctx_t *c)
     (void)capture_read_newest(c, capture_screentext_tick);
 }
 
-void capture_screentext_tick(capture_ctx_t *c, const void *frame)
+bool capture_screentext_needs_frame(const capture_ctx_t *c)
 {
-
+    if (!c) {
+        return false;
+    }
     if (!worth_reading(c->hres, c->vres)) {
         if (s_sig) {
             /* Left text behind - a boot loader handing over to an OS. Whatever
@@ -273,6 +275,14 @@ void capture_screentext_tick(capture_ctx_t *c, const void *frame)
             s_sig = 0;
             s_done = false;
         }
+        return false;
+    }
+    return true;
+}
+
+void capture_screentext_tick(capture_ctx_t *c, const void *frame)
+{
+    if (!capture_screentext_needs_frame(c)) {
         return;
     }
 

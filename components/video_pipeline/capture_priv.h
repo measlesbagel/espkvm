@@ -145,6 +145,8 @@ esp_err_t capture_hw_apply_mode(capture_ctx_t *c, uint32_t hres, uint32_t vres);
  * capture_screentext.c. Capture task only.
  */
 void capture_screentext_tick(capture_ctx_t *c, const void *frame);
+/** True when capture_screentext_tick() will read pixels from this frame. */
+bool capture_screentext_needs_frame(const capture_ctx_t *c);
 
 /* Drop what was read: the picture it came from is gone (signal lost). */
 void capture_screentext_forget(void);

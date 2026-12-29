@@ -847,6 +847,11 @@ capture_ctx_t *capture_hw_init_start(void)
                        CAPTURE_MAX_V_RES);
         return NULL;
     }
+    /* calloc zeroed the ring through the CPU cache; flush and drop those dirty
+     * lines once at boot. Afterwards CSI DMA is the sole writer of c->fb[] and
+     * CPU only reads it, so direct H.264 encodes never need a 4 MB C2M sync. */
+    (void)esp_cache_msync(blk, (CAPTURE_FB_COUNT + 1u) * max_frame,
+                          ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_INVALIDATE);
     for (int i = 0; i < CAPTURE_FB_COUNT; i++) {
         s_cap.fb[i] = blk + ((size_t)i * max_frame);
     }
